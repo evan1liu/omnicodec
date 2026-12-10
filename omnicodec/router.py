@@ -375,12 +375,21 @@ def extract_audio_features(waveform: np.ndarray, sample_rate: int) -> dict[str, 
     power = mag**2
     freqs = np.fft.rfftfreq(n_fft, d=1.0 / float(sample_rate))
 
-    total_pow = np.sum(power, axis=1) + 1e-12
-    centroid_hz = float(np.mean(np.sum(power * freqs[None, :], axis=1) / total_pow))
+    # Compute spectral centroid, HF ratio, and flatness ONLY over active (non-silent) frames!
+    # Silent speech pauses have mag ~= 1e-10 everywhere, which would otherwise spike flatness to 1.0!
+    stft_rms = np.sqrt(np.mean(stft_frames**2, axis=1) + 1e-12)
+    active_stft = stft_rms > (0.06 * float(np.percentile(stft_rms, 95)) + 1e-6)
+    if not np.any(active_stft):
+        active_stft = np.ones(len(stft_rms), dtype=bool)
+
+    mag_act = mag[active_stft]
+    power_act = power[active_stft]
+    total_pow = np.sum(power_act, axis=1) + 1e-12
+    centroid_hz = float(np.mean(np.sum(power_act * freqs[None, :], axis=1) / total_pow))
     hf_mask = freqs >= 6000.0
-    high_freq_ratio = float(np.mean(np.sum(power[:, hf_mask], axis=1) / total_pow)) if np.any(hf_mask) else 0.0
-    geo_mean = np.exp(np.mean(np.log(mag), axis=1))
-    arith_mean = np.mean(mag, axis=1)
+    high_freq_ratio = float(np.mean(np.sum(power_act[:, hf_mask], axis=1) / total_pow)) if np.any(hf_mask) else 0.0
+    geo_mean = np.exp(np.mean(np.log(mag_act), axis=1))
+    arith_mean = np.mean(mag_act, axis=1)
     spectral_flatness = float(np.mean(geo_mean / (arith_mean + 1e-10)))
 
     # Harmonic steadiness & burst crest factor (distinguishes music vs animal calls/SFX/rain)
