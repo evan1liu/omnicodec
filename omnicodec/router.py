@@ -424,41 +424,48 @@ def route_audio(
     hf = feats["high_freq_ratio"]
     crest = feats.get("crest_factor", 4.0)
 
-    # 1. Broadband nature ambience (rain, wind, ocean) or high-freq/bursty animal sounds & SFX
-    is_ambient_sfx = (
-        flatness >= 0.18
-        or (centroid >= 3100.0 and feats["mod_4hz_ratio"] < 0.35)
-        or (hf >= 0.16 and crest >= 6.5 and feats["mod_4hz_ratio"] < 0.30)
-    )
-    if is_ambient_sfx:
+    # 1. Pure broadband noise ambience (rain, waterfall, wind, white/pink noise)
+    if flatness >= 0.32:
         return RouteDecision(
             route=OmniRoute.AUDIO_AMBIENT_SFX,
-            confidence=0.89,
+            confidence=0.92,
             reason=(
-                f"Nature/animal/SFX audio detected (flatness={flatness:.2f}, centroid={centroid:.0f}Hz, "
-                f"crest={crest:.1f}) -> DAC 44.1 kHz Transient-Preserving Codec"
+                f"Broadband nature/ambient audio detected (flatness={flatness:.2f}, centroid={centroid:.0f}Hz) "
+                "-> DAC 44.1 kHz Transient-Preserving Codec"
             ),
             features=feats,
         )
 
-    # 2. Speech tends to have strong 2-7Hz syllabic modulation, speech pauses, dynamic RMS, and less >6kHz energy
+    # 2. Human speech / dialogue: strong 2-7Hz syllabic modulation, speech pauses, dynamic RMS, low >6kHz energy
     speech_score = 0.0
-    if feats["mod_4hz_ratio"] >= 0.30:
+    if feats["mod_4hz_ratio"] >= 0.25:
         speech_score += 0.35
-    if feats["silence_ratio"] >= 0.08:
+    if feats["silence_ratio"] >= 0.06:
         speech_score += 0.25
-    if hf < 0.08:
+    if hf < 0.12:
         speech_score += 0.20
-    if feats["rms_cv"] >= 0.45:
+    if feats["rms_cv"] >= 0.40:
         speech_score += 0.20
 
-    if speech_score >= 0.55:
+    if speech_score >= 0.55 and flatness < 0.26:
         return RouteDecision(
             route=OmniRoute.AUDIO_SPEECH,
             confidence=round(min(0.98, 0.5 + speech_score * 0.48), 3),
             reason=(
                 f"Human speech/dialogue detected (4Hz mod={feats['mod_4hz_ratio']:.0%}, "
                 f"pauses={feats['silence_ratio']:.0%}) -> Kyutai Mimi + OmniAudioPrior rANS"
+            ),
+            features=feats,
+        )
+
+    # 3. High-frequency / transient animal sounds (birds, crickets, barks) & foley SFX
+    if flatness >= 0.18 or centroid >= 3200.0 or (hf >= 0.16 and crest >= 6.5):
+        return RouteDecision(
+            route=OmniRoute.AUDIO_AMBIENT_SFX,
+            confidence=0.88,
+            reason=(
+                f"Nature/animal/SFX audio detected (flatness={flatness:.2f}, centroid={centroid:.0f}Hz, "
+                f"crest={crest:.1f}) -> DAC 44.1 kHz Transient-Preserving Codec"
             ),
             features=feats,
         )
