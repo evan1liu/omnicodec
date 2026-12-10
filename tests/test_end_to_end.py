@@ -231,7 +231,76 @@ def test_audio_speech_mimi_and_music_encodec(tmp_path: Path) -> None:
     dec_m = tmp_path / "music_dec.wav"
     decompress_file(omni_m, dec_m)
     wav_m, sr_m = sf.read(str(dec_m))
-    assert sr_m == 32000 and len(wav_m) > 32000
+    assert sr_m in {32000, 44100} and len(wav_m) > 32000
+
+
+def test_new_routes_illustration_ambient_static_cam_and_audio_prior(tmp_path: Path) -> None:
+    from omnicodec.neural.audio_prior import OmniAudioPrior
+    from omnicodec.router import route_audio
+
+    # 1. Illustration / Anime 4:4:4 route
+    w, h = 1024, 768
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    # Clean digital gradient + crisp cel shapes (zero camera noise)
+    r = np.clip(40 + 200 * (xx / w), 0, 255)
+    g = np.clip(30 + 170 * (yy / h), 0, 255)
+    b = np.clip(210 - 110 * (xx / w), 0, 255)
+    arr = np.stack([r, g, b], axis=-1).astype(np.uint8)
+    ill_img = Image.fromarray(arr, mode="RGB")
+    draw = ImageDraw.Draw(ill_img)
+    draw.ellipse([(280, 140), (740, 600)], fill=(255, 80, 110), outline=(15, 15, 25), width=8)
+    draw.polygon([(120, 640), (420, 220), (650, 640)], fill=(250, 210, 60), outline=(15, 15, 25), width=8)
+    ill_path = tmp_path / "anime_art.png"
+    ill_img.save(ill_path, format="PNG")
+    omni_ill = tmp_path / "anime_art.omni"
+    res_ill = compress_file(ill_path, omni_ill, quality=50, route_override="illustration")
+    assert res_ill.route == OmniRoute.IMAGE_ILLUSTRATION
+    assert res_ill.omni_bytes < res_ill.original_bytes
+    dec_ill = tmp_path / "anime_art_dec.png"
+    decompress_file(omni_ill, dec_ill)
+    assert compute_ssim(ill_img, Image.open(dec_ill)) > 0.94
+
+    # 2. Ambient / Animal / SFX audio router check (rain noise + bird chirps)
+    sr = 44100
+    rng = np.random.default_rng(99)
+    rain = rng.normal(0, 0.25, size=sr * 3).astype(np.float32)
+    dec_rain = route_audio(rain, sr)
+    assert dec_rain.route == OmniRoute.AUDIO_AMBIENT_SFX
+
+    # 3. OmniAudioPrior bit-exact rANS roundtrip
+    prior = OmniAudioPrior()
+    codes = rng.integers(0, 2048, size=(8, 60), dtype=np.int64)
+    blob = prior.compress_tokens(codes)
+    decoded_codes = prior.decompress_tokens(blob)
+    assert np.array_equal(codes, decoded_codes)
+
+    # 4. VIDEO_STATIC_CAM end-to-end (static background + tiny moving object, silent)
+    vw, vh, fps = 640, 360, 15
+    raw_v = tmp_path / "cam_raw.mp4"
+    cam_v = tmp_path / "cam.mp4"
+    writer = cv2.VideoWriter(str(raw_v), cv2.VideoWriter_fourcc(*"mp4v"), fps, (vw, vh))
+    bg = np.zeros((vh, vw, 3), dtype=np.uint8)
+    for y in range(vh):
+        bg[y, :, 0] = int(30 + 60 * y / vh)
+        bg[y, :, 1] = int(50 + 70 * y / vh)
+        bg[y, :, 2] = int(40 + 50 * y / vh)
+    bg = np.clip(bg.astype(np.int16) + rng.integers(-8, 9, size=bg.shape), 0, 255).astype(np.uint8)
+    for i in range(24):
+        fr = bg.copy()
+        cv2.circle(fr, (260 + i * 3, 210), 22, (230, 80, 60), -1)
+        writer.write(fr)
+    writer.release()
+    subprocess.run(
+        ["ffmpeg", "-y", "-v", "error", "-i", str(raw_v), "-c:v", "libx264", "-crf", "16", "-pix_fmt", "yuv420p", str(cam_v)],
+        check=True,
+    )
+    omni_cam = tmp_path / "cam.omni"
+    res_cam = compress_file(cam_v, omni_cam, quality=45, route_override="static_cam", photo_engine="swin2sr") if _hf_reachable() else None
+    if res_cam is not None:
+        assert res_cam.route == OmniRoute.VIDEO_STATIC_CAM
+        dec_cam = tmp_path / "cam_dec.mp4"
+        decompress_file(omni_cam, dec_cam)
+        assert dec_cam.exists() and dec_cam.stat().st_size > 1000
 
 
 def test_video_end_to_end(tmp_path: Path) -> None:

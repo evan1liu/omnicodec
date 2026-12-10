@@ -26,15 +26,18 @@ class OmniRoute(IntEnum):
     IMAGE_VECTOR = 10
     IMAGE_DOCUMENT_UI = 11
     IMAGE_PHOTO = 12
+    IMAGE_ILLUSTRATION = 13
 
     # Audio routes
     AUDIO_SPEECH = 20
     AUDIO_MUSIC = 21
+    AUDIO_AMBIENT_SFX = 22
 
     # Video routes
     VIDEO_TALKING_HEAD = 30
     VIDEO_SCREEN = 31
     VIDEO_GENERAL = 32
+    VIDEO_STATIC_CAM = 33
 
     @property
     def media_type(self) -> str:

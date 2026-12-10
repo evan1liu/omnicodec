@@ -129,6 +129,10 @@ def extract_image_features(image: Image.Image) -> dict[str, float]:
     row_transitions = np.sum(np.abs(np.diff((gray > np.median(gray)).astype(np.int8), axis=1)) > 0, axis=1)
     text_like_rows = float(np.mean(row_transitions > (arr.shape[1] * 0.08)))
 
+    # 8. Vivid saturation percentile (distinguishes anime/digital illustrations/posters from muted photos)
+    hsv = cv2.cvtColor(arr, cv2.COLOR_RGB2HSV)
+    saturation_p90 = float(np.percentile(hsv[:, :, 1], 90)) / 255.0
+
     return {
         "unique_colors": float(unique_colors),
         "unique_color_ratio": round(unique_color_ratio, 5),
@@ -139,6 +143,7 @@ def extract_image_features(image: Image.Image) -> dict[str, float]:
         "color_entropy": round(color_entropy, 3),
         "axis_line_ratio": round(axis_line_ratio, 4),
         "text_like_rows": round(text_like_rows, 4),
+        "saturation_p90": round(saturation_p90, 4),
     }
 
 
@@ -187,11 +192,14 @@ def route_image(
             "ui": OmniRoute.IMAGE_DOCUMENT_UI,
             "document": OmniRoute.IMAGE_DOCUMENT_UI,
             "screenshot": OmniRoute.IMAGE_DOCUMENT_UI,
+            "illustration": OmniRoute.IMAGE_ILLUSTRATION,
+            "anime": OmniRoute.IMAGE_ILLUSTRATION,
+            "art": OmniRoute.IMAGE_ILLUSTRATION,
             "photo": OmniRoute.IMAGE_PHOTO,
         }
         key = override.lower().strip()
         if key not in mapping:
-            raise ValueError(f"Unknown image route override: {override!r}. Use vector|ui|photo.")
+            raise ValueError(f"Unknown image route override: {override!r}. Use vector|ui|illustration|photo.")
         return RouteDecision(
             route=mapping[key],
             confidence=1.0,
@@ -212,6 +220,8 @@ def route_image(
     u_colors = feats["unique_colors"]
     axis_lines = feats["axis_line_ratio"]
     text_rows = feats["text_like_rows"]
+    sharp_edge = feats["sharp_edge_ratio"]
+    sat_p90 = feats.get("saturation_p90", 0.0)
 
     # Digital graphics / screenshots have large runs of exact identical RGB pixels
     # (exact_zero >= 0.42) or tiny discrete color palettes (u_colors <= 160).
@@ -224,6 +234,26 @@ def route_image(
     )
 
     if not is_synthetic:
+        # Check for Anime / Digital Art / Posters: clean digital shading (low camera noise),
+        # high smooth regions, rich gradients, crisp ink lines or vivid cel saturation, low UI boxes
+        is_illustration = (
+            noise < 1.6
+            and flat >= 0.62
+            and axis_lines < 0.16
+            and exact_zero >= 0.12
+            and (sharp_edge >= 0.14 or sat_p90 >= 0.58)
+        )
+        if is_illustration:
+            return RouteDecision(
+                route=OmniRoute.IMAGE_ILLUSTRATION,
+                confidence=0.88,
+                reason=(
+                    f"Digital illustration / anime / art detected (flat={flat:.0%}, "
+                    f"noise={noise:.2f}, sat={sat_p90:.0%}) -> Edge-Preserving 4:4:4 Codec"
+                ),
+                features=feats,
+            )
+
         return RouteDecision(
             route=OmniRoute.IMAGE_PHOTO,
             confidence=round(float(min(0.99, 0.72 + (1.0 - flat) * 0.25)), 3),
@@ -353,9 +383,11 @@ def extract_audio_features(waveform: np.ndarray, sample_rate: int) -> dict[str, 
     arith_mean = np.mean(mag, axis=1)
     spectral_flatness = float(np.mean(geo_mean / (arith_mean + 1e-10)))
 
-    # Harmonic steadiness: low variance in active frame RMS suggests continuous music
+    # Harmonic steadiness & burst crest factor (distinguishes music vs animal calls/SFX/rain)
     active_rms = rms[rms > 0.05]
     rms_cv = float(np.std(active_rms) / (np.mean(active_rms) + 1e-8)) if len(active_rms) > 5 else 0.5
+    overall_rms = float(np.sqrt(np.mean(mono**2) + 1e-12))
+    crest_factor = float(1.0 / max(overall_rms, 1e-4))
 
     return {
         "silence_ratio": round(silence_ratio, 4),
@@ -364,6 +396,7 @@ def extract_audio_features(waveform: np.ndarray, sample_rate: int) -> dict[str, 
         "spectral_flatness": round(spectral_flatness, 4),
         "centroid_hz": round(centroid_hz, 1),
         "rms_cv": round(rms_cv, 4),
+        "crest_factor": round(crest_factor, 2),
     }
 
 
@@ -372,23 +405,49 @@ def route_audio(
     sample_rate: int,
     override: str | None = None,
 ) -> RouteDecision:
-    """Route audio to AUDIO_SPEECH (Mimi 1.1 kbps) or AUDIO_MUSIC (high-rate neural codec)."""
+    """Route audio to AUDIO_SPEECH (Mimi + OmniAudioPrior rANS), AUDIO_AMBIENT_SFX (DAC 44.1kHz),
+    or AUDIO_MUSIC (DAC 44.1kHz Hi-Fi).
+    """
     feats = extract_audio_features(waveform, sample_rate)
     if override:
         key = override.lower().strip()
-        if key in {"speech", "voice"}:
+        if key in {"speech", "voice", "dialogue", "podcast"}:
             return RouteDecision(OmniRoute.AUDIO_SPEECH, 1.0, f"Manual override: {key}", feats)
+        if key in {"ambient", "sfx", "nature", "animal", "animals"}:
+            return RouteDecision(OmniRoute.AUDIO_AMBIENT_SFX, 1.0, f"Manual override: {key}", feats)
         if key in {"music", "audio", "general"}:
             return RouteDecision(OmniRoute.AUDIO_MUSIC, 1.0, f"Manual override: {key}", feats)
-        raise ValueError(f"Unknown audio route override: {override!r}. Use speech|music.")
+        raise ValueError(f"Unknown audio route override: {override!r}. Use speech|ambient|music.")
 
-    # Speech tends to have strong 2-7Hz syllabic modulation, speech pauses, dynamic RMS, and less >6kHz energy
+    flatness = feats["spectral_flatness"]
+    centroid = feats["centroid_hz"]
+    hf = feats["high_freq_ratio"]
+    crest = feats.get("crest_factor", 4.0)
+
+    # 1. Broadband nature ambience (rain, wind, ocean) or high-freq/bursty animal sounds & SFX
+    is_ambient_sfx = (
+        flatness >= 0.18
+        or (centroid >= 3100.0 and feats["mod_4hz_ratio"] < 0.35)
+        or (hf >= 0.16 and crest >= 6.5 and feats["mod_4hz_ratio"] < 0.30)
+    )
+    if is_ambient_sfx:
+        return RouteDecision(
+            route=OmniRoute.AUDIO_AMBIENT_SFX,
+            confidence=0.89,
+            reason=(
+                f"Nature/animal/SFX audio detected (flatness={flatness:.2f}, centroid={centroid:.0f}Hz, "
+                f"crest={crest:.1f}) -> DAC 44.1 kHz Transient-Preserving Codec"
+            ),
+            features=feats,
+        )
+
+    # 2. Speech tends to have strong 2-7Hz syllabic modulation, speech pauses, dynamic RMS, and less >6kHz energy
     speech_score = 0.0
     if feats["mod_4hz_ratio"] >= 0.30:
         speech_score += 0.35
     if feats["silence_ratio"] >= 0.08:
         speech_score += 0.25
-    if feats["high_freq_ratio"] < 0.08:
+    if hf < 0.08:
         speech_score += 0.20
     if feats["rms_cv"] >= 0.45:
         speech_score += 0.20
@@ -398,8 +457,8 @@ def route_audio(
             route=OmniRoute.AUDIO_SPEECH,
             confidence=round(min(0.98, 0.5 + speech_score * 0.48), 3),
             reason=(
-                f"Human speech profile detected (4Hz mod={feats['mod_4hz_ratio']:.0%}, "
-                f"pauses={feats['silence_ratio']:.0%}) -> Ultra-Low-Bitrate Mimi Speech Codec"
+                f"Human speech/dialogue detected (4Hz mod={feats['mod_4hz_ratio']:.0%}, "
+                f"pauses={feats['silence_ratio']:.0%}) -> Kyutai Mimi + OmniAudioPrior rANS"
             ),
             features=feats,
         )
@@ -408,8 +467,8 @@ def route_audio(
         route=OmniRoute.AUDIO_MUSIC,
         confidence=round(min(0.98, 0.95 - speech_score * 0.4), 3),
         reason=(
-            f"Rich music/broadband audio detected (centroid={feats['centroid_hz']:.0f}Hz, "
-            f"HF={feats['high_freq_ratio']:.0%}) -> High-Fidelity Neural Music Codec"
+            f"Rich music/harmonic audio detected (centroid={centroid:.0f}Hz, "
+            f"HF={hf:.0%}) -> DAC 44.1 kHz Hi-Fi Neural Music Codec"
         ),
         features=feats,
     )
@@ -440,11 +499,15 @@ def route_video(
             "talking_head": OmniRoute.VIDEO_TALKING_HEAD,
             "talking": OmniRoute.VIDEO_TALKING_HEAD,
             "screen": OmniRoute.VIDEO_SCREEN,
+            "static_cam": OmniRoute.VIDEO_STATIC_CAM,
+            "static": OmniRoute.VIDEO_STATIC_CAM,
+            "security": OmniRoute.VIDEO_STATIC_CAM,
+            "timelapse": OmniRoute.VIDEO_STATIC_CAM,
             "general": OmniRoute.VIDEO_GENERAL,
         }
         key = override.lower().strip()
         if key not in mapping:
-            raise ValueError(f"Unknown video route override: {override!r}. Use talking_head|screen|general.")
+            raise ValueError(f"Unknown video route override: {override!r}. Use talking_head|screen|static_cam|general.")
         return RouteDecision(mapping[key], 1.0, f"Manual override: {key}", {})
 
     cap = cv2.VideoCapture(str(path))
@@ -524,6 +587,17 @@ def route_video(
             reason=(
                 f"Talking-head / static-camera speaker detected (face in {face_frame_ratio:.0%} frames, "
                 f"static BG={static_bg_ratio:.0%}) -> Static-BG Lock + Foreground Neural Video"
+            ),
+            features=feats,
+        )
+
+    if static_bg_ratio >= 0.72:
+        return RouteDecision(
+            route=OmniRoute.VIDEO_STATIC_CAM,
+            confidence=0.89,
+            reason=(
+                f"Static-camera / tripod / security / wildlife scene detected (static BG={static_bg_ratio:.0%}) "
+                "-> Static-BG Lock + Motion-Only Stream"
             ),
             features=feats,
         )

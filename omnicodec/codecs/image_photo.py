@@ -46,6 +46,11 @@ def find_n2_dir() -> Path | None:
     return None
 
 
+def find_n2_fast_ready(n2_dir: Path | None = None) -> bool:
+    d = n2_dir or find_n2_dir()
+    return d is not None and (d / "n2_fast_encoder.pt").exists() and (d / "n2_fast_student.pt").exists()
+
+
 @lru_cache(maxsize=2)
 def _load_n2_system(n2_dir: str) -> Any:
     from omnicodec.neural.codec_n2 import OmniCodecN2System
@@ -56,39 +61,48 @@ def _load_n2_system(n2_dir: str) -> Any:
     return sys_m
 
 
+@lru_cache(maxsize=2)
+def _load_n2_fast_system(n2_dir: str) -> Any:
+    from omnicodec.neural.codec_n2 import OmniCodecN2FastSystem
+
+    device = get_device()
+    return OmniCodecN2FastSystem(n2_dir, device=device)
+
+
 def _encode_photo_neural_n2(
     rgb: Image.Image,
     quality: int,
     original_size_bytes: int,
     original_format: str,
     n2_dir: Path | None = None,
+    fast_mode: bool = False,
 ) -> tuple[OmniContainer, Image.Image]:
-    """Pure end-to-end OmniCodec-N2 (OneDC + DiffO + Foveated Latent-Space 1-Step Diffusion)."""
+    """Pure end-to-end OmniCodec-N2 (zero external ROI detectors needed at inference!)."""
     d = n2_dir or find_n2_dir()
     if d is None:
         raise FileNotFoundError(
             "OmniCodec-N2 weights not found at models/omnicodec_n2/n2_core.pt."
         )
-    sys_m = _load_n2_system(str(d))
+    use_fast = fast_mode or (find_n2_fast_ready(d) and not torch.cuda.is_available())
     orig_w, orig_h = rgb.size
-    # Cap internal diffusion working resolution cleanly at 1536px for sub-second speed & ultra-low bytes
     work = rgb
     if max(orig_w, orig_h) > 1536:
         sc = 1536.0 / float(max(orig_w, orig_h))
         work = rgb.resize((max(128, int(round(orig_w * sc))), max(128, int(round(orig_h * sc)))), Image.Resampling.LANCZOS)
 
-    sal_np, roi_meta = _build_saliency_mask(work)
-    bitstream, neural_meta = sys_m.compress_pil(work, saliency_np=sal_np, quality=quality)
-    rec = sys_m.decompress_pil(bitstream, use_diffusion=True)
+    if use_fast:
+        sys_f = _load_n2_fast_system(str(d))
+        bitstream, neural_meta = sys_f.compress_pil(work, saliency_np=None, quality=quality)
+        rec = sys_f.decompress_pil(bitstream)
+        actual_eng = "neural-n2-fast (standalone ~26 MB distilled pure neural + rANS)"
+    else:
+        sys_m = _load_n2_system(str(d))
+        bitstream, neural_meta = sys_m.compress_pil(work, saliency_np=None, quality=quality)
+        rec = sys_m.decompress_pil(bitstream, use_diffusion=True)
+        actual_eng = "neural-n2 (OneDC+DiffO 1-step diffusion + rANS)"
+
     if rec.size != (orig_w, orig_h):
         rec = rec.resize((orig_w, orig_h), Image.Resampling.LANCZOS)
-
-    # Rescale roi_meta coordinates back to original resolution for X-Ray Inspector
-    sx, sy = orig_w / float(work.width), orig_h / float(work.height)
-    scaled_rois = [
-        {**b, "x1": int(b["x1"] * sx), "y1": int(b["y1"] * sy), "x2": int(b["x2"] * sx), "y2": int(b["y2"] * sy)}
-        for b in roi_meta
-    ]
 
     header = OmniHeader(
         route=OmniRoute.IMAGE_PHOTO,
@@ -99,13 +113,13 @@ def _encode_photo_neural_n2(
         original_format=original_format,
         model_id="omnicodec-n2-onedc-diffo-rans-v1",
         extra={
-            "engine": "neural-n2",
-            "actual_engine": "neural-n2 (OneDC+DiffO 1-step diffusion + rANS)",
+            "engine": "neural-n2-fast" if use_fast else "neural-n2",
+            "actual_engine": actual_eng,
             "pure_neural_n2": True,
             "work_w": work.width,
             "work_h": work.height,
             **neural_meta,
-            "roi_boxes": scaled_rois,
+            "roi_boxes": [],
         },
     )
     container = OmniContainer(header=header)
@@ -113,15 +127,24 @@ def _encode_photo_neural_n2(
     return container, rec
 
 
-def _decode_photo_neural_n2(container: OmniContainer, n2_dir: Path | None = None) -> tuple[Image.Image, Image.Image]:
+def _decode_photo_neural_n2(
+    container: OmniContainer,
+    n2_dir: Path | None = None,
+    fast_mode: bool = False,
+) -> tuple[Image.Image, Image.Image]:
     bitstream = container.get_chunk(ChunkType.BASE_SCAFFOLD)
     if bitstream is None:
         raise ValueError("Missing BASE_SCAFFOLD neural bitstream in OmniCodec-N2 .omni container")
     d = n2_dir or find_n2_dir()
     if d is None:
         raise FileNotFoundError("OmniCodec-N2 weights not found at models/omnicodec_n2/n2_core.pt")
-    sys_m = _load_n2_system(str(d))
-    rec = sys_m.decompress_pil(bitstream, use_diffusion=True)
+    use_fast = fast_mode or (find_n2_fast_ready(d) and not torch.cuda.is_available())
+    if use_fast:
+        sys_f = _load_n2_fast_system(str(d))
+        rec = sys_f.decompress_pil(bitstream)
+    else:
+        sys_m = _load_n2_system(str(d))
+        rec = sys_m.decompress_pil(bitstream, use_diffusion=True)
     if rec.size != (container.header.width, container.header.height):
         rec = rec.resize((container.header.width, container.header.height), Image.Resampling.LANCZOS)
     return rec, rec
@@ -390,12 +413,13 @@ def encode_photo_image(
         else:
             eng = "swin2sr"
 
-    if eng == "neural-n2":
+    if eng in {"neural-n2", "neural-n2-fast"}:
         return _encode_photo_neural_n2(
             rgb,
             quality=quality,
             original_size_bytes=original_size_bytes,
             original_format=original_format,
+            fast_mode=(eng == "neural-n2-fast"),
         )
 
     if eng in {"neural-n1", "neural-n1-diff"}:

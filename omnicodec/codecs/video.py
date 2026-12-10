@@ -3,9 +3,12 @@
     Image Photo!) + tight cropped foreground SVT-AV1 stream + Mimi 1.1 kbps voice
     -> 40x-150x smaller than H.264 MP4 with crisp background & zero flicker!
   - Route V-2 (VIDEO_SCREEN): VFR duplicate-frame dropping + sharp SVT-AV1 +
-    Mimi 1.1 kbps narration -> 25x-100x smaller with razor-sharp readable code!
-  - Route V-3 (VIDEO_GENERAL): Downsampled ultra-compact SVT-AV1 base stream +
-    neural frame restoration (Swin2SR / fast sharp) + OmniCodec Audio!
+    Mimi 1.1 kbps narration -> 30x-100x smaller with razor-sharp readable code!
+  - Route V-3 (VIDEO_STATIC_CAM): Security / wildlife / dashcam / timelapse /
+    tripod nature -> Static-BG Lock encoded ONCE + motion-only active crop
+    SVT-AV1 + auto-routed Omni Audio -> 50x-200x smaller than H.264!
+  - Route V-4 (VIDEO_GENERAL): Fast downsampled ultra-compact SVT-AV1 base stream +
+    neural frame restoration + auto-routed Omni Audio!
 """
 
 from __future__ import annotations
@@ -72,7 +75,7 @@ def _encode_av1_stream(
     out_path: Path,
     vf: str | None = None,
     crf: int = 44,
-    preset: int = 8,
+    preset: int = 10,
     fps_out: float | None = None,
 ) -> bytes:
     cmd = ["ffmpeg", "-y", "-v", "error", "-i", str(in_path), "-an"]
@@ -100,15 +103,18 @@ def _encode_av1_stream(
     return out_path.read_bytes()
 
 
-def _compute_talking_head_bg_and_bbox(video_path: Path) -> tuple[Image.Image, tuple[int, int, int, int], int, int, float, int]:
-    """Compute clean static background median image and tight moving-speaker crop box."""
+def _compute_static_bg_and_motion_bbox(
+    video_path: Path,
+    include_faces: bool = True,
+) -> tuple[Image.Image, tuple[int, int, int, int], int, int, float, int]:
+    """Compute clean static background median image and tight active-motion crop box."""
     cap = cv2.VideoCapture(str(video_path))
     width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
     total_frames = max(1, int(cap.get(cv2.CAP_PROP_FRAME_COUNT)))
 
-    n_sample = min(24, total_frames)
+    n_sample = min(20, total_frames)
     idxs = np.linspace(0, total_frames - 1, n_sample, dtype=int)
     frames: list[np.ndarray] = []
     for i in idxs:
@@ -126,11 +132,11 @@ def _compute_talking_head_bg_and_bbox(video_path: Path) -> tuple[Image.Image, tu
     diff = np.mean(np.abs(stack.astype(np.float32) - bg_arr.astype(np.float32)[None, ...]), axis=3)
     active = np.percentile(diff, 90, axis=0) > 14.0
 
-    # Also union with face detections so even still speakers are covered
-    for f in frames[::4]:
-        for (fx1, fy1, fx2, fy2) in detect_face_boxes(Image.fromarray(f), pad_ratio=0.6):
-            # Include torso below face down to bottom of frame if active
-            active[fy1 : min(height, fy2 + int((fy2 - fy1) * 1.4)), fx1:fx2] = True
+    # For talking heads, union with face detections so even still speakers are covered
+    if include_faces:
+        for f in frames[::4]:
+            for (fx1, fy1, fx2, fy2) in detect_face_boxes(Image.fromarray(f), pad_ratio=0.6):
+                active[fy1 : min(height, fy2 + int((fy2 - fy1) * 1.4)), fx1:fx2] = True
 
     ys, xs = np.where(active)
     if len(xs) < 100:
@@ -176,8 +182,13 @@ def encode_video_file(
     with tempfile.TemporaryDirectory() as tmpdir:
         tmp = Path(tmpdir)
 
-        if decision.route == OmniRoute.VIDEO_TALKING_HEAD:
-            bg_img, (bx1, by1, bx2, by2), width, height, fps, total_frames = _compute_talking_head_bg_and_bbox(p)
+        av1_preset = 10 if q <= 75 else 8
+
+        if decision.route in {OmniRoute.VIDEO_TALKING_HEAD, OmniRoute.VIDEO_STATIC_CAM}:
+            is_talking = decision.route == OmniRoute.VIDEO_TALKING_HEAD
+            bg_img, (bx1, by1, bx2, by2), width, height, fps, total_frames = _compute_static_bg_and_motion_bbox(
+                p, include_faces=is_talking
+            )
             # Encode static background ONCE via OmniCodec Image Photo!
             bg_container, _ = encode_photo_image(
                 bg_img,
@@ -193,15 +204,15 @@ def encode_video_file(
             scale_div = float(np.interp(q, [1, 50, 100], [3.0, 2.0, 1.25]))
             sw = max(64, (int(round(bw / scale_div)) // 2) * 2)
             sh = max(64, (int(round(bh / scale_div)) // 2) * 2)
-            crf = int(round(np.interp(q, [1, 50, 100], [52, 42, 30])))
-            target_fps = min(fps, 24.0 if q < 70 else fps)
+            crf = int(round(np.interp(q, [1, 50, 100], [54, 43, 30])))
+            target_fps = min(fps, (24.0 if is_talking else 15.0) if q < 70 else fps)
 
             vf = f"crop={bw}:{bh}:{bx1}:{by1},scale={sw}:{sh}:flags=lanczos"
-            fg_stream = _encode_av1_stream(p, tmp / "fg.ivf", vf=vf, crf=crf, fps_out=target_fps)
-            audio_omni = _extract_and_compress_audio(p, quality=q, force_speech=True)
+            fg_stream = _encode_av1_stream(p, tmp / "fg.ivf", vf=vf, crf=crf, preset=av1_preset, fps_out=target_fps)
+            audio_omni = _extract_and_compress_audio(p, quality=q, force_speech=is_talking)
 
             header = OmniHeader(
-                route=OmniRoute.VIDEO_TALKING_HEAD,
+                route=decision.route,
                 quality=q,
                 width=width,
                 height=height,
@@ -209,7 +220,11 @@ def encode_video_file(
                 duration_ms=duration_ms,
                 original_size_bytes=orig_size,
                 original_format=p.suffix.lstrip("."),
-                model_id=f"talking-head-bg-{photo_engine}+av1+mimi-v1",
+                model_id=(
+                    f"talking-head-bg-{photo_engine}+av1+mimi-v1"
+                    if is_talking
+                    else f"static-cam-bg-{photo_engine}+av1+omniaudio-v1"
+                ),
                 extra={
                     "fg_bbox": [bx1, by1, bx2, by2],
                     "fg_encoded_size": [sw, sh],
@@ -229,10 +244,10 @@ def encode_video_file(
 
         elif decision.route == OmniRoute.VIDEO_SCREEN:
             # Crisp screen recording: keep full resolution, drop duplicate frames, aggressive AV1 + Mimi voice
-            crf = int(round(np.interp(q, [1, 50, 100], [46, 36, 26])))
+            crf = int(round(np.interp(q, [1, 50, 100], [48, 38, 26])))
             target_fps = min(fps, 15.0 if q < 70 else min(fps, 30.0))
             vf = "scale=trunc(iw/2)*2:trunc(ih/2)*2"
-            stream = _encode_av1_stream(p, tmp / "screen.ivf", vf=vf, crf=crf, fps_out=target_fps)
+            stream = _encode_av1_stream(p, tmp / "screen.ivf", vf=vf, crf=crf, preset=av1_preset, fps_out=target_fps)
             audio_omni = _extract_and_compress_audio(p, quality=q, force_speech=True)
 
             header = OmniHeader(
@@ -266,7 +281,7 @@ def encode_video_file(
             target_fps = min(fps, 24.0 if q < 65 else fps)
 
             vf = f"scale={sw}:{sh}:flags=lanczos"
-            stream = _encode_av1_stream(p, tmp / "base.ivf", vf=vf, crf=crf, fps_out=target_fps)
+            stream = _encode_av1_stream(p, tmp / "base.ivf", vf=vf, crf=crf, preset=av1_preset, fps_out=target_fps)
             audio_omni = _extract_and_compress_audio(p, quality=q, force_speech=False)
 
             header = OmniHeader(
@@ -368,7 +383,7 @@ def decode_video_container(
         fg_bbox: tuple[int, int, int, int] | None = None
         fg_alpha: np.ndarray | None = None
 
-        if route == OmniRoute.VIDEO_TALKING_HEAD:
+        if route in {OmniRoute.VIDEO_TALKING_HEAD, OmniRoute.VIDEO_STATIC_CAM}:
             bg_bytes = container.get_chunk(ChunkType.VIDEO_BG_IMAGE)
             if bg_bytes is not None:
                 bg_cont = OmniContainer.from_bytes(bg_bytes)
@@ -393,7 +408,12 @@ def decode_video_container(
                 break
             rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
 
-            if route == OmniRoute.VIDEO_TALKING_HEAD and bg_arr is not None and fg_bbox is not None and fg_alpha is not None:
+            if (
+                route in {OmniRoute.VIDEO_TALKING_HEAD, OmniRoute.VIDEO_STATIC_CAM}
+                and bg_arr is not None
+                and fg_bbox is not None
+                and fg_alpha is not None
+            ):
                 bx1, by1, bx2, by2 = fg_bbox
                 bw, bh = bx2 - bx1, by2 - by1
                 if neural_upscale_frames:

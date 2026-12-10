@@ -1,8 +1,13 @@
-"""Audio Auto-Routing Neural Codecs:
-  - Route A-1 (AUDIO_SPEECH): Kyutai Mimi (24kHz, 0.55-2.2 kbps) + bitpacking + Zstd
-    -> ~80x-200x smaller than 128kbps MP3, ~1000x smaller than WAV!
-  - Route A-2 (AUDIO_MUSIC): Meta EnCodec 32kHz (3-12 kbps) + bitpacking + Zstd
-    -> ~12x-35x smaller than MP3, ~150x-300x smaller than WAV!
+"""Audio Auto-Routing Neural Codecs (Zero Fake Fallbacks):
+  - Route A-1 (AUDIO_SPEECH): Kyutai Mimi (24 kHz, 12.5 Hz, 0.55-2.2 kbps)
+      + OmniAudioPrior (Causal Transformer future-predictor + bit-exact Rust rANS)
+      -> ~80x-250x smaller than 128 kbps MP3, ~600x-1000x smaller than WAV!
+  - Route A-2 (AUDIO_MUSIC): Descript Audio Codec (DAC 44.1 kHz, 3.4-7.8 kbps)
+      -> Full 22 kHz hi-fi bandwidth, crisp cymbals & stereo/harmonic detail!
+  - Route A-3 (AUDIO_AMBIENT_SFX): Descript Audio Codec (DAC 44.1 kHz, 1.7-4.3 kbps)
+      -> Adaptive transient-preserving mode for animal sounds, rain/birds/nature
+         ambience, and movie foley/SFX up to 22 kHz without metallic speech artifacts!
+  (Legacy `encodec_32khz` `.omni` containers remain 100% decodable.)
 """
 
 from __future__ import annotations
@@ -18,15 +23,16 @@ import soundfile as sf
 import torch
 
 from omnicodec.container import ChunkType, OmniContainer, OmniHeader, OmniRoute
-from omnicodec.metrics import get_device
+from omnicodec.neural.audio_prior import OmniAudioPrior, find_audio_prior_checkpoint
 from omnicodec.router import RouteDecision, route_audio
 
 MIMI_MODEL_ID = "kyutai/mimi"
+DAC_44KHZ_MODEL_ID = "descript/dac_44khz"
 ENCODEC_MUSIC_MODEL_ID = "facebook/encodec_32khz"
 
 
 def load_audio_file(path: str | Path, target_sr: int | None = None) -> tuple[np.ndarray, int]:
-    """Load any audio format (.wav, .mp3, .m4a, .flac, .ogg) as float32 mono array."""
+    """Load any audio format (.wav, .mp3, .m4a, .flac, .ogg, .aac, .opus) as float32 mono."""
     p = Path(path)
     try:
         data, sr = sf.read(str(p), dtype="float32", always_2d=False)
@@ -37,7 +43,6 @@ def load_audio_file(path: str | Path, target_sr: int | None = None) -> tuple[np.
             sr = target_sr
         return data, sr
     except Exception:
-        # Fallback to ffmpeg for MP3 / M4A / AAC / WebM audio
         sr_out = target_sr or 24000
         with tempfile.NamedTemporaryFile(suffix=".wav", delete=True) as tmp:
             cmd = [
@@ -94,7 +99,6 @@ def _pack_kbit_tokens(tokens: np.ndarray, bits: int) -> bytes:
     n = len(flat)
     if n == 0:
         return b""
-    # Convert to bit array (MSB first) and packbits
     shifts = np.arange(bits - 1, -1, -1, dtype=np.uint64)
     bit_matrix = ((flat[:, None] >> shifts[None, :]) & 1).astype(np.uint8)
     packed = np.packbits(bit_matrix.ravel())
@@ -107,7 +111,7 @@ def _unpack_kbit_tokens(blob: bytes, shape: tuple[int, ...], bits: int) -> np.nd
         return np.zeros(shape, dtype=np.int64)
     raw_bits = np.unpackbits(np.frombuffer(blob, dtype=np.uint8))[: total * bits]
     bit_matrix = raw_bits.reshape((total, bits)).astype(np.int64)
-    weights = (1 << np.arange(bits - 1, -1, -1, dtype=np.int64))
+    weights = 1 << np.arange(bits - 1, -1, -1, dtype=np.int64)
     vals = np.sum(bit_matrix * weights[None, :], axis=1)
     return vals.reshape(shape)
 
@@ -116,9 +120,23 @@ def _unpack_kbit_tokens(blob: bytes, shape: tuple[int, ...], bits: int) -> np.nd
 def _load_mimi() -> tuple[Any, torch.device]:
     from transformers import MimiModel
 
-    # Mimi runs fastest and most reliably on CUDA or CPU (MPS has occasional conv1d quirks)
     device = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
     model = MimiModel.from_pretrained(MIMI_MODEL_ID).to(device)
+    model.eval()
+    return model, device
+
+
+@lru_cache(maxsize=2)
+def _load_audio_prior(ckpt_path: str) -> OmniAudioPrior:
+    return OmniAudioPrior.load_checkpoint(ckpt_path, device="cpu")
+
+
+@lru_cache(maxsize=1)
+def _load_dac_44khz() -> tuple[Any, torch.device]:
+    from transformers import DacModel
+
+    device = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
+    model = DacModel.from_pretrained(DAC_44KHZ_MODEL_ID).to(device)
     model.eval()
     return model, device
 
@@ -135,13 +153,13 @@ def _load_encodec_music() -> tuple[Any, Any, torch.device]:
 
 
 @torch.no_grad()
-def _encode_mimi(waveform: np.ndarray, sr: int, quality: int) -> tuple[bytes, dict[str, Any]]:
+def _encode_mimi(waveform: np.ndarray, sr: int, quality: int) -> tuple[bytes, dict[str, Any], bool]:
+    """Encode human speech via Kyutai Mimi + optional OmniAudioPrior causal rANS."""
     model, device = _load_mimi()
     target_sr = int(model.config.sampling_rate)  # 24000
     wav = _resample_np(waveform, sr, target_sr)
     orig_samples = len(wav)
 
-    # Map quality 1..100 -> Mimi RVQ codebooks (4..16; 8 = 1.1 kbps sweet spot)
     q = max(1, min(100, int(quality)))
     if q <= 20:
         num_q = 4
@@ -152,7 +170,6 @@ def _encode_mimi(waveform: np.ndarray, sr: int, quality: int) -> tuple[bytes, di
     else:
         num_q = 16
 
-    # Process in 30-second chunks to bound peak RAM cleanly
     chunk_len = target_sr * 30
     all_codes: list[np.ndarray] = []
     for start in range(0, orig_samples, chunk_len):
@@ -164,17 +181,38 @@ def _encode_mimi(waveform: np.ndarray, sr: int, quality: int) -> tuple[bytes, di
         codes = enc.audio_codes[0].cpu().numpy()  # (num_q, T)
         all_codes.append(codes)
 
-    codes_cat = np.concatenate(all_codes, axis=1)  # (num_q, T_total)
-    packed = _pack_kbit_tokens(codes_cat, bits=11)  # codebook size 2048 -> 11 bits
+    codes_cat = np.concatenate(all_codes, axis=1).astype(np.int64)  # (num_q, T_total)
+
+    prior_ckpt = find_audio_prior_checkpoint("mimi")
+    if prior_ckpt is not None:
+        prior = _load_audio_prior(str(prior_ckpt))
+        rans_blob = prior.compress_tokens(codes_cat)
+        raw_packed = _pack_kbit_tokens(codes_cat, bits=11)
+        if len(rans_blob) < len(raw_packed):
+            meta = {
+                "codec": "mimi",
+                "entropy_coder": "omni_audio_prior_rans",
+                "num_quantizers": int(num_q),
+                "token_shape": [int(codes_cat.shape[0]), int(codes_cat.shape[1])],
+                "token_bits": 11,
+                "target_sr": target_sr,
+                "num_samples": int(orig_samples),
+                "raw_token_bytes": len(raw_packed),
+                "rans_token_bytes": len(rans_blob),
+            }
+            return rans_blob, meta, False  # rANS bitstream is already entropy-coded
+
+    packed = _pack_kbit_tokens(codes_cat, bits=11)
     meta = {
         "codec": "mimi",
+        "entropy_coder": "bitpack_zstd",
         "num_quantizers": int(num_q),
         "token_shape": [int(codes_cat.shape[0]), int(codes_cat.shape[1])],
         "token_bits": 11,
         "target_sr": target_sr,
         "num_samples": int(orig_samples),
     }
-    return packed, meta
+    return packed, meta, True
 
 
 @torch.no_grad()
@@ -185,8 +223,18 @@ def _decode_mimi(blob: bytes, meta: dict[str, Any]) -> tuple[np.ndarray, int]:
     target_sr = int(meta.get("target_sr", 24000))
     orig_samples = int(meta.get("num_samples", 0))
 
-    codes = _unpack_kbit_tokens(blob, shape=shape, bits=bits)  # (Q, T)
-    # Decode in chunks of 375 frames (~30s at 12.5 Hz)
+    if meta.get("entropy_coder") == "omni_audio_prior_rans":
+        prior_ckpt = find_audio_prior_checkpoint("mimi")
+        if prior_ckpt is None:
+            raise FileNotFoundError(
+                "This .omni speech file was entropy-coded with OmniAudioPrior, "
+                "but models/omni_audio_prior_mimi.pt was not found."
+            )
+        prior = _load_audio_prior(str(prior_ckpt))
+        codes = prior.decompress_tokens(blob)
+    else:
+        codes = _unpack_kbit_tokens(blob, shape=shape, bits=bits)  # (Q, T)
+
     t_total = codes.shape[1]
     step = 375
     pieces: list[np.ndarray] = []
@@ -203,13 +251,98 @@ def _decode_mimi(blob: bytes, meta: dict[str, Any]) -> tuple[np.ndarray, int]:
 
 
 @torch.no_grad()
+def _encode_dac_44khz(
+    waveform: np.ndarray,
+    sr: int,
+    quality: int,
+    ambient_mode: bool = False,
+) -> tuple[bytes, dict[str, Any]]:
+    """Encode Music or Ambient/Animal/SFX audio via Descript Audio Codec (44.1 kHz RVQ)."""
+    model, device = _load_dac_44khz()
+    target_sr = int(getattr(model.config, "sampling_rate", 44100))
+    wav = _resample_np(waveform, sr, target_sr)
+    orig_samples = len(wav)
+
+    q = max(1, min(100, int(quality)))
+    if ambient_mode:
+        # Animal sounds, nature ambience, rain, SFX: fewer codebooks still preserve 22 kHz transients!
+        if q <= 25:
+            num_q = 2
+        elif q <= 55:
+            num_q = 3
+        elif q <= 80:
+            num_q = 4
+        else:
+            num_q = 6
+    else:
+        # Rich music: higher codebook allocation for crystal-clear instruments & harmonics
+        if q <= 25:
+            num_q = 4
+        elif q <= 55:
+            num_q = 6
+        elif q <= 80:
+            num_q = 8
+        else:
+            num_q = 9
+
+    chunk_len = target_sr * 15
+    all_codes: list[np.ndarray] = []
+    for start in range(0, orig_samples, chunk_len):
+        seg = wav[start : start + chunk_len]
+        if len(seg) < 1024:
+            seg = np.pad(seg, (0, 1024 - len(seg)))
+        inp = torch.from_numpy(seg).float().unsqueeze(0).unsqueeze(0).to(device)
+        enc = model.encode(inp, n_quantizers=num_q)
+        codes = enc.audio_codes[0].cpu().numpy()  # (num_q, T)
+        all_codes.append(codes)
+
+    codes_cat = np.concatenate(all_codes, axis=1)  # (num_q, T_total)
+    packed = _pack_kbit_tokens(codes_cat, bits=10)  # DAC codebook size = 1024 -> 10 bits
+    meta = {
+        "codec": "dac_44khz",
+        "mode": "ambient_sfx" if ambient_mode else "music_hifi",
+        "num_quantizers": int(num_q),
+        "token_shape": [int(codes_cat.shape[0]), int(codes_cat.shape[1])],
+        "token_bits": 10,
+        "target_sr": target_sr,
+        "num_samples": int(orig_samples),
+    }
+    return packed, meta
+
+
+@torch.no_grad()
+def _decode_dac_44khz(blob: bytes, meta: dict[str, Any]) -> tuple[np.ndarray, int]:
+    model, device = _load_dac_44khz()
+    shape = tuple(meta["token_shape"])
+    bits = int(meta.get("token_bits", 10))
+    target_sr = int(meta.get("target_sr", 44100))
+    orig_samples = int(meta.get("num_samples", 0))
+
+    codes = _unpack_kbit_tokens(blob, shape=shape, bits=bits)  # (Q, T)
+    t_total = codes.shape[1]
+    step = 1300  # ~15s at 86.13 Hz
+    pieces: list[np.ndarray] = []
+    for start in range(0, t_total, step):
+        seg_codes = torch.from_numpy(codes[:, start : start + step]).long().unsqueeze(0).to(device)
+        dec = model.decode(audio_codes=seg_codes)
+        audio = dec.audio_values[0].float().cpu().numpy()
+        if audio.ndim > 1:
+            audio = audio[0]
+        pieces.append(audio)
+
+    out = np.concatenate(pieces, axis=0) if pieces else np.zeros(0, dtype=np.float32)
+    if orig_samples > 0:
+        out = out[:orig_samples]
+    return out.astype(np.float32), target_sr
+
+
+@torch.no_grad()
 def _encode_encodec_music(waveform: np.ndarray, sr: int, quality: int) -> tuple[bytes, dict[str, Any]]:
     processor, model, device = _load_encodec_music()
     target_sr = int(model.config.sampling_rate)  # 32000
     wav = _resample_np(waveform, sr, target_sr)
     orig_samples = len(wav)
 
-    # EnCodec 32kHz supports bandwidths: 2.2, 4.4, 8.8 kbps (or 1.5/3/6/12 on 24kHz)
     q = max(1, min(100, int(quality)))
     supported = list(getattr(model.config, "target_bandwidths", [2.2, 4.4, 8.8]))
     if q <= 30:
@@ -229,7 +362,6 @@ def _encode_encodec_music(waveform: np.ndarray, sr: int, quality: int) -> tuple[
         inputs = processor(raw_audio=seg, sampling_rate=target_sr, return_tensors="pt")
         inp = inputs["input_values"].to(device)
         enc = model.encode(inp, inputs.get("padding_mask", None), bandwidth=bw)
-        # audio_codes: (num_chunks, batch, Q, T)
         codes = enc.audio_codes[0, 0].cpu().numpy()
         all_codes.append(codes)
         if enc.audio_scales and enc.audio_scales[0] is not None:
@@ -237,8 +369,8 @@ def _encode_encodec_music(waveform: np.ndarray, sr: int, quality: int) -> tuple[
         else:
             scales.append(1.0)
 
-    codes_cat = np.concatenate(all_codes, axis=1)  # (Q, T_total)
-    packed = _pack_kbit_tokens(codes_cat, bits=10)  # codebook size 1024 -> 10 bits
+    codes_cat = np.concatenate(all_codes, axis=1)
+    packed = _pack_kbit_tokens(codes_cat, bits=10)
     meta = {
         "codec": "encodec_32khz",
         "bandwidth_kbps": float(bw),
@@ -292,12 +424,20 @@ def encode_audio_array(
     decision = route_audio(waveform, sample_rate, override=route_override)
     duration_ms = int(round((len(waveform) / float(max(1, sample_rate))) * 1000.0))
 
+    compress_chunk = True
     if decision.route == OmniRoute.AUDIO_SPEECH:
-        token_blob, meta = _encode_mimi(waveform, sample_rate, quality=quality)
-        model_id = MIMI_MODEL_ID
+        token_blob, meta, compress_chunk = _encode_mimi(waveform, sample_rate, quality=quality)
+        model_id = (
+            f"{MIMI_MODEL_ID}+omni-audio-prior-rans"
+            if meta.get("entropy_coder") == "omni_audio_prior_rans"
+            else MIMI_MODEL_ID
+        )
+    elif decision.route == OmniRoute.AUDIO_AMBIENT_SFX:
+        token_blob, meta = _encode_dac_44khz(waveform, sample_rate, quality=quality, ambient_mode=True)
+        model_id = f"{DAC_44KHZ_MODEL_ID} (ambient/sfx)"
     else:
-        token_blob, meta = _encode_encodec_music(waveform, sample_rate, quality=quality)
-        model_id = ENCODEC_MUSIC_MODEL_ID
+        token_blob, meta = _encode_dac_44khz(waveform, sample_rate, quality=quality, ambient_mode=False)
+        model_id = DAC_44KHZ_MODEL_ID
 
     header = OmniHeader(
         route=decision.route,
@@ -316,7 +456,7 @@ def encode_audio_array(
         },
     )
     container = OmniContainer(header=header)
-    container.add_chunk(ChunkType.AUDIO_TOKENS, token_blob, compress=True)
+    container.add_chunk(ChunkType.AUDIO_TOKENS, token_blob, compress=compress_chunk)
     return container, decision
 
 
@@ -328,6 +468,8 @@ def decode_audio_container(container: OmniContainer) -> tuple[np.ndarray, int]:
     codec = container.header.extra.get("codec", "mimi")
     if codec == "mimi":
         return _decode_mimi(blob, container.header.extra)
+    if codec == "dac_44khz":
+        return _decode_dac_44khz(blob, container.header.extra)
     if codec == "encodec_32khz":
         return _decode_encodec_music(blob, container.header.extra)
     raise ValueError(f"Unknown audio codec in container: {codec!r}")

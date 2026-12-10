@@ -91,7 +91,10 @@ def train_omnicodec_n2(
                     with torch.no_grad():
                         z_vae = sys_model.vae.encode(x).latent_dist.mean * sys_model.vae.config.scaling_factor
                     sal_8x = F.interpolate(sal, size=z_vae.shape[2:], mode="bilinear", align_corners=False)
-                    res = sys_model.core.forward_latents(z_vae, sal_8x, q01, orig_pixels=float(crop_size * crop_size))
+                    # Pure end-to-end conditioning dropout (70% zeros) so encoder learns human
+                    # attention from raw RGB alone without needing external detectors at inference!
+                    sal_in = sal_8x * (torch.rand((bsz, 1, 1, 1), device=dev) > 0.7).to(sal_8x.dtype)
+                    res = sys_model.core.forward_latents(z_vae, sal_in, q01, orig_pixels=float(crop_size * crop_size))
                     # Weighted latent MSE (3x weight on faces/text/UI saliency!)
                     lat_err = (res["z_coarse"].float() - z_vae.float()) ** 2
                     loss_lat = (lat_err * (1.0 + 3.0 * sal_8x.float())).mean(dim=(1, 2, 3))
@@ -145,7 +148,9 @@ def train_omnicodec_n2(
                 lam_r = rate_lambda_n2(q01)
 
                 with torch.amp.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=use_bf16):
-                    out = sys_model(x, sal, q01, use_diffusion=True)
+                    # Train encoder to attend to faces/text purely from RGB (drop external mask 70% of steps)
+                    sal_in = sal * (torch.rand((bsz, 1, 1, 1), device=dev) > 0.7).to(sal.dtype)
+                    out = sys_model(x, sal_in, q01, use_diffusion=True)
                     x_hat = out["x_hat"]
                     bpp = out["bpp"]
 

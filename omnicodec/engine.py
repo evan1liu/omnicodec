@@ -17,6 +17,7 @@ from omnicodec.codecs.audio import (
     load_audio_file,
     save_audio_file,
 )
+from omnicodec.codecs.image_illustration import decode_illustration_image, encode_illustration_image
 from omnicodec.codecs.image_photo import decode_photo_image, encode_photo_image
 from omnicodec.codecs.image_ui import decode_ui_image, encode_ui_image
 from omnicodec.codecs.image_vector import decode_vector_image, encode_vector_image
@@ -100,6 +101,13 @@ def compress_file(
 
         elif decision.route == OmniRoute.IMAGE_DOCUMENT_UI:
             container, _ = encode_ui_image(
+                img,
+                quality=quality,
+                original_size_bytes=orig_bytes,
+                original_format=orig_fmt,
+            )
+        elif decision.route == OmniRoute.IMAGE_ILLUSTRATION:
+            container, _ = encode_illustration_image(
                 img,
                 quality=quality,
                 original_size_bytes=orig_bytes,
@@ -198,17 +206,26 @@ def decompress_file(
         img = decode_ui_image(container)
         img.save(out_p)
 
+    elif route == OmniRoute.IMAGE_ILLUSTRATION:
+        img = decode_illustration_image(container)
+        img.save(out_p)
+
     elif route == OmniRoute.IMAGE_PHOTO:
         img, _layer1 = decode_photo_image(container, engine_override=photo_engine_override)
         img.save(out_p)
 
-    elif route in {OmniRoute.AUDIO_SPEECH, OmniRoute.AUDIO_MUSIC}:
+    elif route in {OmniRoute.AUDIO_SPEECH, OmniRoute.AUDIO_MUSIC, OmniRoute.AUDIO_AMBIENT_SFX}:
         wav, sr = decode_audio_container(container)
         save_audio_file(out_p, wav, sr)
         extra["sample_rate"] = sr
         extra["num_samples"] = len(wav)
 
-    elif route in {OmniRoute.VIDEO_TALKING_HEAD, OmniRoute.VIDEO_SCREEN, OmniRoute.VIDEO_GENERAL}:
+    elif route in {
+        OmniRoute.VIDEO_TALKING_HEAD,
+        OmniRoute.VIDEO_SCREEN,
+        OmniRoute.VIDEO_STATIC_CAM,
+        OmniRoute.VIDEO_GENERAL,
+    }:
         decode_video_container(container, out_p, neural_upscale_frames=neural_video_frames)
 
     else:

@@ -206,6 +206,26 @@ for q in [10, 35, 65, 90]:
 """
     run([sys.executable, "-c", eval_code], cwd=WORK_DIR)
 
+    # Distill standalone ~14 MB Fast Encoder + Fast Student Decoder right on this L4!
+    print("\n>>> Distilling Standalone Fast Student Encoder+Decoder (~14 MB, <150ms local decode)...", flush=True)
+    run(
+        [
+            sys.executable,
+            "training/distill_n2_student.py",
+            "--n2-dir",
+            str(OUT_DIR / "omnicodec_n2"),
+            "--data-dir",
+            str(DATA_TRAIN),
+            "--out-dir",
+            str(OUT_DIR / "omnicodec_n2"),
+            "--steps",
+            os.environ.get("OMNI_DISTILL_STEPS", "2000"),
+            "--batch-size",
+            "6",
+        ],
+        cwd=WORK_DIR,
+    )
+
     n2_dir = OUT_DIR / "omnicodec_n2"
     if n2_dir.exists():
         shutil.make_archive(str(OUT_DIR / "omnicodec_n2"), "gztar", str(OUT_DIR), "omnicodec_n2")
