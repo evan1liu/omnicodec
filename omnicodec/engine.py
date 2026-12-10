@@ -256,7 +256,7 @@ def make_matched_size_baseline(
         elif fmt.upper() == "WEBP":
             rgb.save(buf, format="WEBP", quality=mid, method=1)
         else:
-            rgb.save(buf, format="JPEG", quality=mid, optimize=False)
+            rgb.save(buf, format="JPEG", quality=mid, optimize=True, progressive=True)
         raw = buf.getvalue()
         diff = abs(len(raw) - target_bytes)
         if diff < best_diff:

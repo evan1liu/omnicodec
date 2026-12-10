@@ -27,7 +27,7 @@ DATA_VAL = Path("/content/omni_data/val")
 OUT_DIR = Path("/content/omnicodec_release")
 
 STAGE1_STEPS = int(os.environ.get("OMNI_STAGE1_STEPS", "12000"))
-STAGE2_STEPS = int(os.environ.get("OMNI_STAGE2_STEPS", "6000"))
+STAGE2_STEPS = int(os.environ.get("OMNI_STAGE2_STEPS", "5000"))
 STAGE3_STEPS = int(os.environ.get("OMNI_STAGE3_STEPS", "4000"))
 
 
@@ -73,7 +73,7 @@ def main() -> None:
     )
     run([sys.executable, "-m", "pip", "install", "-q", "--no-deps", "-e", "."], cwd=WORK_DIR)
 
-    # Download high-res DIV2K dataset (800 train + 20 val crisp 2K photos)
+    # Download high-res DIV2K dataset (800 crisp 2K natural photos) + optional portrait photos
     DATA_TRAIN.mkdir(parents=True, exist_ok=True)
     DATA_VAL.mkdir(parents=True, exist_ok=True)
     if len(list(DATA_TRAIN.glob("*.png"))) < 100:
@@ -88,9 +88,36 @@ def main() -> None:
             if i >= 20:
                 break
             row["hr"].save(DATA_VAL / f"div2k_va_{i:04d}.png")
+
+        # Also add high-res portrait faces so human selfies & faces look ultra-sharp!
+        for hf_face_ds in ["korexyz/celeba-hq-256x256", "mattymchen/celeba-hq"]:
+            try:
+                print(f">>> Trying portrait dataset {hf_face_ds}...", flush=True)
+                ds_face = load_dataset(hf_face_ds, split="train", streaming=True)
+                saved = 0
+                for row in ds_face:
+                    img = row.get("image") or row.get("img")
+                    if img is not None:
+                        img.convert("RGB").save(DATA_TRAIN / f"face_{saved:04d}.png")
+                        saved += 1
+                    if saved >= 400:
+                        break
+                if saved > 0:
+                    print(f"Added {saved} high-res portrait photos!", flush=True)
+                    break
+            except Exception as exc:
+                print(f"[info] Skipping {hf_face_ds}: {exc}", flush=True)
     print(f"Dataset ready: {len(list(DATA_TRAIN.glob('*.png')))} train, {len(list(DATA_VAL.glob('*.png')))} val", flush=True)
 
     OUT_DIR.mkdir(parents=True, exist_ok=True)
+
+    # Detect VRAM to tune H100/A100 batch size cleanly
+    import torch
+
+    vram_gb = (torch.cuda.get_device_properties(0).total_memory / (1024**3)) if torch.cuda.is_available() else 16.0
+    bs_base = "16" if vram_gb >= 40 else "8"
+    bs_diff = "8" if vram_gb >= 70 else ("4" if vram_gb >= 35 else "2")
+    print(f"GPU VRAM: {vram_gb:.1f} GB -> batch_size base={bs_base}, diffusion={bs_diff}", flush=True)
 
     # Stage 1: Pure Neural Base Codec
     run(
@@ -106,7 +133,7 @@ def main() -> None:
             "--steps",
             str(STAGE1_STEPS),
             "--batch-size",
-            "12",
+            bs_base,
             "--crop-size",
             "256",
             "--lr",
@@ -129,7 +156,7 @@ def main() -> None:
             "--steps",
             str(STAGE2_STEPS),
             "--batch-size",
-            "4",
+            bs_diff,
             "--crop-size",
             "512",
         ],
@@ -150,7 +177,7 @@ def main() -> None:
             "--steps",
             str(STAGE3_STEPS),
             "--batch-size",
-            "12",
+            bs_base,
             "--crop-size",
             "256",
         ],

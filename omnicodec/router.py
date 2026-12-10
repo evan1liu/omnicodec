@@ -234,13 +234,25 @@ def route_image(
             features=feats,
         )
 
+    # Fast-path obvious UI screenshots without paying ~600ms RapidOCR overhead!
+    if axis_lines >= 0.16 and exact_zero >= 0.45 and u_colors > 120:
+        return RouteDecision(
+            route=OmniRoute.IMAGE_DOCUMENT_UI,
+            confidence=0.94,
+            reason=(
+                f"Text/UI screenshot detected (flat={flat:.0%}, exact_flat={exact_zero:.0%}, "
+                f"axis_lines={axis_lines:.0%}) -> OmniMRC-JB2 Crisp UI Codec"
+            ),
+            features=feats,
+        )
+
     # Synthetic image: distinguish Vector Graphic (logo/icon/diagram) vs UI/Code/Document
     text_boxes = 0
-    if use_ocr_disambiguation:
+    if use_ocr_disambiguation and u_colors <= 380:
         try:
             from omnicodec.codecs.roi import detect_text_boxes
 
-            boxes = detect_text_boxes(image, max_side=768)
+            boxes = detect_text_boxes(image, max_side=640)
             text_boxes = len(boxes)
             feats["detected_text_boxes"] = float(text_boxes)
         except Exception:

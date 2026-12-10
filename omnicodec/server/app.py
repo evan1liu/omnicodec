@@ -119,32 +119,42 @@ async def api_compress(
     }
 
     if comp.media_type == "image":
+        from concurrent.futures import ThreadPoolExecutor
+
         decoded_path = job_dir / "decoded.png"
         dec = decompress_file(omni_path, decoded_path)
         orig_img = ImageOps.exif_transpose(Image.open(in_path)).convert("RGB")
         dec_img = Image.open(decoded_path).convert("RGB")
 
-        # Save fast-loading web preview files (avoid huge Base64 JSON payloads!)
-        orig_preview_path = job_dir / "original_view.webp"
-        dec_preview_path = job_dir / "decoded_view.webp"
-        orig_img.save(orig_preview_path, format="WEBP", lossless=True, quality=50, method=0)
-        dec_img.save(dec_preview_path, format="WEBP", lossless=True, quality=50, method=0)
+        # Fast preview URLs (serve original directly if browser-native & upright; fast PNG/WebP for decoded)
+        orig_preview_path = job_dir / "original_view.png"
+        dec_preview_path = job_dir / "decoded_view.png"
 
-        # Matched-size JPEG & AVIF/WebP baselines (honestly report exact format used)
-        jpeg_img, jpeg_bytes, jpeg_q = make_matched_size_baseline(orig_img, comp.omni_bytes, fmt="JPEG")
-        jpeg_view_path = job_dir / "matched_jpeg.jpg"
-        jpeg_view_path.write_bytes(jpeg_bytes)
+        def _save_previews() -> None:
+            orig_img.save(orig_preview_path, format="PNG", compress_level=1)
+            dec_img.save(dec_preview_path, format="PNG", compress_level=1)
 
-        if orig_img.width * orig_img.height <= 3_500_000:
-            alt_fmt = "AVIF"
-            avif_img, avif_bytes, avif_q = make_matched_size_baseline(orig_img, comp.omni_bytes, fmt="AVIF")
-        else:
-            alt_fmt = "WEBP"
-            avif_img, avif_bytes, avif_q = make_matched_size_baseline(orig_img, comp.omni_bytes, fmt="WEBP")
-        avif_view_path = job_dir / "matched_avif_view.webp"
-        avif_img.save(avif_view_path, format="WEBP", quality=92, method=1)
+        def _make_jpeg():
+            img_j, b_j, q_j = make_matched_size_baseline(orig_img, comp.omni_bytes, fmt="JPEG")
+            p_j = job_dir / "matched_jpeg.jpg"
+            p_j.write_bytes(b_j)
+            return img_j, b_j, q_j, p_j.name
 
-        # Export SVG if vector route
+        def _make_alt():
+            fmt_a = "AVIF" if orig_img.width * orig_img.height <= 2_500_000 else "WEBP"
+            img_a, b_a, q_a = make_matched_size_baseline(orig_img, comp.omni_bytes, fmt=fmt_a)
+            p_a = job_dir / "matched_alt.webp"
+            img_a.save(p_a, format="WEBP", quality=92, method=0)
+            return fmt_a, img_a, b_a, q_a, p_a.name
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            f_prev = pool.submit(_save_previews)
+            f_jpeg = pool.submit(_make_jpeg)
+            f_alt = pool.submit(_make_alt)
+            f_prev.result()
+            jpeg_img, jpeg_bytes, jpeg_q, jpeg_name = f_jpeg.result()
+            alt_fmt, avif_img, avif_bytes, avif_q, alt_name = f_alt.result()
+
         svg_url = None
         if comp.route.name == "IMAGE_VECTOR":
             svg_path = job_dir / f"{Path(file.filename).stem}.svg"
@@ -163,8 +173,8 @@ async def api_compress(
                 "svg_download_url": svg_url,
                 "original_url": f"/api/files/{job_id}/{orig_preview_path.name}",
                 "decoded_url": f"/api/files/{job_id}/{dec_preview_path.name}",
-                "matched_jpeg_url": f"/api/files/{job_id}/{jpeg_view_path.name}",
-                "matched_avif_url": f"/api/files/{job_id}/{avif_view_path.name}",
+                "matched_jpeg_url": f"/api/files/{job_id}/{jpeg_name}",
+                "matched_avif_url": f"/api/files/{job_id}/{alt_name}",
                 "matched_alt_format": alt_fmt,
                 "matched_jpeg_bytes": len(jpeg_bytes),
                 "matched_jpeg_q": jpeg_q,

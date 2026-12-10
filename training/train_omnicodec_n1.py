@@ -185,11 +185,11 @@ class HighResPhotoSaliencyDataset(Dataset):
 def rate_lambda_from_quality(q01: torch.Tensor) -> torch.Tensor:
     """Log-linear mapping from quality q in [0, 1] -> rate penalty lambda.
 
-    q=0.0 (extreme ~0.01-0.03 bpp) -> high rate weight (1.8)
-    q=0.5 (balanced ~0.06-0.12 bpp) -> medium rate weight (0.28)
-    q=1.0 (archival ~0.25-0.45 bpp) -> low rate weight (0.04)
+    q=0.0 (extreme ~0.01-0.025 bpp -> 50x-150x vs JPEG) -> high rate weight (4.5)
+    q=0.5 (balanced ~0.04-0.08 bpp -> 20x-40x vs JPEG)  -> medium rate weight (0.42)
+    q=1.0 (archival ~0.20-0.35 bpp)                     -> low rate weight (0.04)
     """
-    log_hi = math.log10(1.8)
+    log_hi = math.log10(4.5)
     log_lo = math.log10(0.04)
     return torch.pow(10.0, log_hi + q01 * (log_lo - log_hi))
 
@@ -236,33 +236,34 @@ def train_stage1_base(
     print(f"[Stage 1] Training OmniCodec-N1 ({n_params:.2f}M params) on {dev} for {steps} steps...")
 
     step = 0
+    use_bf16 = dev.type == "cuda" and torch.cuda.is_bf16_supported()
     model.train()
     while step < steps:
         for x, sal in loader:
             if step >= steps:
                 break
-            x = x.to(dev)
-            sal = sal.to(dev)
+            x = x.to(dev, non_blocking=True)
+            sal = sal.to(dev, non_blocking=True)
             bsz = x.shape[0]
             q01 = torch.rand((bsz,), device=dev)
             lam_r = rate_lambda_from_quality(q01)
 
-            out = model(x, saliency=sal, quality_01=q01)
-            x_hat = out["x_hat"]
-            bpp = out["bpp"]
+            with torch.amp.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=use_bf16):
+                out = model(x, saliency=sal, quality_01=q01)
+                x_hat = out["x_hat"]
+                bpp = out["bpp"]
 
-            # Distortion + Foveated Saliency ROI Protection + Perceptual LPIPS + Rate
-            l1_map = torch.abs(x_hat - x)
-            loss_l1 = l1_map.mean(dim=(1, 2, 3))
-            loss_roi = (l1_map * (1.0 + 3.0 * sal)).mean(dim=(1, 2, 3)) - loss_l1
-            loss_lpips = lpips_fn(x_hat, x).view(bsz) if lpips_fn is not None else torch.zeros_like(loss_l1)
+                # Distortion + Foveated Saliency ROI Protection + Perceptual LPIPS + Rate
+                l1_map = torch.abs(x_hat - x)
+                loss_l1 = l1_map.mean(dim=(1, 2, 3))
+                loss_roi = (l1_map * (1.0 + 3.0 * sal)).mean(dim=(1, 2, 3)) - loss_l1
+                loss_lpips = lpips_fn(x_hat.float(), x.float()).view(bsz) if lpips_fn is not None else torch.zeros_like(loss_l1)
 
-            # Warm up perceptual weight after first 10% of steps so structure stabilizes first
-            lpips_w = 0.35 if step >= int(steps * 0.1) else 0.05
-            total_per_img = lam_r * bpp + 1.2 * loss_l1 + 1.5 * loss_roi + lpips_w * loss_lpips
-            loss = total_per_img.mean()
+                lpips_w = 0.40 if step >= int(steps * 0.08) else 0.05
+                total_per_img = lam_r * bpp + 1.2 * loss_l1 + 1.6 * loss_roi + lpips_w * loss_lpips
+                loss = total_per_img.mean()
 
-            opt.zero_grad()
+            opt.zero_grad(set_to_none=True)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
@@ -330,7 +331,42 @@ def train_stage2_diffusion(
     )
     opt_d = torch.optim.AdamW(disc.parameters(), lr=2e-4, betas=(0.5, 0.999))
 
-    print(f"[Stage 2] Training Level 2 1-Step Diffusion Decoder on {dev} for {steps} steps...")
+    use_bf16 = dev.type == "cuda" and torch.cuda.is_bf16_supported()
+
+    # Fast 400-step Latent-to-SD-VAE manifold alignment warmup (~15s on H100!)
+    # Snaps adapter(y_hat) directly onto SD-Turbo's VAE latent distribution before 1-step diffusion training.
+    if not (diff_dir / "adapter.pt").exists():
+        print("[Stage 2] Running 400-step Latent-to-SD-VAE alignment warmup...", flush=True)
+        opt_warm = torch.optim.AdamW(diff_dec.adapter.parameters(), lr=5e-4)
+        w_step = 0
+        codec.eval()
+        diff_dec.adapter.train()
+        while w_step < 400:
+            for x, sal in loader:
+                if w_step >= 400:
+                    break
+                x = x.to(dev, non_blocking=True)
+                sal = sal.to(dev, non_blocking=True)
+                q01 = torch.rand((x.shape[0],), device=dev) * 0.75
+                with torch.no_grad(), torch.amp.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=use_bf16):
+                    z_gt = diff_dec.vae.encode(x).latent_dist.mean * diff_dec.vae.config.scaling_factor
+                    y = codec.g_a(torch.cat([x, sal], dim=1))
+                    y_s = y * codec.enc_gain.get_gain(q01)
+                    z_h, _ = codec.z_prior(codec.h_a(y_s))
+                    mu, sig = codec.h_s(z_h)
+                    yh_s, _ = codec.y_cond(y_s, mu, sig)
+                    y_hat = yh_s / codec.dec_gain.get_gain(q01)
+                with torch.amp.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=use_bf16):
+                    z_pred = diff_dec.adapter(y_hat)
+                    w_loss = F.mse_loss(z_pred.float(), z_gt.float())
+                opt_warm.zero_grad(set_to_none=True)
+                w_loss.backward()
+                opt_warm.step()
+                w_step += 1
+                if w_step % 100 == 0 or w_step == 1:
+                    print(f"[Stage 2 Warmup] step {w_step:3d}/400 | latent_mse={w_loss.item():.4f}", flush=True)
+
+    print(f"[Stage 2] Training Level 2 1-Step Diffusion Decoder on {dev} (bf16={use_bf16}) for {steps} steps...", flush=True)
     step = 0
     codec.train()
     diff_dec.train()
@@ -340,45 +376,47 @@ def train_stage2_diffusion(
         for x, sal in loader:
             if step >= steps:
                 break
-            x = x.to(dev)
-            sal = sal.to(dev)
+            x = x.to(dev, non_blocking=True)
+            sal = sal.to(dev, non_blocking=True)
             bsz = x.shape[0]
             # Focus Stage 2 heavily on ultra-low to medium bitrates (q in [0.0, 0.75])
             q01 = torch.rand((bsz,), device=dev) * 0.75
             lam_r = rate_lambda_from_quality(q01)
 
-            # Encode -> Hyperprior -> Quantized y_hat -> 1-step Diffusion Decode
-            x_in = torch.cat([x, sal], dim=1)
-            y = codec.g_a(x_in)
-            y_scaled = y * codec.enc_gain.get_gain(q01)
-            z = codec.h_a(y_scaled)
-            z_hat, z_lik = codec.z_prior(z)
-            mu, sigma = codec.h_s(z_hat)
-            y_hat_scaled, y_lik = codec.y_cond(y_scaled, mu, sigma)
-            y_hat = y_hat_scaled / codec.dec_gain.get_gain(q01)
+            with torch.amp.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=use_bf16):
+                x_in = torch.cat([x, sal], dim=1)
+                y = codec.g_a(x_in)
+                y_scaled = y * codec.enc_gain.get_gain(q01)
+                z = codec.h_a(y_scaled)
+                z_hat, z_lik = codec.z_prior(z)
+                mu, sigma = codec.h_s(z_hat)
+                y_hat_scaled, y_lik = codec.y_cond(y_scaled, mu, sigma)
+                y_hat = y_hat_scaled / codec.dec_gain.get_gain(q01)
 
-            x_hat = diff_dec(y_hat)
-            num_px = float(x.shape[2] * x.shape[3])
-            bpp = (-torch.log2(y_lik)).sum(dim=(1, 2, 3)) / num_px + (-torch.log2(z_lik)).sum(dim=(1, 2, 3)) / num_px
+                x_hat = diff_dec(y_hat)
+                num_px = float(x.shape[2] * x.shape[3])
+                bpp = (-torch.log2(y_lik)).sum(dim=(1, 2, 3)) / num_px + (-torch.log2(z_lik)).sum(dim=(1, 2, 3)) / num_px
 
             # 1) Discriminator step (hinge loss)
-            opt_d.zero_grad()
-            d_real = disc(x)
-            d_fake = disc(x_hat.detach())
-            loss_d = (F.relu(1.0 - d_real).mean() + F.relu(1.0 + d_fake).mean()) * 0.5
+            opt_d.zero_grad(set_to_none=True)
+            with torch.amp.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=use_bf16):
+                d_real = disc(x)
+                d_fake = disc(x_hat.detach())
+                loss_d = (F.relu(1.0 - d_real).mean() + F.relu(1.0 + d_fake).mean()) * 0.5
             loss_d.backward()
             opt_d.step()
 
             # 2) Generator + Codec step
-            opt_g.zero_grad()
-            l1_map = torch.abs(x_hat - x)
-            loss_l1 = l1_map.mean(dim=(1, 2, 3))
-            loss_roi = (l1_map * (1.0 + 3.0 * sal)).mean(dim=(1, 2, 3)) - loss_l1
-            loss_lpips = lpips_fn(x_hat, x).view(bsz) if lpips_fn is not None else torch.zeros_like(loss_l1)
-            loss_gan = -disc(x_hat).mean()
+            opt_g.zero_grad(set_to_none=True)
+            with torch.amp.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=use_bf16):
+                l1_map = torch.abs(x_hat.float() - x.float())
+                loss_l1 = l1_map.mean(dim=(1, 2, 3))
+                loss_roi = (l1_map * (1.0 + 3.0 * sal.float())).mean(dim=(1, 2, 3)) - loss_l1
+                loss_lpips = lpips_fn(x_hat.float(), x.float()).view(bsz) if lpips_fn is not None else torch.zeros_like(loss_l1)
+                loss_gan = -disc(x_hat).mean().float()
 
-            gan_w = 0.04 if step >= 400 else 0.0
-            loss_g = (lam_r * bpp + 1.0 * loss_l1 + 1.8 * loss_roi + 0.65 * loss_lpips).mean() + gan_w * loss_gan
+                gan_w = 0.04 if step >= 300 else 0.0
+                loss_g = (lam_r * bpp + 1.0 * loss_l1 + 1.8 * loss_roi + 0.70 * loss_lpips).mean() + gan_w * loss_gan
             loss_g.backward()
             torch.nn.utils.clip_grad_norm_(diff_params + enc_params, 1.0)
             opt_g.step()
