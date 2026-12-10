@@ -83,19 +83,33 @@ def main() -> None:
     DATA_VAL.mkdir(parents=True, exist_ok=True)
 
     if len(list(DATA_TRAIN.glob("*.png"))) < 100:
-        print("\n>>> Downloading DIV2K + Portrait photos...", flush=True)
+        print("\n>>> Downloading official DIV2K high-resolution photo dataset (ETH Zurich)...", flush=True)
+        import zipfile
+
+        div_tr_zip = Path("/content/DIV2K_train_HR.zip")
+        div_va_zip = Path("/content/DIV2K_valid_HR.zip")
+        if not div_tr_zip.exists():
+            run(["curl", "-sSL", "-o", str(div_tr_zip), "https://data.vision.ee.ethz.ch/cvl/DIV2K/DIV2K_train_HR.zip"])
+        if not div_va_zip.exists():
+            run(["curl", "-sSL", "-o", str(div_va_zip), "https://data.vision.ee.ethz.ch/cvl/DIV2K/DIV2K_valid_HR.zip"])
+
+        with zipfile.ZipFile(div_tr_zip) as zf:
+            for member in zf.namelist():
+                if member.lower().endswith(".png"):
+                    out_f = DATA_TRAIN / Path(member).name
+                    if not out_f.exists():
+                        out_f.write_bytes(zf.read(member))
+        with zipfile.ZipFile(div_va_zip) as zf:
+            val_names = sorted(m for m in zf.namelist() if m.lower().endswith(".png"))[:20]
+            for member in val_names:
+                out_f = DATA_VAL / Path(member).name
+                if not out_f.exists():
+                    out_f.write_bytes(zf.read(member))
+
+        # Also pull Parquet-native high-res portraits so human faces stay ultra-sharp!
         from datasets import load_dataset
 
-        ds_tr = load_dataset("eugenesiow/Div2k", "bicubic_x4", split="train", trust_remote_code=True)
-        for i, row in enumerate(ds_tr):
-            row["hr"].save(DATA_TRAIN / f"div2k_tr_{i:04d}.png")
-        ds_va = load_dataset("eugenesiow/Div2k", "bicubic_x4", split="validation", trust_remote_code=True)
-        for i, row in enumerate(ds_va):
-            if i >= 16:
-                break
-            row["hr"].save(DATA_VAL / f"div2k_va_{i:04d}.png")
-
-        for face_ds in ["korexyz/celeba-hq-256x256", "mattymchen/celeba-hq"]:
+        for face_ds in ["mattymchen/celeba-hq", "bitmind/ffhq-256", "korexyz/celeba-hq-256x256"]:
             try:
                 ds_f = load_dataset(face_ds, split="train", streaming=True)
                 n = 0
