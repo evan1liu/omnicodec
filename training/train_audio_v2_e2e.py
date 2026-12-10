@@ -254,7 +254,8 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--prior-ckpt", default="models/omni_audio_prior_dac44k.pt")
     ap.add_argument("--epochs", type=int, default=12)
-    ap.add_argument("--batch-size", type=int, default=10)
+    ap.add_argument("--batch-size", type=int, default=4)
+    ap.add_argument("--grad-accum", type=int, default=2)
     ap.add_argument("--lambda-rate", type=float, default=0.14)
     ap.add_argument("--max-clips", type=int, default=1800)
     args = ap.parse_args()
@@ -287,21 +288,21 @@ def main() -> None:
         ],
         weight_decay=1e-4,
     )
-    total_steps = max(1, args.epochs * len(loader))
+    total_steps = max(1, (args.epochs * len(loader)) // max(1, args.grad_accum))
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=total_steps, eta_min=5e-6)
 
     best_kbps = base_m["real_rans_kbps"]
     t0 = time.perf_counter()
-    print(f">>> Training OmniAudio-v2 E2E VBR for {args.epochs} epochs ({total_steps} steps, lambda_rate={args.lambda_rate})...", flush=True)
+    print(f">>> Training OmniAudio-v2 E2E VBR for {args.epochs} epochs (bs={args.batch_size}x{args.grad_accum}, opt_steps={total_steps}, lambda_rate={args.lambda_rate})...", flush=True)
 
     for ep in range(1, args.epochs + 1):
         dac.train()
         prior.train()
         tau = max(0.10, 0.25 * (0.90 ** (ep - 1)))
         ep_bits, ep_stft, steps = 0.0, 0.0, 0
-        for wav_b in loader:
+        opt.zero_grad(set_to_none=True)
+        for bi, wav_b in enumerate(loader):
             wav_b = wav_b.to(device, non_blocking=True)  # (B, 1, L)
-            opt.zero_grad(set_to_none=True)
 
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(device.type == "cuda")):
                 x_hat, codes_t, soft_probs, vq_loss = dac_forward_with_soft_vq(dac, wav_b, tau=tau)
@@ -335,12 +336,14 @@ def main() -> None:
                 n_min = min(wav_b.shape[-1], x_hat.shape[-1])
                 l_stft = stft_loss_fn(wav_b[..., :n_min], x_hat[..., :n_min])
                 l_wav = F.l1_loss(wav_b[..., :n_min].float(), x_hat[..., :n_min].float())
-                loss = l_stft + 4.0 * l_wav + 0.5 * vq_loss + args.lambda_rate * avg_bits_per_tok
+                loss = (l_stft + 4.0 * l_wav + 0.5 * vq_loss + args.lambda_rate * avg_bits_per_tok) / float(max(1, args.grad_accum))
 
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(list(dac.parameters()) + list(prior.parameters()), 1.0)
-            opt.step()
-            sched.step()
+            if (bi + 1) % max(1, args.grad_accum) == 0 or (bi + 1) == len(loader):
+                torch.nn.utils.clip_grad_norm_(list(dac.parameters()) + list(prior.parameters()), 1.0)
+                opt.step()
+                sched.step()
+                opt.zero_grad(set_to_none=True)
 
             ep_bits += float(avg_bits_per_tok.item())
             ep_stft += float(l_stft.item())
