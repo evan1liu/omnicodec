@@ -48,6 +48,20 @@ def _fit_letterbox(img: Image.Image, box_w: int, box_h: int) -> tuple[np.ndarray
     return canvas, ox, oy, scale
 
 
+def _load_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    for fp in [
+        "/System/Library/Fonts/Helvetica.ttc",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+    ]:
+        if Path(fp).exists():
+            try:
+                return ImageFont.truetype(fp, size)
+            except Exception:
+                pass
+    return ImageFont.load_default()
+
+
 def _draw_banner(
     frame: np.ndarray,
     title: str,
@@ -62,14 +76,9 @@ def _draw_banner(
 
     # Top header bar
     draw.rectangle([(0, 0), (W, 92)], fill=(7, 10, 18, 235))
-    try:
-        font_lg = ImageFont.truetype("/System/Library/Fonts/Helvetica.ttc", 34)
-        font_md = ImageFont.truetype("/System/Library/Fonts/Helvetica.ttc", 22)
-        font_sm = ImageFont.truetype("/System/Library/Fonts/Helvetica.ttc", 19)
-    except Exception:
-        font_lg = ImageFont.load_default()
-        font_md = font_lg
-        font_sm = font_lg
+    font_lg = _load_font(34)
+    font_md = _load_font(22)
+    font_sm = _load_font(19)
 
     draw.text((34, 14), title, fill=(240, 245, 255, 255), font=font_lg)
     draw.text((34, 56), subtitle, fill=(148, 163, 194, 255), font=font_sm)
@@ -143,12 +152,8 @@ def _render_audio_segment(audio_path: Path, tmp: Path, seg_mp4: Path, quality: i
         canvas = np.full((H, W, 3), (9, 9, 11), dtype=np.uint8)
         img = Image.fromarray(canvas)
         draw = ImageDraw.Draw(img, "RGBA")
-        try:
-            f_lg = ImageFont.truetype("/System/Library/Fonts/Helvetica.ttc", 42)
-            f_md = ImageFont.truetype("/System/Library/Fonts/Helvetica.ttc", 26)
-        except Exception:
-            f_lg = ImageFont.load_default()
-            f_md = f_lg
+        f_lg = _load_font(42)
+        f_md = _load_font(26)
 
         draw.text((80, 90), f"OmniCodec Audio — Auto-Routed: {comp.route.name}", fill=(244, 244, 245, 255), font=f_lg)
         draw.text((80, 152), f"{audio_path.name}  |  {_fmt_size(comp.original_bytes)} -> {_fmt_size(comp.omni_bytes)} ({comp.compression_ratio:.1f}x smaller)", fill=(161, 161, 170, 255), font=f_md)
