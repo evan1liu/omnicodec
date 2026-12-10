@@ -1,0 +1,20 @@
+# Python & uv
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+dist/
+build/
+
+# Large model checkpoints & datasets (publish weights to Hugging Face Hub instead)
+models/*.pt
+models/omnicodec_lora/
+colab_data/
+benchmark_results/
+*.omni
+
+# OS & editor
+.DS_Store
+.vscode/
+.idea/

@@ -1,0 +1,279 @@
+"""End-to-end verification tests for OmniCodec across container, images, audio, video, and API."""
+
+from __future__ import annotations
+
+import socket
+import ssl
+import subprocess
+from pathlib import Path
+
+import cv2
+import numpy as np
+import pytest
+import soundfile as sf
+from fastapi.testclient import TestClient
+from PIL import Image, ImageDraw
+
+from omnicodec.container import ChunkType, OmniContainer, OmniHeader, OmniRoute
+from omnicodec.engine import compress_file, decompress_file, inspect_file
+from omnicodec.metrics import compute_audio_metrics, compute_psnr, compute_ssim
+from omnicodec.server.app import app
+
+
+def _hf_reachable() -> bool:
+    try:
+        ctx = ssl.create_default_context()
+        with socket.create_connection(("huggingface.co", 443), timeout=2.0) as sock:
+            with ctx.wrap_socket(sock, server_hostname="huggingface.co"):
+                return True
+    except Exception:
+        return False
+
+
+def _make_logo_image(path: Path) -> None:
+    img = Image.new("RGB", (1024, 1024), (15, 23, 42))
+    d = ImageDraw.Draw(img)
+    d.rounded_rectangle([(120, 120), (904, 904)], radius=180, fill=(99, 102, 241))
+    d.ellipse([(260, 260), (764, 764)], fill=(34, 211, 238))
+    d.polygon([(512, 310), (700, 690), (324, 690)], fill=(15, 23, 42))
+    img.save(path, format="PNG")
+
+
+def _make_ui_screenshot(path: Path) -> None:
+    img = Image.new("RGB", (1280, 720), (24, 26, 36))
+    d = ImageDraw.Draw(img)
+    # Sidebar + header + crisp horizontal panels + simulated code lines
+    d.rectangle([(0, 0), (1280, 52)], fill=(35, 39, 54))
+    d.rectangle([(0, 52), (240, 720)], fill=(30, 33, 46))
+    for i in range(18):
+        y = 80 + i * 32
+        d.text((280, y), f"def compress_layer_{i:02d}(scaffold, roi_mask, quality=50): return omni_pack(x)", fill=(220, 232, 255))
+        d.text((30, y), f"module_{i:02d}.py", fill=(150, 170, 210))
+    img.save(path, format="PNG")
+
+
+def _make_synthetic_photo(path: Path) -> None:
+    """Create a realistic high-entropy photographic test image with smooth gradients + textures + sharp text sign."""
+    h, w = 720, 1080
+    rng = np.random.default_rng(7)
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+
+    # Rich sky-to-landscape continuous gradient + natural multi-frequency texture
+    r = 45 + 160 * np.exp(-((xx - w * 0.3) ** 2 + (yy - h * 0.25) ** 2) / (2 * 380**2)) + 30 * np.sin(xx / 45) * np.cos(yy / 55)
+    g = 70 + 110 * (yy / h) + 25 * np.sin((xx + yy) / 28)
+    b = 180 * (1.0 - yy / h) + 45 + 20 * np.cos(xx / 33)
+    noise = rng.normal(0, 6.0, size=(h, w, 3))
+    arr = np.clip(np.stack([r, g, b], axis=-1) + noise, 0, 255).astype(np.uint8)
+
+    img = Image.fromarray(arr, mode="RGB")
+    d = ImageDraw.Draw(img)
+    # Add a clear street sign with crisp text to test Layer 2 text ROI protection!
+    d.rounded_rectangle([(620, 480), (980, 590)], radius=12, fill=(18, 92, 54), outline=(245, 245, 245), width=4)
+    d.text((650, 520), "OMNICODEC EXIT 42", fill=(255, 255, 255))
+    img.save(path, format="JPEG", quality=92)
+
+
+def _make_speech_like_wav(path: Path, sr: int = 24000, seconds: float = 4.0) -> None:
+    """Create a speech-like modulated harmonic signal with syllabic 4Hz envelope + pauses."""
+    t = np.linspace(0, seconds, int(sr * seconds), endpoint=False, dtype=np.float32)
+    f0 = 150.0 + 35.0 * np.sin(2 * np.pi * 1.2 * t)
+    phase = 2 * np.pi * np.cumsum(f0) / sr
+    voice = 0.5 * np.sin(phase) + 0.3 * np.sin(2 * phase) + 0.15 * np.sin(3 * phase) + 0.08 * np.sin(5 * phase)
+    # Syllabic 4Hz modulation + brief silence gaps
+    syllabic = np.maximum(0.0, np.sin(2 * np.pi * 3.8 * t)) ** 1.5
+    pause_mask = ((t < 1.6) | (t > 2.1)).astype(np.float32)
+    wav = (0.75 * voice * syllabic * pause_mask).astype(np.float32)
+    sf.write(str(path), wav, sr, subtype="PCM_16")
+
+
+def _make_music_like_wav(path: Path, sr: int = 32000, seconds: float = 3.0) -> None:
+    """Create a continuous rich broadband chord + high-frequency shimmer."""
+    t = np.linspace(0, seconds, int(sr * seconds), endpoint=False, dtype=np.float32)
+    freqs = [261.63, 329.63, 392.0, 523.25, 1046.5, 4186.0, 7200.0, 9600.0]
+    sig = sum((0.25 / (i + 1) ** 0.4) * np.sin(2 * np.pi * f * t) for i, f in enumerate(freqs))
+    sig = (0.7 * sig / (np.max(np.abs(sig)) + 1e-8)).astype(np.float32)
+    sf.write(str(path), sig, sr, subtype="PCM_16")
+
+
+def _make_sample_video(path: Path, seconds: float = 2.0, fps: int = 15) -> None:
+    """Create a synthetic talking-head-like static-BG + moving foreground + speech MP4."""
+    w, h = 640, 360
+    tmp_vid = path.with_suffix(".raw.mp4")
+    tmp_wav = path.with_suffix(".wav")
+    _make_speech_like_wav(tmp_wav, sr=24000, seconds=seconds)
+
+    writer = cv2.VideoWriter(str(tmp_vid), cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
+    rng = np.random.default_rng(11)
+    # Static textured room background
+    bg = np.zeros((h, w, 3), dtype=np.uint8)
+    for y in range(h):
+        bg[y, :, 0] = int(35 + 40 * y / h)
+        bg[y, :, 1] = int(45 + 30 * y / h)
+        bg[y, :, 2] = int(60 + 25 * y / h)
+    bg = np.clip(bg.astype(np.int16) + rng.integers(-6, 7, size=bg.shape), 0, 255).astype(np.uint8)
+
+    n_frames = int(seconds * fps)
+    for i in range(n_frames):
+        frame = bg.copy()
+        cx = w // 2 + int(12 * np.sin(2 * np.pi * i / n_frames))
+        cy = h // 2 + int(6 * np.cos(2 * np.pi * i / n_frames))
+        cv2.circle(frame, (cx, cy), 68, (180, 195, 225), -1)
+        cv2.circle(frame, (cx - 22, cy - 15), 8, (40, 40, 50), -1)
+        cv2.circle(frame, (cx + 22, cy - 15), 8, (40, 40, 50), -1)
+        cv2.ellipse(frame, (cx, cy + 22), (20, 6 + (i % 5) * 2), 0, 0, 360, (120, 70, 90), -1)
+        writer.write(frame)
+    writer.release()
+
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-v", "error",
+            "-i", str(tmp_vid), "-i", str(tmp_wav),
+            "-c:v", "libx264", "-crf", "18", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "128k",
+            str(path),
+        ],
+        check=True,
+    )
+    tmp_vid.unlink(missing_ok=True)
+    tmp_wav.unlink(missing_ok=True)
+
+
+def test_container_roundtrip(tmp_path: Path) -> None:
+    hdr = OmniHeader(
+        route=OmniRoute.IMAGE_PHOTO,
+        quality=55,
+        width=1920,
+        height=1080,
+        original_size_bytes=950_000,
+        original_format="jpg",
+        model_id="test-v1",
+        extra={"hello": "omni"},
+    )
+    c = OmniContainer(header=hdr)
+    c.add_chunk(ChunkType.BASE_SCAFFOLD, b"A" * 5000, compress=True)
+    c.add_chunk(ChunkType.SEMANTIC_HINT, b"sunny mountain landscape", compress=True)
+
+    out = tmp_path / "sample.omni"
+    nbytes = c.save(out)
+    assert nbytes < 600  # Zstd crushes repeated payload cleanly
+
+    loaded = OmniContainer.load(out)
+    assert loaded.header.route == OmniRoute.IMAGE_PHOTO
+    assert loaded.header.width == 1920
+    assert loaded.get_chunk(ChunkType.BASE_SCAFFOLD) == b"A" * 5000
+    assert loaded.get_chunk(ChunkType.SEMANTIC_HINT) == b"sunny mountain landscape"
+
+
+def test_image_vector_and_ui_routes(tmp_path: Path) -> None:
+    logo = tmp_path / "logo.png"
+    _make_logo_image(logo)
+    omni_logo = tmp_path / "logo.omni"
+    res = compress_file(logo, omni_logo, quality=50)
+    assert res.route == OmniRoute.IMAGE_VECTOR
+    assert res.omni_bytes < res.original_bytes
+
+    dec_png = tmp_path / "logo_2x.png"
+    dec_svg = tmp_path / "logo.svg"
+    decompress_file(omni_logo, dec_png, scale=2.0)
+    decompress_file(omni_logo, dec_svg)
+    assert Image.open(dec_png).size == (2048, 2048)
+    assert "<svg" in dec_svg.read_text(encoding="utf-8")
+
+    ui = tmp_path / "code_ui.png"
+    _make_ui_screenshot(ui)
+    omni_ui = tmp_path / "code_ui.omni"
+    res_ui = compress_file(ui, omni_ui, quality=55)
+    assert res_ui.route in {OmniRoute.IMAGE_DOCUMENT_UI, OmniRoute.IMAGE_VECTOR}
+    dec_ui = tmp_path / "code_ui_dec.png"
+    decompress_file(omni_ui, dec_ui)
+    assert compute_ssim(Image.open(ui), Image.open(dec_ui)) > 0.90
+
+
+@pytest.mark.skipif(not _hf_reachable(), reason="Requires HuggingFace Hub access for Swin2SR weights (no fake fallback)")
+def test_image_photo_foveated_swin2sr(tmp_path: Path) -> None:
+    photo = tmp_path / "scene.jpg"
+    _make_synthetic_photo(photo)
+    omni = tmp_path / "scene.omni"
+    res = compress_file(photo, omni, quality=45, photo_engine="swin2sr")
+    assert res.route == OmniRoute.IMAGE_PHOTO
+    assert res.compression_ratio > 3.0
+
+    dec = tmp_path / "scene_dec.png"
+    decompress_file(omni, dec)
+    psnr = compute_psnr(Image.open(photo), Image.open(dec))
+    ssim = compute_ssim(Image.open(photo), Image.open(dec))
+    assert psnr > 24.0
+    assert ssim > 0.75
+    info = inspect_file(omni)
+    assert info["route"] == "IMAGE_PHOTO"
+    assert len(info["extra"].get("roi_boxes", [])) >= 1
+
+
+@pytest.mark.skipif(not _hf_reachable(), reason="Requires HuggingFace Hub access for Mimi & EnCodec weights (no fake fallback)")
+def test_audio_speech_mimi_and_music_encodec(tmp_path: Path) -> None:
+    speech = tmp_path / "speech.wav"
+    _make_speech_like_wav(speech)
+    omni_s = tmp_path / "speech.omni"
+    res_s = compress_file(speech, omni_s, quality=50)
+    assert res_s.route == OmniRoute.AUDIO_SPEECH
+    assert res_s.compression_ratio > 50.0
+    dec_s = tmp_path / "speech_dec.wav"
+    decompress_file(omni_s, dec_s)
+    wav_out, sr = sf.read(str(dec_s))
+    assert sr == 24000 and len(wav_out) > 24000
+
+    music = tmp_path / "music.wav"
+    _make_music_like_wav(music)
+    omni_m = tmp_path / "music.omni"
+    res_m = compress_file(music, omni_m, quality=50)
+    assert res_m.route == OmniRoute.AUDIO_MUSIC
+    assert res_m.compression_ratio > 20.0
+    dec_m = tmp_path / "music_dec.wav"
+    decompress_file(omni_m, dec_m)
+    wav_m, sr_m = sf.read(str(dec_m))
+    assert sr_m == 32000 and len(wav_m) > 32000
+
+
+def test_video_end_to_end(tmp_path: Path) -> None:
+    # Video stream test (silent clip verifies SVT-AV1 + container + MP4 decode cleanly)
+    w, h, fps = 640, 360, 15
+    raw_vid = tmp_path / "raw.mp4"
+    vid = tmp_path / "clip.mp4"
+    writer = cv2.VideoWriter(str(raw_vid), cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
+    for i in range(20):
+        frame = np.full((h, w, 3), (24, 28, 36), dtype=np.uint8)
+        cv2.rectangle(frame, (40 + i * 4, 60), (260 + i * 4, 280), (90, 140, 240), -1)
+        writer.write(frame)
+    writer.release()
+    subprocess.run(
+        ["ffmpeg", "-y", "-v", "error", "-i", str(raw_vid), "-c:v", "libx264", "-crf", "16", "-pix_fmt", "yuv420p", str(vid)],
+        check=True,
+    )
+    omni_v = tmp_path / "clip.omni"
+    res_v = compress_file(vid, omni_v, quality=45, route_override="general")
+    assert res_v.media_type == "video"
+    assert res_v.omni_bytes < res_v.original_bytes
+    dec_v = tmp_path / "clip_dec.mp4"
+    decompress_file(omni_v, dec_v)
+    assert dec_v.exists() and dec_v.stat().st_size > 1000
+
+
+def test_web_api_health_and_compress(tmp_path: Path) -> None:
+    client = TestClient(app)
+    r = client.get("/api/health")
+    assert r.status_code == 200
+    assert r.json()["status"] == "ok"
+
+    logo = tmp_path / "api_logo.png"
+    _make_logo_image(logo)
+    with logo.open("rb") as f:
+        resp = client.post(
+            "/api/compress",
+            files={"file": ("api_logo.png", f, "image/png")},
+            data={"quality": "50", "engine": "auto", "route": "auto"},
+        )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["route"] == "IMAGE_VECTOR"
+    assert body["compression_ratio"] > 1.0
+    assert body["svg_download_url"] is not None

@@ -1,0 +1,52 @@
+/**
+ * OmniCodec Studio — Cloudflare Worker Entrypoint
+ *
+ * Serves the static OmniCodec Web Studio directly from Cloudflare's Global Edge
+ * and proxies /api/* requests to your configured GPU inference backend
+ * (set via `wrangler secret put OMNI_BACKEND_URL` or vars in wrangler.jsonc).
+ */
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+
+    // Handle API routes by forwarding to the GPU inference backend
+    if (url.pathname.startsWith("/api/")) {
+      const backend = (env.OMNI_BACKEND_URL || "").replace(/\/+$/, "");
+      if (!backend) {
+        if (url.pathname === "/api/health") {
+          return Response.json({
+            status: "edge_frontend_only",
+            version: "0.1.0",
+            device: "CLOUDFLARE EDGE (connect OMNI_BACKEND_URL for live GPU inference)",
+          });
+        }
+        return Response.json(
+          {
+            detail:
+              "GPU inference backend URL is not configured yet. Set OMNI_BACKEND_URL with `npx wrangler secret put OMNI_BACKEND_URL` pointing to your OmniCodec GPU server.",
+          },
+          { status: 503 }
+        );
+      }
+
+      const targetUrl = `${backend}${url.pathname}${url.search}`;
+      const proxyReq = new Request(targetUrl, {
+        method: request.method,
+        headers: request.headers,
+        body: request.method === "GET" || request.method === "HEAD" ? undefined : request.body,
+        redirect: "follow",
+      });
+      const resp = await fetch(proxyReq);
+      const outHeaders = new Headers(resp.headers);
+      outHeaders.set("Access-Control-Allow-Origin", "*");
+      return new Response(resp.body, {
+        status: resp.status,
+        statusText: resp.statusText,
+        headers: outHeaders,
+      });
+    }
+
+    // Serve the Web Studio UI assets directly from Cloudflare Edge
+    return env.ASSETS.fetch(request);
+  },
+};

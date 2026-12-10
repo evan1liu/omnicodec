@@ -1,0 +1,13 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "omnicodec-studio",
+  "main": "worker.js",
+  "compatibility_date": "2026-01-01",
+  "assets": {
+    "directory": "../../omnicodec/server/static",
+    "binding": "ASSETS"
+  },
+  "vars": {
+    "OMNI_BACKEND_URL": ""
+  }
+}

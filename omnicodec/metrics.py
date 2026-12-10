@@ -1,0 +1,183 @@
+"""Perceptual, fidelity, and bitrate evaluation metrics for OmniCodec."""
+
+from __future__ import annotations
+
+from functools import lru_cache
+from typing import Any
+
+import numpy as np
+import torch
+from PIL import Image
+from skimage.metrics import structural_similarity as skimage_ssim
+
+
+def get_device() -> torch.device:
+    if torch.cuda.is_available():
+        return torch.device("cuda")
+    if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+        return torch.device("mps")
+    return torch.device("cpu")
+
+
+@lru_cache(maxsize=1)
+def _get_lpips_model() -> tuple[Any, torch.device]:
+    import lpips
+
+    device = get_device()
+    model = lpips.LPIPS(net="alex", verbose=False).to(device)
+    model.eval()
+    return model, device
+
+
+def compute_psnr(img_a: Image.Image | np.ndarray, img_b: Image.Image | np.ndarray) -> float:
+    a = np.asarray(img_a, dtype=np.float32)
+    b = np.asarray(img_b, dtype=np.float32)
+    if a.shape != b.shape:
+        b = np.asarray(Image.fromarray(b.astype(np.uint8)).resize((a.shape[1], a.shape[0]), Image.Resampling.LANCZOS), dtype=np.float32)
+    mse = float(np.mean((a - b) ** 2))
+    return 99.0 if mse < 1e-6 else float(10.0 * np.log10((255.0**2) / mse))
+
+
+def compute_ssim(img_a: Image.Image | np.ndarray, img_b: Image.Image | np.ndarray, max_side: int = 1024) -> float:
+    a_pil = img_a.convert("RGB") if isinstance(img_a, Image.Image) else Image.fromarray(np.asarray(img_a, dtype=np.uint8)).convert("RGB")
+    b_pil = img_b.convert("RGB") if isinstance(img_b, Image.Image) else Image.fromarray(np.asarray(img_b, dtype=np.uint8)).convert("RGB")
+    if a_pil.size != b_pil.size:
+        b_pil = b_pil.resize(a_pil.size, Image.Resampling.LANCZOS)
+    if max(a_pil.size) > max_side:
+        sc = max_side / float(max(a_pil.size))
+        ns = (max(32, int(a_pil.width * sc)), max(32, int(a_pil.height * sc)))
+        a_pil = a_pil.resize(ns, Image.Resampling.BOX)
+        b_pil = b_pil.resize(ns, Image.Resampling.BOX)
+    return float(skimage_ssim(np.asarray(a_pil, dtype=np.uint8), np.asarray(b_pil, dtype=np.uint8), channel_axis=2, data_range=255))
+
+
+def _pil_to_lpips_tensor(img: Image.Image, device: torch.device) -> torch.Tensor:
+    arr = np.asarray(img.convert("RGB"), dtype=np.float32) / 127.5 - 1.0
+    t = torch.from_numpy(arr).permute(2, 0, 1).unsqueeze(0).to(device)
+    return t
+
+
+@torch.no_grad()
+def compute_lpips(img_a: Image.Image, img_b: Image.Image, max_side: int = 1024) -> float:
+    """Compute AlexNet LPIPS perceptual distance (lower is better; <0.08 is near-indistinguishable)."""
+    model, device = _get_lpips_model()
+    a = img_a.convert("RGB")
+    b = img_b.convert("RGB")
+    if a.size != b.size:
+        b = b.resize(a.size, Image.Resampling.LANCZOS)
+    if max(a.size) > max_side:
+        scale = max_side / max(a.size)
+        new_sz = (max(64, int(a.width * scale)), max(64, int(a.height * scale)))
+        a = a.resize(new_sz, Image.Resampling.LANCZOS)
+        b = b.resize(new_sz, Image.Resampling.LANCZOS)
+    ta = _pil_to_lpips_tensor(a, device)
+    tb = _pil_to_lpips_tensor(b, device)
+    return float(model(ta, tb).item())
+
+
+@torch.no_grad()
+def compute_spatial_lpips_map(
+    img_a: Image.Image,
+    img_b: Image.Image,
+    grid_size: int = 16,
+    eval_side: int = 512,
+) -> np.ndarray:
+    """Compute a spatial perceptual error map (grid_h x grid_w) via LPIPS spatial mode."""
+    a = img_a.convert("RGB")
+    b = img_b.convert("RGB")
+    if a.size != b.size:
+        b = b.resize(a.size, Image.Resampling.LANCZOS)
+
+    w, h = a.size
+    scale = min(1.0, eval_side / max(w, h))
+    ew = max(64, (int(w * scale) // 16) * 16)
+    eh = max(64, (int(h * scale) // 16) * 16)
+    a_s = a.resize((ew, eh), Image.Resampling.LANCZOS)
+    b_s = b.resize((ew, eh), Image.Resampling.LANCZOS)
+    grid_h = max(4, min(grid_size, round(grid_size * (h / max(w, h)))))
+    grid_w = max(4, min(grid_size, round(grid_size * (w / max(w, h)))))
+
+    device = get_device()
+    spatial_model = _get_spatial_lpips_model(device)
+    ta = _pil_to_lpips_tensor(a_s, device)
+    tb = _pil_to_lpips_tensor(b_s, device)
+    dist_map = spatial_model(ta, tb)[0, 0]
+    pooled = torch.nn.functional.adaptive_avg_pool2d(
+        dist_map.unsqueeze(0).unsqueeze(0), (grid_h, grid_w)
+    )[0, 0]
+    return pooled.cpu().numpy().astype(np.float32)
+
+
+@lru_cache(maxsize=1)
+def _get_spatial_lpips_model(device: torch.device) -> Any:
+    import lpips
+
+    m = lpips.LPIPS(net="alex", spatial=True, verbose=False).to(device)
+    m.eval()
+    return m
+
+
+def evaluate_image_pair(
+    original: Image.Image,
+    decoded: Image.Image,
+    compressed_bytes: int,
+    original_bytes: int,
+) -> dict[str, Any]:
+    w, h = original.size
+    pixels = max(1, w * h)
+    bpp = (compressed_bytes * 8.0) / pixels
+    raw_rgb_bytes = w * h * 3
+    return {
+        "psnr_db": round(compute_psnr(original, decoded), 2),
+        "ssim": round(compute_ssim(original, decoded), 4),
+        "lpips": round(compute_lpips(original, decoded), 4),
+        "bpp": round(bpp, 4),
+        "compressed_bytes": int(compressed_bytes),
+        "original_bytes": int(original_bytes),
+        "ratio_vs_original": round(original_bytes / max(1, compressed_bytes), 2),
+        "ratio_vs_raw_rgb": round(raw_rgb_bytes / max(1, compressed_bytes), 2),
+    }
+
+
+def compute_audio_metrics(
+    ref: np.ndarray,
+    est: np.ndarray,
+    sample_rate: int,
+    compressed_bytes: int,
+    original_bytes: int,
+) -> dict[str, Any]:
+    """Compute SI-SDR, spectral convergence, bitrate (kbps), and compression ratio."""
+    min_len = min(len(ref), len(est))
+    r = ref[:min_len].astype(np.float64)
+    e = est[:min_len].astype(np.float64)
+
+    # Scale-Invariant SDR (dB)
+    r_zm = r - np.mean(r)
+    e_zm = e - np.mean(e)
+    proj = (np.dot(e_zm, r_zm) / (np.dot(r_zm, r_zm) + 1e-12)) * r_zm
+    noise = e_zm - proj
+    si_sdr = float(10.0 * np.log10((np.sum(proj**2) + 1e-12) / (np.sum(noise**2) + 1e-12)))
+
+    # Log-mel / magnitude STFT correlation
+    n_fft = 1024
+    hop = 256
+    frames_r = np.abs(np.fft.rfft(np.lib.stride_tricks.sliding_window_view(r, n_fft)[::hop], axis=1))
+    frames_e = np.abs(np.fft.rfft(np.lib.stride_tricks.sliding_window_view(e, n_fft)[::hop], axis=1))
+    log_r = np.log1p(frames_r)
+    log_e = np.log1p(frames_e)
+    spec_l1 = float(np.mean(np.abs(log_r - log_e)))
+
+    duration_s = max(1e-3, min_len / float(sample_rate))
+    kbps = (compressed_bytes * 8.0) / (duration_s * 1000.0)
+    raw_wav_bytes = min_len * 2  # 16-bit mono PCM
+
+    return {
+        "si_sdr_db": round(si_sdr, 2),
+        "log_spec_l1": round(spec_l1, 4),
+        "bitrate_kbps": round(kbps, 2),
+        "duration_s": round(duration_s, 2),
+        "compressed_bytes": int(compressed_bytes),
+        "original_bytes": int(original_bytes),
+        "ratio_vs_original": round(original_bytes / max(1, compressed_bytes), 2),
+        "ratio_vs_wav": round(raw_wav_bytes / max(1, compressed_bytes), 2),
+    }
