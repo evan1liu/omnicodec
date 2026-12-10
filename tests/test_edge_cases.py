@@ -23,6 +23,7 @@ from omnicodec.neural.entropy import FactorizedPrior, GaussianConditional
 
 def test_deterministic_rans_bit_exact() -> None:
     """FactorizedPrior & GaussianConditional must be 100% bit-exact with quantized scale LUT."""
+    torch.manual_seed(42)
     fp = FactorizedPrior(32)
     z = torch.randn(1, 32, 4, 6) * 8.0
     zb, zh1 = fp.compress(z)

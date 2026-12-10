@@ -97,6 +97,215 @@ def health() -> dict[str, Any]:
     }
 
 
+def _read_metrics_json(path: Path) -> dict[str, Any]:
+    mp = path.with_suffix(".metrics.json")
+    if mp.exists():
+        try:
+            return json.loads(mp.read_text(encoding="utf-8"))
+        except Exception:
+            return {}
+    return {}
+
+
+@app.get("/api/models_status")
+def api_models_status() -> dict[str, Any]:
+    """Return exact active loaded models for Image / Audio / Video + live Colab training progress."""
+    mdir = Path("models")
+    now = time.time()
+
+    def _ckpt_meta(p: Path) -> dict[str, Any] | None:
+        if p.exists() and p.stat().st_size > 100_000:
+            st = p.stat()
+            return {
+                "file": p.name,
+                "size_mb": round(st.st_size / (1024 * 1024), 1),
+                "updated_sec_ago": max(0, int(now - st.st_mtime)),
+                "mtime": int(st.st_mtime),
+                "metrics": _read_metrics_json(p),
+            }
+        return None
+
+    # 1. Active IMAGE model
+    img_v2 = _ckpt_meta(mdir / "omni_photo_v2_0.14bpp.pt")
+    img_p14 = _ckpt_meta(mdir / "omni_photo_prior_msillm_0.14bpp.pt")
+    img_p30 = _ckpt_meta(mdir / "omni_photo_prior_msillm_0.3bpp.pt")
+    if img_v2:
+        m = img_v2["metrics"]
+        img_active = {
+            "name": "OmniImage-v2 (E2E Multi-Domain)",
+            "tier": "custom-e2e",
+            "detail": f"Unfrozen MS-ILLM + 5-Slice Checkerboard rANS · {img_v2['size_mb']} MB"
+            + (f" · {m['prior_rans_bpp']} bpp" if "prior_rans_bpp" in m else ""),
+            "updated_sec_ago": img_v2["updated_sec_ago"],
+            "is_custom": True,
+        }
+    elif img_p14 or img_p30:
+        cur = img_p14 or img_p30
+        assert cur is not None
+        m = cur["metrics"]
+        img_active = {
+            "name": "MS-ILLM + OmniPhotoPrior (Checkerboard)",
+            "tier": "custom-prior",
+            "detail": f"7M 5-Slice Checkerboard rANS · {cur['size_mb']} MB"
+            + (f" · -{m['savings_pct']}% size" if "savings_pct" in m else ""),
+            "updated_sec_ago": cur["updated_sec_ago"],
+            "is_custom": True,
+        }
+    else:
+        img_active = {
+            "name": "Unified Neural MS-ILLM (0.14/0.3 bpp)",
+            "tier": "pretrained-base",
+            "detail": "Hardest-region worst-tile guard + Rust rANS",
+            "updated_sec_ago": None,
+            "is_custom": False,
+        }
+
+    # 2. Active AUDIO model
+    aud_v2 = _ckpt_meta(mdir / "omni_audio_v2_dac44k.pt")
+    aud_pr = _ckpt_meta(mdir / "omni_audio_prior_dac44k.pt")
+    if aud_v2:
+        m = aud_v2["metrics"]
+        aud_active = {
+            "name": "OmniAudio-v2 (Joint E2E VBR 44.1kHz)",
+            "tier": "custom-e2e",
+            "detail": f"Unfrozen DAC + 11-Stage Bi-Dir rANS · {aud_v2['size_mb']} MB"
+            + (f" · {m['real_rans_kbps']} kbps" if "real_rans_kbps" in m else ""),
+            "updated_sec_ago": aud_v2["updated_sec_ago"],
+            "is_custom": True,
+        }
+    elif aud_pr:
+        m = aud_pr["metrics"]
+        aud_active = {
+            "name": "DAC 44.1kHz + OmniAudioPrior (16.5M)",
+            "tier": "custom-prior",
+            "detail": f"11-Stage Bi-Dir Rust rANS · {aud_pr['size_mb']} MB"
+            + (f" · ~{m['est_18cb_kbps']} kbps" if "est_18cb_kbps" in m else " · 0.000 dB lossless shrink"),
+            "updated_sec_ago": aud_pr["updated_sec_ago"],
+            "is_custom": True,
+        }
+    else:
+        aud_active = {
+            "name": "Descript DAC 44.1kHz (18-cb Stereo M/S)",
+            "tier": "pretrained-base",
+            "detail": "Full 22 kHz studio bandwidth · 18-codebook RVQ",
+            "updated_sec_ago": None,
+            "is_custom": False,
+        }
+
+    # 3. Active VIDEO model
+    vid_n1 = _ckpt_meta(mdir / "omni_video_n1.pt")
+    if vid_n1:
+        m = vid_n1["metrics"]
+        vid_active = {
+            "name": "OmniVideo-N1 DCVC + SVT-AV1 + OmniAudio",
+            "tier": "custom-e2e",
+            "detail": f"5.7M Neural P-Frame rANS · {vid_n1['size_mb']} MB"
+            + (f" · {m['p_frame_rans_bpp']} bpp" if "p_frame_rans_bpp" in m else ""),
+            "updated_sec_ago": vid_n1["updated_sec_ago"],
+            "is_custom": True,
+        }
+    else:
+        vid_active = {
+            "name": "OmniVideo (SVT-AV1 + Static-BG + OmniAudio)",
+            "tier": "hybrid-neural",
+            "detail": "Static-BG neural lock + chaos/illusion guards",
+            "updated_sec_ago": None,
+            "is_custom": False,
+        }
+
+    router_ck = _ckpt_meta(mdir / "omni_router_net.pt")
+    router_active = (
+        {
+            "name": "OmniRouter-Net CNN (<2ms)",
+            "is_custom": True,
+            "detail": f"Trained Image+Audio CNN · {router_ck['size_mb']} MB",
+        }
+        if router_ck
+        else {
+            "name": "Unified Neural Router",
+            "is_custom": False,
+            "detail": "Deterministic edge guards + unified neural dispatch",
+        }
+    )
+
+    # Read synced live training telemetry from Colab `omni-train` (updated every ~20s by sync daemon)
+    training: dict[str, Any] = {
+        "state": "idle",
+        "overall_pct": 0,
+        "current_stage": "Connecting to Colab trainer…",
+        "current_detail": "",
+        "gpu": "",
+        "stages": [],
+        "updated_sec_ago": None,
+    }
+    ts_path = mdir / "training_status.json"
+    if ts_path.exists():
+        try:
+            raw = json.loads(ts_path.read_text(encoding="utf-8"))
+            training.update(raw)
+            if "timestamp" in raw:
+                training["updated_sec_ago"] = max(0, int(now - float(raw["timestamp"])))
+        except Exception:
+            pass
+
+    return {
+        "device": str(get_device()),
+        "models": {
+            "image": img_active,
+            "audio": aud_active,
+            "video": vid_active,
+            "router": router_active,
+        },
+        "training": training,
+    }
+
+
+@app.post("/api/internal/training_status")
+async def api_update_training_status(payload: dict[str, Any]) -> dict[str, str]:
+    """Update live Colab training status telemetry atomically (used by local sync daemon over SSH tunnel)."""
+    mdir = Path("models")
+    mdir.mkdir(parents=True, exist_ok=True)
+    tmp = mdir / "training_status.json.tmp"
+    dst = mdir / "training_status.json"
+    tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    tmp.replace(dst)
+    return {"status": "ok"}
+
+
+@app.post("/api/internal/sync_checkpoint")
+async def api_sync_checkpoint(file: UploadFile = File(...), filename: str = Form(...)) -> dict[str, Any]:
+    """Atomically hot-sync a trained OmniCodec checkpoint into models/ over the SSH tunnel."""
+    name = Path(filename).name
+    allowed = name.startswith("omni_") and (name.endswith(".pt") or name.endswith(".metrics.json"))
+    if not allowed:
+        raise HTTPException(status_code=400, detail=f"Disallowed checkpoint filename: {name}")
+    mdir = Path("models")
+    mdir.mkdir(parents=True, exist_ok=True)
+    tmp = mdir / f"{name}.tmp"
+    dst = mdir / name
+    total = 0
+    with tmp.open("wb") as f:
+        while True:
+            chunk = await file.read(1024 * 1024)
+            if not chunk:
+                break
+            f.write(chunk)
+            total += len(chunk)
+    tmp.replace(dst)
+    # Clear image/audio model caches cleanly so freshly synced v2 weights take effect on next drop!
+    try:
+        from omnicodec.codecs.image_photo import _load_msillm
+        _load_msillm.cache_clear()
+    except Exception:
+        pass
+    try:
+        from omnicodec.codecs.audio import _load_dac_44khz
+        _load_dac_44khz.cache_clear()
+    except Exception:
+        pass
+    return {"status": "ok", "filename": name, "bytes": total}
+
+
 @app.post("/api/compress")
 async def api_compress(
     file: UploadFile = File(...),

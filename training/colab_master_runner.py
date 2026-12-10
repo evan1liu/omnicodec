@@ -6,6 +6,7 @@ Skips any stage whose final output artifact already exists (100% resumable!).
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 import time
@@ -57,13 +58,15 @@ STAGES: list[tuple[str, Path, list[str]]] = [
 
 def main() -> None:
     t_all = time.perf_counter()
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(Path.cwd()) + (":" + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
     for name, marker, cmd in STAGES:
         if marker.exists() and marker.stat().st_size > 50_000:
             print(f"\n>>> [SKIP - ALREADY COMPLETE] {name} ({marker} = {marker.stat().st_size/1e6:.2f} MB)", flush=True)
             continue
         print(f"\n{'='*76}\n>>> [START] {name}\n>>> CMD: {' '.join(cmd)}\n{'='*76}", flush=True)
         t0 = time.perf_counter()
-        rc = subprocess.run(cmd).returncode
+        rc = subprocess.run(cmd, env=env).returncode
         dt = time.perf_counter() - t0
         if rc != 0:
             print(f"!!! [WARN/ERROR] {name} exited with rc={rc} after {dt:.1f}s — continuing to next stage!", flush=True)
