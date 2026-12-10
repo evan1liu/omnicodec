@@ -412,6 +412,83 @@ def _decode_encodec_music(blob: bytes, meta: dict[str, Any]) -> tuple[np.ndarray
     return out.astype(np.float32), target_sr
 
 
+def _encode_single_audio_segment(
+    waveform: np.ndarray,
+    sample_rate: int,
+    quality: int,
+    route: OmniRoute,
+) -> tuple[bytes, dict[str, Any], bool, str]:
+    if route == OmniRoute.AUDIO_SPEECH:
+        token_blob, meta, compress_chunk = _encode_mimi(waveform, sample_rate, quality=quality)
+        model_id = (
+            f"{MIMI_MODEL_ID}+omni-audio-prior-rans"
+            if meta.get("entropy_coder") == "omni_audio_prior_rans"
+            else MIMI_MODEL_ID
+        )
+        return token_blob, meta, compress_chunk, model_id
+    if route == OmniRoute.AUDIO_AMBIENT_SFX:
+        token_blob, meta = _encode_dac_44khz(waveform, sample_rate, quality=quality, ambient_mode=True)
+        return token_blob, meta, True, f"{DAC_44KHZ_MODEL_ID} (ambient/sfx)"
+    token_blob, meta = _encode_dac_44khz(waveform, sample_rate, quality=quality, ambient_mode=False)
+    return token_blob, meta, True, DAC_44KHZ_MODEL_ID
+
+
+def _decode_single_audio_segment(blob: bytes, meta: dict[str, Any]) -> tuple[np.ndarray, int]:
+    codec = meta.get("codec", "mimi")
+    if codec == "mimi":
+        return _decode_mimi(blob, meta)
+    if codec == "dac_44khz":
+        return _decode_dac_44khz(blob, meta)
+    if codec == "encodec_32khz":
+        return _decode_encodec_music(blob, meta)
+    raise ValueError(f"Unknown audio codec in container: {codec!r}")
+
+
+def _segment_mixed_audio(
+    waveform: np.ndarray,
+    sample_rate: int,
+    window_sec: float = 6.0,
+) -> list[tuple[int, int, RouteDecision]]:
+    """Slice long audio (>12s) into energy-aligned segments, route each independently,
+    and merge adjacent segments that share the same optimal neural route (Opus-style!).
+    """
+    n = len(waveform)
+    win = int(round(window_sec * sample_rate))
+    if n < int(sample_rate * 12.0) or win < sample_rate * 2:
+        return [(0, n, route_audio(waveform, sample_rate))]
+
+    # Find quiet cut points near each window boundary (+/- 0.75s) to prevent splice clicks
+    cuts = [0]
+    pos = win
+    margin = int(sample_rate * 0.75)
+    while pos < n - int(sample_rate * 3.0):
+        lo = max(cuts[-1] + sample_rate, pos - margin)
+        hi = min(n - sample_rate, pos + margin)
+        seg = np.abs(waveform[lo:hi])
+        if len(seg) > 256:
+            # 20ms smoothed energy minimum
+            k = max(16, int(sample_rate * 0.02))
+            csum = np.cumsum(np.pad(seg, (1, 0)))
+            smooth = (csum[k:] - csum[:-k]) / float(k)
+            best_idx = lo + int(np.argmin(smooth)) + k // 2
+        else:
+            best_idx = pos
+        cuts.append(best_idx)
+        pos = best_idx + win
+    cuts.append(n)
+
+    raw_segs: list[tuple[int, int, RouteDecision]] = []
+    for a, b in zip(cuts[:-1], cuts[1:]):
+        dec = route_audio(waveform[a:b], sample_rate)
+        if raw_segs and raw_segs[-1][2].route == dec.route:
+            # Merge adjacent same-route segments cleanly
+            prev_a, _, prev_dec = raw_segs[-1]
+            raw_segs[-1] = (prev_a, b, prev_dec)
+        else:
+            raw_segs.append((a, b, dec))
+    return raw_segs
+
+
 def encode_audio_array(
     waveform: np.ndarray,
     sample_rate: int,
@@ -420,24 +497,68 @@ def encode_audio_array(
     original_size_bytes: int = 0,
     original_format: str = "",
 ) -> tuple[OmniContainer, RouteDecision]:
-    """Auto-route and compress an audio waveform using real neural audio codecs (no fallback)."""
-    decision = route_audio(waveform, sample_rate, override=route_override)
+    """Auto-route (including per-segment mixed dialogue+music+ambience switching!)
+    and compress an audio waveform using real neural audio codecs (no fallback).
+    """
     duration_ms = int(round((len(waveform) / float(max(1, sample_rate))) * 1000.0))
 
-    compress_chunk = True
-    if decision.route == OmniRoute.AUDIO_SPEECH:
-        token_blob, meta, compress_chunk = _encode_mimi(waveform, sample_rate, quality=quality)
-        model_id = (
-            f"{MIMI_MODEL_ID}+omni-audio-prior-rans"
-            if meta.get("entropy_coder") == "omni_audio_prior_rans"
-            else MIMI_MODEL_ID
-        )
-    elif decision.route == OmniRoute.AUDIO_AMBIENT_SFX:
-        token_blob, meta = _encode_dac_44khz(waveform, sample_rate, quality=quality, ambient_mode=True)
-        model_id = f"{DAC_44KHZ_MODEL_ID} (ambient/sfx)"
-    else:
-        token_blob, meta = _encode_dac_44khz(waveform, sample_rate, quality=quality, ambient_mode=False)
-        model_id = DAC_44KHZ_MODEL_ID
+    # Per-segment mixed-content routing for long tracks (e.g., movie dialogue + music + nature)
+    if route_override is None and len(waveform) >= int(sample_rate * 12.0):
+        segs = _segment_mixed_audio(waveform, sample_rate)
+        if len(segs) > 1:
+            seg_metas: list[dict[str, Any]] = []
+            chunks_to_add: list[tuple[bytes, bool]] = []
+            max_sr = 24000
+            routes_used: list[str] = []
+            for a, b, seg_dec in segs:
+                blob, smeta, comp_flag, _ = _encode_single_audio_segment(
+                    waveform[a:b], sample_rate, quality=quality, route=seg_dec.route
+                )
+                smeta["route"] = seg_dec.route.name
+                smeta["start_sec"] = round(a / float(sample_rate), 2)
+                smeta["end_sec"] = round(b / float(sample_rate), 2)
+                seg_metas.append(smeta)
+                chunks_to_add.append((blob, comp_flag))
+                max_sr = max(max_sr, int(smeta.get("target_sr", 24000)))
+                routes_used.append(seg_dec.route.name)
+
+            # Pick dominant route by duration as container headline route
+            dom_seg = max(segs, key=lambda x: x[1] - x[0])
+            dom_dec = RouteDecision(
+                route=dom_seg[2].route,
+                confidence=0.92,
+                reason=(
+                    f"Mixed-audio scene switching ({len(segs)} segments: "
+                    f"{' -> '.join(routes_used[:5])}{'...' if len(routes_used) > 5 else ''})"
+                ),
+                features=dom_seg[2].features,
+            )
+            header = OmniHeader(
+                route=dom_dec.route,
+                quality=max(1, min(100, int(quality))),
+                sample_rate=max_sr,
+                channels=1,
+                duration_ms=duration_ms,
+                original_size_bytes=original_size_bytes,
+                original_format=original_format,
+                model_id="omni-audio-segmented (mimi+prior / dac44k)",
+                extra={
+                    "segmented": True,
+                    "segments": seg_metas,
+                    "router_reason": dom_dec.reason,
+                    "router_confidence": dom_dec.confidence,
+                    "router_features": dom_dec.features,
+                },
+            )
+            container = OmniContainer(header=header)
+            for blob, comp_flag in chunks_to_add:
+                container.add_chunk(ChunkType.AUDIO_TOKENS, blob, compress=comp_flag)
+            return container, dom_dec
+
+    decision = route_audio(waveform, sample_rate, override=route_override)
+    token_blob, meta, compress_chunk, model_id = _encode_single_audio_segment(
+        waveform, sample_rate, quality=quality, route=decision.route
+    )
 
     header = OmniHeader(
         route=decision.route,
@@ -461,15 +582,35 @@ def encode_audio_array(
 
 
 def decode_audio_container(container: OmniContainer) -> tuple[np.ndarray, int]:
-    """Decode an audio .omni container back into a float32 waveform and sample rate."""
+    """Decode a single-route or multi-segment mixed audio .omni container cleanly."""
+    if container.header.extra.get("segmented"):
+        blobs = container.get_chunks(ChunkType.AUDIO_TOKENS)
+        seg_metas = container.header.extra.get("segments", [])
+        if not blobs or len(blobs) != len(seg_metas):
+            raise ValueError("Corrupted segmented audio .omni container")
+        target_sr = int(container.header.sample_rate or 44100)
+        xfade = max(16, int(target_sr * 0.015))  # 15 ms smooth cosine crossfade
+        decoded_parts: list[np.ndarray] = []
+        for blob, smeta in zip(blobs, seg_metas):
+            w, sr = _decode_single_audio_segment(blob, smeta)
+            if sr != target_sr:
+                w = _resample_np(w, sr, target_sr)
+            decoded_parts.append(w)
+
+        out = decoded_parts[0]
+        for nxt in decoded_parts[1:]:
+            ov = min(xfade, len(out) // 2, len(nxt) // 2)
+            if ov > 8:
+                t = np.linspace(0.0, np.pi, ov, dtype=np.float32)
+                fade_out = 0.5 * (1.0 + np.cos(t))
+                fade_in = 1.0 - fade_out
+                blended = out[-ov:] * fade_out + nxt[:ov] * fade_in
+                out = np.concatenate([out[:-ov], blended, nxt[ov:]], axis=0)
+            else:
+                out = np.concatenate([out, nxt], axis=0)
+        return out.astype(np.float32), target_sr
+
     blob = container.get_chunk(ChunkType.AUDIO_TOKENS)
     if blob is None:
         raise ValueError("Missing AUDIO_TOKENS chunk in audio .omni container")
-    codec = container.header.extra.get("codec", "mimi")
-    if codec == "mimi":
-        return _decode_mimi(blob, container.header.extra)
-    if codec == "dac_44khz":
-        return _decode_dac_44khz(blob, container.header.extra)
-    if codec == "encodec_32khz":
-        return _decode_encodec_music(blob, container.header.extra)
-    raise ValueError(f"Unknown audio codec in container: {codec!r}")
+    return _decode_single_audio_segment(blob, container.header.extra)

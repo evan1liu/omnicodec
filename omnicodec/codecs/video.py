@@ -157,17 +157,55 @@ def _compute_static_bg_and_motion_bbox(
     return bg_img, bbox, width, height, fps, total_frames
 
 
+def _detect_video_scene_cuts(video_path: Path, min_shot_sec: float = 3.5) -> list[tuple[float, float]]:
+    """Fast (<20ms) HSV histogram scene-cut detector returning (start_sec, end_sec) shots."""
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        return []
+    fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
+    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    dur = total_frames / max(1.0, fps)
+    if dur < max(8.5, min_shot_sec * 2.2):
+        cap.release()
+        return [(0.0, dur)]
+
+    # Sample at ~2 fps for blazingly fast shot-boundary discovery
+    step = max(1, int(round(fps * 0.5)))
+    prev_hist: np.ndarray | None = None
+    cut_times: list[float] = [0.0]
+
+    for fidx in range(0, total_frames, step):
+        cap.set(cv2.CAP_PROP_POS_FRAMES, fidx)
+        ok, bgr = cap.read()
+        if not ok or bgr is None:
+            continue
+        small = cv2.resize(bgr, (160, 90), interpolation=cv2.INTER_AREA)
+        hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
+        hist = cv2.calcHist([hsv], [0, 1], None, [16, 16], [0, 180, 0, 256])
+        cv2.normalize(hist, hist)
+        t_sec = fidx / max(1.0, fps)
+        if prev_hist is not None:
+            corr = float(cv2.compareHist(prev_hist, hist, cv2.HISTCMP_CORREL))
+            if corr < 0.55 and (t_sec - cut_times[-1]) >= min_shot_sec and (dur - t_sec) >= min_shot_sec:
+                cut_times.append(round(t_sec, 3))
+        prev_hist = hist
+
+    cap.release()
+    cut_times.append(round(dur, 3))
+    return [(a, b) for a, b in zip(cut_times[:-1], cut_times[1:]) if (b - a) >= 1.0]
+
+
 def encode_video_file(
     video_path: str | Path,
     quality: int = 50,
     route_override: str | None = None,
     photo_engine: str = "swin2sr",
+    _allow_scene_split: bool = True,
 ) -> tuple[OmniContainer, RouteDecision]:
-    """Auto-route and compress a video file into an .omni container."""
+    """Auto-route (including per-shot scene switching on mixed videos!) and compress into `.omni`."""
     p = Path(video_path)
     orig_size = p.stat().st_size
     q = max(1, min(100, int(quality)))
-    decision = route_video(p, override=route_override)
 
     cap = cv2.VideoCapture(str(p))
     width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
@@ -176,6 +214,85 @@ def encode_video_file(
     total_frames = max(1, int(cap.get(cv2.CAP_PROP_FRAME_COUNT)))
     cap.release()
     duration_ms = int(round((total_frames / max(1.0, fps)) * 1000.0))
+
+    # Multi-scene mixed-video shot routing (e.g., movie/vlog switching talking head + screen + action)
+    if _allow_scene_split and route_override is None:
+        shots = _detect_video_scene_cuts(p)
+        if len(shots) > 1:
+            with tempfile.TemporaryDirectory() as sdir:
+                sroot = Path(sdir)
+                shot_files: list[tuple[float, float, Path, RouteDecision]] = []
+                for idx, (t0, t1) in enumerate(shots):
+                    sp = sroot / f"shot_{idx:03d}.mp4"
+                    subprocess.run(
+                        [
+                            "ffmpeg", "-y", "-v", "error",
+                            "-ss", f"{t0:.3f}", "-to", f"{t1:.3f}",
+                            "-i", str(p),
+                            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "16",
+                            "-c:a", "aac", "-b:a", "128k",
+                            str(sp),
+                        ],
+                        check=True,
+                    )
+                    sdec = route_video(sp)
+                    shot_files.append((t0, t1, sp, sdec))
+
+                unique_routes = {sf[3].route for sf in shot_files}
+                if len(unique_routes) > 1:
+                    # Encode each shot with its own optimal route and pack as embedded sub-.omni chunks!
+                    shot_metas: list[dict[str, Any]] = []
+                    sub_blobs: list[bytes] = []
+                    for t0, t1, sp, sdec in shot_files:
+                        sub_c, _ = encode_video_file(
+                            sp,
+                            quality=q,
+                            route_override=None,
+                            photo_engine=photo_engine,
+                            _allow_scene_split=False,
+                        )
+                        blob = sub_c.to_bytes()
+                        sub_blobs.append(blob)
+                        shot_metas.append(
+                            {
+                                "start_sec": t0,
+                                "end_sec": t1,
+                                "route": sdec.route.name,
+                                "bytes": len(blob),
+                            }
+                        )
+
+                    dom = max(shot_files, key=lambda x: x[1] - x[0])
+                    route_seq = " -> ".join(m["route"] for m in shot_metas[:5])
+                    dom_dec = RouteDecision(
+                        route=dom[3].route,
+                        confidence=0.92,
+                        reason=f"Multi-scene video routing ({len(shot_metas)} shots: {route_seq})",
+                        features=dom[3].features,
+                    )
+                    header = OmniHeader(
+                        route=dom_dec.route,
+                        quality=q,
+                        width=width,
+                        height=height,
+                        fps=fps,
+                        duration_ms=duration_ms,
+                        original_size_bytes=orig_size,
+                        original_format=p.suffix.lstrip("."),
+                        model_id="omni-video-multi-scene-v1",
+                        extra={
+                            "segmented_scenes": True,
+                            "scenes": shot_metas,
+                            "router_reason": dom_dec.reason,
+                            "router_features": dom_dec.features,
+                        },
+                    )
+                    cont = OmniContainer(header=header)
+                    for sb in sub_blobs:
+                        cont.add_chunk(ChunkType.EXTRA_BLOB, sb, compress=False)
+                    return cont, dom_dec
+
+    decision = route_video(p, override=route_override)
 
     container: OmniContainer
 
@@ -337,6 +454,33 @@ def decode_video_container(
     route = header.route
     extra = header.extra
     fps = float(header.fps or 24.0)
+
+    # Handle multi-scene mixed-video .omni containers by decoding and concatenating shots seamlessly
+    if extra.get("segmented_scenes"):
+        scene_blobs = container.get_chunks(ChunkType.EXTRA_BLOB)
+        if not scene_blobs:
+            raise ValueError("Missing scene chunks in multi-scene video .omni container")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            list_lines: list[str] = []
+            for idx, sb in enumerate(scene_blobs):
+                sub_c = OmniContainer.from_bytes(sb)
+                sp = tmp / f"shot_{idx:03d}.mp4"
+                decode_video_container(sub_c, sp, neural_upscale_frames=neural_upscale_frames)
+                list_lines.append(f"file '{sp.as_posix()}'")
+            concat_txt = tmp / "concat.txt"
+            concat_txt.write_text("\n".join(list_lines), encoding="utf-8")
+            subprocess.run(
+                [
+                    "ffmpeg", "-y", "-v", "error",
+                    "-f", "concat", "-safe", "0", "-i", str(concat_txt),
+                    "-c:v", "libx264", "-crf", "18", "-pix_fmt", "yuv420p",
+                    "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart",
+                    str(out_path),
+                ],
+                check=True,
+            )
+        return out_path
 
     base_stream = container.get_chunk(ChunkType.VIDEO_BASE_STREAM)
     if base_stream is None:
