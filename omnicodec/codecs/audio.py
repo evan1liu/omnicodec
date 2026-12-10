@@ -875,7 +875,7 @@ def _encode_dac_44khz(
     if is_stereo:
         mid = 0.5 * (wav_norm[:, 0] + wav_norm[:, 1])
         side = 0.5 * (wav_norm[:, 0] - wav_norm[:, 1])
-        side_q = max(4, min(max_cb, max(num_q // 2, min(12, num_q - 4))))
+        side_q = max(4, min(max_cb // 2, num_q // 2))
         # Independently peak-normalize quiet stereo Side channel so reverb/width never hits DAC's noise floor!
         side_peak = float(np.max(np.abs(side))) if len(side) > 0 else 0.0
         side_gain = min(8.0, 0.85 / side_peak) if side_peak > 1e-4 else 1.0
