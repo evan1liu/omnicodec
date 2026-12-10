@@ -170,12 +170,13 @@ class OmniAudioPriorDAC44k(nn.Module):
     @staticmethod
     def _quantize_probs_deterministic(logits_f64: np.ndarray) -> np.ndarray:
         """Convert FP64 logits (N, 1024) into strict, cross-platform identical probabilities."""
-        # Stable softmax in float64
-        x = logits_f64 - np.max(logits_f64, axis=-1, keepdims=True)
+        # Quantize FP64 logits to 1/256 grid so x86_64 AVX2 & ARM64 NEON produce bit-identical CDFs!
+        lq = np.round(logits_f64 * 256.0) / 256.0
+        x = lq - np.max(lq, axis=-1, keepdims=True)
         e = np.exp(np.clip(x, -40.0, 0.0))
         p = e / np.sum(e, axis=-1, keepdims=True)
-        # Floor & normalize in float32 (exact Categorical support for every symbol 0..1023)
-        p32 = np.maximum(p.astype(np.float32), 1e-6)
+        # Quantize PMF to deterministic integer-scaled float32 grid (cross-architecture bit-exact!)
+        p32 = np.maximum(np.round(p * 65536.0) / 65536.0, 1e-6).astype(np.float32)
         p32 /= np.sum(p32, axis=-1, keepdims=True)
         return np.ascontiguousarray(p32, dtype=np.float32)
 

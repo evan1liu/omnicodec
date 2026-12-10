@@ -408,8 +408,8 @@ def _load_dac44k_prior_cached(ckpt_path: str, mtime_ns: int) -> OmniAudioPriorDA
     if "prior_state_dict" in raw and "prior_config" in raw:
         m = OmniAudioPriorDAC44k(**raw["prior_config"])
         m.load_state_dict({k: v.float() for k, v in raw["prior_state_dict"].items()}, strict=True)
-        return m.eval().cpu().float()
-    return OmniAudioPriorDAC44k.load_checkpoint(ckpt_path, device="cpu")
+        return m.eval().double().cpu()
+    return OmniAudioPriorDAC44k.load_checkpoint(ckpt_path, device="cpu", use_fp64=True)
 
 
 def _get_dac44k_prior() -> tuple[OmniAudioPriorDAC44k, str] | None:
@@ -875,9 +875,13 @@ def _encode_dac_44khz(
     if is_stereo:
         mid = 0.5 * (wav_norm[:, 0] + wav_norm[:, 1])
         side = 0.5 * (wav_norm[:, 0] - wav_norm[:, 1])
-        side_q = max(4, min(max_cb // 2, num_q // 2))
+        side_q = max(4, min(max_cb, max(num_q // 2, min(12, num_q - 4))))
+        # Independently peak-normalize quiet stereo Side channel so reverb/width never hits DAC's noise floor!
+        side_peak = float(np.max(np.abs(side))) if len(side) > 0 else 0.0
+        side_gain = min(8.0, 0.85 / side_peak) if side_peak > 1e-4 else 1.0
+        side_in = (side * side_gain).astype(np.float32)
         mid_codes = _dac_encode_channel(model, device, mid, num_q=num_q, target_sr=target_sr)
-        side_codes = _dac_encode_channel(model, device, side, num_q=side_q, target_sr=target_sr)
+        side_codes = _dac_encode_channel(model, device, side_in, num_q=side_q, target_sr=target_sr)
         mid_raw = _pack_kbit_tokens(mid_codes, bits=10)
         side_raw = _pack_kbit_tokens(side_codes, bits=10)
         ent_coder = "bitpack_zstd"
@@ -897,6 +901,7 @@ def _encode_dac_44khz(
             "entropy_coder": ent_coder,
             "num_quantizers": int(num_q),
             "side_quantizers": int(side_q),
+            "side_gain": float(side_gain),
             "token_shape": [int(mid_codes.shape[0]), int(mid_codes.shape[1])],
             "side_token_shape": [int(side_codes.shape[0]), int(side_codes.shape[1])],
             "mid_bytes": len(mid_bytes),
@@ -980,6 +985,9 @@ def _decode_dac_44khz(blob: bytes, meta: dict[str, Any], max_seconds: float | No
                 side_codes = side_codes[:, :max_t]
         mid = _dac_decode_channel(model, device, mid_codes, orig_samples)
         side = _dac_decode_channel(model, device, side_codes, orig_samples)
+        side_gain = float(meta.get("side_gain", 1.0))
+        if side_gain > 0 and abs(side_gain - 1.0) > 1e-4:
+            side = side / side_gain
         n = min(len(mid), len(side))
         out = np.stack([mid[:n] + side[:n], mid[:n] - side[:n]], axis=1).astype(np.float32)
     else:

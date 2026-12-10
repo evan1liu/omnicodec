@@ -1,0 +1,58 @@
+{
+  "timestamp": 1796937509.221608,
+  "state": "training",
+  "overall_pct": 11.0,
+  "current_stage": "Video-N1 DCVC (5.7M) (Ep 1/16)",
+  "current_detail": "[Video-N1] Ep 01/16 | p_bpp=0.3847 | charb=0.0898 | lpips=0.1831 | 189s",
+  "gpu": "L4 GPU 97 % \u00b7 6148 MiB",
+  "stages": [
+    {
+      "id": "1A",
+      "label": "Audio Prior (16.5M)",
+      "status": "done",
+      "progress": "\u2713"
+    },
+    {
+      "id": "1B",
+      "label": "Audio-v2 E2E (VBR)",
+      "status": "pending",
+      "progress": "\u2014"
+    },
+    {
+      "id": "2A14",
+      "label": "Photo Prior 0.14bpp",
+      "status": "pending",
+      "progress": "\u2014"
+    },
+    {
+      "id": "2A30",
+      "label": "Photo Prior 0.30bpp",
+      "status": "pending",
+      "progress": "\u2014"
+    },
+    {
+      "id": "2B",
+      "label": "Image-v2 E2E Multi-Domain",
+      "status": "pending",
+      "progress": "\u2014"
+    },
+    {
+      "id": "3",
+      "label": "Video-N1 DCVC (5.7M)",
+      "status": "running",
+      "progress": "Ep 1/16"
+    },
+    {
+      "id": "4",
+      "label": "Router-Net CNN (<2ms)",
+      "status": "pending",
+      "progress": "\u2014"
+    },
+    {
+      "id": "5",
+      "label": "1,000+ Empirical Audit",
+      "status": "pending",
+      "progress": "\u2014"
+    }
+  ]
+}

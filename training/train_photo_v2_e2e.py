@@ -458,7 +458,7 @@ def train_phase2a_prior(
 
             opt.zero_grad(set_to_none=True)
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(device.type == "cuda")):
-                mu_all, sc_all = prior.forward_train(r_hat, m0, s0)
+                mu_all, sc_all = prior.forward_params(r_hat, m0, s0)
                 loss_bpp = OmniPhotoPriorMSILLM.discretized_gaussian_bits(r_hat, mu_all, sc_all).sum() / float(x.shape[0] * crop_size * crop_size)
 
             loss_bpp.backward()
@@ -605,7 +605,7 @@ def train_phase2b_e2e(
                 r_noise = r + torch.empty_like(r).uniform_(-0.5, 0.5)
                 r_ste = r + (torch.round(r).clamp(-MAX_LATENT_SYM, MAX_LATENT_SYM) - r).detach()
 
-                mu_all, sc_all = prior.forward_train(r_ste, m0, s0)
+                mu_all, sc_all = prior.forward_params(r_ste, m0, s0)
                 bits_y = OmniPhotoPriorMSILLM.discretized_gaussian_bits(r_noise, mu_all, sc_all).sum() / float(x.shape[0])
                 bits_z = factorized_prior_bits_diff(msillm.hyper_bottleneck, z_centered)
                 bpp = (bits_y + bits_z) / pix_per_img

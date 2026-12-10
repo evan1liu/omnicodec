@@ -260,7 +260,6 @@ audio{width:100%;height:38px}
   <!-- Current File Bar + Single Clear Upload New Button -->
   <div class="strip hidden" id="strip">
     <div class="chip">
-      <span class="mode-tag" id="modeTag">COMPRESS</span>
       <b id="chipName"></b>
       <span class="num" style="color:var(--muted)" id="chipSize"></span>
     </div>
@@ -329,12 +328,12 @@ audio{width:100%;height:38px}
     <div class="stats" id="imgStats"></div>
     <div class="card" style="overflow:hidden">
       <table><thead><tr><th>Metric</th><th class="o">.omni</th><th>JPEG · same KB</th><th id="altTh">AVIF · same KB</th></tr></thead><tbody id="mt"></tbody></table>
-      <div class="reason" id="imgReason"></div>
+      <div class="reason hidden" id="imgReason"></div>
       <div class="dl"><a class="btn accent" id="dlOmni" download>Download .omni</a><a class="btn hidden" id="dlSvg" download>Download .svg</a></div>
     </div>
   </div>
 
-  <!-- Audio Studio -->
+  <!-- Audio Studio (Single unified A/B player — zero confusing browser audio bars!) -->
   <div id="audStudio" class="hidden" style="display:flex;flex-direction:column;gap:16px">
     <div class="card ab">
       <div class="abrow">
@@ -342,14 +341,12 @@ audio{width:100%;height:38px}
         <button class="btn" id="aPlay">Play</button><button class="btn" id="aRestart">Restart</button>
         <span class="mono" style="margin-left:auto;color:var(--muted)" id="aTime">0:00 / 0:00</span>
       </div>
-      <canvas class="wave" id="wave"></canvas>
-      <div class="players">
-        <div>Original<audio id="audA" controls preload="auto" crossorigin="anonymous"></audio></div>
-        <div>.omni decoded<audio id="audB" controls preload="auto" crossorigin="anonymous"></audio></div>
-      </div>
+      <canvas class="wave" id="wave" title="Click anywhere to seek"></canvas>
+      <audio id="audA" preload="auto" crossorigin="anonymous" hidden></audio>
+      <audio id="audB" preload="auto" crossorigin="anonymous" hidden></audio>
     </div>
     <div class="stats" id="audStats"></div>
-    <div class="card"><div class="reason" id="audReason" style="border:0"></div><div class="dl"><a class="btn accent" id="dlOmniA" download>Download .omni</a></div></div>
+    <div class="card"><div class="dl" style="border:0"><a class="btn accent" id="dlOmniA" download>Download .omni</a></div></div>
   </div>
 
   <!-- Video Studio -->
@@ -366,7 +363,7 @@ audio{width:100%;height:38px}
       </div>
     </div>
     <div class="stats" id="vidStats"></div>
-    <div class="card"><div class="reason" id="vidReason" style="border:0"></div><div class="dl"><a class="btn accent" id="dlOmniV" download>Download .omni</a></div></div>
+    <div class="card"><div class="reason hidden" id="vidReason" style="border:0"></div><div class="dl" style="border:0"><a class="btn accent" id="dlOmniV" download>Download .omni</a></div></div>
   </div>
 
   <!-- Auto-Decompress .omni View -->
@@ -569,7 +566,6 @@ async function handleFile(f) {
   hideAllViews();
 
   const isOmni = f.name.toLowerCase().endsWith('.omni');
-  $('modeTag').textContent = isOmni ? 'AUTO-DECOMPRESS' : 'AUTO-COMPRESS';
   if (f.size === 0) {
     showErr('File is empty (0 bytes).');
     return;
@@ -643,15 +639,12 @@ function renderStage1Encoded(d) {
   const ratioTxt = fx(d.compression_ratio, 1) + '× smaller';
   const rows = [
     ['Original', fmtB(d.original_bytes)],
-    ['.omni Size', fmtB(d.omni_bytes), 1],
-    ['Ratio (vs file)', ratioTxt, 1],
-    ['Encode Time', fx(d.encode_seconds, 2) + 's', 1],
-    ['Route', esc(d.route)],
+    ['.omni', fmtB(d.omni_bytes), 1],
+    ['Ratio', ratioTxt, 1],
+    ['Encode', fx(d.encode_seconds, 2) + 's', 1],
   ];
   stats($('stage1Stats'), rows);
-  const reason = `<b>Stage 1 Complete — Ready to download .omni!</b> · <b>Route:</b> ${esc(d.route)} — ${esc(d.router_reason || '')}` +
-    (d.extra?.actual_engine ? ` · <b>Engine:</b> ${esc(d.extra.actual_engine)}` : '');
-  $('stage1Reason').innerHTML = reason;
+  $('stage1Reason').classList.add('hidden');
   $('stage1Dl').href = d.download_url;
   $('stage1Dl').download = d.omni_filename;
 }
@@ -967,20 +960,25 @@ $('tCopy').addEventListener('click', async () => {
 });
 
 /* =====================================================
-   AUDIO STUDIO
+   AUDIO STUDIO (Single active track — zero Safari dual-play comb-filtering!)
    ===================================================== */
 const audA = $('audA'), audB = $('audB'), wave = $('wave');
-const AU = { side: 'A', ctx: null, gA: null, gB: null, an: null, buf: null, loop: 0, wired: false };
+const AU = { side: 'A', playing: false, loop: 0 };
+const curAud = () => AU.side === 'A' ? audA : audB;
+const othAud = () => AU.side === 'A' ? audB : audA;
 
-function renderAudio(d, reason) {
+function renderAudio(d) {
   $('audStudio').classList.remove('hidden');
-  audA.src = d.original_media_url; audB.src = d.decoded_media_url; setSide('A');
+  stopAudio();
+  audA.src = d.original_media_url; audB.src = d.decoded_media_url;
+  audA.load(); audB.load();
+  setSide('A');
   const o = d.metrics?.omni || {};
   const ratioOrig = d.compression_ratio ?? o.ratio_vs_original;
   const items = [
     ['Original', fmtB(o.original_bytes ?? d.original_bytes)],
     ['.omni', fmtB(o.compressed_bytes ?? d.omni_bytes), 1],
-    ['Ratio (vs file)', fx(ratioOrig, 1) + '× smaller', 1],
+    ['Ratio', fx(ratioOrig, 1) + '× smaller', 1],
     ['Bitrate', fx(o.bitrate_kbps, 1) + ' kbps', 1],
     ['Channels', o.channels === 2 ? 'Stereo' : 'Mono'],
     ['Duration', fx(o.duration_s, 1) + 's'],
@@ -989,71 +987,69 @@ function renderAudio(d, reason) {
     items.splice(3, 0, ['vs Raw WAV', fx(o.ratio_vs_wav, 1) + '×']);
   }
   stats($('audStats'), items);
-  $('audReason').innerHTML = reason;
   $('dlOmniA').href = d.download_url; $('dlOmniA').setAttribute('download', d.omni_filename || 'file.omni');
   drawWave();
 }
-function wireAudio() {
-  if (AU.wired) return; AU.wired = true;
-  try {
-    AU.ctx = new (window.AudioContext || window.webkitAudioContext)();
-    AU.an = AU.ctx.createAnalyser(); AU.an.fftSize = 256; AU.buf = new Uint8Array(AU.an.frequencyBinCount);
-    AU.gA = AU.ctx.createGain(); AU.gB = AU.ctx.createGain();
-    AU.ctx.createMediaElementSource(audA).connect(AU.gA); AU.ctx.createMediaElementSource(audB).connect(AU.gB);
-    AU.gA.connect(AU.an); AU.gB.connect(AU.an); AU.an.connect(AU.ctx.destination);
-  } catch { AU.ctx = null; }
-  setSide(AU.side);
-}
 function setSide(s) {
-  AU.side = s; segPick($('abSw'), $('abSw').querySelector(`[data-s="${s}"]`));
-  if (AU.ctx) { AU.gA.gain.value = s === 'A' ? 1 : 0; AU.gB.gain.value = s === 'B' ? 1 : 0; audA.muted = audB.muted = false; }
-  else { audA.muted = s !== 'A'; audB.muted = s !== 'B'; }
+  if (AU.side === s) { segPick($('abSw'), $('abSw').querySelector(`[data-s="${s}"]`)); drawWave(); return; }
+  const prev = curAud();
+  const t = prev.currentTime || 0;
+  const wasPlaying = !prev.paused;
+  prev.pause(); prev.muted = true;
+  AU.side = s;
+  segPick($('abSw'), $('abSw').querySelector(`[data-s="${s}"]`));
+  const next = curAud();
+  next.muted = false;
+  try { next.currentTime = t; } catch {}
+  if (wasPlaying) { next.play().catch(() => {}); $('aPlay').textContent = 'Pause'; loopWave(); }
+  drawWave();
 }
 $('abSw').addEventListener('click', e => { const b = e.target.closest('button'); if (b) setSide(b.dataset.s); });
 async function playAudio() {
-  wireAudio(); if (AU.ctx?.state === 'suspended') await AU.ctx.resume();
-  audB.currentTime = audA.currentTime;
-  await Promise.allSettled([audA.play(), audB.play()]);
-  $('aPlay').textContent = 'Pause'; loopWave();
+  othAud().pause(); othAud().muted = true;
+  const a = curAud(); a.muted = false;
+  await a.play().catch(() => {});
+  AU.playing = true; $('aPlay').textContent = 'Pause'; loopWave();
 }
-function pauseAudio() { audA.pause(); audB.pause(); $('aPlay').textContent = 'Play'; }
+function pauseAudio() { audA.pause(); audB.pause(); AU.playing = false; $('aPlay').textContent = 'Play'; }
 function stopAudio() { pauseAudio(); cancelAnimationFrame(AU.loop); AU.loop = 0; }
-$('aPlay').addEventListener('click', () => audA.paused ? playAudio() : pauseAudio());
+$('aPlay').addEventListener('click', () => curAud().paused ? playAudio() : pauseAudio());
 $('aRestart').addEventListener('click', () => { audA.currentTime = audB.currentTime = 0; playAudio(); });
-audA.addEventListener('seeked', () => { if (Math.abs(audB.currentTime - audA.currentTime) > .05) audB.currentTime = audA.currentTime; });
-audA.addEventListener('play', () => { if (audB.paused) { wireAudio(); audB.currentTime = audA.currentTime; audB.play().catch(() => {}); $('aPlay').textContent = 'Pause'; loopWave(); } });
-audA.addEventListener('pause', () => { audB.pause(); $('aPlay').textContent = 'Play'; });
-audA.addEventListener('ended', () => { audB.pause(); $('aPlay').textContent = 'Play'; });
-audB.addEventListener('play', () => { if (audA.paused) { audB.pause(); playAudio(); } });
+[audA, audB].forEach(el => {
+  el.addEventListener('ended', () => { pauseAudio(); drawWave(); });
+  el.addEventListener('loadedmetadata', drawWave);
+});
 wave.addEventListener('click', e => {
-  const r = wave.getBoundingClientRect(), dur = audA.duration; if (!isFinite(dur)) return;
-  audA.currentTime = audB.currentTime = (e.clientX - r.left) / r.width * dur; drawWave();
+  const a = curAud(), r = wave.getBoundingClientRect(), dur = a.duration;
+  if (!isFinite(dur) || dur <= 0) return;
+  const t = Math.max(0, Math.min(dur, (e.clientX - r.left) / r.width * dur));
+  audA.currentTime = audB.currentTime = t;
+  drawWave();
 });
 function loopWave() {
   cancelAnimationFrame(AU.loop);
-  const f = () => { drawWave(); if (Math.abs(audB.currentTime - audA.currentTime) > .12) audB.currentTime = audA.currentTime;
-    if (!audA.paused) AU.loop = requestAnimationFrame(f); };
+  const f = () => { drawWave(); if (!curAud().paused) AU.loop = requestAnimationFrame(f); };
   AU.loop = requestAnimationFrame(f);
 }
 function drawWave() {
-  const r = wave.getBoundingClientRect(), dpr = window.devicePixelRatio || 1;
+  const a = curAud(), r = wave.getBoundingClientRect(), dpr = window.devicePixelRatio || 1;
   if (!r.width) return;
   wave.width = r.width * dpr; wave.height = r.height * dpr;
   const g = wave.getContext('2d'); g.setTransform(dpr, 0, 0, dpr, 0, 0);
-  const W = r.width, H = r.height, dur = audA.duration || 0, p = dur ? audA.currentTime / dur : 0;
+  const W = r.width, H = r.height, dur = a.duration || audA.duration || 0, p = dur ? a.currentTime / dur : 0;
   const n = 96, bw = W / n, accent = AU.side === 'B' ? '#34d399' : '#fafafa';
-  if (AU.an && !audA.paused) AU.an.getByteFrequencyData(AU.buf);
+  const playing = !a.paused;
+  const phase = playing ? performance.now() * 0.006 : 0;
   for (let i = 0; i < n; i++) {
-    const live = AU.an && !audA.paused ? AU.buf[Math.floor(i / n * AU.buf.length * .7)] / 255 : 0;
-    const idle = .18 + .12 * Math.abs(Math.sin(i * .37) * Math.cos(i * .11));
-    const h = Math.max(3, (live * .85 + idle * (1 - live)) * (H - 16));
+    const base = .22 + .38 * Math.abs(Math.sin(i * .31 + .4) * Math.cos(i * .13));
+    const anim = playing ? (.16 * Math.abs(Math.sin(phase + i * .45))) : 0;
+    const h = Math.max(4, Math.min(1, base + anim) * (H - 18));
     g.fillStyle = i / n <= p ? accent : 'rgba(255,255,255,.14)';
     g.fillRect(i * bw + 1, (H - h) / 2, Math.max(1, bw - 2), h);
   }
   g.fillStyle = accent; g.fillRect(p * W - 1, 0, 2, H);
-  $('aTime').textContent = `${AU.side === 'A' ? 'Original' : '.omni'} · ${fmtT(audA.currentTime)} / ${fmtT(dur)}`;
+  $('aTime').textContent = `${AU.side === 'A' ? 'Original' : '.omni'} · ${fmtT(a.currentTime)} / ${fmtT(dur)}`;
 }
-audA.addEventListener('loadedmetadata', drawWave);
 
 /* =====================================================
    VIDEO STUDIO
