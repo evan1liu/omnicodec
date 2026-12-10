@@ -650,18 +650,19 @@ def _decode_mimi(blob: bytes, meta: dict[str, Any]) -> tuple[np.ndarray, int]:
     return out.astype(np.float32), target_sr
 
 
-@torch.no_grad()
+@torch.inference_mode()
 def _dac_encode_channel(model: Any, device: torch.device, wav: np.ndarray, num_q: int, target_sr: int) -> np.ndarray:
     """Batched GPU/MPS/CPU DAC encoder (~12x-30x real-time on Apple MPS & CUDA!)."""
     hop = int(getattr(model.config, "hop_length", 512))
-    chunk_len = ((target_sr * 5) // hop) * hop
+    chunk_len = ((target_sr * 15) // hop) * hop
     orig_samples = len(wav)
     if orig_samples == 0:
         return np.zeros((num_q, 0), dtype=np.int64)
 
-    # Short clips (<= 10s): single forward pass with zero chunking overhead
+    # Short & medium clips (<= 40s on CUDA, <= 15s on MPS/CPU): single forward pass with zero chunking overhead
     use_amp = device.type == "cuda"
-    if orig_samples <= chunk_len * 2:
+    single_pass_limit = target_sr * 40 if device.type == "cuda" else chunk_len
+    if orig_samples <= single_pass_limit:
         seg = wav
         if len(seg) < max(1024, hop * 2):
             seg = np.pad(seg, (0, max(1024, hop * 2) - len(seg)))

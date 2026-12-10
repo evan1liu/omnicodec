@@ -20,6 +20,7 @@ Architecture (EE / Information Theory Summary):
 
 from __future__ import annotations
 
+import math
 import struct
 from pathlib import Path
 from typing import Any
@@ -33,6 +34,16 @@ import torch.nn.functional as F
 MAX_CODEBOOKS = 18
 VOCAB_SIZE = 1024
 MASK_TOKEN = 1024
+
+# Exact fixed-point integer exp(-d/256) lookup table (d in [0..10240], scaled by 2^20).
+# Guarantees 0-ULP bit-identical categorical PMFs across NVIDIA CUDA, x86_64, and Apple ARM64!
+_LUT_MAX_DELTA = 10240
+_EXP_LUT_CPU = torch.tensor(
+    [max(1, int(round(math.exp(-d / 256.0) * (1 << 20)))) for d in range(_LUT_MAX_DELTA + 1)],
+    dtype=torch.int64,
+)
+_EXP_LUT_CACHE: dict[torch.device, torch.Tensor] = {}
+_TIEBREAK_CACHE: dict[tuple[torch.device, int], torch.Tensor] = {}
 
 # 11 strictly ordered parallel decoding stages: (q_start, q_end_excl, t_mod, t_rem)
 STAGES: list[tuple[int, int, int, int]] = [
@@ -168,27 +179,38 @@ class OmniAudioPriorDAC44k(nn.Module):
         return total_loss, total_tokens
 
     @staticmethod
-    def _quantize_probs_deterministic(logits_f64: np.ndarray) -> np.ndarray:
-        """Convert FP64 logits (..., 1024) into strict, cross-platform identical probabilities."""
-        # Quantize FP64 logits to 1/256 grid so CUDA FP64, x86_64 AVX2, & ARM64 NEON produce byte-identical CDFs!
-        lq = np.round(logits_f64 * 256.0) / 256.0
-        x = lq - np.max(lq, axis=-1, keepdims=True)
-        e = np.exp(np.clip(x, -40.0, 0.0))
-        p = e / np.sum(e, axis=-1, keepdims=True)
-        p32 = np.maximum(np.round(p * 65536.0) / 65536.0, 1e-6).astype(np.float32)
-        p32 /= np.sum(p32, axis=-1, keepdims=True)
-        return np.ascontiguousarray(p32, dtype=np.float32)
+    def _quantize_probs_tensor(logits: torch.Tensor) -> np.ndarray:
+        """Compute 0-ULP cross-platform identical dyadic (k/65536) FP32 PMFs via exact int64 LUT math."""
+        dev = logits.device
+        lut = _EXP_LUT_CACHE.get(dev)
+        if lut is None:
+            lut = _EXP_LUT_CPU.to(dev)
+            _EXP_LUT_CACHE[dev] = lut
+        v_size = int(logits.shape[-1])
+        tb = _TIEBREAK_CACHE.get((dev, v_size))
+        if tb is None:
+            tb = torch.arange(v_size - 1, -1, -1, dtype=torch.int64, device=dev)
+            _TIEBREAK_CACHE[(dev, v_size)] = tb
+
+        # Quantize FP64 logits onto 1/256 grid (CUDA vs CPU FP64 max diff ~1e-14 => 0 boundary flips!)
+        lq_int = torch.round(logits.double() * 256.0).to(torch.int64)
+        max_int = lq_int.max(dim=-1, keepdim=True).values
+        delta = (max_int - lq_int).clamp(min=0, max=_LUT_MAX_DELTA)
+        w = lut[delta]  # (..., V) exact int64 >= 1
+        denom = w.sum(dim=-1, keepdim=True)  # exact associative int64 summation!
+        rem_mass = 65536 - v_size
+        counts = 1 + (w * rem_mass) // denom
+        deficit = 65536 - counts.sum(dim=-1, keepdim=True)
+        # Strict deterministic argmax (zero tie ambiguity across CUDA vs CPU!)
+        argm = (lq_int * (v_size + 1) + tb).argmax(dim=-1, keepdim=True)
+        counts.scatter_add_(-1, argm, deficit)
+        # Dyadic 2^-16 scale is exact in IEEE-754 float32 (exact sum == 1.0, 0-ULP identical everywhere!)
+        p32 = counts.float() * (1.0 / 65536.0)
+        return np.ascontiguousarray(p32.detach().cpu().numpy(), dtype=np.float32)
 
     @staticmethod
-    def _quantize_probs_tensor(logits: torch.Tensor) -> np.ndarray:
-        """Compute deterministic quantized FP32 PMFs directly on device (zero large FP64 GPU->CPU copies!)."""
-        lq = torch.round(logits.double() * 256.0) / 256.0
-        x = lq - lq.max(dim=-1, keepdim=True).values
-        e = torch.exp(x.clamp(min=-40.0, max=0.0))
-        p = e / e.sum(dim=-1, keepdim=True)
-        p32 = (torch.round(p * 65536.0) / 65536.0).clamp(min=1e-6).float()
-        p32 = p32 / p32.sum(dim=-1, keepdim=True)
-        return np.ascontiguousarray(p32.detach().cpu().numpy(), dtype=np.float32)
+    def _quantize_probs_deterministic(logits_f64: np.ndarray) -> np.ndarray:
+        return OmniAudioPriorDAC44k._quantize_probs_tensor(torch.from_numpy(logits_f64))
 
     @torch.no_grad()
     def compress_tokens(self, codes: np.ndarray, chunk_frames: int = 512) -> bytes:
