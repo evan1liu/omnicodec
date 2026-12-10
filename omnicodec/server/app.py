@@ -63,9 +63,10 @@ def _prewarm_gpu_models() -> None:
         except Exception:
             pass
         try:
-            from omnicodec.codecs.audio import _load_dac_44khz
+            from omnicodec.codecs.audio import _get_dac44k_prior, _load_dac_44khz
 
             _load_dac_44khz()
+            _get_dac44k_prior()
         except Exception:
             pass
 

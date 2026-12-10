@@ -404,12 +404,14 @@ def _find_audio_v2_checkpoint() -> Path | None:
 @lru_cache(maxsize=2)
 def _load_dac44k_prior_cached(ckpt_path: str, mtime_ns: int) -> OmniAudioPriorDAC44k:
     _ = mtime_ns
+    target_dev = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
     raw = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     if "prior_state_dict" in raw and "prior_config" in raw:
         m = OmniAudioPriorDAC44k(**raw["prior_config"])
         m.load_state_dict({k: v.float() for k, v in raw["prior_state_dict"].items()}, strict=True)
-        return m.eval().double().cpu()
-    return OmniAudioPriorDAC44k.load_checkpoint(ckpt_path, device="cpu", use_fp64=True)
+        return m.eval().double().to(target_dev)
+    m = OmniAudioPriorDAC44k.load_checkpoint(ckpt_path, device="cpu", use_fp64=True)
+    return m.to(target_dev)
 
 
 def _get_dac44k_prior() -> tuple[OmniAudioPriorDAC44k, str] | None:
@@ -422,7 +424,7 @@ def _get_dac44k_prior() -> tuple[OmniAudioPriorDAC44k, str] | None:
     return None
 
 
-def _compress_dac_codes_chunked(prior: OmniAudioPriorDAC44k, codes: np.ndarray, chunk_t: int = 1280) -> bytes:
+def _compress_dac_codes_chunked(prior: OmniAudioPriorDAC44k, codes: np.ndarray, chunk_t: int = 1536) -> bytes:
     """Chunked 15s-window bit-exact Rust rANS encoding so 60s preview decode is instant even on 2-hour clips."""
     t_total = int(codes.shape[1])
     parts: list[bytes] = []
