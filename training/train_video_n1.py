@@ -68,7 +68,7 @@ def extract_video_sequences(crop: int = 256, seq_len: int = 4) -> tuple[list[np.
             continue
         cands = sorted(list(pdir.glob("*.png")) + list(pdir.glob("*.jpg")))
         random.Random(2026).shuffle(cands)
-        for p in cands[:400]:
+        for p in cands[:600]:
             try:
                 im = Image.open(p).convert("RGB")
                 if min(im.size) >= crop + 64:
@@ -79,9 +79,9 @@ def extract_video_sequences(crop: int = 256, seq_len: int = 4) -> tuple[list[np.
                     photo_pool.append(np.asarray(im, dtype=np.uint8))
             except Exception:
                 continue
-            if len(photo_pool) >= 600:
+            if len(photo_pool) >= 1500:
                 break
-        if len(photo_pool) >= 600:
+        if len(photo_pool) >= 1500:
             break
 
     print(f">>> Video training pool: {len(real_vids)} real MP4 videos + {len(photo_pool)} moving photo/UI scenes", flush=True)
@@ -202,11 +202,23 @@ def main() -> None:
     import lpips
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    scaled_vid = False
+    if device.type == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        vram_gb = torch.cuda.get_device_properties(device).total_memory / (1024**3)
+        if vram_gb >= 35:
+            scaled_vid = True
+            args.batch_size = max(args.batch_size, 14 if vram_gb >= 65 else 10)
     photos, real_vids = extract_video_sequences(crop=256, seq_len=4)
-    ds = VideoSequenceDataset(photos, real_vids, crop=256, seq_len=4, size=3200)
+    ds = VideoSequenceDataset(photos, real_vids, crop=256, seq_len=4, size=6400 if scaled_vid else 3200)
     loader = DataLoader(ds, batch_size=args.batch_size, shuffle=True, num_workers=4, pin_memory=True, drop_last=True)
 
-    model = OmniVideoN1(feat_ch=48, mv_ch=48, lat_ch=96, hyper_ch=64).to(device)
+    model = (
+        OmniVideoN1(feat_ch=64, mv_ch=64, lat_ch=128, hyper_ch=96).to(device)
+        if scaled_vid
+        else OmniVideoN1(feat_ch=48, mv_ch=48, lat_ch=96, hyper_ch=64).to(device)
+    )
     lpips_fn = lpips.LPIPS(net="alex", verbose=False).to(device).eval()
     for p in lpips_fn.parameters():
         p.requires_grad_(False)

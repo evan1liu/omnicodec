@@ -125,13 +125,13 @@ def ensure_datasets() -> tuple[list[Path], list[Path], list[Path]]:
     real_md_root = DATA_DIR / "real_multidomain"
     real_md_root.mkdir(parents=True, exist_ok=True)
     hf_specs: list[tuple[str, str, str | None, str, int]] = [
-        ("ui_wave", "agentsea/wave-ui", None, "train", 450),
-        ("ui_screenspot", "rootsautomation/ScreenSpot", None, "test", 350),
-        ("doc_vqa", "nielsr/docvqa_1200_examples", None, "train", 400),
-        ("chart_qa", "HuggingFaceM4/ChartQA", None, "train", 400),
-        ("wikiart", "huggan/wikiart", None, "train", 400),
-        ("textvqa", "lmms-lab/textvqa", None, "validation", 400),
-        ("infovqa", "lmms-lab/DocVQA", "InfographicVQA", "validation", 300),
+        ("ui_wave", "agentsea/wave-ui", None, "train", 1200),
+        ("ui_screenspot", "rootsautomation/ScreenSpot", None, "test", 600),
+        ("doc_vqa", "nielsr/docvqa_1200_examples", None, "train", 900),
+        ("chart_qa", "HuggingFaceM4/ChartQA", None, "train", 900),
+        ("wikiart", "huggan/wikiart", None, "train", 1000),
+        ("textvqa", "lmms-lab/textvqa", None, "validation", 1000),
+        ("infovqa", "lmms-lab/DocVQA", "InfographicVQA", "validation", 600),
     ]
     real_md_train: list[Path] = []
     real_md_val: list[Path] = []
@@ -408,11 +408,22 @@ def train_phase2a_prior(
     train_paths: list[Path],
     val_paths: list[Path],
     epochs: int = 20,
-    batch_size: int = 12,
+    batch_size: int = 16,
     crop_size: int = 384,
-    lr: float = 3e-4,
+    lr: float = 3.5e-4,
+    ctx_dim: int = 256,
+    hidden: int = 384,
 ) -> Path:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if device.type == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        vram_gb = torch.cuda.get_device_properties(device).total_memory / (1024**3)
+        if vram_gb >= 70:
+            batch_size = max(batch_size, 20)
+        elif vram_gb < 30:
+            batch_size = min(batch_size, 8)
+            crop_size = min(crop_size, 256)
     ckpt_ms = find_or_download_msillm(tier)
     msillm = OmniMSILLMCodec.from_checkpoint(ckpt_ms, device=device)
     # Move hyper modules to GPU for fast frozen feature extraction during training
@@ -422,12 +433,14 @@ def train_phase2a_prior(
     for p in msillm.parameters():
         p.requires_grad_(False)
 
-    prior = OmniPhotoPriorMSILLM(ctx_dim=192, hidden=256).to(device)
     out_path = Path(f"models/omni_photo_prior_msillm_{tier}.pt")
     if out_path.exists():
         print(f">>> Resuming OmniPhotoPriorMSILLM ({tier}) from {out_path}...", flush=True)
         ck = torch.load(str(out_path), map_location="cpu", weights_only=False)
+        prior = OmniPhotoPriorMSILLM(**ck["config"]).to(device)
         prior.load_state_dict({k: v.float() for k, v in ck["state_dict"].items()}, strict=True)
+    else:
+        prior = OmniPhotoPriorMSILLM(ctx_dim=ctx_dim, hidden=hidden).to(device)
 
     ds = RandomCropPhotoDataset(train_paths, crop_size=crop_size)
     loader = DataLoader(ds, batch_size=batch_size, shuffle=True, num_workers=4, pin_memory=True, drop_last=True)
@@ -503,17 +516,26 @@ def train_phase2b_e2e(
     train_paths: list[Path],
     val_paths: list[Path],
     ui_val_paths: list[Path] | None = None,
-    epochs: int = 12,
-    batch_size: int = 8,
-    crop_size: int = 256,
-    lr_codec: float = 4e-5,
-    lr_prior: float = 1.5e-4,
-    lambda_rate: float = 0.24,
+    epochs: int = 18,
+    batch_size: int = 12,
+    crop_size: int = 384,
+    lr_codec: float = 3.5e-5,
+    lr_prior: float = 1.2e-4,
+    lambda_rate: float = 0.22,
 ) -> Path:
     """Phase 2B: Unfreeze MS-ILLM encoder/decoder + hyperprior + OmniPhotoPriorMSILLM end-to-end!"""
     import lpips
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if device.type == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        vram_gb = torch.cuda.get_device_properties(device).total_memory / (1024**3)
+        if vram_gb < 30:
+            batch_size = min(batch_size, 6)
+            crop_size = min(crop_size, 256)
+        elif vram_gb >= 70:
+            batch_size = max(batch_size, 14)
     ckpt_ms = find_or_download_msillm(tier)
     msillm = OmniMSILLMCodec.from_checkpoint(ckpt_ms, device=device)
     msillm.encoder.to(device)
@@ -525,7 +547,7 @@ def train_phase2b_e2e(
     for p in msillm.parameters():
         p.requires_grad_(True)
 
-    prior = OmniPhotoPriorMSILLM(ctx_dim=192, hidden=256).to(device)
+    prior = OmniPhotoPriorMSILLM(**ck["config"]).to(device)
     ck = torch.load(str(prior_ckpt), map_location="cpu", weights_only=False)
     prior.load_state_dict({k: v.float() for k, v in ck["state_dict"].items()}, strict=True)
     for p in prior.parameters():

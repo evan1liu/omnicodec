@@ -14,34 +14,39 @@ from pathlib import Path
 
 STAGES: list[tuple[str, Path, list[str]]] = [
     (
-        "Stage 1A: OmniAudioPrior-DAC44k (23M 11-stage bi-directional rANS prior)",
+        "Stage 1A: OmniAudioPrior-DAC44k (16.5M 11-stage bi-directional rANS prior)",
         Path("models/omni_audio_prior_dac44k.pt"),
         [sys.executable, "-u", "training/train_audio_prior_dac44k.py"],
     ),
     (
-        "Stage 1B: OmniAudio-v2 (Joint E2E VBR 44.1 kHz Studio DAC + Prior)",
+        "Stage 1B: Scaled OmniAudio-v2 (Joint E2E VBR 44.1 kHz Studio DAC + Prior, 10k clips, 26 ep)",
         Path("models/omni_audio_v2_dac44k.pt"),
-        [sys.executable, "-u", "training/train_audio_v2_e2e.py", "--epochs", "10", "--max-clips", "1800", "--lambda-rate", "0.14"],
+        [sys.executable, "-u", "training/train_audio_v2_e2e.py", "--epochs", "26", "--max-clips", "10000", "--lambda-rate", "0.14"],
     ),
     (
-        "Stage 2A-14: OmniPhotoPrior-MSILLM 0.14bpp (7M 5-slice checkerboard multi-domain prior)",
+        "Stage 2A-14: Scaled OmniPhotoPrior-MSILLM 0.14bpp (15.5M 5-slice checkerboard, ~18k real multi-domain)",
         Path("models/omni_photo_prior_msillm_0.14bpp.pt"),
-        [sys.executable, "-u", "training/train_photo_v2_e2e.py", "--stage", "prior", "--tier", "0.14bpp", "--epochs-prior", "14"],
+        [sys.executable, "-u", "training/train_photo_v2_e2e.py", "--stage", "prior", "--tier", "0.14bpp", "--epochs-prior", "20"],
     ),
     (
-        "Stage 2A-30: OmniPhotoPrior-MSILLM 0.30bpp (7M 5-slice checkerboard multi-domain prior)",
+        "Stage 2A-30: Scaled OmniPhotoPrior-MSILLM 0.30bpp (15.5M 5-slice checkerboard, ~18k real multi-domain)",
         Path("models/omni_photo_prior_msillm_0.3bpp.pt"),
-        [sys.executable, "-u", "training/train_photo_v2_e2e.py", "--stage", "prior", "--tier", "0.3bpp", "--epochs-prior", "10"],
+        [sys.executable, "-u", "training/train_photo_v2_e2e.py", "--stage", "prior", "--tier", "0.3bpp", "--epochs-prior", "16"],
     ),
     (
-        "Stage 2B: OmniImage-v2 (Joint E2E Unfrozen MS-ILLM + Checkerboard + PatchGAN multi-domain)",
+        "Stage 2B-14: Scaled Unified OmniImage-v2 0.14bpp (Joint E2E Unfrozen MS-ILLM + PatchGAN, 384px, 16 ep)",
         Path("models/omni_photo_v2_0.14bpp.pt"),
-        [sys.executable, "-u", "training/train_photo_v2_e2e.py", "--stage", "e2e", "--tier", "0.14bpp", "--epochs-e2e", "8", "--lambda-rate", "0.22"],
+        [sys.executable, "-u", "training/train_photo_v2_e2e.py", "--stage", "e2e", "--tier", "0.14bpp", "--epochs-e2e", "16", "--lambda-rate", "0.22"],
     ),
     (
-        "Stage 3: OmniVideo-N1 (5.66M DCVC-style Neural Contextual Video Codec, 4-frame BPTT)",
+        "Stage 2B-30: Scaled Unified OmniImage-v2 0.30bpp (Joint E2E Unfrozen MS-ILLM + PatchGAN, 384px, 12 ep)",
+        Path("models/omni_photo_v2_0.3bpp.pt"),
+        [sys.executable, "-u", "training/train_photo_v2_e2e.py", "--stage", "e2e", "--tier", "0.3bpp", "--epochs-e2e", "12", "--lambda-rate", "0.18"],
+    ),
+    (
+        "Stage 3: Scaled OmniVideo-N2 (11.5M DCVC Neural Contextual Video Codec, 4-frame BPTT, 36 ep)",
         Path("models/omni_video_n1.pt"),
-        [sys.executable, "-u", "training/train_video_n1.py", "--epochs", "16"],
+        [sys.executable, "-u", "training/train_video_n1.py", "--epochs", "36"],
     ),
     (
         "Stage 4: OmniRouter-Net (<2ms Image CNN + Audio Spectrogram CNN)",

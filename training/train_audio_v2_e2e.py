@@ -37,9 +37,9 @@ WAV_CACHE_DIR.mkdir(parents=True, exist_ok=True)
 OUT_CKPT = Path("models/omni_audio_v2_dac44k.pt")
 
 
-def prepare_wav_corpus(max_clips: int = 1800, clip_sec: float = 1.5) -> tuple[list[np.ndarray], list[Path]]:
-    """Cache diverse 44.1 kHz raw audio clips (speech, ocean/nature/SFX, music) for fast E2E training."""
-    cache_file = WAV_CACHE_DIR / "clips_44k.npy"
+def prepare_wav_corpus(max_clips: int = 10000, clip_sec: float = 2.0) -> tuple[list[np.ndarray], list[Path]]:
+    """Cache diverse 44.1 kHz raw audio clips (speech, ocean/nature/SFX, music, speech-over-music) for fast E2E training."""
+    cache_file = WAV_CACHE_DIR / f"clips_44k_{max_clips}.npy"
     val_paths = sorted(p for p in Path("demo_stocks/audio").glob("*.wav") if not p.name.startswith("._"))
     if cache_file.exists():
         arr = np.load(cache_file, allow_pickle=False)
@@ -49,11 +49,12 @@ def prepare_wav_corpus(max_clips: int = 1800, clip_sec: float = 1.5) -> tuple[li
 
     print(f">>> Caching ~{max_clips} diverse 44.1 kHz raw audio clips ({clip_sec}s each)...", flush=True)
     target_len = int(round(44100 * clip_sec))
-    # Hop-align cleanly to 512 samples
     target_len = (target_len // 512) * 512
     clips: list[np.ndarray] = []
 
-    def _add(wav: np.ndarray, sr: int) -> None:
+    def _add(wav: np.ndarray, sr: int, cap: int) -> None:
+        if len(clips) >= cap:
+            return
         if wav.ndim > 1:
             wav = _to_mono(wav)
         if sr != 44100:
@@ -68,57 +69,85 @@ def prepare_wav_corpus(max_clips: int = 1800, clip_sec: float = 1.5) -> tuple[li
             if pk > 0.90:
                 seg = seg * (0.85 / pk)
             clips.append(seg)
-            if len(clips) >= max_clips:
+            if len(clips) >= cap:
                 return
 
     from datasets import load_dataset
 
-    # 1. Speech (LibriSpeech)
-    try:
-        ds = load_dataset("openslr/librispeech_asr", "clean", split="train.100", streaming=True)
-        for ex in ds:
-            _add(np.asarray(ex["audio"]["array"], dtype=np.float32), int(ex["audio"]["sampling_rate"]))
-            if len(clips) >= int(max_clips * 0.45):
-                break
-    except Exception as e:
-        print(f"  [LibriSpeech note] {e}", flush=True)
+    # 1. Diverse Human Speech (LibriSpeech clean + other)
+    sp_cap = int(max_clips * 0.40)
+    for cfg, spl in [("clean", "train.100"), ("other", "train.500")]:
+        if len(clips) >= sp_cap:
+            break
+        try:
+            ds = load_dataset("openslr/librispeech_asr", cfg, split=spl, streaming=True)
+            for ex in ds:
+                _add(np.asarray(ex["audio"]["array"], dtype=np.float32), int(ex["audio"]["sampling_rate"]), sp_cap)
+                if len(clips) >= sp_cap:
+                    break
+        except Exception as e:
+            print(f"  [LibriSpeech {cfg} note] {e}", flush=True)
+    print(f"    Speech clips cached: {len(clips)}", flush=True)
 
-    # 2. Nature / Ocean / Rain / Animals / Drums / SFX (ESC-50)
+    # 2. Nature / Ocean / Rain / Animals / Applause / Drums / SFX (ESC-50)
+    esc_cap = int(max_clips * 0.78)
     try:
         ds = load_dataset("ashraq/esc50", split="train", streaming=True)
         for ex in ds:
-            _add(np.asarray(ex["audio"]["array"], dtype=np.float32), int(ex["audio"]["sampling_rate"]))
-            if len(clips) >= int(max_clips * 0.85):
+            _add(np.asarray(ex["audio"]["array"], dtype=np.float32), int(ex["audio"]["sampling_rate"]), esc_cap)
+            if len(clips) >= esc_cap:
                 break
     except Exception as e:
         print(f"  [ESC-50 note] {e}", flush=True)
+    print(f"    After ESC-50 clips cached: {len(clips)}", flush=True)
 
-    # 3. Synthetic music chords, harmonics, ocean pink noise, sharp drum bursts, DTMF
+    # 3. Real Music (demo_stocks/audio + Wikimedia studio music tracks if cached) + Hybrid Speech-Over-Music!
+    mu_cap = int(max_clips * 0.90)
+    music_pool: list[np.ndarray] = []
+    for p in list(Path("demo_stocks/audio").glob("*.wav")) + list(Path("train_cache_dac44k").glob("*.ogg")) + list(Path("train_cache_dac44k").glob("*.wav")):
+        if p.name.startswith("._"):
+            continue
+        try:
+            w, sr = load_audio_file(p, target_sr=44100, preserve_stereo=False, max_seconds=90.0)
+            music_pool.append(w)
+            _add(w, 44100, mu_cap)
+        except Exception:
+            pass
+    # Synthesize real hybrid speech-over-music / speech-over-ambience mixes (key real-world movie/podcast case!)
     rng = np.random.default_rng(2026)
+    if len(clips) > 200:
+        n_hyb = min(int(max_clips * 0.08), max(0, max_clips - len(clips)))
+        for _ in range(n_hyb):
+            a = clips[int(rng.integers(0, max(1, sp_cap // 2)))]
+            b = clips[int(rng.integers(max(0, len(clips) // 2), len(clips)))]
+            alpha = float(rng.uniform(0.35, 0.70))
+            mix = np.clip(a * alpha + b * (1.0 - alpha), -0.92, 0.92).astype(np.float32)
+            clips.append(mix)
+
+    # 4. Acoustic edge cases (pure harmonic chords, pink surf noise, sharp percussion, DTMF)
     t = np.linspace(0.0, target_len / 44100.0, target_len, dtype=np.float32)
     while len(clips) < max_clips:
         kind = len(clips) % 4
-        if kind == 0:  # Rich harmonic chord
+        if kind == 0:
             f0 = float(rng.uniform(110.0, 520.0))
             w = sum((0.5**k) * np.sin(2 * np.pi * f0 * (k + 1) * t) for k in range(6))
             w += 0.35 * np.sin(2 * np.pi * f0 * 1.25 * t) + 0.3 * np.sin(2 * np.pi * f0 * 1.5 * t)
             w = (w / (np.max(np.abs(w)) + 1e-6)) * 0.7
-        elif kind == 1:  # Broadband surf / ocean pink noise with slow wave swell
+        elif kind == 1:
             white = rng.normal(0, 1, target_len).astype(np.float32)
             spec = np.fft.rfft(white)
             freqs = np.fft.rfftfreq(target_len, d=1.0 / 44100.0)
             spec /= np.sqrt(np.maximum(freqs, 40.0))
             pink = np.fft.irfft(spec, n=target_len).astype(np.float32)
             swell = 0.55 + 0.45 * np.sin(2 * np.pi * rng.uniform(0.2, 0.8) * t)
-            w = pink * swell
-            w = (w / (np.max(np.abs(w)) + 1e-6)) * 0.65
-        elif kind == 2:  # Sharp percussive transients
+            w = (pink * swell / (np.max(np.abs(pink * swell)) + 1e-6)) * 0.65
+        elif kind == 2:
             w = np.zeros(target_len, dtype=np.float32)
             for pos in rng.integers(500, target_len - 4000, size=6):
                 d = np.exp(-np.arange(4000, dtype=np.float32) / rng.uniform(300, 1200))
                 w[pos : pos + 4000] += rng.normal(0, 1, 4000).astype(np.float32) * d
             w = (w / (np.max(np.abs(w)) + 1e-6)) * 0.8
-        else:  # Clean DTMF / pure dual tone
+        else:
             f1 = float(rng.choice([697, 770, 852, 941]))
             f2 = float(rng.choice([1209, 1336, 1477, 1633]))
             w = 0.4 * (np.sin(2 * np.pi * f1 * t) + np.sin(2 * np.pi * f2 * t))
@@ -261,6 +290,16 @@ def main() -> None:
     args = ap.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if device.type == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        vram_gb = torch.cuda.get_device_properties(device).total_memory / (1024**3)
+        if vram_gb >= 65:
+            args.batch_size = max(args.batch_size, 14)
+            args.grad_accum = 1
+        elif vram_gb >= 35:
+            args.batch_size = max(args.batch_size, 8)
+            args.grad_accum = 2
     clips, val_paths = prepare_wav_corpus(max_clips=args.max_clips)
 
     dac, _ = _load_dac_44khz()
