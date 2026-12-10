@@ -26,6 +26,7 @@ def run(cmd: list[str], cwd: Path | None = None, env: dict[str, str] | None = No
     print(f"\n>>> {' '.join(cmd)}", flush=True)
     merged_env = os.environ.copy()
     merged_env["PYTHONPATH"] = str(WORK_DIR)
+    merged_env["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
     if env:
         merged_env.update(env)
     proc = subprocess.Popen(
@@ -221,7 +222,7 @@ for q in [10, 35, 65, 90]:
             "--steps",
             os.environ.get("OMNI_DISTILL_STEPS", "2000"),
             "--batch-size",
-            "6",
+            "4",
         ],
         cwd=WORK_DIR,
     )

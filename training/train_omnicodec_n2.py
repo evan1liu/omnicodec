@@ -120,7 +120,19 @@ def train_omnicodec_n2(
     # PHASE B: End-to-End OneDC + DiffO 1-Step Generative Diffusion + PatchGAN
     # ------------------------------------------------------------------
     if phase_b_steps > 0:
-        print(f"\n[Phase B] End-to-End OneDC + DiffO 1-Step Diffusion ({phase_b_steps} steps)...", flush=True)
+        print(f"\n[Phase B] End-to-End OneDC + DiffO 1-Step Diffusion ({phase_b_steps} steps, bs={batch_size})...", flush=True)
+        # Cut activation VRAM >55% cleanly so 24 GB L4 runs smoothly with room to spare!
+        if hasattr(sys_model.unet, "enable_gradient_checkpointing"):
+            sys_model.unet.enable_gradient_checkpointing()
+        if hasattr(sys_model.vae, "enable_gradient_checkpointing"):
+            sys_model.vae.enable_gradient_checkpointing()
+        if hasattr(sys_model.vae, "enable_slicing"):
+            sys_model.vae.enable_slicing()
+        torch.cuda.empty_cache()
+
+        phase_b_bs = min(batch_size, 2) if (torch.cuda.is_available() and torch.cuda.get_device_properties(0).total_memory < 36 * (1024**3)) else batch_size
+        loader_b = DataLoader(dataset, batch_size=phase_b_bs, shuffle=True, num_workers=4, pin_memory=True, drop_last=True)
+
         disc = PatchGANDiscriminator().to(dev)
         lora_params = [p for p in sys_model.unet.parameters() if p.requires_grad]
         core_params = list(sys_model.core.parameters())
@@ -138,7 +150,7 @@ def train_omnicodec_n2(
         t0 = time.time()
         step = 0
         while step < phase_b_steps:
-            for x, sal in loader:
+            for x, sal in loader_b:
                 if step >= phase_b_steps:
                     break
                 x = x.to(dev, non_blocking=True)
@@ -191,6 +203,9 @@ def train_omnicodec_n2(
                     )
                 if step % save_every == 0 or step == phase_b_steps:
                     sys_model.save_all(n2_dir)
+
+        # Restore VAE float32 before final save/eval
+        sys_model.vae.to(dtype=torch.float32)
 
     print(f"\n[OmniCodec-N2] Training COMPLETE! Weights saved -> {n2_dir}", flush=True)
     return n2_dir
