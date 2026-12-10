@@ -12,6 +12,7 @@ models/*.pt
 models/*.pth
 models/*.ckpt
 models/*.tar.gz
+models/*.json
 models/msillm/
 models/dac/
 models/taesd/
