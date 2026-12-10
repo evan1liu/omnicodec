@@ -14,7 +14,10 @@ from __future__ import annotations
 
 import base64
 import io
+import json
 import tempfile
+import time
+import urllib.parse
 import uuid
 from pathlib import Path
 from typing import Any
@@ -23,10 +26,12 @@ from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from PIL import Image, ImageOps
+from starlette.concurrency import run_in_threadpool
 
 from omnicodec import __version__
-from omnicodec.codecs.audio import load_audio_file
-from omnicodec.engine import compress_file, decompress_file, inspect_file, make_matched_size_baseline
+from omnicodec.codecs.audio import decode_audio_container, load_audio_file, save_audio_file
+from omnicodec.container import OmniContainer
+from omnicodec.engine import compress_file, decompress_file, inspect_file, load_image_rgb_clean, make_matched_size_baseline
 from omnicodec.metrics import compute_audio_metrics, evaluate_image_pair, get_device
 
 STATIC_DIR = Path(__file__).parent / "static"
@@ -42,6 +47,31 @@ app.add_middleware(
 )
 
 
+@app.on_event("startup")
+def _prewarm_gpu_models() -> None:
+    """Warm up neural photo & audio models on MPS/CUDA in background so first drop is <1s!"""
+    import threading
+
+    def _load() -> None:
+        try:
+            from omnicodec.codecs.image_photo import _load_msillm, find_msillm_ckpt
+
+            if find_msillm_ckpt("0.14bpp") is not None:
+                _load_msillm("0.14bpp")
+            if find_msillm_ckpt("0.3bpp") is not None:
+                _load_msillm("0.3bpp")
+        except Exception:
+            pass
+        try:
+            from omnicodec.codecs.audio import _load_dac_44khz
+
+            _load_dac_44khz()
+        except Exception:
+            pass
+
+    threading.Thread(target=_load, daemon=True).start()
+
+
 def _img_to_data_url(img: Image.Image, fmt: str = "PNG") -> str:
     buf = io.BytesIO()
     img.convert("RGB").save(buf, format=fmt)
@@ -52,7 +82,10 @@ def _img_to_data_url(img: Image.Image, fmt: str = "PNG") -> str:
 
 @app.get("/", response_class=HTMLResponse)
 def index() -> HTMLResponse:
-    return HTMLResponse((STATIC_DIR / "index.html").read_text(encoding="utf-8"))
+    return HTMLResponse(
+        (STATIC_DIR / "index.html").read_text(encoding="utf-8"),
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"},
+    )
 
 
 @app.get("/api/health")
@@ -72,6 +105,7 @@ async def api_compress(
     route: str = Form("auto"),
     engine: str = Form("auto"),
     prompt: str = Form(""),
+    include_preview: bool = Form(True),
 ) -> JSONResponse:
     if not file.filename:
         raise HTTPException(status_code=400, detail="Missing filename")
@@ -84,13 +118,36 @@ async def api_compress(
     in_path = job_dir / f"input{ext}"
     omni_path = job_dir / f"{Path(file.filename).stem}.omni"
 
-    raw_bytes = await file.read()
-    in_path.write_bytes(raw_bytes)
+    # Stream upload in 1 MB chunks instead of buffering 100+ MB twice in RAM
+    total_written = 0
+    with in_path.open("wb") as out_f:
+        while chunk := await file.read(1024 * 1024):
+            out_f.write(chunk)
+            total_written += len(chunk)
+
+    if total_written == 0:
+        raise HTTPException(status_code=400, detail="File is empty (0 bytes).")
+
+    # Practical lower-limit guard: reject tiny thumbnails/icons (<64x64) that don't benefit from neural compression
+    try:
+        with Image.open(in_path) as _probe_im:
+            if not getattr(_probe_im, "is_animated", False):
+                pw, ph = _probe_im.size
+                if min(pw, ph) < 64:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Image is too small ({pw}×{ph} px). Minimum size for .omni Studio compression is 64×64 px.",
+                    )
+    except HTTPException:
+        raise
+    except Exception:
+        pass
 
     route_override = None if route.lower() in {"", "auto"} else route
 
     try:
-        comp = compress_file(
+        comp = await run_in_threadpool(
+            compress_file,
             input_path=in_path,
             output_path=omni_path,
             quality=quality,
@@ -106,7 +163,7 @@ async def api_compress(
         "job_id": job_id,
         "filename": file.filename,
         "omni_filename": omni_path.name,
-        "download_url": f"/api/files/{job_id}/{omni_path.name}",
+        "download_url": f"/api/files/{job_id}/{urllib.parse.quote(omni_path.name, safe='')}",
         "media_type": comp.media_type,
         "route": comp.route.name,
         "router_reason": comp.router_reason,
@@ -116,57 +173,108 @@ async def api_compress(
         "encode_seconds": comp.encode_seconds,
         "layer_breakdown": comp.layer_breakdown,
         "extra": comp.extra,
+        "preview_ready": False,
     }
+    (job_dir / "meta.json").write_text(
+        json.dumps({"in_name": in_path.name, "omni_name": omni_path.name, "payload": payload}),
+        encoding="utf-8",
+    )
 
-    if comp.media_type == "image":
-        from concurrent.futures import ThreadPoolExecutor
+    if not include_preview:
+        return JSONResponse(payload)
 
-        decoded_path = job_dir / "decoded.png"
-        dec = decompress_file(omni_path, decoded_path)
-        orig_img = ImageOps.exif_transpose(Image.open(in_path)).convert("RGB")
-        dec_img = Image.open(decoded_path).convert("RGB")
+    full_payload = await _build_inspection_payload(job_id, job_dir, in_path, omni_path, payload)
+    return JSONResponse(full_payload)
 
-        # Fast preview URLs (serve original directly if browser-native & upright; fast PNG/WebP for decoded)
-        orig_preview_path = job_dir / "original_view.png"
-        dec_preview_path = job_dir / "decoded_view.png"
 
-        def _save_previews() -> None:
-            orig_img.save(orig_preview_path, format="PNG", compress_level=1)
-            dec_img.save(dec_preview_path, format="PNG", compress_level=1)
+@app.post("/api/inspect/{job_id}")
+async def api_inspect_job(job_id: str) -> JSONResponse:
+    """Stage 2 (Optional): Decode an already-compressed .omni job and build A/B comparison & baselines."""
+    safe_job = Path(job_id).name
+    job_dir = SESSION_DIR / safe_job
+    meta_path = job_dir / "meta.json"
+    if not meta_path.exists():
+        raise HTTPException(status_code=404, detail="Compression session not found or expired")
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    in_path = job_dir / meta["in_name"]
+    omni_path = job_dir / meta["omni_name"]
+    payload = dict(meta["payload"])
+    full_payload = await _build_inspection_payload(safe_job, job_dir, in_path, omni_path, payload)
+    return JSONResponse(full_payload)
 
-        def _make_jpeg():
-            img_j, b_j, q_j = make_matched_size_baseline(orig_img, comp.omni_bytes, fmt="JPEG")
-            p_j = job_dir / "matched_jpeg.jpg"
-            p_j.write_bytes(b_j)
-            return img_j, b_j, q_j, p_j.name
 
-        def _make_alt():
-            fmt_a = "AVIF" if orig_img.width * orig_img.height <= 2_500_000 else "WEBP"
-            img_a, b_a, q_a = make_matched_size_baseline(orig_img, comp.omni_bytes, fmt=fmt_a)
-            p_a = job_dir / "matched_alt.webp"
-            img_a.save(p_a, format="WEBP", quality=92, method=0)
-            return fmt_a, img_a, b_a, q_a, p_a.name
+async def _build_inspection_payload(
+    job_id: str,
+    job_dir: Path,
+    in_path: Path,
+    omni_path: Path,
+    payload: dict[str, Any],
+) -> dict[str, Any]:
+    media_type = payload["media_type"]
+    route_name = payload["route"]
+    omni_bytes = int(payload["omni_bytes"])
+    original_bytes = int(payload["original_bytes"])
 
-        with ThreadPoolExecutor(max_workers=3) as pool:
-            f_prev = pool.submit(_save_previews)
-            f_jpeg = pool.submit(_make_jpeg)
-            f_alt = pool.submit(_make_alt)
-            f_prev.result()
-            jpeg_img, jpeg_bytes, jpeg_q, jpeg_name = f_jpeg.result()
-            alt_fmt, avif_img, avif_bytes, avif_q, alt_name = f_alt.result()
+    if media_type == "image":
+        def _inspect_image() -> dict[str, Any]:
+            from concurrent.futures import ThreadPoolExecutor
 
-        svg_url = None
-        if comp.route.name == "IMAGE_VECTOR":
-            svg_path = job_dir / f"{Path(file.filename).stem}.svg"
-            decompress_file(omni_path, svg_path)
-            svg_url = f"/api/files/{job_id}/{svg_path.name}"
+            decoded_path = job_dir / "decoded.png"
+            dec = decompress_file(omni_path, decoded_path)
+            orig_raw = ImageOps.exif_transpose(Image.open(in_path))
+            dec_raw = Image.open(decoded_path)
+            has_alpha = bool(payload.get("extra", {}).get("has_alpha", False))
+            orig_img = load_image_rgb_clean(in_path)
+            dec_img = dec_raw.convert("RGB")
+            if has_alpha and dec_raw.mode == "RGBA":
+                bg = Image.new("RGB", dec_raw.size, (255, 255, 255))
+                bg.paste(dec_raw, mask=dec_raw.split()[3])
+                dec_img = bg
 
-        metrics_omni = evaluate_image_pair(orig_img, dec_img, comp.omni_bytes, comp.original_bytes)
-        metrics_jpeg = evaluate_image_pair(orig_img, jpeg_img, len(jpeg_bytes), comp.original_bytes)
-        metrics_avif = evaluate_image_pair(orig_img, avif_img, len(avif_bytes), comp.original_bytes)
+            orig_preview_path = job_dir / "original_view.png"
+            dec_preview_path = job_dir / "decoded_view.png"
 
-        payload.update(
-            {
+            def _save_previews() -> None:
+                if has_alpha and orig_raw.mode in {"RGBA", "LA", "P"} and dec_raw.mode == "RGBA":
+                    orig_raw.convert("RGBA").save(orig_preview_path, format="PNG", compress_level=1)
+                    dec_raw.save(dec_preview_path, format="PNG", compress_level=1)
+                else:
+                    orig_img.save(orig_preview_path, format="PNG", compress_level=1)
+                    dec_img.save(dec_preview_path, format="PNG", compress_level=1)
+
+            def _make_jpeg():
+                img_j, b_j, q_j = make_matched_size_baseline(orig_img, omni_bytes, fmt="JPEG")
+                p_j = job_dir / "matched_jpeg.jpg"
+                p_j.write_bytes(b_j)
+                return img_j, b_j, q_j, p_j.name
+
+            def _make_alt():
+                fmt_a = "AVIF" if orig_img.width * orig_img.height <= 2_500_000 else "WEBP"
+                img_a, b_a, q_a = make_matched_size_baseline(orig_img, omni_bytes, fmt=fmt_a)
+                p_a = job_dir / "matched_alt.webp"
+                img_a.save(p_a, format="WEBP", quality=92, method=0)
+                return fmt_a, img_a, b_a, q_a, p_a.name
+
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                f_prev = pool.submit(_save_previews)
+                f_jpeg = pool.submit(_make_jpeg)
+                f_alt = pool.submit(_make_alt)
+                f_prev.result()
+                jpeg_img, jpeg_bytes, jpeg_q, jpeg_name = f_jpeg.result()
+                alt_fmt, avif_img, avif_bytes, avif_q, alt_name = f_alt.result()
+
+            svg_url = None
+            if route_name == "IMAGE_VECTOR":
+                svg_path = job_dir / f"{Path(payload['filename']).stem}.svg"
+                decompress_file(omni_path, svg_path)
+                svg_url = f"/api/files/{job_id}/{urllib.parse.quote(svg_path.name, safe='')}"
+
+            metrics_omni = evaluate_image_pair(orig_img, dec_img, omni_bytes, original_bytes)
+            metrics_jpeg = evaluate_image_pair(orig_img, jpeg_img, len(jpeg_bytes), original_bytes)
+            metrics_avif = evaluate_image_pair(orig_img, avif_img, len(avif_bytes), original_bytes)
+
+            return {
+                "preview_ready": True,
                 "decode_seconds": dec.decode_seconds,
                 "width": orig_img.width,
                 "height": orig_img.height,
@@ -186,35 +294,75 @@ async def api_compress(
                     "matched_avif": metrics_avif,
                 },
             }
-        )
 
-    elif comp.media_type == "audio":
-        decoded_path = job_dir / "decoded.wav"
-        dec = decompress_file(omni_path, decoded_path)
-        ref_wav, sr = load_audio_file(in_path, target_sr=int(dec.extra.get("sample_rate", 24000)))
-        est_wav, _ = load_audio_file(decoded_path, target_sr=sr)
-        a_metrics = compute_audio_metrics(ref_wav, est_wav, sr, comp.omni_bytes, comp.original_bytes)
-        payload.update(
-            {
-                "decode_seconds": dec.decode_seconds,
+        payload.update(await run_in_threadpool(_inspect_image))
+
+    elif media_type == "audio":
+        def _build_audio_preview() -> dict[str, Any]:
+            t_d0 = time.perf_counter()
+            cont = OmniContainer.load(omni_path)
+            full_dur_s = float(cont.header.duration_ms or 0) / 1000.0
+            preview_only = full_dur_s > 65.0
+            est_wav, sr = decode_audio_container(cont, max_seconds=60.0 if preview_only else None)
+            decoded_path = job_dir / "decoded.wav"
+            save_audio_file(decoded_path, est_wav, sr)
+            dec_s = round(time.perf_counter() - t_d0, 3)
+            ref_wav, _ = load_audio_file(
+                in_path, target_sr=sr, preserve_stereo=True, max_seconds=60.0 if preview_only else None
+            )
+            a_metrics = compute_audio_metrics(ref_wav, est_wav, sr, omni_bytes, original_bytes)
+            if full_dur_s > 0.1:
+                ch = int(cont.header.channels or 1)
+                raw_wav_full = int(round(full_dur_s * sr)) * 2 * ch
+                a_metrics["duration_s"] = round(full_dur_s, 2)
+                a_metrics["bitrate_kbps"] = round((omni_bytes * 8.0) / (full_dur_s * 1000.0), 2)
+                a_metrics["ratio_vs_wav"] = round(raw_wav_full / max(1, omni_bytes), 2)
+                a_metrics["preview_capped_60s"] = preview_only
+            return {
+                "preview_ready": True,
+                "decode_seconds": dec_s,
                 "original_media_url": f"/api/files/{job_id}/{in_path.name}",
-                "decoded_media_url": f"/api/files/{job_id}/{decoded_path.name}",
+                "decoded_media_url": f"/api/files/{job_id}/decoded.wav",
                 "metrics": {"omni": a_metrics},
+                "preview_capped_60s": preview_only,
             }
-        )
 
-    elif comp.media_type == "video":
+        payload.update(await run_in_threadpool(_build_audio_preview))
+
+    elif media_type == "video":
         decoded_path = job_dir / "decoded.mp4"
-        dec = decompress_file(omni_path, decoded_path)
+        dec = await run_in_threadpool(decompress_file, omni_path, decoded_path)
+        orig_media_name = in_path.name
+        if in_path.suffix.lower() == ".gif":
+            # Browser <video> elements cannot play .gif — transcode original GIF losslessly to H.264 preview
+            import subprocess
+
+            orig_mp4 = job_dir / "original_preview.mp4"
+            try:
+                await run_in_threadpool(
+                    subprocess.run,
+                    [
+                        "ffmpeg", "-y", "-v", "error", "-i", str(in_path),
+                        "-movflags", "faststart", "-pix_fmt", "yuv420p",
+                        "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+                        "-c:v", "libx264", "-crf", "14", str(orig_mp4),
+                    ],
+                    check=True,
+                )
+                if orig_mp4.exists() and orig_mp4.stat().st_size > 0:
+                    orig_media_name = orig_mp4.name
+            except Exception:
+                pass
         payload.update(
             {
+                "preview_ready": True,
                 "decode_seconds": dec.decode_seconds,
-                "original_media_url": f"/api/files/{job_id}/{in_path.name}",
+                "original_media_url": f"/api/files/{job_id}/{urllib.parse.quote(orig_media_name, safe='')}",
                 "decoded_media_url": f"/api/files/{job_id}/{decoded_path.name}",
             }
         )
 
-    return JSONResponse(payload)
+    return payload
 
 
 @app.post("/api/decompress")
@@ -223,18 +371,22 @@ async def api_decompress(file: UploadFile = File(...), scale: float = Form(1.0))
     job_dir = SESSION_DIR / job_id
     job_dir.mkdir(parents=True, exist_ok=True)
     omni_path = job_dir / "upload.omni"
-    omni_path.write_bytes(await file.read())
+    with omni_path.open("wb") as out_f:
+        while chunk := await file.read(1024 * 1024):
+            out_f.write(chunk)
+    safe_scale = max(0.25, min(8.0, float(scale)))
+    stem = Path(file.filename or "decoded").stem or "decoded"
     try:
-        info = inspect_file(omni_path)
+        info = await run_in_threadpool(inspect_file, omni_path)
         ext = {"image": ".png", "audio": ".wav", "video": ".mp4"}.get(info["media_type"], ".bin")
         mime = {"image": "image/png", "audio": "audio/wav", "video": "video/mp4"}.get(info["media_type"], "application/octet-stream")
         out_path = job_dir / f"decoded{ext}"
-        decompress_file(omni_path, out_path, scale=scale)
+        await run_in_threadpool(decompress_file, omni_path, out_path, scale=safe_scale)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Decompression failed: {exc}") from exc
     return FileResponse(
         out_path,
-        filename=out_path.name,
+        filename=f"{stem}{ext}",
         media_type=mime,
         headers={"X-Omni-Route": str(info.get("route", "")), "Access-Control-Expose-Headers": "X-Omni-Route"},
     )

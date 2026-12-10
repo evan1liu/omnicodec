@@ -7,12 +7,25 @@ __pycache__/
 dist/
 build/
 
-# Large model checkpoints & datasets (publish weights to Hugging Face Hub instead)
+# Large model checkpoints & datasets (publish weights to Hugging Face Hub / GitHub Releases instead)
 models/*.pt
+models/*.pth
+models/*.ckpt
+models/*.tar.gz
+models/msillm/
+models/dac/
+models/taesd/
+models/omnicodec_n2/
 models/omnicodec_lora/
 colab_data/
+train_cache_*/
+audit_1000_cache/
 benchmark_results/
+demo_stocks/
+x_demo_videos/
 *.omni
+*.heic
+*.HEIC
 
 # OS & editor
 .DS_Store

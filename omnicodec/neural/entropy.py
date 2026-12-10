@@ -22,6 +22,26 @@ import torch.nn.functional as F
 MAX_SYMBOL = 127  # Quantized integer range [-127, 127] (255 symbols)
 MIN_SCALE = 0.11
 MAX_SCALE = 25.0
+SCALE_TABLE_SIZE = 64
+SCALE_TABLE = np.exp(np.linspace(np.log(MIN_SCALE), np.log(MAX_SCALE), SCALE_TABLE_SIZE)).astype(np.float64)
+
+
+def quantize_scales_deterministic(scales: torch.Tensor) -> np.ndarray:
+    """Quantize continuous Gaussian scales onto a fixed 64-level logarithmic table.
+
+    Prevents single-ULP floating-point differences across CUDA / Apple MPS / CPU
+    from desynchronizing the rANS entropy decoder (Ballé et al., ICLR 2019).
+    """
+    arr = scales[0].detach().cpu().numpy().astype(np.float64).ravel()
+    arr = np.clip(arr, MIN_SCALE, MAX_SCALE)
+    log_min = math.log(MIN_SCALE)
+    log_span = math.log(MAX_SCALE) - log_min
+    idx = np.clip(
+        np.round(((np.log(arr) - log_min) / log_span) * (SCALE_TABLE_SIZE - 1)).astype(np.int32),
+        0,
+        SCALE_TABLE_SIZE - 1,
+    )
+    return SCALE_TABLE[idx]
 
 
 class _MonotonicLayer(nn.Module):
@@ -91,20 +111,32 @@ class FactorizedPrior(nn.Module):
 
     @torch.no_grad()
     def _build_channel_pmfs(self) -> np.ndarray:
-        """Build discrete PMFs over [-MAX_SYMBOL, MAX_SYMBOL] for each channel."""
-        device = self.layers[0].matrix.device
-        grid = torch.arange(-MAX_SYMBOL, MAX_SYMBOL + 1, dtype=torch.float32, device=device)
-        # Shape: (C, 1, 2*MAX_SYMBOL + 1)
+        """Build cross-platform deterministic discrete PMFs over [-MAX_SYMBOL, MAX_SYMBOL]."""
+        import copy
+
+        if not hasattr(self, "_cpu_fp64_layers") or self._cpu_fp64_layers is None:
+            self._cpu_fp64_layers = copy.deepcopy(self.layers).cpu().double().eval()
+        grid = torch.arange(-MAX_SYMBOL, MAX_SYMBOL + 1, dtype=torch.float64, device="cpu")
         x = grid.view(1, 1, -1).expand(self.channels, 1, -1)
-        upper = self._cdf(x + 0.5)
-        lower = self._cdf(x - 0.5)
-        # Fold tail mass cleanly into endpoints so probabilities cover all integers in range
-        probs = (upper - lower).squeeze(1).cpu().numpy().astype(np.float64)
-        probs[:, 0] += lower[:, 0, 0].cpu().numpy().astype(np.float64)
-        probs[:, -1] += (1.0 - upper[:, 0, -1].cpu().numpy().astype(np.float64))
+
+        def _cdf64(inp: torch.Tensor) -> torch.Tensor:
+            h = inp
+            for layer in self._cpu_fp64_layers:
+                h = layer(h)
+            return torch.sigmoid(h)
+
+        upper = _cdf64(x + 0.5)
+        lower = _cdf64(x - 0.5)
+        probs = (upper - lower).squeeze(1).numpy().astype(np.float64)
+        probs[:, 0] += lower[:, 0, 0].numpy().astype(np.float64)
+        probs[:, -1] += (1.0 - upper[:, 0, -1].numpy().astype(np.float64))
         probs = np.maximum(probs, 1e-7)
         probs /= probs.sum(axis=1, keepdims=True)
         return probs
+
+    def _load_from_state_dict(self, *args, **kwargs) -> None:  # type: ignore[override]
+        self._cpu_fp64_layers = None
+        super()._load_from_state_dict(*args, **kwargs)
 
     @torch.no_grad()
     def compress(self, z: torch.Tensor) -> tuple[bytes, torch.Tensor]:
@@ -201,7 +233,7 @@ class GaussianConditional(nn.Module):
         y_hat = r_hat + mf
 
         syms = r_hat[0].cpu().numpy().astype(np.int32).ravel()
-        stds = sf[0].cpu().numpy().astype(np.float64).ravel()
+        stds = quantize_scales_deterministic(sf)
         zeros = np.zeros_like(stds)
 
         coder = constriction.stream.stack.AnsCoder()
@@ -221,7 +253,7 @@ class GaussianConditional(nn.Module):
         mf = means.float()
         sf = scales.float().clamp(self.min_scale, self.max_scale)
 
-        stds = sf[0].cpu().numpy().astype(np.float64).ravel()
+        stds = quantize_scales_deterministic(sf)
         zeros = np.zeros_like(stds)
 
         words = np.frombuffer(blob, dtype=np.uint32).copy()

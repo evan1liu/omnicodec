@@ -45,10 +45,16 @@ def compute_ssim(img_a: Image.Image | np.ndarray, img_b: Image.Image | np.ndarra
         b_pil = b_pil.resize(a_pil.size, Image.Resampling.LANCZOS)
     if max(a_pil.size) > max_side:
         sc = max_side / float(max(a_pil.size))
-        ns = (max(32, int(a_pil.width * sc)), max(32, int(a_pil.height * sc)))
+        ns = (max(8, int(a_pil.width * sc)), max(8, int(a_pil.height * sc)))
         a_pil = a_pil.resize(ns, Image.Resampling.BOX)
         b_pil = b_pil.resize(ns, Image.Resampling.BOX)
-    return float(skimage_ssim(np.asarray(a_pil, dtype=np.uint8), np.asarray(b_pil, dtype=np.uint8), channel_axis=2, data_range=255))
+    min_side = min(a_pil.width, a_pil.height)
+    if min_side < 3:
+        a_np = np.asarray(a_pil, dtype=np.float32)
+        b_np = np.asarray(b_pil, dtype=np.float32)
+        return float(max(0.0, 1.0 - float(np.mean(np.abs(a_np - b_np))) / 255.0))
+    win = min(7, min_side if min_side % 2 == 1 else min_side - 1)
+    return float(skimage_ssim(np.asarray(a_pil, dtype=np.uint8), np.asarray(b_pil, dtype=np.uint8), win_size=win, channel_axis=2, data_range=255))
 
 
 def _pil_to_lpips_tensor(img: Image.Image, device: torch.device) -> torch.Tensor:
@@ -70,6 +76,11 @@ def compute_lpips(img_a: Image.Image, img_b: Image.Image, max_side: int = 1024) 
         new_sz = (max(64, int(a.width * scale)), max(64, int(a.height * scale)))
         a = a.resize(new_sz, Image.Resampling.LANCZOS)
         b = b.resize(new_sz, Image.Resampling.LANCZOS)
+    if min(a.size) < 64:
+        # AlexNet LPIPS requires >= 64px on both sides so pooled feature maps stay >= 1x1
+        new_sz = (max(64, a.width), max(64, a.height))
+        a = a.resize(new_sz, Image.Resampling.NEAREST)
+        b = b.resize(new_sz, Image.Resampling.NEAREST)
     ta = _pil_to_lpips_tensor(a, device)
     tb = _pil_to_lpips_tensor(b, device)
     return float(model(ta, tb).item())
@@ -146,10 +157,15 @@ def compute_audio_metrics(
     compressed_bytes: int,
     original_bytes: int,
 ) -> dict[str, Any]:
-    """Compute SI-SDR, spectral convergence, bitrate (kbps), and compression ratio."""
-    min_len = min(len(ref), len(est))
-    r = ref[:min_len].astype(np.float64)
-    e = est[:min_len].astype(np.float64)
+    """Compute SI-SDR, log-spectral L1, bitrate (kbps), and compression ratio (mono & stereo safe)."""
+    r_raw = np.mean(ref, axis=1) if ref.ndim > 1 else ref
+    e_raw = np.mean(est, axis=1) if est.ndim > 1 else est
+    channels = 2 if (est.ndim > 1 and est.shape[1] >= 2) else 1
+    min_len = min(len(r_raw), len(e_raw))
+    # Cap expensive STFT/SI-SDR evaluation on huge multi-minute/hour clips to first 60s
+    eval_len = min(min_len, sample_rate * 60)
+    r = r_raw[:eval_len].astype(np.float64)
+    e = e_raw[:eval_len].astype(np.float64)
 
     # Scale-Invariant SDR (dB)
     r_zm = r - np.mean(r)
@@ -159,23 +175,25 @@ def compute_audio_metrics(
     si_sdr = float(10.0 * np.log10((np.sum(proj**2) + 1e-12) / (np.sum(noise**2) + 1e-12)))
 
     # Log-mel / magnitude STFT correlation
-    n_fft = 1024
-    hop = 256
-    frames_r = np.abs(np.fft.rfft(np.lib.stride_tricks.sliding_window_view(r, n_fft)[::hop], axis=1))
-    frames_e = np.abs(np.fft.rfft(np.lib.stride_tricks.sliding_window_view(e, n_fft)[::hop], axis=1))
-    log_r = np.log1p(frames_r)
-    log_e = np.log1p(frames_e)
-    spec_l1 = float(np.mean(np.abs(log_r - log_e)))
+    n_fft = min(1024, max(64, eval_len))
+    hop = max(32, n_fft // 4)
+    if eval_len >= n_fft:
+        frames_r = np.abs(np.fft.rfft(np.lib.stride_tricks.sliding_window_view(r, n_fft)[::hop], axis=1))
+        frames_e = np.abs(np.fft.rfft(np.lib.stride_tricks.sliding_window_view(e, n_fft)[::hop], axis=1))
+        spec_l1 = float(np.mean(np.abs(np.log1p(frames_r) - np.log1p(frames_e))))
+    else:
+        spec_l1 = 0.0
 
     duration_s = max(1e-3, min_len / float(sample_rate))
     kbps = (compressed_bytes * 8.0) / (duration_s * 1000.0)
-    raw_wav_bytes = min_len * 2  # 16-bit mono PCM
+    raw_wav_bytes = min_len * 2 * channels
 
     return {
         "si_sdr_db": round(si_sdr, 2),
         "log_spec_l1": round(spec_l1, 4),
         "bitrate_kbps": round(kbps, 2),
         "duration_s": round(duration_s, 2),
+        "channels": channels,
         "compressed_bytes": int(compressed_bytes),
         "original_bytes": int(original_bytes),
         "ratio_vs_original": round(original_bytes / max(1, compressed_bytes), 2),

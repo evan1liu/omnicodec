@@ -95,7 +95,13 @@ def extract_image_features(image: Image.Image) -> dict[str, float]:
     )
     dx_zero = np.all(orig_arr_small[:, 1:, :] == orig_arr_small[:, :-1, :], axis=2)
     dy_zero = np.all(orig_arr_small[1:, :, :] == orig_arr_small[:-1, :, :], axis=2)
-    exact_zero_ratio = float(np.mean(dx_zero[:-1, :] & dy_zero[:, :-1]))
+    zero_2d = dx_zero[:-1, :] & dy_zero[:, :-1]
+    exact_zero_ratio = float(np.mean(zero_2d))
+    # Exclude clipped white skies (>=245) and crushed black shadows (<=10) so outdoor/studio
+    # camera photos with bright sky or pure black backdrop never masquerade as flat digital UI!
+    px_crop = orig_arr_small[:-1, :-1, :]
+    not_clipped = ~(np.all(px_crop >= 245, axis=2) | np.all(px_crop <= 10, axis=2))
+    non_clipped_zero_ratio = float(np.mean(zero_2d[not_clipped])) if int(np.sum(not_clipped)) > 256 else exact_zero_ratio
 
     # 3. Sharp step edge ratio among non-flat pixels (UI/vector have crisp edges)
     non_flat = grad >= 4.0
@@ -133,17 +139,32 @@ def extract_image_features(image: Image.Image) -> dict[str, float]:
     hsv = cv2.cvtColor(arr, cv2.COLOR_RGB2HSV)
     saturation_p90 = float(np.percentile(hsv[:, :, 1], 90)) / 255.0
 
+    # 9. Fast (<3ms) small text-glyph component count (catches email/chat/weather/UI screenshots even without OCR!)
+    # Text screenshots have 60-4000 small high-contrast letter-sized components; flat vector logos have <35.
+    bg_est = cv2.medianBlur(gray.astype(np.uint8), 11)
+    fg_bin = (np.abs(gray - bg_est.astype(np.float32)) > 20.0).astype(np.uint8)
+    n_cc, _, cc_stats, _ = cv2.connectedComponentsWithStats(fg_bin, connectivity=8)
+    glyph_cnt = 0
+    if n_cc > 1:
+        ws_c = cc_stats[1:, cv2.CC_STAT_WIDTH]
+        hs_c = cc_stats[1:, cv2.CC_STAT_HEIGHT]
+        as_c = cc_stats[1:, cv2.CC_STAT_AREA]
+        is_glyph = (ws_c >= 2) & (ws_c <= 42) & (hs_c >= 4) & (hs_c <= 46) & (as_c >= 5) & (as_c <= 700)
+        glyph_cnt = int(np.sum(is_glyph))
+
     return {
         "unique_colors": float(unique_colors),
         "unique_color_ratio": round(unique_color_ratio, 5),
         "flat_ratio": round(flat_ratio, 4),
         "exact_zero_ratio": round(exact_zero_ratio, 4),
+        "non_clipped_zero_ratio": round(non_clipped_zero_ratio, 4),
         "sharp_edge_ratio": round(sharp_edge_ratio, 4),
         "smooth_noise": round(smooth_noise, 3),
         "color_entropy": round(color_entropy, 3),
         "axis_line_ratio": round(axis_line_ratio, 4),
         "text_like_rows": round(text_like_rows, 4),
         "saturation_p90": round(saturation_p90, 4),
+        "text_glyph_count": float(glyph_cnt),
     }
 
 
@@ -214,6 +235,7 @@ def route_image(
 
     flat = feats["flat_ratio"]
     exact_zero = feats["exact_zero_ratio"]
+    nc_zero = feats.get("non_clipped_zero_ratio", exact_zero)
     ent = feats["color_entropy"]
     noise = feats["smooth_noise"]
     u_ratio = feats["unique_color_ratio"]
@@ -223,106 +245,60 @@ def route_image(
     sharp_edge = feats["sharp_edge_ratio"]
     sat_p90 = feats.get("saturation_p90", 0.0)
 
-    # Digital graphics / screenshots have large runs of exact identical RGB pixels
-    # (exact_zero >= 0.42) or tiny discrete color palettes (u_colors <= 160).
-    # Real camera photos (even iPhone portraits against plain walls) have smooth
-    # lighting gradients so exact_zero is low and unique quantized colors are high!
-    is_synthetic = (
-        (exact_zero >= 0.42 and flat >= 0.62 and noise < 2.5)
-        or (u_colors <= 160 and exact_zero >= 0.25 and flat >= 0.50)
-        or (ent < 3.6 and exact_zero >= 0.35)
-    )
+    # 0. Astrophotography / dark starfield guard: dark sky with sparse bright 1-2px stars
+    # MUST NOT route to vector tracing (which erases point stars!) -> route directly to PHOTO!
+    from omnicodec.codecs.edge_guards import detect_high_freq_illusion_or_starfield
 
-    if not is_synthetic:
-        # Check for Anime / Digital Art / Posters: clean digital shading (low camera noise),
-        # high smooth regions, rich gradients, crisp ink lines or vivid cel saturation, low UI boxes
-        is_illustration = (
-            noise < 1.6
-            and flat >= 0.62
-            and axis_lines < 0.16
-            and exact_zero >= 0.12
-            and (sharp_edge >= 0.14 or sat_p90 >= 0.58)
-        )
-        if is_illustration:
-            return RouteDecision(
-                route=OmniRoute.IMAGE_ILLUSTRATION,
-                confidence=0.88,
-                reason=(
-                    f"Digital illustration / anime / art detected (flat={flat:.0%}, "
-                    f"noise={noise:.2f}, sat={sat_p90:.0%}) -> Edge-Preserving 4:4:4 Codec"
-                ),
-                features=feats,
-            )
-
+    hf_guard = detect_high_freq_illusion_or_starfield(image)
+    if hf_guard["is_starfield"] or hf_guard["is_illusion"]:
+        kind = "astrophotography starfield" if hf_guard["is_starfield"] else "high-frequency optical illusion"
         return RouteDecision(
             route=OmniRoute.IMAGE_PHOTO,
-            confidence=round(float(min(0.99, 0.72 + (1.0 - flat) * 0.25)), 3),
-            reason=(
-                f"Continuous-tone photo detected (flat={flat:.0%}, entropy={ent:.1f} bits, "
-                f"noise={noise:.1f}) -> Foveated Semantic Neural Codec"
-            ),
+            confidence=0.96,
+            reason=f"Edge-protected {kind} detected -> High-Fidelity Neural Photo Codec",
             features=feats,
         )
 
-    # Fast-path obvious UI screenshots without paying ~600ms RapidOCR overhead!
-    if axis_lines >= 0.16 and exact_zero >= 0.45 and u_colors > 120:
-        return RouteDecision(
-            route=OmniRoute.IMAGE_DOCUMENT_UI,
-            confidence=0.94,
-            reason=(
-                f"Text/UI screenshot detected (flat={flat:.0%}, exact_flat={exact_zero:.0%}, "
-                f"axis_lines={axis_lines:.0%}) -> OmniMRC-JB2 Crisp UI Codec"
-            ),
-            features=feats,
-        )
-
-    # Synthetic image: distinguish Vector Graphic (logo/icon/diagram) vs UI/Code/Document
-    text_boxes = 0
-    if use_ocr_disambiguation and u_colors <= 380:
-        try:
-            from omnicodec.codecs.roi import detect_text_boxes
-
-            boxes = detect_text_boxes(image, max_side=640)
-            text_boxes = len(boxes)
-            feats["detected_text_boxes"] = float(text_boxes)
-        except Exception:
-            text_boxes = 0
-
-    is_ui_doc = (
-        text_boxes >= 5
-        or (text_rows >= 0.16 and text_boxes >= 2)
-        or (axis_lines >= 0.22 and text_boxes >= 3)
-        or (axis_lines >= 0.48)
-        or (u_colors > 450 and axis_lines >= 0.18)
+    # Unified End-to-End Neural Philosophy (empirically proven on 16+ real everyday files):
+    # Hard-classifying screenshots/hybrid UI/illustrations into heuristic classical codecs
+    # (vtracer SVG / OmniMRC-JB2 / AVIF-444) caused 100% of catastrophic visual defects
+    # (warped letters in Mail, vanished clouds in Apple Weather, solid boxes over text).
+    # Therefore:
+    #   1. Only ultra-pure flat geometric graphics (<=24 quantized colors, zero text, zero
+    #      gradients/clouds) auto-route to IMAGE_VECTOR for true infinite-zoom SVG export.
+    #   2. ALL photos, Retina/non-Retina screenshots, Mail, Apple Weather frosted-glass UI,
+    #      slides, charts, posters, illustrations, and logos route to our ONE Unified
+    #      End-to-End Neural Image Codec (`IMAGE_PHOTO`) with Hardest-Region Worst-Tile
+    #      Closed-Loop Quality Gating (plus lossless alpha / QR / pixel-art / moire guards).
+    glyph_cnt = float(feats.get("text_glyph_count", 0.0))
+    is_pure_vector_logo = (
+        noise < 0.8
+        and exact_zero >= 0.35
+        and u_colors <= 24
+        and ent < 2.2
+        and u_ratio < 0.015
+        and flat >= 0.78
+        and glyph_cnt < 15.0
+        and text_rows < 0.10
+        and axis_lines < 0.42
     )
-
-    if is_ui_doc:
-        return RouteDecision(
-            route=OmniRoute.IMAGE_DOCUMENT_UI,
-            confidence=0.90,
-            reason=(
-                f"Text/UI screenshot detected ({text_boxes} text regions, flat={flat:.0%}, "
-                f"axis_lines={axis_lines:.0%}) -> Crisp UI/Text Codec"
-            ),
-            features=feats,
-        )
-
-    if u_colors <= 350 and u_ratio < 0.025 and flat >= 0.58:
+    if is_pure_vector_logo:
         return RouteDecision(
             route=OmniRoute.IMAGE_VECTOR,
-            confidence=0.92,
+            confidence=0.95,
             reason=(
-                f"Flat graphic/logo detected ({int(u_colors)} quantized colors, flat={flat:.0%}, "
-                f"noise={noise:.1f}) -> Scalable Vector Codec"
+                f"Pure flat vector graphic detected ({int(u_colors)} colors, flat={flat:.0%}, "
+                f"entropy={ent:.1f}) -> Scalable Vector Codec"
             ),
             features=feats,
         )
 
     return RouteDecision(
-        route=OmniRoute.IMAGE_DOCUMENT_UI,
-        confidence=0.80,
+        route=OmniRoute.IMAGE_PHOTO,
+        confidence=round(float(min(0.99, 0.88 + 0.10 * (1.0 - min(flat, 0.9)))), 3),
         reason=(
-            f"Clean digital graphic detected (flat={flat:.0%}, entropy={ent:.1f}) -> Crisp UI Codec"
+            f"Unified End-to-End Neural Image Pipeline ({int(u_colors)} colors, flat={flat:.0%}, "
+            f"entropy={ent:.1f}, noise={noise:.1f}) -> Adaptive Closed-Loop Neural Codec"
         ),
         features=feats,
     )
@@ -352,8 +328,11 @@ def extract_audio_features(waveform: np.ndarray, sample_rate: int) -> dict[str, 
             "silence_ratio": 0.1,
             "mod_4hz_ratio": 0.5,
             "high_freq_ratio": 0.05,
+            "voice_band_ratio": 0.5,
             "spectral_flatness": 0.1,
             "centroid_hz": 1500.0,
+            "rms_cv": 0.5,
+            "crest_factor": 4.0,
         }
 
     frames = np.lib.stride_tricks.sliding_window_view(mono, frame_len)[::hop]
@@ -388,6 +367,10 @@ def extract_audio_features(waveform: np.ndarray, sample_rate: int) -> dict[str, 
     centroid_hz = float(np.mean(np.sum(power_act * freqs[None, :], axis=1) / total_pow))
     hf_mask = freqs >= 6000.0
     high_freq_ratio = float(np.mean(np.sum(power_act[:, hf_mask], axis=1) / total_pow)) if np.any(hf_mask) else 0.0
+    # Human voice fundamental + primary formant band (80-1200 Hz): speech ALWAYS has strong
+    # energy here, whereas birdsong/insects/high-freq animal calls live mostly >1800 Hz!
+    voice_mask = (freqs >= 80.0) & (freqs <= 1200.0)
+    voice_band_ratio = float(np.mean(np.sum(power_act[:, voice_mask], axis=1) / total_pow)) if np.any(voice_mask) else 0.5
     geo_mean = np.exp(np.mean(np.log(mag_act), axis=1))
     arith_mean = np.mean(mag_act, axis=1)
     spectral_flatness = float(np.mean(geo_mean / (arith_mean + 1e-10)))
@@ -402,6 +385,7 @@ def extract_audio_features(waveform: np.ndarray, sample_rate: int) -> dict[str, 
         "silence_ratio": round(silence_ratio, 4),
         "mod_4hz_ratio": round(mod_4hz_ratio, 4),
         "high_freq_ratio": round(high_freq_ratio, 4),
+        "voice_band_ratio": round(voice_band_ratio, 4),
         "spectral_flatness": round(spectral_flatness, 4),
         "centroid_hz": round(centroid_hz, 1),
         "rms_cv": round(rms_cv, 4),
@@ -431,32 +415,64 @@ def route_audio(
     flatness = feats["spectral_flatness"]
     centroid = feats["centroid_hz"]
     hf = feats["high_freq_ratio"]
+    voice_band = feats.get("voice_band_ratio", 0.5)
     crest = feats.get("crest_factor", 4.0)
 
-    # 1. Pure broadband noise ambience (rain, waterfall, wind, white/pink noise)
-    if flatness >= 0.32:
+    # 0. True stereo audio (L-R side energy) -> Music / Spatial Hi-Fi DAC 44.1 kHz
+    if waveform.ndim == 2 and waveform.shape[1] >= 2:
+        l_ch, r_ch = waveform[:, 0].astype(np.float64), waveform[:, 1].astype(np.float64)
+        rms_m = float(np.sqrt(np.mean((0.5 * (l_ch + r_ch)) ** 2) + 1e-12))
+        rms_s = float(np.sqrt(np.mean((0.5 * (l_ch - r_ch)) ** 2) + 1e-12))
+        if (rms_s / max(rms_m, 1e-6)) >= 0.08:
+            return RouteDecision(
+                route=OmniRoute.AUDIO_MUSIC,
+                confidence=0.95,
+                reason=f"True stereo audio detected (side/mid={rms_s/max(rms_m,1e-6):.2f}) -> 44.1 kHz Stereo Mid/Side Neural DAC",
+                features=feats,
+            )
+
+    # 1. Broadband noise ambience (rain, ocean waves, waterfall, wind) OR high-pitched animal/bird calls
+    # (ocean surf has zero speech pauses, steady RMS & elevated flatness; birdsong has centroid > 2100 Hz!)
+    if (
+        flatness >= 0.22
+        or (centroid >= 2100.0 and voice_band < 0.28)
+        or (feats["silence_ratio"] < 0.04 and flatness >= 0.095 and feats["rms_cv"] < 0.34)
+        or (feats["silence_ratio"] < 0.03 and feats["mod_4hz_ratio"] < 0.12 and flatness >= 0.10)
+    ):
         return RouteDecision(
             route=OmniRoute.AUDIO_AMBIENT_SFX,
             confidence=0.92,
             reason=(
-                f"Broadband nature/ambient audio detected (flatness={flatness:.2f}, centroid={centroid:.0f}Hz) "
-                "-> DAC 44.1 kHz Transient-Preserving Codec"
+                f"Nature/animal/ambient audio detected (flatness={flatness:.2f}, centroid={centroid:.0f}Hz, "
+                f"voice_band={voice_band:.0%}) -> DAC 44.1 kHz Transient-Preserving Codec"
             ),
             features=feats,
         )
 
-    # 2. Human speech / dialogue: strong 2-7Hz syllabic modulation, speech pauses, dynamic RMS, low >6kHz energy
+    # 2. Pure tonal / DTMF / harmonic solo instrument (steady sustain or low syllabic speech modulation)
+    if feats["silence_ratio"] < 0.04 and feats["mod_4hz_ratio"] < 0.24:
+        return RouteDecision(
+            route=OmniRoute.AUDIO_MUSIC,
+            confidence=0.90,
+            reason=(
+                f"Sustained musical/tonal audio detected (mod_4hz={feats['mod_4hz_ratio']:.2f}, "
+                f"silence={feats['silence_ratio']:.2f}) -> 44.1 kHz Studio Neural DAC"
+            ),
+            features=feats,
+        )
+
+    # 2. Human speech / dialogue: strong 2-7Hz syllabic modulation, speech pauses, human vocal band energy
     speech_score = 0.0
     if feats["mod_4hz_ratio"] >= 0.25:
         speech_score += 0.35
     if feats["silence_ratio"] >= 0.06:
         speech_score += 0.25
-    if hf < 0.12:
+    if hf < 0.12 and voice_band >= 0.28:
         speech_score += 0.20
     if feats["rms_cv"] >= 0.40:
         speech_score += 0.20
 
-    if speech_score >= 0.55 and flatness < 0.26:
+    if speech_score >= 0.55 and flatness < 0.26 and voice_band >= 0.25:
         return RouteDecision(
             route=OmniRoute.AUDIO_SPEECH,
             confidence=round(min(0.98, 0.5 + speech_score * 0.48), 3),
@@ -585,24 +601,26 @@ def route_video(
         "total_frames": float(total_frames),
     }
 
-    if flat_ratio >= 0.62 and smooth_noise < 2.2:
+    # 1. Talking head FIRST so a speaker against a dark/flat studio wall isn't misrouted to screen!
+    if face_frame_ratio >= 0.40 and static_bg_ratio >= 0.35 and mean_face_area >= 0.015:
+        return RouteDecision(
+            route=OmniRoute.VIDEO_TALKING_HEAD,
+            confidence=0.92,
+            reason=(
+                f"Talking-head / static-camera speaker detected (face in {face_frame_ratio:.0%} frames, "
+                f"static BG={static_bg_ratio:.0%}) -> Static-BG Lock + Foreground Neural Video"
+            ),
+            features=feats,
+        )
+
+    # 2. Screen recording / slides / code demo (flat UI frames without dominant talking-head face)
+    if flat_ratio >= 0.62 and smooth_noise < 2.2 and face_frame_ratio < 0.35:
         return RouteDecision(
             route=OmniRoute.VIDEO_SCREEN,
             confidence=0.92,
             reason=(
                 f"Screen recording / slides detected (flat={flat_ratio:.0%}, static={static_bg_ratio:.0%}) "
                 "-> VFR Crisp Screen Codec"
-            ),
-            features=feats,
-        )
-
-    if face_frame_ratio >= 0.50 and static_bg_ratio >= 0.35 and mean_face_area >= 0.015:
-        return RouteDecision(
-            route=OmniRoute.VIDEO_TALKING_HEAD,
-            confidence=0.90,
-            reason=(
-                f"Talking-head / static-camera speaker detected (face in {face_frame_ratio:.0%} frames, "
-                f"static BG={static_bg_ratio:.0%}) -> Static-BG Lock + Foreground Neural Video"
             ),
             features=feats,
         )

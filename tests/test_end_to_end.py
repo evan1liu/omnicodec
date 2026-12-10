@@ -182,11 +182,20 @@ def test_image_vector_and_ui_routes(tmp_path: Path) -> None:
     ui = tmp_path / "code_ui.png"
     _make_ui_screenshot(ui)
     omni_ui = tmp_path / "code_ui.omni"
+    # Unified End-to-End Neural routing handles real screenshots without brittle heuristics
     res_ui = compress_file(ui, omni_ui, quality=55)
-    assert res_ui.route in {OmniRoute.IMAGE_DOCUMENT_UI, OmniRoute.IMAGE_VECTOR}
+    assert res_ui.route == OmniRoute.IMAGE_PHOTO
     dec_ui = tmp_path / "code_ui_dec.png"
     decompress_file(omni_ui, dec_ui)
-    assert compute_ssim(Image.open(ui), Image.open(dec_ui)) > 0.90
+    assert compute_ssim(Image.open(ui), Image.open(dec_ui)) > 0.94
+
+    # Explicit `--route ui` override still exercises OmniMRC-JB2 cleanly without solid-box corruption
+    omni_ui_exp = tmp_path / "code_ui_exp.omni"
+    res_ui_exp = compress_file(ui, omni_ui_exp, quality=55, route_override="ui")
+    assert res_ui_exp.route == OmniRoute.IMAGE_DOCUMENT_UI
+    dec_ui_exp = tmp_path / "code_ui_exp_dec.png"
+    decompress_file(omni_ui_exp, dec_ui_exp)
+    assert compute_ssim(Image.open(ui), Image.open(dec_ui_exp)) > 0.90
 
 
 @pytest.mark.skipif(not _hf_reachable(), reason="Requires HuggingFace Hub access for Swin2SR weights (no fake fallback)")

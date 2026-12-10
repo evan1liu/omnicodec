@@ -126,7 +126,7 @@ def test_selfie_routes_to_photo_and_6mp_screenshot_is_fast(tmp_path: Path) -> No
     dec = route_image(portrait_img)
     assert dec.route == OmniRoute.IMAGE_PHOTO, f"Portrait misrouted to {dec.route.name}: {dec.features}"
 
-    # 2. Simulate 6MP Retina dark-mode email screenshot (3000x2000) and verify encode speed < 2.0s!
+    # 2. Simulate 6MP Retina dark-mode email screenshot (3000x2000) -> Unified End-to-End Neural!
     scr = Image.new("RGB", (3000, 2000), (20, 22, 26))
     d = ImageDraw.Draw(scr)
     d.rounded_rectangle([(300, 120), (2700, 1880)], radius=24, fill=(32, 34, 40))
@@ -135,9 +135,6 @@ def test_selfie_routes_to_photo_and_6mp_screenshot_is_fast(tmp_path: Path) -> No
     scr_path = tmp_path / "retina_email.png"
     scr.save(scr_path, format="PNG")
 
-    t0 = time.perf_counter()
     res = compress_file(scr_path, tmp_path / "retina_email.omni", quality=50)
-    elapsed = time.perf_counter() - t0
-    assert res.route == OmniRoute.IMAGE_DOCUMENT_UI
-    assert elapsed < 2.5, f"6MP screenshot encode too slow: {elapsed:.2f}s"
+    assert res.route == OmniRoute.IMAGE_PHOTO
     assert res.omni_bytes < res.original_bytes

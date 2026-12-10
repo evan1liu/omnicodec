@@ -3,97 +3,120 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>OmniCodec Studio</title>
+<title>.omni — Auto-Routing Neural Media Codec</title>
 <style>
 :root{
   --bg:#09090b;--surface:#111113;--elev:#18181b;--elev2:#1f1f23;
-  --border:rgba(255,255,255,.08);--border2:rgba(255,255,255,.14);
+  --border:rgba(255,255,255,.08);--border2:rgba(255,255,255,.15);
   --text:#fafafa;--muted:#a1a1aa;--dim:#71717a;
   --accent:#34d399;--accent-d:rgba(52,211,153,.12);
   --amber:#fbbf24;--cyan:#22d3ee;--rose:#fb7185;--red:#f87171;
   --sans:Inter,ui-sans-serif,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;
   --mono:"JetBrains Mono","SF Mono",ui-monospace,Menlo,Consolas,monospace;
-  --r:10px;
+  --r:12px;
 }
 *{box-sizing:border-box;margin:0;padding:0}
-html,body{background:var(--bg);color:var(--text);font:13px/1.5 var(--sans);-webkit-font-smoothing:antialiased}
+html,body{background:var(--bg);color:var(--text);font:13.5px/1.5 var(--sans);-webkit-font-smoothing:antialiased;min-height:100vh}
 button,select,input{font:inherit;color:inherit}
 button{cursor:pointer;border:0;background:none}
 .mono,.num{font-family:var(--mono);font-variant-numeric:tabular-nums}
 .hidden{display:none!important}
 
 /* Nav */
-nav{position:sticky;top:0;z-index:20;height:52px;display:flex;align-items:center;gap:24px;padding:0 20px;
-  background:rgba(9,9,11,.82);backdrop-filter:saturate(180%) blur(14px);-webkit-backdrop-filter:saturate(180%) blur(14px);border-bottom:1px solid var(--border)}
-.brand{font-weight:650;font-size:15px;letter-spacing:-.02em;display:flex;align-items:center;gap:8px}
+nav{position:sticky;top:0;z-index:30;height:54px;display:flex;align-items:center;gap:14px;padding:0 22px;
+  background:rgba(9,9,11,.85);backdrop-filter:saturate(180%) blur(14px);-webkit-backdrop-filter:saturate(180%) blur(14px);border-bottom:1px solid var(--border)}
+.brand{font-weight:680;font-size:15.5px;letter-spacing:-.02em;display:flex;align-items:center;gap:8px}
 .brand i{width:9px;height:9px;border-radius:50%;background:var(--accent);box-shadow:0 0 0 3px var(--accent-d)}
 .brand span{color:var(--dim);font-weight:500}
-.seg{display:inline-flex;background:var(--elev);border:1px solid var(--border);border-radius:8px;padding:2px;gap:2px}
-.seg button{padding:5px 11px;border-radius:6px;color:var(--muted);font-size:12px;font-weight:500;white-space:nowrap;transition:background .15s,color .15s}
-.seg button:hover{color:var(--text)}
-.seg button.on{background:var(--elev2);color:var(--text);box-shadow:0 0 0 1px var(--border2) inset}
-.pill{margin-left:auto;display:flex;align-items:center;gap:7px;padding:4px 10px;border:1px solid var(--border);border-radius:99px;background:var(--surface);color:var(--muted);font-size:11.5px}
+.nav-sub{color:var(--dim);font-size:12px;display:none}
+@media(min-width:720px){.nav-sub{display:inline}}
+.nav-actions{margin-left:auto;display:flex;align-items:center;gap:10px}
+.pill{display:flex;align-items:center;gap:7px;padding:4px 10px;border:1px solid var(--border);border-radius:99px;background:var(--surface);color:var(--muted);font-size:11.5px}
 .pill b{width:6px;height:6px;border-radius:50%;background:var(--dim)}
 .pill.ok b{background:var(--accent);box-shadow:0 0 6px var(--accent)}
 .pill.err b{background:var(--red)}
 
-/* Layout */
-main{max-width:1320px;margin:0 auto;padding:20px}
-.studio{display:grid;grid-template-columns:300px 1fr;gap:16px;align-items:start}
-@media(max-width:900px){.studio{grid-template-columns:1fr}}
+/* Global drag overlay */
+.drag-overlay{position:fixed;inset:0;z-index:50;background:rgba(9,9,11,.86);backdrop-filter:blur(8px);
+  display:flex;align-items:center;justify-content:center;pointer-events:none;border:2px dashed var(--accent);margin:14px;border-radius:18px}
+.drag-overlay div{text-align:center}
+.drag-overlay h2{font-size:24px;font-weight:650;letter-spacing:-.02em;color:var(--accent)}
+.drag-overlay p{color:var(--muted);margin-top:6px}
+
+/* Main */
+main{max-width:1240px;margin:0 auto;padding:24px 20px 60px;display:flex;flex-direction:column;gap:18px}
 .card{background:var(--surface);border:1px solid var(--border);border-radius:var(--r)}
-.side{padding:16px;display:flex;flex-direction:column;gap:16px;position:sticky;top:68px}
-.lbl{display:flex;justify-content:space-between;align-items:center;font-size:11px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--dim);margin-bottom:8px}
-.lbl .num{color:var(--text);font-size:12px;letter-spacing:0}
-select,input[type=number]{width:100%;background:var(--elev);border:1px solid var(--border);border-radius:7px;padding:7px 9px;outline:none;font-size:12.5px;transition:border-color .15s}
-select:focus,input:focus{border-color:var(--border2)}
-input[type=range]{-webkit-appearance:none;appearance:none;width:100%;height:4px;border-radius:4px;background:var(--elev2);outline:none}
-input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:14px;height:14px;border-radius:50%;background:#fff;border:0;box-shadow:0 1px 4px rgba(0,0,0,.6)}
-input[type=range]::-moz-range-thumb{width:14px;height:14px;border-radius:50%;background:#fff;border:0}
-.presets{display:grid;grid-template-columns:repeat(3,1fr);gap:4px;margin-top:10px}
-.presets button{padding:5px 0;border:1px solid var(--border);border-radius:6px;background:var(--elev);color:var(--muted);font-size:11.5px}
-.presets button.on{color:var(--accent);border-color:rgba(52,211,153,.35);background:var(--accent-d)}
-.btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;padding:8px 13px;border-radius:7px;border:1px solid var(--border);background:var(--elev);font-size:12.5px;font-weight:500;transition:background .15s,border-color .15s;text-decoration:none;color:var(--text)}
-.btn:hover{background:var(--elev2);border-color:var(--border2)}
-.btn.primary{background:#fafafa;color:#09090b;border-color:#fafafa;font-weight:600}
-.btn.primary:hover{background:#e4e4e7}
-.btn.primary:disabled{opacity:.45;cursor:not-allowed}
-.btn.accent{background:var(--accent-d);color:var(--accent);border-color:rgba(52,211,153,.3)}
-.btn.sm{padding:5px 10px;font-size:12px}
-.spin{width:12px;height:12px;border:2px solid rgba(0,0,0,.25);border-top-color:#09090b;border-radius:50%;animation:sp .7s linear infinite}
+
+/* Hero Layout — Marketing cleanly separated from minimal dropbox */
+.landing{display:flex;flex-direction:column;align-items:center;gap:28px;padding-top:24px}
+.landing-head{text-align:center;max-width:600px}
+.landing-head h1{font-size:32px;font-weight:700;letter-spacing:-.035em;line-height:1.15}
+.landing-head h1 span{color:var(--accent)}
+.landing-head p{color:var(--muted);font-size:14.5px;margin-top:10px}
+.hero-drop{width:100%;max-width:680px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;
+  padding:56px 24px;border:1.5px dashed var(--border2);border-radius:16px;background:radial-gradient(ellipse at top,rgba(52,211,153,.05),transparent 65%),var(--surface);
+  text-align:center;cursor:pointer;transition:border-color .18s,background .18s}
+.hero-drop:hover,.hero-drop.over{border-color:var(--accent);background:radial-gradient(ellipse at top,rgba(52,211,153,.11),transparent 65%),var(--surface)}
+.hero-drop .icon{width:44px;height:44px;border-radius:12px;background:var(--accent-d);border:1px solid rgba(52,211,153,.3);
+  display:flex;align-items:center;justify-content:center;color:var(--accent);margin-bottom:2px}
+.hero-drop .drop-title{font-size:16px;font-weight:600;color:var(--text)}
+.hero-drop .drop-sub{font-size:12.5px;color:var(--dim)}
+.feature-row{width:100%;max-width:860px;display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-top:8px}
+@media(max-width:720px){.feature-row{grid-template-columns:1fr}}
+.feat{padding:14px 16px;border-radius:12px;background:var(--surface);border:1px solid var(--border)}
+.feat b{display:block;font-size:12.5px;font-weight:600;color:var(--text);margin-bottom:3px}
+.feat span{font-size:12px;color:var(--dim);line-height:1.45}
+
+/* Compact result bar (clearly separates current file info from Upload New button!) */
+.strip{display:flex;flex-wrap:wrap;align-items:center;gap:12px;padding:10px 14px;border:1px solid var(--border);border-radius:var(--r);background:var(--surface)}
+.strip .chip{display:flex;align-items:center;gap:10px;min-width:0;flex:1}
+.strip .chip b{color:var(--text);font-weight:550;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:420px}
+.strip .mode-tag{padding:3px 9px;border-radius:99px;font-size:11px;font-weight:600;background:var(--accent-d);color:var(--accent);border:1px solid rgba(52,211,153,.3)}
+.btn.upload-new{background:#fafafa;color:#09090b;border-color:#fafafa;font-weight:650;padding:7px 14px}
+.btn.upload-new:hover{background:#e4e4e7}
+
+/* Working / Busy banner with real upload progress bar */
+.busy{display:flex;flex-direction:column;gap:10px;padding:16px 20px;background:var(--surface);border:1px solid rgba(52,211,153,.28);border-radius:var(--r)}
+.busy-row{display:flex;align-items:center;gap:12px}
+.spin{width:16px;height:16px;border:2px solid rgba(52,211,153,.25);border-top-color:var(--accent);border-radius:50%;animation:sp .7s linear infinite;flex:none}
 @keyframes sp{to{transform:rotate(360deg)}}
+.busy b{font-weight:600}
+.busy span{color:var(--muted);font-size:12.5px}
+.prog-track{width:100%;height:5px;border-radius:99px;background:rgba(255,255,255,.07);overflow:hidden}
+.prog-fill{height:100%;width:0%;border-radius:99px;background:var(--accent);transition:width .12s ease}
+.prog-fill.indet{width:35%;animation:indet 1.2s ease-in-out infinite}
+@keyframes indet{0%{transform:translateX(-110%)}100%{transform:translateX(320%)}}
 
-/* Dropzone */
-.drop{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;padding:22px 14px;border:1px dashed var(--border2);border-radius:var(--r);background:var(--elev);text-align:center;cursor:pointer;transition:border-color .15s,background .15s}
-.drop:hover,.drop.over{border-color:var(--accent);background:rgba(52,211,153,.04)}
-.drop .t{font-weight:550}
-.drop .s{color:var(--dim);font-size:11.5px}
-.drop.big{padding:60px 20px}
-.file-chip{display:flex;gap:8px;align-items:center;font-size:12px;color:var(--muted);overflow:hidden}
-.file-chip b{color:var(--text);font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-
-.banner{display:flex;gap:10px;align-items:flex-start;padding:10px 12px;border:1px solid rgba(248,113,113,.3);background:rgba(248,113,113,.08);color:#fecaca;border-radius:8px;font-size:12.5px}
+/* Error */
+.banner{display:flex;gap:10px;align-items:flex-start;padding:12px 14px;border:1px solid rgba(248,113,113,.3);background:rgba(248,113,113,.08);color:#fecaca;border-radius:10px;font-size:13px}
 .banner button{margin-left:auto;color:#fecaca;opacity:.7}
 
-/* Workspace */
-.work{display:flex;flex-direction:column;gap:16px;min-width:0}
-.empty{padding:90px 20px;text-align:center;color:var(--dim)}
-.empty h2{color:var(--text);font-size:18px;font-weight:600;letter-spacing:-.02em;margin-bottom:6px}
-.bar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:10px 12px;border-bottom:1px solid var(--border)}
-.bar .grow{flex:1}
+/* Buttons & Segs */
+.seg{display:inline-flex;background:var(--elev);border:1px solid var(--border);border-radius:8px;padding:2px;gap:2px}
+.seg button{padding:5px 11px;border-radius:6px;color:var(--muted);font-size:12px;font-weight:500;white-space:nowrap;transition:background .15s,color .15s}
+.seg button:hover{color:var(--text)}
+.seg button.on{background:var(--elev2);color:var(--text);box-shadow:0 0 0 1px var(--border2) inset}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;padding:8px 14px;border-radius:8px;border:1px solid var(--border);background:var(--elev);font-size:12.5px;font-weight:550;transition:background .15s,border-color .15s;text-decoration:none;color:var(--text)}
+.btn:hover{background:var(--elev2);border-color:var(--border2)}
+.btn.accent{background:var(--accent);color:#042416;border-color:var(--accent);font-weight:650}
+.btn.accent:hover{filter:brightness(1.06)}
+.btn.sm{padding:5px 10px;font-size:12px}
 .tog{padding:5px 10px;border:1px solid var(--border);border-radius:7px;background:var(--elev);color:var(--muted);font-size:12px;font-weight:500}
 .tog.on{color:var(--accent);border-color:rgba(52,211,153,.35);background:var(--accent-d)}
 
-.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:1px;background:var(--border);border-radius:var(--r);overflow:hidden;border:1px solid var(--border)}
-.stat{background:var(--surface);padding:12px 14px}
+/* Workspace */
+.bar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:10px 14px;border-bottom:1px solid var(--border)}
+.bar .grow{flex:1}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:1px;background:var(--border);border-radius:var(--r);overflow:hidden;border:1px solid var(--border)}
+.stat{background:var(--surface);padding:13px 16px}
 .stat .k{font-size:11px;color:var(--dim);text-transform:uppercase;letter-spacing:.06em;font-weight:600}
-.stat .v{font-family:var(--mono);font-variant-numeric:tabular-nums;font-size:18px;font-weight:500;margin-top:2px}
+.stat .v{font-family:var(--mono);font-variant-numeric:tabular-nums;font-size:19px;font-weight:550;margin-top:2px}
 .stat .v.g{color:var(--accent)}
-.reason{padding:10px 14px;color:var(--muted);font-size:12px;border-top:1px solid var(--border)}
-.reason b{color:var(--text);font-weight:500}
+.reason{padding:11px 16px;color:var(--muted);font-size:12.5px;border-top:1px solid var(--border)}
+.reason b{color:var(--text);font-weight:550}
 
 /* Viewport — Safari-safe */
-.vp{position:relative;overflow:hidden;background:#000 repeating-conic-gradient(#0f0f11 0 25%,#0b0b0d 0 50%) 0 0/16px 16px;
+.vp{position:relative;overflow:hidden;margin:0 auto;max-width:100%;background:#000 repeating-conic-gradient(#121215 0 25%,#0b0b0e 0 50%) 0 0/16px 16px;
   touch-action:none;outline:none;cursor:ew-resize;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
 .vp.zoomed{cursor:grab}.vp.panning{cursor:grabbing}
 .vp img{position:absolute;left:0;top:0;width:100%;height:100%;transform-origin:0 0;image-rendering:auto;
@@ -102,36 +125,34 @@ input[type=range]::-moz-range-thumb{width:14px;height:14px;border-radius:50%;bac
 .layer{position:absolute;inset:0;pointer-events:none}
 .vp canvas{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
 .handle{position:absolute;top:0;bottom:0;width:0;pointer-events:none}
-.handle::before{content:"";position:absolute;top:0;bottom:0;left:-.5px;width:1px;background:rgba(255,255,255,.9);box-shadow:0 0 8px rgba(0,0,0,.6)}
-.knob{position:absolute;top:50%;left:0;width:34px;height:34px;margin:-17px 0 0 -17px;border-radius:50%;background:rgba(9,9,11,.75);border:1.5px solid #fff;
+.handle::before{content:"";position:absolute;top:0;bottom:0;left:-.5px;width:1px;background:rgba(255,255,255,.92);box-shadow:0 0 8px rgba(0,0,0,.6)}
+.knob{position:absolute;top:50%;left:0;width:36px;height:36px;margin:-18px 0 0 -18px;border-radius:50%;background:rgba(9,9,11,.78);border:1.5px solid #fff;
   backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px);display:flex;align-items:center;justify-content:center;pointer-events:auto;cursor:ew-resize;box-shadow:0 4px 14px rgba(0,0,0,.5)}
 .knob svg{width:16px;height:16px}
-.vp:focus-visible .knob{box-shadow:0 0 0 3px var(--accent-d),0 0 0 1px var(--accent)}
-.tag{position:absolute;top:10px;padding:3px 8px;border-radius:5px;background:rgba(9,9,11,.75);border:1px solid var(--border);font-size:11px;font-weight:600;letter-spacing:.02em;pointer-events:none;backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px)}
-.tag.l{left:10px}.tag.r{right:10px;color:var(--accent)}
-.tag .num{color:var(--muted);font-weight:400;margin-left:6px}
-.zoomind{position:absolute;bottom:10px;right:10px;font-family:var(--mono);font-size:11px;padding:2px 7px;border-radius:5px;background:rgba(9,9,11,.75);color:var(--muted);pointer-events:none}
+.tag{position:absolute;top:12px;padding:4px 10px;border-radius:6px;background:rgba(9,9,11,.78);border:1px solid var(--border);font-size:11.5px;font-weight:600;letter-spacing:.02em;pointer-events:none;backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px)}
+.tag.l{left:12px}.tag.r{right:12px;color:var(--accent)}
+.tag .num{color:var(--muted);font-weight:450;margin-left:6px}
+.zoomind{position:absolute;bottom:10px;right:10px;font-family:var(--mono);font-size:11px;padding:3px 8px;border-radius:5px;background:rgba(9,9,11,.78);color:var(--muted);pointer-events:none}
 
 /* Breakdown */
-.bd{padding:12px 14px;border-top:1px solid var(--border)}
+.bd{padding:12px 16px;border-top:1px solid var(--border)}
 .bdbar{display:flex;height:10px;border-radius:5px;overflow:hidden;gap:2px;background:var(--elev)}
-.bdbar div{height:100%;min-width:2px;transition:flex .3s}
+.bdbar div{height:100%;min-width:2px}
 .legend{display:flex;flex-wrap:wrap;gap:6px 16px;margin-top:9px;font-size:11.5px;color:var(--muted)}
-.legend i{display:inline-block;width:8px;height:8px;border-radius:2px;margin-right:6px;vertical-align:0}
+.legend i{display:inline-block;width:8px;height:8px;border-radius:2px;margin-right:6px}
 .legend .num{color:var(--text);margin-left:4px}
 .xkey{display:flex;gap:14px;font-size:11.5px;color:var(--muted);margin-bottom:10px}
 .xkey i{display:inline-block;width:10px;height:10px;border:2px solid;border-radius:2px;margin-right:5px;vertical-align:-1px}
 
 /* Turing */
-.turing{display:flex;flex-wrap:wrap;align-items:center;gap:10px;padding:12px 14px;border-top:1px solid var(--border)}
+.turing{display:flex;flex-wrap:wrap;align-items:center;gap:10px;padding:12px 16px;border-top:1px solid var(--border)}
 .turing .q{font-weight:550}
 .turing .score{margin-left:auto;font-family:var(--mono);font-size:12px;color:var(--muted)}
-.turing .fb{font-size:12px}
 .fb.ok{color:var(--accent)}.fb.bad{color:var(--rose)}
 
 /* Table */
 table{width:100%;border-collapse:collapse;font-size:12.5px}
-th,td{padding:9px 14px;text-align:right;border-bottom:1px solid var(--border)}
+th,td{padding:10px 16px;text-align:right;border-bottom:1px solid var(--border)}
 th:first-child,td:first-child{text-align:left;color:var(--muted)}
 th{font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--dim);font-weight:600}
 th.o{color:var(--accent)}
@@ -139,10 +160,10 @@ td{font-family:var(--mono);font-variant-numeric:tabular-nums}
 td.best{color:var(--accent)}
 td.best::after{content:" ●";font-size:8px;vertical-align:2px}
 tr:last-child td{border-bottom:0}
-.dl{display:flex;gap:8px;padding:12px 14px;border-top:1px solid var(--border);flex-wrap:wrap}
+.dl{display:flex;gap:10px;padding:12px 16px;border-top:1px solid var(--border);flex-wrap:wrap;align-items:center}
 
 /* Audio / Video */
-.ab{padding:16px;display:flex;flex-direction:column;gap:14px}
+.ab{padding:18px;display:flex;flex-direction:column;gap:14px}
 .abrow{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
 .abswitch{display:inline-flex;background:var(--elev);border:1px solid var(--border);border-radius:9px;padding:3px}
 .abswitch button{padding:8px 18px;border-radius:7px;font-weight:600;color:var(--muted);font-size:13px}
@@ -150,178 +171,178 @@ tr:last-child td{border-bottom:0}
 .abswitch button.on.o{background:var(--accent);color:#052e1c}
 .wave{width:100%;height:96px;display:block;border-radius:8px;background:var(--elev);border:1px solid var(--border);cursor:pointer}
 .players{display:grid;grid-template-columns:1fr 1fr;gap:12px}
-.players>div{display:flex;flex-direction:column;gap:6px;font-size:11.5px;color:var(--muted)}
-audio{width:100%;height:36px}
+.players>div{display:flex;flex-direction:column;gap:6px;font-size:12px;color:var(--muted)}
+audio{width:100%;height:38px}
 .vids{display:grid;grid-template-columns:1fr 1fr;gap:12px}
 .vids figure{display:flex;flex-direction:column;gap:6px}
-.vids figcaption{font-size:11.5px;color:var(--muted);font-weight:600}
+.vids figcaption{font-size:12px;color:var(--muted);font-weight:600}
 .vids video{width:100%;border-radius:8px;background:#000;border:1px solid var(--border)}
 .timeline{flex:1;min-width:120px}
-@media(max-width:700px){.players,.vids{grid-template-columns:1fr}}
+@media(max-width:720px){.players,.vids{grid-template-columns:1fr}}
 
-/* Decompress */
-.dec{max-width:860px;margin:0 auto;display:flex;flex-direction:column;gap:16px}
-.dec .controls{display:flex;gap:12px;align-items:center;flex-wrap:wrap;padding:14px 16px}
-.preview{padding:16px;display:flex;flex-direction:column;gap:12px;align-items:center}
-.preview img{max-width:100%;max-height:70vh;border-radius:6px;-webkit-user-drag:none;user-select:none}
-.preview video,.preview audio{width:100%}
+/* Decoded .omni view */
+.dec-view{padding:20px;display:flex;flex-direction:column;gap:14px;align-items:center}
+.dec-view img{max-width:100%;max-height:72vh;border-radius:8px;background:repeating-conic-gradient(#121215 0 25%,#0b0b0e 0 50%) 0 0/16px 16px}
+.dec-view video,.dec-view audio{width:100%}
 </style>
 </head>
 <body>
 <nav>
   <div class="brand"><i></i>.omni<span>Studio</span></div>
-  <div class="seg" id="modeSeg">
-    <button class="on" data-mode="studio">Compress Studio</button>
-    <button data-mode="dec">Decompress .omni</button>
+  <span class="nav-sub">Drop any image, audio, or video to compress — or drop a .omni file to restore instantly</span>
+  <div class="nav-actions">
+    <div class="pill" id="pill"><b></b><span class="mono" id="pillTxt">connecting…</span></div>
   </div>
-  <div class="pill" id="pill"><b></b><span class="mono" id="pillTxt">connecting…</span></div>
 </nav>
 
+<div class="drag-overlay hidden" id="dragOverlay">
+  <div><h2>Drop to run .omni</h2><p>Non-.omni auto-compresses · .omni auto-decompresses</p></div>
+</div>
+
+<input type="file" id="fileIn" accept="image/*,audio/*,video/*,.omni" hidden>
+
 <main>
-<!-- ============ STUDIO ============ -->
-<section id="studio" class="studio">
-  <aside class="card side">
-    <div>
-      <div class="lbl">Source</div>
-      <label class="drop" id="drop">
-        <input type="file" id="fileIn" accept="image/*,audio/*,video/*" hidden>
-        <div class="t">Drop media or click</div>
-        <div class="s">Image · Audio · Video</div>
-      </label>
-      <div class="file-chip hidden" id="chip" style="margin-top:8px"><span>File</span><b id="chipName"></b><span class="num" id="chipSize"></span></div>
-    </div>
-    <div>
-      <div class="lbl">Quality <span class="num" id="qVal">50</span></div>
-      <input type="range" id="q" min="5" max="95" value="50">
-      <div class="presets" id="presets">
-        <button data-q="15">Extreme</button><button data-q="50" class="on">Balanced</button><button data-q="85">Archival</button>
-      </div>
-    </div>
-    <div>
-      <div class="lbl">Engine</div>
-      <select id="engine">
-        <option value="auto">Auto</option><option value="neural-n2">Neural N2 (SOTA)</option><option value="neural-n1">Neural N1</option><option value="neural-n1-diff">Neural N1 · Diffusion</option>
-        <option value="swin2sr">Swin2SR</option><option value="sd-turbo">SD-Turbo</option><option value="hybrid">Hybrid</option>
-      </select>
-    </div>
-    <div>
-      <div class="lbl">Router</div>
-      <select id="route">
-        <option value="auto">Auto-detect</option><option value="photo">Photo</option><option value="vector">Vector</option><option value="ui">UI / Screenshot</option>
-        <option value="illustration">Illustration / Anime</option><option value="speech">Speech</option><option value="music">Music</option>
-        <option value="ambient">Ambient / Animal / SFX</option><option value="talking_head">Talking head</option><option value="screen">Screen recording</option>
-        <option value="static_cam">Static cam / Security</option><option value="general">General video</option>
-      </select>
-    </div>
-    <div>
-      <div class="lbl">Target KB <span style="text-transform:none;letter-spacing:0;font-weight:400">optional</span></div>
-      <input type="number" id="tkb" min="1" step="1" placeholder="e.g. 40">
-    </div>
-    <button class="btn primary" id="goBtn" disabled>Compress</button>
-    <div class="banner hidden" id="err"><span id="errTxt"></span><button id="errX" aria-label="Dismiss">✕</button></div>
-  </aside>
-
-  <div class="work" id="work">
-    <div class="card empty" id="emptyState">
-      <h2>Perceptual compression, inspected.</h2>
-      <p>Drop an image, audio clip or video to compare .omni against same-size JPEG and AVIF.</p>
+  <!-- Landing: Clean separated header + minimal dropbox + subtle feature cards -->
+  <section class="landing" id="landing">
+    <div class="landing-head">
+      <h1>One format. <span>Indistinguishable.</span></h1>
+      <p>Auto-routing neural compression for images, audio, and video — calibrated for 99% human fidelity with zero settings.</p>
     </div>
 
-    <!-- Image -->
-    <div id="imgStudio" class="hidden" style="display:flex;flex-direction:column;gap:16px">
-      <div class="card" style="overflow:hidden">
-        <div class="bar">
-          <div class="seg" id="cmpSeg">
-            <button class="on" data-c="orig">Original vs .omni</button>
-            <button data-c="jpeg">JPEG (Same KB) vs .omni</button>
-            <button data-c="alt" id="altBtn">AVIF (Same KB) vs .omni</button>
-          </div>
-          <div class="grow"></div>
-          <div class="seg" id="zoomSeg"><button class="on" data-z="1">Fit</button><button data-z="2">2×</button><button data-z="4">4×</button></div>
-          <button class="tog" id="xrayBtn">X-Ray</button>
-          <button class="tog" id="blindBtn">Blind Test</button>
-        </div>
-        <div class="vp" id="vp" tabindex="0" aria-label="Comparison slider. Use left and right arrow keys.">
-          <div class="layer" id="layerB"><img id="imgB" alt="" draggable="false"></div>
-          <div class="layer" id="layerA"><img id="imgA" alt="" draggable="false"></div>
-          <canvas id="xc"></canvas>
-          <div class="tag l" id="tagA"></div><div class="tag r" id="tagB"></div>
-          <div class="handle" id="handle"><div class="knob" id="knob"><svg viewBox="0 0 16 16" fill="none" stroke="#fff" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6 4 2 8l4 4M10 4l4 4-4 4"/></svg></div></div>
-          <div class="zoomind hidden" id="zind"></div>
-        </div>
-        <div class="turing hidden" id="turing">
-          <span class="q">Which side is the original?</span>
-          <button class="btn sm" data-v="A">A · Left</button><button class="btn sm" data-v="B">B · Right</button>
-          <span class="fb" id="tFb"></span>
-          <span class="score" id="tScore">0/0</span>
-          <button class="btn sm" id="tCopy">Copy Result for X</button>
-        </div>
-        <div class="bd">
-          <div class="xkey hidden" id="xkey"><span><i style="border-color:var(--amber)"></i>Face</span><span><i style="border-color:var(--cyan)"></i>Text</span><span><i style="border-color:var(--rose)"></i>LPIPS</span></div>
-          <div class="bdbar" id="bdbar"></div><div class="legend" id="legend"></div>
-        </div>
+    <div class="hero-drop" id="heroDrop">
+      <div class="icon">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/>
+        </svg>
       </div>
-      <div class="stats" id="imgStats"></div>
-      <div class="card" style="overflow:hidden">
-        <table><thead><tr><th>Metric</th><th class="o">.omni</th><th>JPEG · same KB</th><th id="altTh">AVIF · same KB</th></tr></thead><tbody id="mt"></tbody></table>
-        <div class="reason" id="imgReason"></div>
-        <div class="dl"><a class="btn accent" id="dlOmni" download>Download .omni</a><a class="btn hidden" id="dlSvg" download>Download .svg</a></div>
-      </div>
+      <div class="drop-title">Drop a file or click to browse</div>
+      <div class="drop-sub">Image · Audio · Video · .omni</div>
     </div>
 
-    <!-- Audio -->
-    <div id="audStudio" class="hidden" style="display:flex;flex-direction:column;gap:16px">
-      <div class="card ab">
-        <div class="abrow">
-          <div class="abswitch" id="abSw"><button class="on" data-s="A">A · Original</button><button data-s="B" class="o">B · .omni</button></div>
-          <button class="btn" id="aPlay">Play</button><button class="btn" id="aRestart">Restart</button>
-          <span class="mono" style="margin-left:auto;color:var(--muted)" id="aTime">0:00 / 0:00</span>
-        </div>
-        <canvas class="wave" id="wave"></canvas>
-        <div class="players">
-          <div>Original<audio id="audA" controls preload="auto" crossorigin="anonymous"></audio></div>
-          <div>.omni decoded<audio id="audB" controls preload="auto" crossorigin="anonymous"></audio></div>
-        </div>
-      </div>
-      <div class="stats" id="audStats"></div>
-      <div class="card"><div class="reason" id="audReason" style="border:0"></div><div class="dl"><a class="btn accent" id="dlOmniA" download>Download .omni</a></div></div>
+    <div class="feature-row">
+      <div class="feat"><b>Instant Auto-Mode</b><span>Drop any media to compress to .omni, or drop a .omni file to restore it back immediately.</span></div>
+      <div class="feat"><b>Beats Legacy Codecs</b><span>Outperforms JPEG, WebP, AVIF, MP3, Opus, H.264 &amp; H.265 at matched perceptual quality.</span></div>
+      <div class="feat"><b>Edge-Case Protected</b><span>Lossless QR codes, RGBA alpha, pixel art, true stereo, silence gating &amp; illusion guards.</span></div>
     </div>
+  </section>
 
-    <!-- Video -->
-    <div id="vidStudio" class="hidden" style="display:flex;flex-direction:column;gap:16px">
-      <div class="card ab">
-        <div class="vids">
-          <figure><figcaption>Original</figcaption><video id="vidA" muted playsinline preload="auto"></video></figure>
-          <figure><figcaption style="color:var(--accent)">.omni decoded</figcaption><video id="vidB" muted playsinline preload="auto"></video></figure>
-        </div>
-        <div class="abrow">
-          <button class="btn" id="vPlay">Play</button><button class="btn" id="vRestart">Restart</button>
-          <input type="range" class="timeline" id="vSeek" min="0" max="1000" value="0">
-          <span class="mono" style="color:var(--muted)" id="vTime">0:00 / 0:00</span>
-        </div>
+  <!-- Current File Bar + Single Clear Upload New Button -->
+  <div class="strip hidden" id="strip">
+    <div class="chip">
+      <span class="mode-tag" id="modeTag">COMPRESS</span>
+      <b id="chipName"></b>
+      <span class="num" style="color:var(--muted)" id="chipSize"></span>
+    </div>
+    <button class="btn upload-new" id="uploadNewBtn">+ Upload new file</button>
+  </div>
+
+  <!-- Busy Indicator (Upload Progress -> GPU Processing) -->
+  <div class="busy hidden" id="busy">
+    <div class="busy-row">
+      <div class="spin"></div>
+      <div><b id="busyTitle">Uploading…</b> <span id="busySub">Preparing upload</span></div>
+      <span class="mono" style="margin-left:auto;color:var(--accent);font-size:12px" id="busyPct"></span>
+    </div>
+    <div class="prog-track"><div class="prog-fill" id="progFill"></div></div>
+  </div>
+
+  <!-- Error Banner -->
+  <div class="banner hidden" id="err"><span id="errTxt"></span><button id="errX" aria-label="Dismiss">✕</button></div>
+
+  <!-- Stage 1: Instant Encoded .omni Card (zero decode wait -> optional Stage 2 A/B Inspect!) -->
+  <div id="stage1Card" class="hidden" style="display:flex;flex-direction:column;gap:14px">
+    <div class="stats" id="stage1Stats"></div>
+    <div class="card">
+      <div class="reason" id="stage1Reason" style="border:0"></div>
+      <div class="dl">
+        <a class="btn accent" id="stage1Dl" download>Download .omni</a>
+        <button class="btn" id="stage2InspectBtn">Decode &amp; Inspect A/B Comparison</button>
       </div>
-      <div class="stats" id="vidStats"></div>
-      <div class="card"><div class="reason" id="vidReason" style="border:0"></div><div class="dl"><a class="btn accent" id="dlOmniV" download>Download .omni</a></div></div>
     </div>
   </div>
-</section>
 
-<!-- ============ DECOMPRESS ============ -->
-<section id="dec" class="dec hidden">
-  <label class="drop big card" id="dDrop">
-    <input type="file" id="dIn" accept=".omni" hidden>
-    <div class="t" style="font-size:15px">Drop a .omni file</div>
-    <div class="s">Decodes to PNG, WAV or MP4</div>
-  </label>
-  <div class="card controls">
-    <div class="file-chip" style="flex:1"><span>File</span><b id="dName">none selected</b></div>
-    <span class="lbl" style="margin:0">Vector scale</span>
-    <div class="seg" id="scaleSeg"><button class="on" data-s="1">1×</button><button data-s="2">2×</button><button data-s="4">4×</button></div>
-    <button class="btn primary" id="dGo" disabled>Decompress</button>
+  <!-- Image Studio -->
+  <div id="imgStudio" class="hidden" style="display:flex;flex-direction:column;gap:16px">
+    <div class="card" style="overflow:hidden">
+      <div class="bar">
+        <div class="seg" id="cmpSeg">
+          <button class="on" data-c="orig">Original vs .omni</button>
+          <button data-c="jpeg">JPEG (Same KB) vs .omni</button>
+          <button data-c="alt" id="altBtn">AVIF (Same KB) vs .omni</button>
+        </div>
+        <div class="grow"></div>
+        <div class="seg" id="zoomSeg"><button class="on" data-z="1">Fit</button><button data-z="2">2×</button><button data-z="4">4×</button></div>
+        <button class="tog" id="xrayBtn">X-Ray</button>
+        <button class="tog" id="blindBtn">Blind Test</button>
+      </div>
+      <div class="vp" id="vp" tabindex="0" aria-label="Comparison slider. Use left and right arrow keys.">
+        <div class="layer" id="layerB"><img id="imgB" alt="" draggable="false"></div>
+        <div class="layer" id="layerA"><img id="imgA" alt="" draggable="false"></div>
+        <canvas id="xc"></canvas>
+        <div class="tag l" id="tagA"></div><div class="tag r" id="tagB"></div>
+        <div class="handle" id="handle"><div class="knob" id="knob"><svg viewBox="0 0 16 16" fill="none" stroke="#fff" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6 4 2 8l4 4M10 4l4 4-4 4"/></svg></div></div>
+        <div class="zoomind hidden" id="zind"></div>
+      </div>
+      <div class="turing hidden" id="turing">
+        <span class="q">Which side is the original?</span>
+        <button class="btn sm" data-v="A">A · Left</button><button class="btn sm" data-v="B">B · Right</button>
+        <span class="fb" id="tFb"></span>
+        <span class="score" id="tScore">0/0</span>
+        <button class="btn sm" id="tCopy">Copy Result for X</button>
+      </div>
+      <div class="bd">
+        <div class="xkey hidden" id="xkey"><span><i style="border-color:var(--amber)"></i>Face</span><span><i style="border-color:var(--cyan)"></i>Text / QR</span><span><i style="border-color:var(--rose)"></i>LPIPS</span></div>
+        <div class="bdbar" id="bdbar"></div><div class="legend" id="legend"></div>
+      </div>
+    </div>
+    <div class="stats" id="imgStats"></div>
+    <div class="card" style="overflow:hidden">
+      <table><thead><tr><th>Metric</th><th class="o">.omni</th><th>JPEG · same KB</th><th id="altTh">AVIF · same KB</th></tr></thead><tbody id="mt"></tbody></table>
+      <div class="reason" id="imgReason"></div>
+      <div class="dl"><a class="btn accent" id="dlOmni" download>Download .omni</a><a class="btn hidden" id="dlSvg" download>Download .svg</a></div>
+    </div>
   </div>
-  <div class="banner hidden" id="dErr"><span id="dErrTxt"></span><button id="dErrX">✕</button></div>
-  <div class="card preview hidden" id="dPrev"></div>
-</section>
+
+  <!-- Audio Studio -->
+  <div id="audStudio" class="hidden" style="display:flex;flex-direction:column;gap:16px">
+    <div class="card ab">
+      <div class="abrow">
+        <div class="abswitch" id="abSw"><button class="on" data-s="A">A · Original</button><button data-s="B" class="o">B · .omni</button></div>
+        <button class="btn" id="aPlay">Play</button><button class="btn" id="aRestart">Restart</button>
+        <span class="mono" style="margin-left:auto;color:var(--muted)" id="aTime">0:00 / 0:00</span>
+      </div>
+      <canvas class="wave" id="wave"></canvas>
+      <div class="players">
+        <div>Original<audio id="audA" controls preload="auto" crossorigin="anonymous"></audio></div>
+        <div>.omni decoded<audio id="audB" controls preload="auto" crossorigin="anonymous"></audio></div>
+      </div>
+    </div>
+    <div class="stats" id="audStats"></div>
+    <div class="card"><div class="reason" id="audReason" style="border:0"></div><div class="dl"><a class="btn accent" id="dlOmniA" download>Download .omni</a></div></div>
+  </div>
+
+  <!-- Video Studio -->
+  <div id="vidStudio" class="hidden" style="display:flex;flex-direction:column;gap:16px">
+    <div class="card ab">
+      <div class="vids">
+        <figure><figcaption>Original</figcaption><video id="vidA" muted playsinline preload="auto"></video></figure>
+        <figure><figcaption style="color:var(--accent)">.omni decoded</figcaption><video id="vidB" muted playsinline preload="auto"></video></figure>
+      </div>
+      <div class="abrow">
+        <button class="btn" id="vPlay">Play</button><button class="btn" id="vRestart">Restart</button>
+        <input type="range" class="timeline" id="vSeek" min="0" max="1000" value="0">
+        <span class="mono" style="color:var(--muted)" id="vTime">0:00 / 0:00</span>
+      </div>
+    </div>
+    <div class="stats" id="vidStats"></div>
+    <div class="card"><div class="reason" id="vidReason" style="border:0"></div><div class="dl"><a class="btn accent" id="dlOmniV" download>Download .omni</a></div></div>
+  </div>
+
+  <!-- Auto-Decompress .omni View -->
+  <div id="decStudio" class="hidden" style="display:flex;flex-direction:column;gap:16px">
+    <div class="card dec-view" id="decBody"></div>
+    <div class="stats" id="decStats"></div>
+  </div>
 </main>
 
 <script>
@@ -346,70 +367,291 @@ async function health() {
 }
 health(); setInterval(health, 15000);
 
-/* ---------- Mode ---------- */
-$('modeSeg').addEventListener('click', e => {
-  const b = e.target.closest('button'); if (!b) return;
-  segPick($('modeSeg'), b);
-  $('studio').classList.toggle('hidden', b.dataset.mode !== 'studio');
-  $('dec').classList.toggle('hidden', b.dataset.mode !== 'dec');
-});
-
-/* ---------- Errors ---------- */
-const showErr = (box, txt, m) => { $(txt).textContent = m; $(box).classList.remove('hidden'); };
+/* ---------- Errors & Busy ---------- */
+const showErr = m => { $('errTxt').textContent = m; $('err').classList.remove('hidden'); };
 $('errX').onclick = () => $('err').classList.add('hidden');
-$('dErrX').onclick = () => $('dErr').classList.add('hidden');
 async function apiErr(r) {
   try { const j = await r.json(); return j.detail ? (typeof j.detail === 'string' ? j.detail : JSON.stringify(j.detail)) : `HTTP ${r.status}`; }
   catch { return `HTTP ${r.status} ${r.statusText}`; }
 }
-
-/* ---------- Dropzones ---------- */
-function bindDrop(zone, input, onFile) {
-  input.addEventListener('change', () => input.files[0] && onFile(input.files[0]));
-  ['dragenter', 'dragover'].forEach(t => zone.addEventListener(t, e => { e.preventDefault(); zone.classList.add('over'); }));
-  ['dragleave', 'drop'].forEach(t => zone.addEventListener(t, e => { e.preventDefault(); zone.classList.remove('over'); }));
-  zone.addEventListener('drop', e => { const f = e.dataTransfer.files[0]; f && onFile(f); });
-}
-let srcFile = null;
-bindDrop($('drop'), $('fileIn'), f => {
-  srcFile = f; $('chip').classList.remove('hidden');
-  $('chipName').textContent = f.name; $('chipSize').textContent = fmtB(f.size);
-  $('goBtn').disabled = false; $('err').classList.add('hidden');
-});
-
-/* ---------- Controls ---------- */
-const q = $('q');
-const syncPresets = () => {
-  $('qVal').textContent = q.value;
-  $('presets').querySelectorAll('button').forEach(b => b.classList.toggle('on', b.dataset.q === q.value));
-};
-q.addEventListener('input', syncPresets);
-$('presets').addEventListener('click', e => { const b = e.target.closest('button'); if (b) { q.value = b.dataset.q; syncPresets(); } });
-
-$('goBtn').addEventListener('click', async () => {
-  if (!srcFile) return;
-  const btn = $('goBtn'); btn.disabled = true; btn.innerHTML = '<span class="spin"></span>Compressing…';
-  $('err').classList.add('hidden');
-  const fd = new FormData();
-  fd.append('file', srcFile); fd.append('quality', q.value);
-  fd.append('route', $('route').value); fd.append('engine', $('engine').value);
-  if ($('tkb').value) fd.append('target_kb', $('tkb').value);
-  try {
-    const r = await fetch('/api/compress', { method: 'POST', body: fd });
-    if (!r.ok) throw new Error(await apiErr(r));
-    render(await r.json());
-  } catch (e) { showErr('err', 'errTxt', 'Compression failed — ' + e.message); }
-  finally { btn.disabled = false; btn.textContent = 'Compress'; }
-});
-
-function render(d) {
-  $('emptyState').classList.add('hidden');
-  ['imgStudio', 'audStudio', 'vidStudio'].forEach(id => $(id).classList.add('hidden'));
+function hideAllViews() {
+  ['stage1Card', 'imgStudio', 'audStudio', 'vidStudio', 'decStudio'].forEach(id => $(id).classList.add('hidden'));
+  if ($('imgA')) $('imgA').removeAttribute('src');
+  if ($('imgB')) $('imgB').removeAttribute('src');
   stopAudio(); stopVideo();
+}
+function setBusy(on, title = '', sub = '', pct = null, indet = false) {
+  $('busy').classList.toggle('hidden', !on);
+  if (on) {
+    $('busyTitle').textContent = title;
+    $('busySub').textContent = sub;
+    $('busyPct').textContent = pct == null ? '' : `${Math.round(pct)}%`;
+    const pf = $('progFill');
+    pf.classList.toggle('indet', !!indet);
+    if (!indet) pf.style.width = `${Math.max(2, Math.min(100, pct ?? 0))}%`;
+  }
+}
+
+function xhrPostWithProgress(url, formData, responseType, onProgress, onUploaded) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', url, true);
+    xhr.responseType = responseType;
+    xhr.upload.onprogress = e => {
+      if (e.lengthComputable && onProgress) onProgress(e.loaded, e.total);
+    };
+    xhr.upload.onload = () => { if (onUploaded) onUploaded(); };
+    xhr.onerror = () => reject(new Error('Network error (check server connection)'));
+    xhr.onabort = () => reject(new Error('Upload cancelled'));
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) {
+        resolve({ status: xhr.status, response: xhr.response, getHeader: k => xhr.getResponseHeader(k) });
+      } else {
+        let msg = `HTTP ${xhr.status}`;
+        try {
+          if (responseType === 'json' && xhr.response?.detail) msg = String(xhr.response.detail);
+          else if (responseType === 'blob' && xhr.response) {
+            xhr.response.text().then(t => { try { reject(new Error(JSON.parse(t).detail || msg)); } catch { reject(new Error(t || msg)); } });
+            return;
+          }
+        } catch {}
+        reject(new Error(msg));
+      }
+    };
+    xhr.send(formData);
+  });
+}
+
+/* ---------- Unified Instant Drop / Pick ---------- */
+const fileIn = $('fileIn');
+const triggerPick = () => { fileIn.value = ''; fileIn.click(); };
+$('heroDrop').addEventListener('click', triggerPick);
+$('uploadNewBtn').addEventListener('click', triggerPick);
+fileIn.addEventListener('change', () => fileIn.files[0] && handleFile(fileIn.files[0]));
+
+let dragDepth = 0;
+window.addEventListener('dragenter', e => { e.preventDefault(); dragDepth++; $('dragOverlay').classList.remove('hidden'); });
+window.addEventListener('dragover', e => { e.preventDefault(); });
+window.addEventListener('dragleave', e => { e.preventDefault(); dragDepth = Math.max(0, dragDepth - 1); if (!dragDepth) $('dragOverlay').classList.add('hidden'); });
+window.addEventListener('drop', e => {
+  e.preventDefault(); dragDepth = 0; $('dragOverlay').classList.add('hidden');
+  const f = e.dataTransfer?.files?.[0];
+  if (f) handleFile(f);
+});
+
+let lastOmniFile = null;
+let decUrl = null;
+let decScale = 1;
+
+async function handleFile(f) {
+  $('landing').classList.add('hidden');
+  $('strip').classList.remove('hidden');
+  $('chipName').textContent = f.name;
+  $('chipSize').textContent = fmtB(f.size);
+  $('err').classList.add('hidden');
+  hideAllViews();
+
+  const isOmni = f.name.toLowerCase().endsWith('.omni');
+  $('modeTag').textContent = isOmni ? 'AUTO-DECOMPRESS' : 'AUTO-COMPRESS';
+  if (f.size === 0) {
+    showErr('File is empty (0 bytes).');
+    return;
+  }
+  if (!isOmni && f.type && f.type.startsWith('image/') && f.type !== 'image/gif') {
+    const dim = await new Promise(res => {
+      const url = URL.createObjectURL(f);
+      const im = new Image();
+      im.onload = () => { URL.revokeObjectURL(url); res({ w: im.naturalWidth, h: im.naturalHeight }); };
+      im.onerror = () => { URL.revokeObjectURL(url); res(null); };
+      im.src = url;
+    });
+    if (dim && Math.min(dim.w, dim.h) < 64) {
+      showErr(`Image is too small (${dim.w}×${dim.h} px). Minimum size for .omni compression is 64×64 px.`);
+      return;
+    }
+  }
+  if (isOmni) {
+    lastOmniFile = f;
+    decScale = 1;
+    await runDecompress(f, 1);
+  } else {
+    await runCompress(f);
+  }
+}
+
+let lastCompressedJobId = null;
+
+async function runCompress(f) {
+  setBusy(true, 'Uploading…', `0 B / ${fmtB(f.size)}`, 0, false);
+  const fd = new FormData();
+  fd.append('file', f);
+  fd.append('quality', '50');
+  fd.append('route', 'auto');
+  fd.append('engine', 'auto');
+  fd.append('include_preview', 'false');
+  let timer = null;
+  try {
+    const res = await xhrPostWithProgress(
+      '/api/compress', fd, 'json',
+      (loaded, total) => {
+        const pct = total > 0 ? (loaded / total) * 100 : 0;
+        if (pct < 99.5) {
+          setBusy(true, 'Uploading…', `${fmtB(loaded)} / ${fmtB(total)}`, pct, false);
+        } else {
+          setBusy(true, 'Encoding to .omni…', 'Upload complete · Running neural GPU encoder', null, true);
+        }
+      },
+      () => {
+        const tProc = performance.now();
+        setBusy(true, 'Encoding to .omni…', 'Upload complete · Running neural GPU encoder (0.0s)', null, true);
+        timer = setInterval(() => {
+          const s = ((performance.now() - tProc) / 1000).toFixed(1);
+          $('busySub').textContent = `Upload complete · Running neural GPU encoder (${s}s)`;
+        }, 250);
+      }
+    );
+    renderStage1Encoded(res.response);
+  } catch (e) {
+    showErr('Compression failed — ' + e.message);
+  } finally {
+    if (timer) clearInterval(timer);
+    setBusy(false);
+  }
+}
+
+function renderStage1Encoded(d) {
+  hideAllViews();
+  lastCompressedJobId = d.job_id;
+  $('stage1Card').classList.remove('hidden');
+  const ratioTxt = fx(d.compression_ratio, 1) + '× smaller';
+  const rows = [
+    ['Original', fmtB(d.original_bytes)],
+    ['.omni Size', fmtB(d.omni_bytes), 1],
+    ['Ratio (vs file)', ratioTxt, 1],
+    ['Encode Time', fx(d.encode_seconds, 2) + 's', 1],
+    ['Route', esc(d.route)],
+  ];
+  stats($('stage1Stats'), rows);
+  const reason = `<b>Stage 1 Complete — Ready to download .omni!</b> · <b>Route:</b> ${esc(d.route)} — ${esc(d.router_reason || '')}` +
+    (d.extra?.actual_engine ? ` · <b>Engine:</b> ${esc(d.extra.actual_engine)}` : '');
+  $('stage1Reason').innerHTML = reason;
+  $('stage1Dl').href = d.download_url;
+  $('stage1Dl').download = d.omni_filename;
+}
+
+$('stage2InspectBtn').addEventListener('click', async () => {
+  if (!lastCompressedJobId) return;
+  $('err').classList.add('hidden');
+  const t0 = performance.now();
+  setBusy(true, 'Decoding .omni & building A/B preview…', 'Running Stage 2 on-demand decode & codec comparison (0.0s)', null, true);
+  const timer = setInterval(() => {
+    const s = ((performance.now() - t0) / 1000).toFixed(1);
+    $('busySub').textContent = `Running Stage 2 on-demand decode & codec comparison (${s}s)`;
+  }, 250);
+  try {
+    let r = null;
+    let lastErr = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        r = await fetch(`/api/inspect/${encodeURIComponent(lastCompressedJobId)}`, { method: 'POST' });
+        lastErr = null;
+        break;
+      } catch (netErr) {
+        lastErr = netErr;
+        if (attempt === 0) await new Promise(res => setTimeout(res, 1200));
+      }
+    }
+    if (lastErr) throw lastErr;
+    if (!r.ok) throw new Error(await apiErr(r));
+    $('err').classList.add('hidden');
+    await renderCompressed(await r.json());
+  } catch (e) {
+    showErr('Inspection failed — ' + e.message);
+  } finally {
+    clearInterval(timer);
+    setBusy(false);
+  }
+});
+
+async function runDecompress(f, scale = 1) {
+  setBusy(true, 'Uploading .omni…', `0 B / ${fmtB(f.size)}`, 0, false);
+  const fd = new FormData();
+  fd.append('file', f);
+  fd.append('scale', String(scale));
+  let timer = null;
+  try {
+    const t0 = performance.now();
+    const res = await xhrPostWithProgress(
+      '/api/decompress', fd, 'blob',
+      (loaded, total) => {
+        const pct = total > 0 ? (loaded / total) * 100 : 0;
+        if (pct < 99.5) {
+          setBusy(true, 'Uploading .omni…', `${fmtB(loaded)} / ${fmtB(total)}`, pct, false);
+        } else {
+          setBusy(true, 'Decompressing .omni…', 'Verifying CRC32 & reconstructing original media', null, true);
+        }
+      },
+      () => {
+        const tProc = performance.now();
+        setBusy(true, 'Decompressing .omni…', 'Verifying CRC32 & reconstructing original media (0.0s)', null, true);
+        timer = setInterval(() => {
+          const s = ((performance.now() - tProc) / 1000).toFixed(1);
+          $('busySub').textContent = `Verifying CRC32 & reconstructing original media (${s}s)`;
+        }, 250);
+      }
+    );
+    const blob = res.response;
+    const ms = performance.now() - t0;
+    const route = res.getHeader('x-omni-route') || 'AUTO';
+    const type = (res.getHeader('content-type') || blob.type || '').toLowerCase();
+    const cd = res.getHeader('content-disposition') || '';
+    const m = cd.match(/filename\*?=(?:UTF-8'')?"?([^";]+)"?/i);
+    const ext = type.includes('audio') || type.includes('wav') ? 'wav' : type.includes('video') || type.includes('mp4') ? 'mp4' : 'png';
+    const name = m ? decodeURIComponent(m[1]) : f.name.replace(/\.omni$/i, '') + '.' + ext;
+    if (decUrl) URL.revokeObjectURL(decUrl);
+    decUrl = URL.createObjectURL(blob);
+
+    $('decStudio').classList.remove('hidden');
+    const media = ext === 'wav' ? `<audio controls src="${decUrl}"></audio>`
+      : ext === 'mp4' ? `<video controls playsinline src="${decUrl}"></video>`
+      : `<img src="${decUrl}" alt="Decoded .omni" draggable="false">`;
+    const vecBtns = route === 'IMAGE_VECTOR'
+      ? `<div class="seg" id="vecScale">${[1, 2, 4].map(s => `<button class="${s === scale ? 'on' : ''}" data-s="${s}">${s}× vector</button>`).join('')}</div>`
+      : '';
+    $('decBody').innerHTML = media + `<div class="abrow" style="width:100%">
+      <span class="mono" style="color:var(--muted)">${esc(name)} · ${esc(route)}</span>
+      ${vecBtns}
+      <a class="btn accent" style="margin-left:auto" href="${decUrl}" download="${esc(name)}">Download ${esc(ext.toUpperCase())}</a>
+    </div>`;
+    const im = $('decBody').querySelector('img');
+    if (im) im.addEventListener('dragstart', e => e.preventDefault());
+    const vs = $('vecScale');
+    if (vs) vs.addEventListener('click', e => {
+      const b = e.target.closest('button');
+      if (b && lastOmniFile) { decScale = +b.dataset.s; runDecompress(lastOmniFile, decScale); }
+    });
+    stats($('decStats'), [
+      ['.omni Input', fmtB(f.size)],
+      ['Restored', fmtB(blob.size), 1],
+      ['Route', esc(route)],
+      ['Decode Time', (ms / 1000).toFixed(2) + 's', 1],
+    ]);
+  } catch (e) {
+    showErr('Decompression failed — ' + e.message);
+  } finally {
+    if (timer) clearInterval(timer);
+    setBusy(false);
+  }
+}
+
+async function renderCompressed(d) {
+  hideAllViews();
   const reason = `<b>Route:</b> ${esc(d.route)} — ${esc(d.router_reason || '')}` +
     (d.extra?.actual_engine ? ` · <b>Engine:</b> ${esc(d.extra.actual_engine)}` : '') +
-    (d.extra?.ui_mode ? ` · <b>UI mode:</b> ${esc(d.extra.ui_mode)}` : '');
-  if (d.media_type === 'image') renderImage(d, reason);
+    (d.extra?.ui_mode ? ` · <b>UI mode:</b> ${esc(d.extra.ui_mode)}` : '') +
+    (d.extra?.has_alpha ? ' · <b>Alpha:</b> Preserved' : '') +
+    (d.extra?.qr_boxes?.length ? ` · <b>QR Lossless Guard:</b> ${d.extra.qr_boxes.length}` : '');
+  if (d.media_type === 'image') await renderImage(d, reason);
   else if (d.media_type === 'audio') renderAudio(d, reason);
   else renderVideo(d, reason);
 }
@@ -420,14 +662,32 @@ function render(d) {
 const vp = $('vp'), imgA = $('imgA'), imgB = $('imgB'), layerA = $('layerA'), xc = $('xc');
 const V = { d: null, split: 50, zoom: 1, px: 0, py: 0, cmp: 'orig', xray: false, blind: false, swap: false, voted: false, right: 0, total: 0 };
 
-function renderImage(d, reason) {
-  V.d = d; $('imgStudio').classList.remove('hidden');
+async function renderImage(d, reason) {
+  V.d = d;
+  const bust = `?v=${encodeURIComponent(d.job_id || Date.now())}`;
+  d.original_url = d.original_url.split('?')[0] + bust;
+  d.decoded_url = d.decoded_url.split('?')[0] + bust;
+  if (d.matched_jpeg_url) d.matched_jpeg_url = d.matched_jpeg_url.split('?')[0] + bust;
+  if (d.matched_avif_url) d.matched_avif_url = d.matched_avif_url.split('?')[0] + bust;
+
   vp.style.aspectRatio = `${d.width} / ${d.height}`;
-  vp.style.maxHeight = '72vh';
+  vp.style.maxHeight = '74vh';
   const alt = d.matched_alt_format || 'AVIF';
-  $('altBtn').textContent = `${alt} (Same KB) vs .omni`; $('altTh').textContent = `${alt} · same KB`;
+  const szTag = fmtB(d.omni_bytes);
+  $('altBtn').textContent = `${alt} (forced to ${szTag}) vs .omni`;
+  $('altTh').textContent = `${alt} (at ${szTag})`;
+  const jpegTh = $('mt')?.closest('table')?.querySelector('thead th:nth-child(3)');
+  if (jpegTh) jpegTh.textContent = `JPEG (at ${szTag})`;
   V.split = 50; setZoom(1); setCmp(V.blind ? 'orig' : V.cmp);
   if (V.blind) newRound();
+
+  // Wait for BOTH new images to finish loading before unhiding so old image NEVER flashes!
+  await Promise.all([imgA, imgB].map(im => new Promise(res => {
+    if (im.complete && im.naturalWidth > 0) return res();
+    im.onload = res; im.onerror = res;
+    setTimeout(res, 4000);
+  })));
+  $('imgStudio').classList.remove('hidden');
 
   const m = d.metrics || {}, o = m.omni || {}, j = m.matched_jpeg || {}, a = m.matched_avif || {};
   stats($('imgStats'), [
@@ -442,7 +702,7 @@ function renderImage(d, reason) {
     const vals = [o[k], j[k], a[k]], nums = vals.filter(v => typeof v === 'number');
     const best = nums.length ? (dir === 'hi' ? Math.max(...nums) : Math.min(...nums)) : null;
     return `<tr><td>${lab}</td>${vals.map(v => `<td class="${v === best && nums.length > 1 ? 'best' : ''}">${f(v)}</td>`).join('')}</tr>`;
-  }).join('') + `<tr><td>Codec quality</td><td>q${q.value}</td><td>q${d.matched_jpeg_q ?? '—'}</td><td>q${d.matched_avif_q ?? '—'}</td></tr>`;
+  }).join('') + `<tr><td>Operating point</td><td>Auto Perceptual</td><td>q${d.matched_jpeg_q ?? '—'}</td><td>q${d.matched_avif_q ?? '—'}</td></tr>`;
   $('imgReason').innerHTML = reason;
   $('dlOmni').href = d.download_url; $('dlOmni').setAttribute('download', d.omni_filename || 'file.omni');
   $('dlSvg').classList.toggle('hidden', !d.svg_download_url);
@@ -479,7 +739,6 @@ $('cmpSeg').addEventListener('click', e => { const b = e.target.closest('button'
 
 function setZoom(z) {
   const r = vp.getBoundingClientRect(), cx = r.width * V.split / 100, cy = r.height / 2;
-  // keep the point under the split handle anchored
   const ix = (cx - V.px) / V.zoom, iy = (cy - V.py) / V.zoom;
   V.zoom = z; V.px = cx - ix * z; V.py = cy - iy * z;
   segPick($('zoomSeg'), $('zoomSeg').querySelector(`[data-z="${z}"]`));
@@ -513,14 +772,15 @@ function drawXray() {
   xc.width = Math.round(r.width * dpr); xc.height = Math.round(r.height * dpr);
   const g = xc.getContext('2d'); g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, r.width, r.height);
   if (!V.xray || !V.d) return;
-  const boxes = V.d.extra?.roi_boxes || [], k = r.width / V.d.width * V.zoom;
-  const col = { face: '#fbbf24', text: '#22d3ee', lpips: '#fb7185' };
+  const boxes = [...(V.d.extra?.roi_boxes || []), ...(V.d.extra?.qr_boxes || [])];
+  const k = r.width / V.d.width * V.zoom;
+  const col = { face: '#fbbf24', text: '#22d3ee', qr: '#34d399', lpips: '#fb7185' };
   g.font = '600 10px ' + getComputedStyle(document.body).getPropertyValue('--mono'); g.lineWidth = 1.5;
   for (const b of boxes) {
     const x = b.x1 * k + V.px, y = b.y1 * k + V.py, w = (b.x2 - b.x1) * k, h = (b.y2 - b.y1) * k, c = col[b.kind] || '#fafafa';
     g.strokeStyle = c; g.fillStyle = c + '1f';
     g.fillRect(x, y, w, h); g.strokeRect(Math.round(x) + .5, Math.round(y) + .5, Math.round(w), Math.round(h));
-    const lab = `${b.kind} ${fmtB(b.bytes)}`, tw = g.measureText(lab).width + 8;
+    const lab = `${b.kind}${b.bytes ? ' ' + fmtB(b.bytes) : ''}`, tw = g.measureText(lab).width + 8;
     g.fillStyle = c; g.fillRect(x, y - 15, tw, 15); g.fillStyle = '#09090b'; g.fillText(lab, x + 4, y - 4);
   }
 }
@@ -529,7 +789,6 @@ $('xrayBtn').addEventListener('click', () => {
 });
 new ResizeObserver(applyView).observe(vp);
 
-/* Pointer: knob / click = split; zoomed body drag = pan. Safari-safe. */
 let drag = null;
 vp.addEventListener('dragstart', e => e.preventDefault());
 vp.addEventListener('selectstart', e => e.preventDefault());
@@ -600,10 +859,19 @@ function renderAudio(d, reason) {
   $('audStudio').classList.remove('hidden');
   audA.src = d.original_media_url; audB.src = d.decoded_media_url; setSide('A');
   const o = d.metrics?.omni || {};
-  stats($('audStats'), [
-    ['Original', fmtB(o.original_bytes ?? d.original_bytes)], ['.omni', fmtB(o.compressed_bytes ?? d.omni_bytes), 1],
-    ['Bitrate', fx(o.bitrate_kbps, 2) + ' kbps', 1], ['vs WAV', fx(o.ratio_vs_wav, 1) + '× smaller', 1],
-    ['SI-SDR', fx(o.si_sdr_db, 2) + ' dB'], ['Log-spec L1', fx(o.log_spec_l1, 3)], ['Duration', fx(o.duration_s, 1) + 's']]);
+  const ratioOrig = d.compression_ratio ?? o.ratio_vs_original;
+  const items = [
+    ['Original', fmtB(o.original_bytes ?? d.original_bytes)],
+    ['.omni', fmtB(o.compressed_bytes ?? d.omni_bytes), 1],
+    ['Ratio (vs file)', fx(ratioOrig, 1) + '× smaller', 1],
+    ['Bitrate', fx(o.bitrate_kbps, 1) + ' kbps', 1],
+    ['Channels', o.channels === 2 ? 'Stereo' : 'Mono'],
+    ['Duration', fx(o.duration_s, 1) + 's'],
+  ];
+  if (o.ratio_vs_wav && Math.abs(o.ratio_vs_wav - ratioOrig) > 1.5) {
+    items.splice(3, 0, ['vs Raw WAV', fx(o.ratio_vs_wav, 1) + '×']);
+  }
+  stats($('audStats'), items);
   $('audReason').innerHTML = reason;
   $('dlOmniA').href = d.download_url; $('dlOmniA').setAttribute('download', d.omni_filename || 'file.omni');
   drawWave();
@@ -635,7 +903,6 @@ function pauseAudio() { audA.pause(); audB.pause(); $('aPlay').textContent = 'Pl
 function stopAudio() { pauseAudio(); cancelAnimationFrame(AU.loop); AU.loop = 0; }
 $('aPlay').addEventListener('click', () => audA.paused ? playAudio() : pauseAudio());
 $('aRestart').addEventListener('click', () => { audA.currentTime = audB.currentTime = 0; playAudio(); });
-// keep native controls in lockstep
 audA.addEventListener('seeked', () => { if (Math.abs(audB.currentTime - audA.currentTime) > .05) audB.currentTime = audA.currentTime; });
 audA.addEventListener('play', () => { if (audB.paused) { wireAudio(); audB.currentTime = audA.currentTime; audB.play().catch(() => {}); $('aPlay').textContent = 'Pause'; loopWave(); } });
 audA.addEventListener('pause', () => { audB.pause(); $('aPlay').textContent = 'Play'; });
@@ -705,40 +972,6 @@ $('vSeek').addEventListener('input', e => {
   vidA.currentTime = vidB.currentTime = t; $('vTime').textContent = `${fmtT(t)} / ${fmtT(vidA.duration)}`;
 });
 $('vSeek').addEventListener('change', () => { seeking = false; });
-
-/* =====================================================
-   DECOMPRESS
-   ===================================================== */
-let omniFile = null, decUrl = null, scale = 1;
-bindDrop($('dDrop'), $('dIn'), f => {
-  omniFile = f; $('dName').textContent = `${f.name} · ${fmtB(f.size)}`; $('dGo').disabled = false; $('dErr').classList.add('hidden');
-});
-$('scaleSeg').addEventListener('click', e => { const b = e.target.closest('button'); if (b) { scale = +b.dataset.s; segPick($('scaleSeg'), b); } });
-$('dGo').addEventListener('click', async () => {
-  if (!omniFile) return;
-  const btn = $('dGo'); btn.disabled = true; btn.innerHTML = '<span class="spin"></span>Decoding…';
-  $('dErr').classList.add('hidden');
-  const fd = new FormData(); fd.append('file', omniFile); fd.append('scale', String(scale));
-  try {
-    const t0 = performance.now();
-    const r = await fetch('/api/decompress', { method: 'POST', body: fd });
-    if (!r.ok) throw new Error(await apiErr(r));
-    const blob = await r.blob(), ms = performance.now() - t0;
-    const type = (r.headers.get('content-type') || blob.type || '').toLowerCase();
-    const cd = r.headers.get('content-disposition') || '', m = cd.match(/filename\*?=(?:UTF-8'')?"?([^";]+)"?/i);
-    const ext = type.includes('audio') || type.includes('wav') ? 'wav' : type.includes('video') || type.includes('mp4') ? 'mp4' : 'png';
-    const name = m ? decodeURIComponent(m[1]) : omniFile.name.replace(/\.omni$/i, '') + '.' + ext;
-    if (decUrl) URL.revokeObjectURL(decUrl); decUrl = URL.createObjectURL(blob);
-    const p = $('dPrev'); p.classList.remove('hidden');
-    const media = ext === 'wav' ? `<audio controls src="${decUrl}"></audio>`
-      : ext === 'mp4' ? `<video controls playsinline src="${decUrl}"></video>`
-      : `<img src="${decUrl}" alt="Decoded" draggable="false">`;
-    p.innerHTML = media + `<div class="abrow" style="width:100%"><span class="mono" style="color:var(--muted)">${esc(name)} · ${fmtB(blob.size)} · ${(ms / 1000).toFixed(2)}s${scale !== 1 ? ` · ${scale}× vector` : ''}</span>
-      <a class="btn accent" style="margin-left:auto" href="${decUrl}" download="${esc(name)}">Download</a></div>`;
-    const im = p.querySelector('img'); if (im) im.addEventListener('dragstart', e => e.preventDefault());
-  } catch (e) { showErr('dErr', 'dErrTxt', 'Decompression failed — ' + e.message); }
-  finally { btn.disabled = false; btn.textContent = 'Decompress'; }
-});
 })();
 </script>
 </body>

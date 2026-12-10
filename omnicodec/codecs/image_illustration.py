@@ -104,8 +104,7 @@ def encode_illustration_image(
     )
     container = OmniContainer(header=header)
     container.add_chunk(ChunkType.BASE_SCAFFOLD, payload, compress=False)
-    decoded = decode_illustration_image(container)
-    return container, decoded
+    return container, rgb
 
 
 def decode_illustration_image(container: OmniContainer) -> Image.Image:

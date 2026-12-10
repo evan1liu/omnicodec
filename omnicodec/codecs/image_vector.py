@@ -53,7 +53,13 @@ def _render_svg_to_image(svg_text: str, width: int, height: int) -> Image.Image:
         width=width,
         height=height,
     )
-    return Image.open(io.BytesIO(png_bytes)).convert("RGB")
+    im = Image.open(io.BytesIO(png_bytes))
+    if im.mode in {"RGBA", "LA"}:
+        rgba = im.convert("RGBA")
+        bg = Image.new("RGB", rgba.size, (255, 255, 255))
+        bg.paste(rgba, mask=rgba.split()[3])
+        return bg
+    return im.convert("RGB")
 
 
 def encode_vector_image(
@@ -140,11 +146,27 @@ def encode_vector_image(
 
     preview = _render_svg_to_image(svg_min, width, height)
 
-    # Compute fast RMSE / PSNR check against original
+    # Compute strict whole-image PSNR + worst 128x128 tile PSNR + active-edge MAE!
+    # Whole-image PSNR alone is blind to mangled letters or erased clouds on a flat backdrop.
     orig_arr = np.asarray(image.convert("RGB"), dtype=np.float32)
     prev_arr = np.asarray(preview, dtype=np.float32)
-    mse = float(np.mean((orig_arr - prev_arr) ** 2))
+    sq_diff = (orig_arr - prev_arr) ** 2
+    mse = float(np.mean(sq_diff))
     psnr = 99.0 if mse < 1e-6 else float(10.0 * np.log10((255.0**2) / mse))
+
+    worst_tile_psnr = psnr
+    th_sz = 128
+    for ty in range(0, height, th_sz):
+        for tx in range(0, width, th_sz):
+            tmse = float(np.mean(sq_diff[ty : min(height, ty + th_sz), tx : min(width, tx + th_sz)]))
+            tpsnr = 99.0 if tmse < 1e-6 else float(10.0 * np.log10((255.0**2) / tmse))
+            if tpsnr < worst_tile_psnr:
+                worst_tile_psnr = tpsnr
+
+    gx = np.abs(np.diff(orig_arr, axis=1, prepend=orig_arr[:, :1, :])).max(axis=2)
+    gy = np.abs(np.diff(orig_arr, axis=0, prepend=orig_arr[:1, :, :])).max(axis=2)
+    edge_mask = (gx + gy) > 12.0
+    nonflat_mae = float(np.mean(np.abs(orig_arr[edge_mask] - prev_arr[edge_mask]))) if np.any(edge_mask) else 0.0
 
     header = OmniHeader(
         route=OmniRoute.IMAGE_VECTOR,
@@ -157,6 +179,8 @@ def encode_vector_image(
         extra={
             "svg_chars": len(svg_min),
             "estimated_psnr": round(psnr, 2),
+            "worst_tile_psnr": round(worst_tile_psnr, 2),
+            "nonflat_mae": round(nonflat_mae, 2),
             "scalable": True,
         },
     )

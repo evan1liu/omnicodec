@@ -15,7 +15,7 @@ import zstandard as zstd
 MAGIC = b"OMNI"
 FORMAT_VERSION = 1
 
-_ZSTD_COMPRESSOR = zstd.ZstdCompressor(level=6)
+_ZSTD_COMPRESSOR = zstd.ZstdCompressor(level=3)
 _ZSTD_DECOMPRESSOR = zstd.ZstdDecompressor()
 
 
@@ -63,6 +63,8 @@ class ChunkType(IntEnum):
     VIDEO_AUDIO_STREAM = 8
     VIDEO_MASK_STREAM = 9
     EXTRA_BLOB = 10
+    ALPHA_MASK = 11
+    LOSSLESS_PATCHES = 12
 
 
 class ChunkCompression(IntEnum):

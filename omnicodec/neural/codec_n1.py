@@ -248,7 +248,7 @@ class OmniCodecN1(nn.Module):
         pad_h = (64 - (h % 64)) % 64
         pad_w = (64 - (w % 64)) % 64
         if pad_h or pad_w:
-            t = F.pad(t, (0, pad_w, 0, pad_h), mode="reflect")
+            t = F.pad(t, (0, pad_w, 0, pad_h), mode="replicate")
         return t, h, w
 
     @torch.no_grad()
