@@ -19,7 +19,9 @@ from pathlib import Path
 from typing import Any
 
 import cv2
+import msgpack
 import numpy as np
+import torch
 from PIL import Image
 
 from omnicodec.codecs.audio import decode_audio_container, encode_audio_array, load_audio_file, save_audio_file
@@ -27,7 +29,119 @@ from omnicodec.codecs.image_photo import decode_photo_image, encode_photo_image
 from omnicodec.codecs.restorer import restore_scaffold
 from omnicodec.codecs.roi import _make_feathered_mask, detect_face_boxes
 from omnicodec.container import ChunkType, OmniContainer, OmniHeader, OmniRoute
+from omnicodec.metrics import get_device
 from omnicodec.router import RouteDecision, probe_video, route_video
+
+_VIDEO_N1_CACHE: dict[str, Any] = {"path": None, "mtime": 0.0, "model": None}
+
+
+def _get_video_n1_model() -> Any | None:
+    from omnicodec.neural.video_n1 import OmniVideoN1, find_video_n1_checkpoint
+
+    p = find_video_n1_checkpoint()
+    if p is None:
+        return None
+    mt = p.stat().st_mtime
+    if _VIDEO_N1_CACHE["path"] != str(p) or _VIDEO_N1_CACHE["mtime"] != mt:
+        _VIDEO_N1_CACHE["model"] = OmniVideoN1.load_checkpoint(p, device=get_device())
+        _VIDEO_N1_CACHE["path"] = str(p)
+        _VIDEO_N1_CACHE["mtime"] = mt
+    return _VIDEO_N1_CACHE["model"]
+
+
+def encode_video_neural_n1(
+    video_path: str | Path,
+    quality: int = 50,
+    gop_size: int = 16,
+    max_dim: int = 640,
+) -> tuple[OmniContainer, RouteDecision]:
+    """Pure End-to-End Neural Video Codec (I-frames via Unified Neural Image + P-frames via OmniVideo-N1 DCVC rANS)."""
+    model = _get_video_n1_model()
+    if model is None:
+        raise FileNotFoundError("models/omni_video_n1.pt not found — train Stage 3 OmniVideo-N1 first.")
+
+    orig_p = Path(video_path)
+    orig_size = orig_p.stat().st_size
+    cap = cv2.VideoCapture(str(orig_p))
+    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    fps = float(cap.get(cv2.CAP_PROP_FPS) or 24.0)
+    frames_rgb: list[np.ndarray] = []
+    while True:
+        ok, bgr = cap.read()
+        if not ok or bgr is None:
+            break
+        frames_rgb.append(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+    cap.release()
+    if not frames_rgb:
+        raise ValueError(f"Empty video file: {orig_p}")
+
+    # Align encoded resolution to multiples of 16 for neural flow & context pyramids
+    scale = min(1.0, float(max_dim) / float(max(width, height)))
+    ew = max(64, (int(round(width * scale)) // 16) * 16)
+    eh = max(64, (int(round(height * scale)) // 16) * 16)
+    duration_ms = int(round((len(frames_rgb) / max(1.0, fps)) * 1000.0))
+
+    dev = next(model.parameters()).device
+    i_frames: list[bytes] = []
+    p_frames: list[bytes] = []
+    frame_types: list[str] = []
+    ref_t: torch.Tensor | None = None
+    ref_feat: torch.Tensor | None = None
+
+    for idx, fr in enumerate(frames_rgb):
+        fr_r = cv2.resize(fr, (ew, eh), interpolation=cv2.INTER_AREA) if (fr.shape[1] != ew or fr.shape[0] != eh) else fr
+        if idx % gop_size == 0 or ref_t is None:
+            ic, _ = encode_photo_image(Image.fromarray(fr_r, mode="RGB"), quality=max(50, quality), enable_roi=False)
+            ib = ic.to_bytes()
+            i_frames.append(ib)
+            frame_types.append("I")
+            dec_im, _ = decode_photo_image(OmniContainer.from_bytes(ib))
+            dec_np = np.asarray(dec_im.resize((ew, eh), Image.Resampling.LANCZOS), dtype=np.float32) / 255.0
+            ref_t = torch.from_numpy(dec_np).permute(2, 0, 1).unsqueeze(0).to(dev)
+            ref_feat = None
+        else:
+            cur_t = torch.from_numpy(fr_r.astype(np.float32) / 255.0).permute(2, 0, 1).unsqueeze(0).to(dev)
+            pb, x_hat, f_out = model.compress_p_frame(cur_t, ref_t, ref_feat)
+            p_frames.append(pb)
+            frame_types.append("P")
+            ref_t, ref_feat = x_hat, f_out
+
+    packed = msgpack.packb(
+        {"types": frame_types, "i_frames": i_frames, "p_frames": p_frames, "ew": ew, "eh": eh},
+        use_bin_type=True,
+    )
+    audio_omni = _extract_and_compress_audio(orig_p, quality=quality, force_speech=False)
+    dec = RouteDecision(
+        route=OmniRoute.VIDEO_GENERAL,
+        confidence=0.98,
+        reason=f"Pure Neural OmniVideo-N1 DCVC ({len(i_frames)} I-frames + {len(p_frames)} contextual rANS P-frames)",
+        features={"fps": round(fps, 2), "total_frames": float(len(frames_rgb))},
+    )
+    header = OmniHeader(
+        route=OmniRoute.VIDEO_GENERAL,
+        quality=quality,
+        width=width,
+        height=height,
+        fps=fps,
+        duration_ms=duration_ms,
+        original_size_bytes=orig_size,
+        original_format=orig_p.suffix.lstrip("."),
+        model_id="omni-video-n1-dcvc+omniaudio-v2",
+        extra={
+            "codec": "omni_video_n1",
+            "encoded_size": [ew, eh],
+            "gop_size": gop_size,
+            "num_frames": len(frames_rgb),
+            "has_audio": audio_omni is not None,
+            "router_reason": dec.reason,
+        },
+    )
+    container = OmniContainer(header=header)
+    container.add_chunk(ChunkType.VIDEO_BASE_STREAM, packed, compress=False)
+    if audio_omni is not None:
+        container.add_chunk(ChunkType.VIDEO_AUDIO_STREAM, audio_omni, compress=False)
+    return container, dec
 
 
 def _has_audio_stream(video_path: Path) -> bool:
@@ -264,6 +378,8 @@ def encode_video_file(
     and compress at 99% human-indistinguishable perceptual quality into `.omni`.
     """
     orig_p = Path(video_path)
+    if (route_override or "").lower().strip() in {"neural_n1", "neural-n1", "dcvc"}:
+        return encode_video_neural_n1(orig_p, quality=quality)
     orig_size = orig_p.stat().st_size
     q = max(1, min(100, int(quality)))
 
@@ -562,6 +678,51 @@ def decode_video_container(
     base_stream = container.get_chunk(ChunkType.VIDEO_BASE_STREAM)
     if base_stream is None:
         raise ValueError("Missing VIDEO_BASE_STREAM chunk in video .omni container")
+
+    # Decode Pure Neural OmniVideo-N1 DCVC bitstreams seamlessly!
+    if extra.get("codec") == "omni_video_n1":
+        model = _get_video_n1_model()
+        if model is None:
+            raise FileNotFoundError("models/omni_video_n1.pt required to decode an OmniVideo-N1 .omni container.")
+        rec = msgpack.unpackb(base_stream, raw=False)
+        ew, eh = int(rec["ew"]), int(rec["eh"])
+        dev = next(model.parameters()).device
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            audio_wav_path: Path | None = None
+            audio_bytes = container.get_chunk(ChunkType.VIDEO_AUDIO_STREAM)
+            if audio_bytes:
+                wav, sr = decode_audio_container(OmniContainer.from_bytes(audio_bytes))
+                audio_wav_path = tmp / "audio.wav"
+                save_audio_file(audio_wav_path, wav, sr)
+            raw_mp4 = tmp / "n1_raw.mp4"
+            writer = cv2.VideoWriter(str(raw_mp4), cv2.VideoWriter_fourcc(*"mp4v"), fps, (header.width, header.height))
+            i_it = iter(rec["i_frames"])
+            p_it = iter(rec["p_frames"])
+            ref_t: torch.Tensor | None = None
+            ref_feat: torch.Tensor | None = None
+            for ftype in rec["types"]:
+                if ftype == "I":
+                    dec_im, _ = decode_photo_image(OmniContainer.from_bytes(next(i_it)))
+                    dec_np = np.asarray(dec_im.resize((ew, eh), Image.Resampling.LANCZOS), dtype=np.float32) / 255.0
+                    ref_t = torch.from_numpy(dec_np).permute(2, 0, 1).unsqueeze(0).to(dev)
+                    ref_feat = None
+                    frame_rgb = np.clip(np.round(dec_np * 255.0), 0, 255).astype(np.uint8)
+                else:
+                    assert ref_t is not None
+                    x_hat, f_out = model.decompress_p_frame(next(p_it), ref_t, ref_feat)
+                    ref_t, ref_feat = x_hat, f_out
+                    frame_rgb = np.clip(np.round(x_hat[0].detach().cpu().permute(1, 2, 0).numpy() * 255.0), 0, 255).astype(np.uint8)
+                if (ew, eh) != (header.width, header.height):
+                    frame_rgb = _sharpen_upscale(frame_rgb, header.width, header.height)
+                writer.write(cv2.cvtColor(frame_rgb, cv2.COLOR_RGB2BGR))
+            writer.release()
+            cmd = ["ffmpeg", "-y", "-v", "error", "-i", str(raw_mp4)]
+            if audio_wav_path:
+                cmd += ["-i", str(audio_wav_path), "-c:a", "aac", "-b:a", "128k", "-shortest"]
+            cmd += ["-c:v", "libx264", "-crf", "16", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(out_path)]
+            subprocess.run(cmd, check=True)
+        return out_path
 
     with tempfile.TemporaryDirectory() as tmpdir:
         tmp = Path(tmpdir)

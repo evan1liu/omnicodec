@@ -1244,7 +1244,7 @@ def encode_audio_array(
                 container.add_chunk(ChunkType.AUDIO_TOKENS, blob, compress=comp_flag)
             return container, dom_dec
 
-    decision = route_audio(mono_for_route, sample_rate, override=route_override)
+    decision = route_audio(waveform, sample_rate, override=route_override)
     token_blob, meta, compress_chunk, model_id = _encode_single_audio_segment(
         waveform, sample_rate, quality=quality, route=decision.route
     )

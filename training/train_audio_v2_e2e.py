@@ -332,8 +332,9 @@ def main() -> None:
                         rate_bits_sum = rate_bits_sum + (-(q_s * log_p).sum(dim=-1)).mean() / float(q1 - q0)
                 avg_bits_per_tok = rate_bits_sum / float(len(stage_ids))
 
-                l_stft = stft_loss_fn(wav_b, x_hat)
-                l_wav = F.l1_loss(wav_b.float(), x_hat.float())
+                n_min = min(wav_b.shape[-1], x_hat.shape[-1])
+                l_stft = stft_loss_fn(wav_b[..., :n_min], x_hat[..., :n_min])
+                l_wav = F.l1_loss(wav_b[..., :n_min].float(), x_hat[..., :n_min].float())
                 loss = l_stft + 4.0 * l_wav + 0.5 * vq_loss + args.lambda_rate * avg_bits_per_tok
 
             loss.backward()

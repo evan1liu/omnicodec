@@ -168,8 +168,65 @@ def extract_image_features(image: Image.Image) -> dict[str, float]:
     }
 
 
-def _try_neural_image_router(feats: dict[str, float], weights_path: Path | None = None) -> RouteDecision | None:
-    """Use custom trained OmniRouterNet weights if present."""
+_CNN_ROUTER_CACHE: dict[str, Any] = {"path": None, "mtime": 0.0, "models": None}
+
+
+def _get_cnn_router_bundle() -> tuple[Any, Any] | None:
+    """Hot-reload trained OmniRouter-Net (TinyImageRouterCNN + TinyAudioRouterCNN) if present."""
+    from omnicodec.neural.router_net import find_router_bundle, load_router_bundle
+
+    p = find_router_bundle()
+    if p is None:
+        return None
+    mt = p.stat().st_mtime
+    if _CNN_ROUTER_CACHE["path"] != str(p) or _CNN_ROUTER_CACHE["mtime"] != mt:
+        _CNN_ROUTER_CACHE["models"] = load_router_bundle(p)
+        _CNN_ROUTER_CACHE["path"] = str(p)
+        _CNN_ROUTER_CACHE["mtime"] = mt
+    return _CNN_ROUTER_CACHE["models"]
+
+
+def _try_neural_image_router(image: Image.Image, feats: dict[str, float], weights_path: Path | None = None) -> RouteDecision | None:
+    """Use custom trained TinyImageRouterCNN (`models/omni_router_net.pt`) if present.
+    Strictly preserves Unified End-to-End Neural routing: photos, hybrid UI/screenshots,
+    and high-frequency edges all map to Unified Neural `IMAGE_PHOTO`; only pure <=24-color
+    flat vectors map to `IMAGE_VECTOR`.
+    """
+    bundle = _get_cnn_router_bundle()
+    if bundle is not None:
+        try:
+            from omnicodec.neural.router_net import IMAGE_CLASSES, TinyImageRouterCNN
+
+            img_cnn, _ = bundle
+            x = TinyImageRouterCNN.preprocess_pil(image).unsqueeze(0)
+            with torch.no_grad():
+                probs = torch.softmax(img_cnn(x), dim=-1)[0].numpy()
+            idx = int(np.argmax(probs))
+            cls_name = IMAGE_CLASSES[idx]
+            conf = round(float(probs[idx]), 3)
+            if (
+                cls_name == "pure_vector_flat"
+                and conf >= 0.85
+                and feats.get("unique_colors", 999.0) <= 24
+                and feats.get("text_glyph_count", 999.0) < 15.0
+                and feats.get("smooth_noise", 9.0) < 0.8
+            ):
+                return RouteDecision(
+                    route=OmniRoute.IMAGE_VECTOR,
+                    confidence=conf,
+                    reason=f"OmniRouter-Net CNN ({cls_name}, p={conf:.2f}) -> Scalable Vector Codec",
+                    features=feats,
+                )
+            if conf >= 0.72:
+                return RouteDecision(
+                    route=OmniRoute.IMAGE_PHOTO,
+                    confidence=conf,
+                    reason=f"OmniRouter-Net CNN ({cls_name}, p={conf:.2f}) -> Unified End-to-End Neural Codec",
+                    features=feats,
+                )
+        except Exception:
+            pass
+
     candidates = [
         weights_path,
         Path("models/omni_image_router.pt"),
@@ -229,7 +286,7 @@ def route_image(
         )
 
     # Try trained neural router first if user trained/downloaded custom weights
-    neural_dec = _try_neural_image_router(feats)
+    neural_dec = _try_neural_image_router(image, feats)
     if neural_dec is not None and neural_dec.confidence >= 0.70:
         return neural_dec
 
@@ -430,6 +487,34 @@ def route_audio(
                 reason=f"True stereo audio detected (side/mid={rms_s/max(rms_m,1e-6):.2f}) -> 44.1 kHz Stereo Mid/Side Neural DAC",
                 features=feats,
             )
+
+    # 0.5. Trained OmniRouter-Net Audio Spectrogram CNN (<1ms!) when available
+    bundle = _get_cnn_router_bundle()
+    if bundle is not None:
+        try:
+            from omnicodec.neural.router_net import AUDIO_CLASSES, TinyAudioRouterCNN
+
+            _, aud_cnn = bundle
+            x = TinyAudioRouterCNN.preprocess_wav(waveform, sample_rate).unsqueeze(0)
+            with torch.no_grad():
+                probs = torch.softmax(aud_cnn(x), dim=-1)[0].numpy()
+            idx = int(np.argmax(probs))
+            conf = round(float(probs[idx]), 3)
+            if conf >= 0.75:
+                rmap = {
+                    "speech": OmniRoute.AUDIO_SPEECH,
+                    "music": OmniRoute.AUDIO_MUSIC,
+                    "ambient_sfx": OmniRoute.AUDIO_AMBIENT_SFX,
+                }
+                chosen = rmap[AUDIO_CLASSES[idx]]
+                return RouteDecision(
+                    route=chosen,
+                    confidence=conf,
+                    reason=f"OmniRouter-Net Audio CNN ({AUDIO_CLASSES[idx]}, p={conf:.2f}) -> 44.1 kHz Unified Neural Audio",
+                    features=feats,
+                )
+        except Exception:
+            pass
 
     # 1. Broadband noise ambience (rain, ocean waves, waterfall, wind) OR high-pitched animal/bird calls
     # (ocean surf has zero speech pauses, steady RMS & elevated flatness; birdsong has centroid > 2100 Hz!)
