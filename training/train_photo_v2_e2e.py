@@ -547,8 +547,8 @@ def train_phase2b_e2e(
     for p in msillm.parameters():
         p.requires_grad_(True)
 
-    prior = OmniPhotoPriorMSILLM(**ck["config"]).to(device)
     ck = torch.load(str(prior_ckpt), map_location="cpu", weights_only=False)
+    prior = OmniPhotoPriorMSILLM(**ck["config"]).to(device)
     prior.load_state_dict({k: v.float() for k, v in ck["state_dict"].items()}, strict=True)
     for p in prior.parameters():
         p.requires_grad_(True)
