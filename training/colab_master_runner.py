@@ -19,9 +19,9 @@ STAGES: list[tuple[str, Path, list[str]]] = [
         [sys.executable, "-u", "training/train_audio_prior_dac44k.py"],
     ),
     (
-        "Stage 1B: Scaled OmniAudio-v2 (Joint E2E VBR 44.1 kHz Studio DAC + Prior, 10k clips, 26 ep)",
+        "Stage 1B: Scaled OmniAudio-v2 (Joint E2E VBR 44.1 kHz Studio DAC + Prior, 10k clips, 14 ep)",
         Path("models/omni_audio_v2_dac44k.pt"),
-        [sys.executable, "-u", "training/train_audio_v2_e2e.py", "--epochs", "26", "--max-clips", "10000", "--lambda-rate", "0.14"],
+        [sys.executable, "-u", "training/train_audio_v2_e2e.py", "--epochs", "14", "--max-clips", "10000", "--lambda-rate", "0.50"],
     ),
     (
         "Stage 2A-14: Scaled OmniPhotoPrior-MSILLM 0.14bpp (15.5M 5-slice checkerboard, ~18k real multi-domain)",

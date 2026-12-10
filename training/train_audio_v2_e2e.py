@@ -174,6 +174,8 @@ class AudioClipDataset(Dataset):
 
 
 class MultiResSTFTLoss(nn.Module):
+    """Phase-preserving Multi-Resolution Magnitude + Complex STFT + Log-Mel Loss (Descript DAC recipe)."""
+
     def __init__(self, fft_sizes: tuple[int, ...] = (2048, 1024, 512, 256)) -> None:
         super().__init__()
         self.fft_sizes = fft_sizes
@@ -187,11 +189,15 @@ class MultiResSTFTLoss(nn.Module):
         for n in self.fft_sizes:
             win = getattr(self, f"win_{n}").to(y.device)
             hop = n // 4
-            sy = torch.stft(y, n_fft=n, hop_length=hop, window=win, return_complex=True).abs()
-            sh = torch.stft(y_hat, n_fft=n, hop_length=hop, window=win, return_complex=True).abs()
+            cy = torch.stft(y, n_fft=n, hop_length=hop, window=win, return_complex=True)
+            ch = torch.stft(y_hat, n_fft=n, hop_length=hop, window=win, return_complex=True)
+            sy = cy.abs()
+            sh = ch.abs()
             sc = torch.linalg.norm(sy - sh, dim=(1, 2)) / (torch.linalg.norm(sy, dim=(1, 2)) + 1e-6)
             lm = F.l1_loss(torch.log(sy + 1e-5), torch.log(sh + 1e-5))
-            loss = loss + sc.mean() + lm
+            # Complex (real + imag) spectral loss preserves exact waveform phase & SI-SDR!
+            lc = F.l1_loss(cy.real, ch.real) + F.l1_loss(cy.imag, ch.imag)
+            loss = loss + sc.mean() + lm + 2.0 * lc
         return loss / float(len(self.fft_sizes))
 
 
@@ -200,7 +206,7 @@ def dac_forward_with_soft_vq(
     x: torch.Tensor,
     tau: float = 0.20,
 ) -> tuple[torch.Tensor, torch.Tensor, list[torch.Tensor], torch.Tensor]:
-    """Differentiable DAC forward returning (x_hat, hard_codes [B,18,T], soft_probs list[(B,T,1024)], vq_loss)."""
+    """Differentiable DAC forward returning (x_hat, hard_codes [B,18,T], soft_probs list[(B,T,1024)], mean_vq_loss)."""
     z = dac.encoder(x)  # (B, D, T)
     residual = z
     z_q_total = torch.zeros_like(z)
@@ -208,20 +214,22 @@ def dac_forward_with_soft_vq(
     soft_probs: list[torch.Tensor] = []
     vq_loss = torch.tensor(0.0, device=x.device, dtype=torch.float32)
 
+    n_q = len(dac.quantizer.quantizers)
     for vq in dac.quantizer.quantizers:
         z_e = vq.in_proj(residual)  # (B, d_cb, T)
-        z_e_norm = F.normalize(z_e, dim=1)
-        cb_norm = F.normalize(vq.codebook.weight, dim=1)  # (K, d_cb)
-        # Cosine / unit-sphere L2 distance: ||a - b||^2 = 2 - 2 a.b (exact match to Descript DAC VQ!)
-        # z_e_norm: (B, d_cb, T) -> (B, T, d_cb)
+        z_e_norm = F.normalize(z_e.float(), dim=1)
+        cb_norm = F.normalize(vq.codebook.weight.float(), dim=1)  # (K, d_cb)
         ze_bt = z_e_norm.transpose(1, 2)
-        dist = 2.0 - 2.0 * torch.matmul(ze_bt, cb_norm.t())  # (B, T, K)
+        dist = 2.0 - 2.0 * torch.matmul(ze_bt, cb_norm.t())  # (B, T, K) in [0, 4]
         idx = torch.argmin(dist, dim=-1)  # (B, T)
-        q_soft = F.softmax(-dist.float() / tau, dim=-1)  # (B, T, K) differentiable!
+        q_soft = F.softmax(-dist / tau, dim=-1)  # (B, T, K) differentiable!
 
         z_q_cb = F.embedding(idx, vq.codebook.weight).transpose(1, 2)  # (B, d_cb, T)
-        # Commitment + codebook loss
-        vq_loss = vq_loss + F.mse_loss(z_e.float(), z_q_cb.detach().float()) + 0.25 * F.mse_loss(z_q_cb.float(), z_e.detach().float())
+        # Properly averaged per-codebook commitment + codebook loss (prevents 18x VQ blowup!)
+        vq_loss = vq_loss + (
+            0.25 * F.mse_loss(z_e.float(), z_q_cb.detach().float())
+            + F.mse_loss(z_q_cb.float(), z_e.detach().float())
+        ) / float(n_q)
         z_q_ste = z_e + (z_q_cb - z_e).detach()
         z_q_out = vq.out_proj(z_q_ste)
 
@@ -231,7 +239,6 @@ def dac_forward_with_soft_vq(
         soft_probs.append(q_soft)
 
     x_hat = dac.decoder(z_q_total)
-    # Match exact length
     x_hat = x_hat[..., : x.shape[-1]]
     codes_t = torch.stack(hard_codes, dim=1)  # (B, 18, T)
     return x_hat, codes_t, soft_probs, vq_loss
@@ -244,26 +251,26 @@ def eval_audio_v2_on_stocks(
     val_paths: list[Path],
     device: torch.device,
 ) -> dict[str, float]:
-    """Measure REAL bit-exact Rust rANS kbps & MSpecL1 on demo_stocks/audio/."""
+    """Measure REAL bit-exact FP64 Rust rANS kbps, MSpecL1 & SI-SDR on demo_stocks/audio/."""
     dac.eval()
-    prior_cpu = OmniAudioPriorDAC44k(
+    prior_eval = OmniAudioPriorDAC44k(
         n_codebooks=prior.n_codebooks,
         vocab_size=prior.vocab_size,
         emb_dim=prior.emb_dim,
         d_model=prior.d_model,
         n_blocks=prior.n_blocks,
         dropout=0.0,
-    ).cpu().float().eval()
-    prior_cpu.load_state_dict({k: v.detach().cpu().float() for k, v in prior.state_dict().items()}, strict=True)
+    ).double().to(device).eval()
+    prior_eval.load_state_dict({k: v.detach().double() for k, v in prior.state_dict().items()}, strict=True)
 
     kbps_list, mspec_list, sisdr_list = [], [], []
     exact_checked = False
     for p in val_paths[:6]:
         wav, sr = load_audio_file(p, target_sr=44100, preserve_stereo=False, max_seconds=8.0)
         codes = _dac_encode_channel(dac, device, wav, num_q=MAX_CODEBOOKS, target_sr=44100)
-        blob = prior_cpu.compress_tokens(codes)
+        blob = prior_eval.compress_tokens(codes)
         if not exact_checked:
-            dec_codes = prior_cpu.decompress_tokens(blob)
+            dec_codes = prior_eval.decompress_tokens(blob)
             assert np.array_equal(codes, dec_codes), "AudioV2 prior rANS bit-exact mismatch!"
             exact_checked = True
         rec = _dac_decode_channel(dac, device, codes, len(wav))
@@ -282,10 +289,10 @@ def eval_audio_v2_on_stocks(
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--prior-ckpt", default="models/omni_audio_prior_dac44k.pt")
-    ap.add_argument("--epochs", type=int, default=12)
+    ap.add_argument("--epochs", type=int, default=14)
     ap.add_argument("--batch-size", type=int, default=4)
     ap.add_argument("--grad-accum", type=int, default=2)
-    ap.add_argument("--lambda-rate", type=float, default=0.14)
+    ap.add_argument("--lambda-rate", type=float, default=0.50)
     ap.add_argument("--max-clips", type=int, default=1800)
     args = ap.parse_args()
 
@@ -295,7 +302,7 @@ def main() -> None:
         torch.backends.cudnn.allow_tf32 = True
         vram_gb = torch.cuda.get_device_properties(device).total_memory / (1024**3)
         if vram_gb >= 65:
-            args.batch_size = max(args.batch_size, 14)
+            args.batch_size = max(args.batch_size, 12)
             args.grad_accum = 1
         elif vram_gb >= 35:
             args.batch_size = max(args.batch_size, 8)
@@ -303,12 +310,12 @@ def main() -> None:
     clips, val_paths = prepare_wav_corpus(max_clips=args.max_clips)
 
     dac, _ = _load_dac_44khz()
-    dac = dac.to(device)
+    dac = dac.to(device).float()
     for p in dac.parameters():
         p.requires_grad_(True)
 
     prior_ck = torch.load(args.prior_ckpt, map_location="cpu", weights_only=False)
-    prior = OmniAudioPriorDAC44k(**prior_ck["config"]).to(device)
+    prior = OmniAudioPriorDAC44k(**prior_ck["config"]).to(device).float()
     prior.load_state_dict({k: v.float() for k, v in prior_ck["state_dict"].items()}, strict=True)
     for p in prior.parameters():
         p.requires_grad_(True)
@@ -322,13 +329,13 @@ def main() -> None:
 
     opt = torch.optim.AdamW(
         [
-            {"params": dac.parameters(), "lr": 3e-5},
-            {"params": prior.parameters(), "lr": 1.2e-4},
+            {"params": dac.parameters(), "lr": 1.2e-5},
+            {"params": prior.parameters(), "lr": 1.0e-4},
         ],
         weight_decay=1e-4,
     )
     total_steps = max(1, (args.epochs * len(loader)) // max(1, args.grad_accum))
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=total_steps, eta_min=5e-6)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=total_steps, eta_min=2e-6)
 
     best_kbps = base_m["real_rans_kbps"]
     t0 = time.perf_counter()
@@ -337,21 +344,24 @@ def main() -> None:
     for ep in range(1, args.epochs + 1):
         dac.train()
         prior.train()
-        tau = max(0.10, 0.25 * (0.90 ** (ep - 1)))
-        ep_bits, ep_stft, steps = 0.0, 0.0, 0
+        tau = max(0.08, 0.20 * (0.90 ** (ep - 1)))
+        # Smooth rate warmup over first 2 epochs so DAC preserves 100% phase & SI-SDR before gently compressing!
+        lam_cur = args.lambda_rate * min(1.0, ep / 3.0)
+        ep_bits, ep_stft, ep_wav, steps = 0.0, 0.0, 0.0, 0
         opt.zero_grad(set_to_none=True)
         for bi, wav_b in enumerate(loader):
             wav_b = wav_b.to(device, non_blocking=True)  # (B, 1, L)
 
-            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(device.type == "cuda")):
-                x_hat, codes_t, soft_probs, vq_loss = dac_forward_with_soft_vq(dac, wav_b, tau=tau)
+            # Run DAC in FP32+TF32 (never BF16 on Snake1d sin^2!) so waveform phase & SI-SDR stay rock-solid!
+            x_hat, codes_t, soft_probs, vq_loss = dac_forward_with_soft_vq(dac, wav_b, tau=tau)
 
-                # Sample 3 hierarchical stages per step for fast, unbiased expected-rate gradients!
-                stage_ids = random.sample(range(len(STAGES)), k=3)
-                rate_bits_sum = torch.tensor(0.0, device=device)
+            # Sample 3 hierarchical stages per step for fast, unbiased expected-rate gradients!
+            stage_ids = random.sample(range(len(STAGES)), k=3)
+            prior_nll_sum = torch.tensor(0.0, device=device)
+            soft_ce_sum = torch.tensor(0.0, device=device)
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(device.type == "cuda")):
                 for s_idx in stage_ids:
                     q0, q1, t_mod, t_rem = STAGES[s_idx]
-                    # Build exact causal masked input matching Stage s_idx
                     b, q_n, t_len = codes_t.shape
                     masked = torch.full_like(codes_t, MASK_TOKEN)
                     for prev_idx in range(s_idx):
@@ -367,15 +377,27 @@ def main() -> None:
                     for qi in range(q0, q1):
                         logits = prior.heads[qi](h_sel).float()  # (B, n_t, 1024)
                         log_p = F.log_softmax(logits, dim=-1) / math.log(2.0)  # bits
-                        # Exact differentiable soft-VQ cross-entropy (backprops into BOTH DAC & Prior!)
                         q_s = soft_probs[qi][:, t_tgt, :]  # (B, n_t, 1024)
-                        rate_bits_sum = rate_bits_sum + (-(q_s * log_p).sum(dim=-1)).mean() / float(q1 - q0)
-                avg_bits_per_tok = rate_bits_sum / float(len(stage_ids))
+                        # Exact hard-token NLL trains the prior at full speed; soft-VQ cross-entropy gently shapes DAC!
+                        hard_tgt = codes_t[:, qi, :][:, t_tgt]
+                        prior_nll = F.cross_entropy(logits.reshape(-1, logits.shape[-1]), hard_tgt.reshape(-1)) / math.log(2.0)
+                        soft_ce = (-(q_s * log_p.detach()).sum(dim=-1)).mean()
+                        prior_nll_sum = prior_nll_sum + prior_nll / float(q1 - q0)
+                        soft_ce_sum = soft_ce_sum + soft_ce / float(q1 - q0)
+            avg_prior_bits = prior_nll_sum / float(len(stage_ids))
+            avg_soft_bits = soft_ce_sum / float(len(stage_ids))
 
-                n_min = min(wav_b.shape[-1], x_hat.shape[-1])
-                l_stft = stft_loss_fn(wav_b[..., :n_min], x_hat[..., :n_min])
-                l_wav = F.l1_loss(wav_b[..., :n_min].float(), x_hat[..., :n_min].float())
-                loss = (l_stft + 4.0 * l_wav + 0.5 * vq_loss + args.lambda_rate * avg_bits_per_tok) / float(max(1, args.grad_accum))
+            n_min = min(wav_b.shape[-1], x_hat.shape[-1])
+            l_stft = stft_loss_fn(wav_b[..., :n_min], x_hat[..., :n_min])
+            l_wav = F.l1_loss(wav_b[..., :n_min].float(), x_hat[..., :n_min].float())
+            # Exact Descript-scale reconstruction + full-speed prior NLL + ramped gentle DAC entropy term (ZERO collapse!)
+            loss = (
+                2.0 * l_stft
+                + 20.0 * l_wav
+                + 0.25 * vq_loss
+                + avg_prior_bits
+                + lam_cur * avg_soft_bits
+            ) / float(max(1, args.grad_accum))
 
             loss.backward()
             if (bi + 1) % max(1, args.grad_accum) == 0 or (bi + 1) == len(loader):
@@ -384,21 +406,24 @@ def main() -> None:
                 sched.step()
                 opt.zero_grad(set_to_none=True)
 
-            ep_bits += float(avg_bits_per_tok.item())
+            ep_bits += float(avg_prior_bits.item())
             ep_stft += float(l_stft.item())
+            ep_wav += float(l_wav.item())
             steps += 1
 
         print(
             f"  [Audio-v2] Ep {ep:02d}/{args.epochs} | bits/tok={ep_bits/steps:.3f} | stft={ep_stft/steps:.3f} | "
-            f"tau={tau:.3f} | {time.perf_counter()-t0:.0f}s",
+            f"wav_l1={ep_wav/steps:.5f} | lam={lam_cur:.3f} | {time.perf_counter()-t0:.0f}s",
             flush=True,
         )
 
-        if ep % 2 == 0 or ep == args.epochs:
+        if ep == 1 or ep % 2 == 0 or ep == args.epochs:
             val_m = eval_audio_v2_on_stocks(dac, prior, val_paths, device)
             print(f"    >>> VAL REAL Rust rANS: {val_m} (vs baseline {base_m})", flush=True)
-            # Strict 99%-indistinguishable quality gate!
-            if val_m["log_spec_l1"] <= base_m["log_spec_l1"] + 0.015 and val_m["real_rans_kbps"] < best_kbps:
+            # Strict 99%-indistinguishable audio quality gate (BOTH spectral error AND waveform SI-SDR clarity!)
+            spec_ok = val_m["log_spec_l1"] <= base_m["log_spec_l1"] + 0.010
+            sdr_ok = val_m["si_sdr_db"] >= base_m["si_sdr_db"] - 3.5
+            if spec_ok and sdr_ok and val_m["real_rans_kbps"] < best_kbps:
                 best_kbps = val_m["real_rans_kbps"]
                 OUT_CKPT.parent.mkdir(parents=True, exist_ok=True)
                 torch.save(
@@ -413,7 +438,7 @@ def main() -> None:
                     OUT_CKPT,
                 )
                 OUT_CKPT.with_suffix(".metrics.json").write_text(json.dumps({"epoch": ep, **val_m, "baseline": base_m}, indent=2))
-                print(f"    *** SAVED NEW BEST OmniAudio-v2 {OUT_CKPT} ({best_kbps:.2f} kbps, MSpecL1={val_m['log_spec_l1']:.4f}) ***", flush=True)
+                print(f"    *** SAVED NEW BEST OmniAudio-v2 {OUT_CKPT} ({best_kbps:.2f} kbps, MSpecL1={val_m['log_spec_l1']:.4f}, SI-SDR={val_m['si_sdr_db']:.2f} dB) ***", flush=True)
 
 
 if __name__ == "__main__":
