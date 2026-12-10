@@ -22,9 +22,27 @@ PHASE_A_STEPS = int(os.environ.get("OMNI_PHASE_A_STEPS", "2000"))
 PHASE_B_STEPS = int(os.environ.get("OMNI_PHASE_B_STEPS", "3000"))
 
 
-def run(cmd: list[str], cwd: Path | None = None) -> None:
+def run(cmd: list[str], cwd: Path | None = None, env: dict[str, str] | None = None) -> None:
     print(f"\n>>> {' '.join(cmd)}", flush=True)
-    subprocess.run(cmd, cwd=str(cwd) if cwd else None, check=True)
+    merged_env = os.environ.copy()
+    merged_env["PYTHONPATH"] = str(WORK_DIR)
+    if env:
+        merged_env.update(env)
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(cwd) if cwd else None,
+        env=merged_env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+    assert proc.stdout is not None
+    for line in proc.stdout:
+        print(line, end="", flush=True)
+    rc = proc.wait()
+    if rc != 0:
+        raise RuntimeError(f"Command failed (exit {rc}): {' '.join(cmd)}")
 
 
 def main() -> None:
@@ -59,7 +77,7 @@ def main() -> None:
             "matplotlib",
         ]
     )
-    run([sys.executable, "-m", "pip", "install", "-q", "--no-deps", "-e", "."], cwd=WORK_DIR)
+    # All packages already installed above; PYTHONPATH=/content/omnicodec exposes omnicodec directly!
 
     DATA_TRAIN.mkdir(parents=True, exist_ok=True)
     DATA_VAL.mkdir(parents=True, exist_ok=True)
