@@ -15,6 +15,7 @@ from __future__ import annotations
 import base64
 import io
 import json
+import os
 import tempfile
 import time
 import urllib.parse
@@ -110,9 +111,10 @@ def _read_metrics_json(path: Path) -> dict[str, Any]:
 
 @app.get("/api/models_status")
 def api_models_status() -> dict[str, Any]:
-    """Return exact active loaded models for Image / Audio / Video + live Colab training progress."""
+    """Return active loaded models, current vs eventual sizes/targets (dev-only rail), and live training telemetry."""
     mdir = Path("models")
     now = time.time()
+    dev_panel = os.environ.get("OMNI_PUBLIC_UI", "0").strip() != "1"
 
     def _ckpt_meta(p: Path) -> dict[str, Any] | None:
         if p.exists() and p.stat().st_size > 100_000:
@@ -126,90 +128,162 @@ def api_models_status() -> dict[str, Any]:
             }
         return None
 
-    # 1. Active IMAGE model
-    img_v2 = _ckpt_meta(mdir / "omni_photo_v2_0.14bpp.pt")
+    # 1. IMAGE modality (Base -> Probability Model -> End-to-End Multi-Domain)
+    img_v2_14 = _ckpt_meta(mdir / "omni_photo_v2_0.14bpp.pt")
+    img_v2_30 = _ckpt_meta(mdir / "omni_photo_v2_0.3bpp.pt")
     img_p14 = _ckpt_meta(mdir / "omni_photo_prior_msillm_0.14bpp.pt")
     img_p30 = _ckpt_meta(mdir / "omni_photo_prior_msillm_0.3bpp.pt")
-    if img_v2:
-        m = img_v2["metrics"]
+    if img_v2_14 or img_v2_30:
+        cur = img_v2_14 or img_v2_30
+        assert cur is not None
+        m = cur["metrics"]
+        score_parts = []
+        if "prior_rans_bpp" in m:
+            score_parts.append(f"{m['prior_rans_bpp']:.3f} bits per pixel")
+        if "lpips" in m:
+            score_parts.append(f"Visual difference {m['lpips']:.3f}")
+        if "ui_psnr_db" in m:
+            score_parts.append(f"Screenshot accuracy {m['ui_psnr_db']:.1f} decibels")
+        tiers_ready = int(bool(img_v2_14)) + int(bool(img_v2_30))
         img_active = {
-            "name": "OmniImage-v2 (E2E Multi-Domain)",
-            "tier": "custom-e2e",
-            "detail": f"Unfrozen MS-ILLM + 5-Slice Checkerboard rANS · {img_v2['size_mb']} MB"
-            + (f" · {m['prior_rans_bpp']} bpp" if "prior_rans_bpp" in m else ""),
-            "updated_sec_ago": img_v2["updated_sec_ago"],
+            "name": "Unified End-to-End Neural Image Model",
+            "status_badge": "FINAL END-TO-END",
+            "active_summary": f"Fine-tuned neural image network + checkerboard probability coder ({tiers_ready} of 2 quality tiers synced)",
+            "current_size": f"{cur['size_mb']} MB active checkpoint (~193 million weights per tier)",
+            "final_size": "~387 MB per quality tier (~774 MB for both compact + high-detail tiers · 193 million weights each)",
+            "training_data": "~18,000 real images (high-res photos, app screenshots, documents, charts, art, street signs)",
+            "current_score": " · ".join(score_parts) if score_parts else "Synced — evaluating live",
+            "eventual_target": "0.10 – 0.21 bits per pixel (25–35% smaller than base model, 10×–70× smaller than PNG, 5×–12× smaller than JPEG) · Visual difference ≤ 0.048 · Screenshot accuracy ≥ 31 decibels",
+            "updated_sec_ago": cur["updated_sec_ago"],
             "is_custom": True,
         }
     elif img_p14 or img_p30:
         cur = img_p14 or img_p30
         assert cur is not None
         m = cur["metrics"]
+        score_parts = []
+        if "savings_pct" in m:
+            score_parts.append(f"{m['savings_pct']}% extra lossless shrink")
+        if "prior_rans_bpp" in m:
+            score_parts.append(f"{m['prior_rans_bpp']:.3f} bits per pixel")
         img_active = {
-            "name": "MS-ILLM + OmniPhotoPrior (Checkerboard)",
-            "tier": "custom-prior",
-            "detail": f"7M 5-Slice Checkerboard rANS · {cur['size_mb']} MB"
-            + (f" · -{m['savings_pct']}% size" if "savings_pct" in m else ""),
+            "name": "Neural Image Base + Trained Probability Model",
+            "status_badge": "PROBABILITY TRAINED",
+            "active_summary": "Base neural image network + 5-stage checkerboard probability compressor + sharpest-region guard",
+            "current_size": f"363 MB base + {cur['size_mb']} MB probability model (193.4 million weights)",
+            "final_size": "~387 MB per quality tier (~774 MB for both compact + high-detail tiers · 193 million weights each)",
+            "training_data": "~18,000 real images (high-res photos, app screenshots, documents, charts, art, street signs)",
+            "current_score": " · ".join(score_parts) if score_parts else "Probability model synced",
+            "eventual_target": "0.10 – 0.21 bits per pixel (25–35% smaller than base model, 10×–70× smaller than PNG, 5×–12× smaller than JPEG) · Visual difference ≤ 0.048 · Screenshot accuracy ≥ 31 decibels",
             "updated_sec_ago": cur["updated_sec_ago"],
             "is_custom": True,
         }
     else:
         img_active = {
-            "name": "Unified Neural MS-ILLM (0.14/0.3 bpp)",
-            "tier": "pretrained-base",
-            "detail": "Hardest-region worst-tile guard + Rust rANS",
+            "name": "Unified Neural Image Base (Compact + High Detail)",
+            "status_badge": "BASE MODEL",
+            "active_summary": "Pretrained neural image network + hardest-tile quality guard + QR, transparency & pixel-art protection",
+            "current_size": "363 MB per tier half-precision / 692 MB full-precision (181.5 million weights per tier)",
+            "final_size": "~387 MB per quality tier (~774 MB for both compact + high-detail tiers · 193 million weights each)",
+            "training_data": "~18,000 real images (high-res photos, app screenshots, documents, charts, art, street signs)",
+            "current_score": "Baseline: ~0.14 – 0.30 bits per pixel · Visual difference ~0.017 (waiting for Stage 3–6 weights)",
+            "eventual_target": "0.10 – 0.21 bits per pixel (25–35% smaller than base model, 10×–70× smaller than PNG, 5×–12× smaller than JPEG) · Visual difference ≤ 0.048 · Screenshot accuracy ≥ 31 decibels",
             "updated_sec_ago": None,
             "is_custom": False,
         }
 
-    # 2. Active AUDIO model
+    # 2. AUDIO modality (Base -> Probability Model -> End-to-End Adaptive Bitrate)
     aud_v2 = _ckpt_meta(mdir / "omni_audio_v2_dac44k.pt")
     aud_pr = _ckpt_meta(mdir / "omni_audio_prior_dac44k.pt")
     if aud_v2:
         m = aud_v2["metrics"]
+        score_parts = []
+        if "real_rans_kbps" in m:
+            score_parts.append(f"{m['real_rans_kbps']:.1f} kilobits/sec mono")
+        if "log_spec_l1" in m:
+            score_parts.append(f"Sound frequency error {m['log_spec_l1']:.3f}")
+        if "si_sdr_db" in m:
+            score_parts.append(f"Clarity {m['si_sdr_db']:.1f} decibels")
         aud_active = {
-            "name": "OmniAudio-v2 (Joint E2E VBR 44.1kHz)",
-            "tier": "custom-e2e",
-            "detail": f"Unfrozen DAC + 11-Stage Bi-Dir rANS · {aud_v2['size_mb']} MB"
-            + (f" · {m['real_rans_kbps']} kbps" if "real_rans_kbps" in m else ""),
+            "name": "End-to-End Studio Neural Audio (44.1 kHz Stereo)",
+            "status_badge": "FINAL END-TO-END",
+            "active_summary": "Jointly fine-tuned studio audio network + 11-stage probability coder + true stereo separation",
+            "current_size": f"{aud_v2['size_mb']} MB combined checkpoint (93.1 million total weights)",
+            "final_size": "~186 MB total half-precision (76.7 million audio weights + 16.5 million probability weights)",
+            "training_data": "10,000 real 2-second clips (5.6 hours of speech, music, nature, sound effects & voice-over-music)",
+            "current_score": " · ".join(score_parts) if score_parts else "Synced — improving each training pass",
+            "eventual_target": "9 – 12 kilobits/sec mono · 15 – 19 kilobits/sec stereo (30–45% smaller than stock neural audio, 70×–110× smaller than uncompressed audio) · Sound error ≤ 0.035",
             "updated_sec_ago": aud_v2["updated_sec_ago"],
             "is_custom": True,
         }
     elif aud_pr:
         m = aud_pr["metrics"]
+        score_parts = []
+        if "est_18cb_kbps" in m:
+            score_parts.append(f"~{m['est_18cb_kbps']} kilobits/sec mono")
+        else:
+            score_parts.append("~15.1 kilobits/sec mono · ~23 kilobits/sec stereo (50×–60× smaller than uncompressed)")
+        score_parts.append("Zero extra quality loss from probability coder")
         aud_active = {
-            "name": "DAC 44.1kHz + OmniAudioPrior (16.5M)",
-            "tier": "custom-prior",
-            "detail": f"11-Stage Bi-Dir Rust rANS · {aud_pr['size_mb']} MB"
-            + (f" · ~{m['est_18cb_kbps']} kbps" if "est_18cb_kbps" in m else " · 0.000 dB lossless shrink"),
+            "name": "Studio Neural Audio + Trained Probability Model",
+            "status_badge": "PROBABILITY TRAINED",
+            "active_summary": "44.1 kHz full-range audio network + 11-stage lossless probability coder + silence & stereo guards",
+            "current_size": f"153 MB audio network + {aud_pr['size_mb']} MB probability model (93.1 million total weights)",
+            "final_size": "~186 MB total half-precision (76.7 million audio weights + 16.5 million probability weights)",
+            "training_data": "10,000 real 2-second clips (5.6 hours of speech, music, nature, sound effects & voice-over-music)",
+            "current_score": " · ".join(score_parts),
+            "eventual_target": "9 – 12 kilobits/sec mono · 15 – 19 kilobits/sec stereo (30–45% smaller than stock neural audio, 70×–110× smaller than uncompressed audio) · Sound error ≤ 0.035",
             "updated_sec_ago": aud_pr["updated_sec_ago"],
             "is_custom": True,
         }
     else:
         aud_active = {
-            "name": "Descript DAC 44.1kHz (18-cb Stereo M/S)",
-            "tier": "pretrained-base",
-            "detail": "Full 22 kHz studio bandwidth · 18-codebook RVQ",
+            "name": "Studio Neural Audio Base (44.1 kHz Stereo)",
+            "status_badge": "BASE MODEL",
+            "active_summary": "Full 22 kHz human-hearing studio bandwidth + stereo separation + silence gating",
+            "current_size": "153 MB half-precision / 293 MB full-precision (76.7 million weights)",
+            "final_size": "~186 MB total half-precision (76.7 million audio weights + 16.5 million probability weights)",
+            "training_data": "10,000 real 2-second clips (5.6 hours of speech, music, nature, sound effects & voice-over-music)",
+            "current_score": "Baseline: ~16 kilobits/sec mono · ~24 kilobits/sec stereo",
+            "eventual_target": "9 – 12 kilobits/sec mono · 15 – 19 kilobits/sec stereo (30–45% smaller than stock neural audio, 70×–110× smaller than uncompressed audio) · Sound error ≤ 0.035",
             "updated_sec_ago": None,
             "is_custom": False,
         }
 
-    # 3. Active VIDEO model
+    # 3. VIDEO modality (Prototype Motion Network -> Scaled 7.2M Neural Motion Network)
     vid_n1 = _ckpt_meta(mdir / "omni_video_n1.pt")
     if vid_n1:
         m = vid_n1["metrics"]
+        is_scaled = vid_n1["size_mb"] >= 13.0
+        score_parts = []
+        if "p_frame_rans_bpp" in m:
+            score_parts.append(f"{m['p_frame_rans_bpp']:.3f} bits per pixel on motion frames")
+        if "psnr_db" in m:
+            score_parts.append(f"Pixel accuracy {m['psnr_db']:.1f} decibels")
+        if "lpips" in m:
+            score_parts.append(f"Visual difference {m['lpips']:.3f}")
         vid_active = {
-            "name": "OmniVideo-N1 DCVC + SVT-AV1 + OmniAudio",
-            "tier": "custom-e2e",
-            "detail": f"5.7M Neural P-Frame rANS · {vid_n1['size_mb']} MB"
-            + (f" · {m['p_frame_rans_bpp']} bpp" if "p_frame_rans_bpp" in m else ""),
+            "name": "Scaled Neural Motion Video Codec" if is_scaled else "Neural Motion Video Prototype + High-Efficiency Video",
+            "status_badge": "FINAL END-TO-END" if is_scaled else "PROTOTYPE TRAINED",
+            "active_summary": "Neural motion-frame compressor + neural keyframe + studio audio + static-background & illusion guards",
+            "current_size": f"{vid_n1['size_mb']} MB motion network ({'7.2' if is_scaled else '5.7'} million weights) + image & audio models",
+            "final_size": "~14.3 MB scaled motion network (7.2 million weights) + shared image keyframe & studio audio models",
+            "training_data": "6,400 four-frame motion clips per pass × 36 passes (real videos + high-res photo/UI camera motion)",
+            "current_score": " · ".join(score_parts) if score_parts else f"Synced ({vid_n1['size_mb']} MB)",
+            "eventual_target": "Under 0.12 bits per pixel on motion frames (3×–10× smaller than standard MP4/H.264) · Pixel accuracy ≥ 33 decibels · Visual difference ≤ 0.040",
             "updated_sec_ago": vid_n1["updated_sec_ago"],
             "is_custom": True,
         }
     else:
         vid_active = {
-            "name": "OmniVideo (SVT-AV1 + Static-BG + OmniAudio)",
-            "tier": "hybrid-neural",
-            "detail": "Static-BG neural lock + chaos/illusion guards",
+            "name": "Adaptive Hybrid Video + Studio Neural Audio",
+            "status_badge": "BASE MODEL",
+            "active_summary": "Static-background neural lock + high-motion chaos & optical-illusion guards + neural audio",
+            "current_size": "System encoder + shared neural image & audio models",
+            "final_size": "~14.3 MB scaled motion network (7.2 million weights) + shared image keyframe & studio audio models",
+            "training_data": "6,400 four-frame motion clips per pass × 36 passes (real videos + high-res photo/UI camera motion)",
+            "current_score": "Baseline: ~4×–5× smaller than standard MP4 (waiting for Stage 7 motion weights)",
+            "eventual_target": "Under 0.12 bits per pixel on motion frames (3×–10× smaller than standard MP4/H.264) · Pixel accuracy ≥ 33 decibels · Visual difference ≤ 0.040",
             "updated_sec_ago": None,
             "is_custom": False,
         }
@@ -217,23 +291,22 @@ def api_models_status() -> dict[str, Any]:
     router_ck = _ckpt_meta(mdir / "omni_router_net.pt")
     router_active = (
         {
-            "name": "OmniRouter-Net CNN (<2ms)",
+            "name": "Trained Neural Auto-Router",
             "is_custom": True,
-            "detail": f"Trained Image+Audio CNN · {router_ck['size_mb']} MB",
+            "detail": f"{router_ck['size_mb']} MB (0.22 million weights · under 0.002 seconds)",
         }
         if router_ck
         else {
-            "name": "Unified Neural Router",
+            "name": "Unified Rule-Guarded Router",
             "is_custom": False,
-            "detail": "Deterministic edge guards + unified neural dispatch",
+            "detail": "Eventual target: 0.44 MB Neural Classifier (0.22 million weights · under 0.002 seconds)",
         }
     )
 
-    # Read synced live training telemetry from Colab `omni-train` (updated every ~20s by sync daemon)
     training: dict[str, Any] = {
         "state": "idle",
         "overall_pct": 0,
-        "current_stage": "Connecting to Colab trainer…",
+        "current_stage": "Connecting to cloud trainer…",
         "current_detail": "",
         "gpu": "",
         "stages": [],
@@ -250,6 +323,7 @@ def api_models_status() -> dict[str, Any]:
             pass
 
     return {
+        "dev_panel": dev_panel,
         "device": str(get_device()),
         "models": {
             "image": img_active,

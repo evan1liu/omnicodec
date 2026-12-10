@@ -111,20 +111,28 @@ def audit_images() -> list[dict[str, Any]]:
 
         # Edge-case functional checks!
         checks: list[str] = []
+        qr_payload = ""
         if "qr" in p.name:
             det = cv2.QRCodeDetector()
             txt, _, _ = det.detectAndDecode(cv2.cvtColor(np.asarray(dec_rgb), cv2.COLOR_RGB2BGR))
+            qr_payload = txt or ""
             checks.append(f"QR_SCAN={'PASS' if 'omnicodec' in txt else 'FAIL'}({txt!r})")
         if edge_meta.get("has_alpha"):
             checks.append(f"ALPHA={'PASS' if dec_raw.mode == 'RGBA' else 'FAIL'}")
         if "pixel_art" in p.name:
             checks.append(f"PIXEL_EXACT={'PASS' if ps_o >= 90.0 else 'FAIL'}")
+        if "illusion" in p.name:
+            checks.append(f"ILLUSION_GUARD={'PASS' if (ss_o >= 0.99 and lp_o <= 0.01) else 'FAIL'}(SSIM={ss_o:.4f})")
+        if "starfield" in p.name:
+            checks.append(f"STARS_INTACT={'PASS' if ps_o >= 35.0 else 'FAIL'}")
         if "exif_rotated" in p.name:
             checks.append(f"EXIF_UPRIGHT={'PASS' if dec_rgb.size == orig_rgb.size else 'FAIL'}({dec_rgb.size})")
 
         row = {
             "file": p.name,
             "route": comp.route.name,
+            "actual_engine": str(comp.extra.get("actual_engine") or comp.extra.get("engine") or comp.route.name),
+            "router_reason": comp.router_reason,
             "orig_kb": round(comp.original_bytes / 1024, 1),
             "omni_kb": round(comp.omni_bytes / 1024, 1),
             "ratio": comp.compression_ratio,
@@ -137,6 +145,7 @@ def audit_images() -> list[dict[str, Any]]:
             "lpips_jpeg": lp_j,
             "ssim_omni": ss_o,
             "psnr_omni": ps_o,
+            "qr_payload": qr_payload,
             "checks": checks,
         }
         rows.append(row)
@@ -172,13 +181,15 @@ def audit_audio() -> list[dict[str, Any]]:
         is_stereo = _detect_true_stereo(ref)
         omni_kbps = am["bitrate_kbps"]
 
-        # Compare against Opus at matched/nearest bitrate AND Opus 32k & MP3 128k!
+        # Compare against Opus at matched/nearest bitrate, Opus 32k, MP3 32k, & MP3 128k!
         opus_match_k = max(6, min(64, int(round(omni_kbps))))
         op_m_sz, op_m_mspec = _encode_ffmpeg_audio_baseline(p, "libopus", opus_match_k, is_stereo, sr)
         op_32_sz, op_32_mspec = _encode_ffmpeg_audio_baseline(p, "libopus", 32, is_stereo, sr)
+        mp3_32_sz, mp3_32_mspec = _encode_ffmpeg_audio_baseline(p, "libmp3lame", 32, is_stereo, sr)
         mp3_sz, mp3_mspec = _encode_ffmpeg_audio_baseline(p, "libmp3lame", 128, is_stereo, sr)
 
         checks: list[str] = []
+        sil_db_val: float | None = None
         if "true_stereo" in p.name:
             checks.append(f"STEREO={'PASS' if _detect_true_stereo(est) else 'FAIL'}")
         if "dead_silence" in p.name:
@@ -186,6 +197,7 @@ def audit_audio() -> list[dict[str, Any]]:
             a_i, b_i = int(sr * 2.2), int(sr * 3.5)
             sil_rms = float(np.sqrt(np.mean(_to_mono(est)[a_i:b_i] ** 2) + 1e-12))
             sil_db = 20.0 * np.log10(max(sil_rms, 1e-10))
+            sil_db_val = round(sil_db, 1)
             checks.append(f"SILENCE_FLOOR={sil_db:.1f}dB({'PASS' if sil_db < -70 else 'FAIL'})")
         if "pure_silence" in p.name:
             pk = float(np.max(np.abs(est)))
@@ -205,9 +217,13 @@ def audit_audio() -> list[dict[str, Any]]:
         row = {
             "file": p.name,
             "route": comp.route.name,
+            "actual_engine": str(comp.extra.get("actual_engine") or comp.extra.get("backend") or comp.route.name),
+            "entropy_mode": str(comp.extra.get("entropy_mode") or comp.extra.get("prior_model") or ""),
+            "is_stereo": bool(is_stereo),
             "orig_kb": round(comp.original_bytes / 1024, 1),
             "omni_kb": round(comp.omni_bytes / 1024, 1),
             "omni_kbps": omni_kbps,
+            "ratio_vs_orig": comp.compression_ratio,
             "ratio_vs_wav": am["ratio_vs_wav"],
             "mspec_omni": mspec_omni,
             "opus_match_kbps": opus_match_k,
@@ -215,8 +231,11 @@ def audit_audio() -> list[dict[str, Any]]:
             "mspec_opus_match": op_m_mspec,
             "opus_32k_kb": round(op_32_sz / 1024, 1),
             "mspec_opus_32k": op_32_mspec,
+            "mp3_32k_kb": round(mp3_32_sz / 1024, 1),
+            "mspec_mp3_32k": mp3_32_mspec,
             "mp3_128k_kb": round(mp3_sz / 1024, 1),
             "mspec_mp3_128k": mp3_mspec,
+            "silence_floor_db": sil_db_val,
             "enc_s": comp.encode_seconds,
             "checks": checks,
         }
@@ -264,14 +283,34 @@ def audit_videos() -> list[dict[str, Any]]:
                     ssims.append(compute_ssim(i1, i2))
             c1.release(); c2.release()
 
-        # Standard H.264 (CRF 23) & H.265 (CRF 28) size baselines for fair reference!
+        # Standard H.264 (CRF 23) & H.265 (CRF 28) size & quality baselines for fair reference!
         h264_kb, h265_kb = 0.0, 0.0
+        h264_ssim, h265_ssim = None, None
         with tempfile.TemporaryDirectory() as td:
             p264, p265 = Path(td) / "a.mp4", Path(td) / "b.mp4"
             subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(p), "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2", "-pix_fmt", "yuv420p", "-c:v", "libx264", "-crf", "23", "-c:a", "aac", "-b:a", "128k", str(p264)], check=True)
             subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(p), "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2", "-pix_fmt", "yuv420p", "-c:v", "libx265", "-crf", "28", "-c:a", "aac", "-b:a", "128k", str(p265)], check=True)
             h264_kb = round(p264.stat().st_size / 1024, 1)
             h265_kb = round(p265.stat().st_size / 1024, 1)
+            if p.suffix.lower() != ".gif":
+                def _vid_ssim(ref_p: Path, cmp_p: Path) -> float | None:
+                    ca, cb = cv2.VideoCapture(str(ref_p)), cv2.VideoCapture(str(cmp_p))
+                    na = max(1, int(ca.get(cv2.CAP_PROP_FRAME_COUNT)))
+                    nb = max(1, int(cb.get(cv2.CAP_PROP_FRAME_COUNT)))
+                    ss = []
+                    for f in np.linspace(0, min(na, nb) - 1, min(6, min(na, nb)), dtype=int):
+                        ca.set(cv2.CAP_PROP_POS_FRAMES, int(f))
+                        cb.set(cv2.CAP_PROP_POS_FRAMES, int(f))
+                        o1, b1 = ca.read()
+                        o2, b2 = cb.read()
+                        if o1 and o2 and b1 is not None and b2 is not None:
+                            i1 = Image.fromarray(cv2.cvtColor(b1, cv2.COLOR_BGR2RGB))
+                            i2 = Image.fromarray(cv2.cvtColor(b2, cv2.COLOR_BGR2RGB)).resize(i1.size, Image.Resampling.LANCZOS)
+                            ss.append(compute_ssim(i1, i2))
+                    ca.release(); cb.release()
+                    return round(float(np.mean(ss)), 4) if ss else None
+                h264_ssim = _vid_ssim(p, p264)
+                h265_ssim = _vid_ssim(p, p265)
 
         checks: list[str] = []
         if p.suffix.lower() == ".gif":
@@ -288,10 +327,13 @@ def audit_videos() -> list[dict[str, Any]]:
         row = {
             "file": p.name,
             "route": comp.route.name,
+            "actual_engine": str(comp.extra.get("actual_engine") or comp.extra.get("video_mode") or comp.route.name),
             "orig_kb": round(comp.original_bytes / 1024, 1),
             "omni_kb": round(comp.omni_bytes / 1024, 1),
             "h264_crf23_kb": h264_kb,
             "h265_crf28_kb": h265_kb,
+            "h264_ssim": h264_ssim,
+            "h265_ssim": h265_ssim,
             "ratio_vs_orig": comp.compression_ratio,
             "ratio_vs_h264": round(h264_kb / max(0.1, comp.omni_bytes / 1024), 2),
             "ratio_vs_h265": round(h265_kb / max(0.1, comp.omni_bytes / 1024), 2),
