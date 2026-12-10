@@ -40,16 +40,25 @@ def build_image_router_tensors() -> tuple[torch.Tensor, torch.Tensor, torch.Tens
         except Exception:
             pass
 
-    # Class 1: Hybrid UI & Screenshots (Mail, Weather, Code, Spreadsheets, Webpages)
-    ui_dir = Path("train_cache_photo/multidomain_ui_crops")
-    if ui_dir.exists():
-        for p in sorted(ui_dir.glob("*.png"))[:600]:
-            try:
-                with Image.open(p) as im:
-                    xs.append(TinyImageRouterCNN.preprocess_pil(im))
-                    ys.append(1)
-            except Exception:
-                pass
+    # Class 1: REAL Multi-Domain UI, Screenshots, Docs, Charts, Infographics (Wave-UI, ScreenSpot, DocVQA, ChartQA)
+    ui_paths = []
+    for d in [
+        Path("train_cache_photo/real_multidomain/ui_wave"),
+        Path("train_cache_photo/real_multidomain/ui_screenspot"),
+        Path("train_cache_photo/real_multidomain/doc_vqa"),
+        Path("train_cache_photo/real_multidomain/chart_qa"),
+        Path("train_cache_photo/real_multidomain/infovqa"),
+    ]:
+        if d.exists():
+            ui_paths.extend(sorted(p for p in d.glob("*.png") if not p.name.startswith("._")))
+    random.Random(2026).shuffle(ui_paths)
+    for p in ui_paths[:800]:
+        try:
+            with Image.open(p) as im:
+                xs.append(TinyImageRouterCNN.preprocess_pil(im))
+                ys.append(1)
+        except Exception:
+            pass
 
     # Class 2: Pure Flat Vector Graphics (2-16 exact flat colors, geometric shapes, no text!)
     for i in range(400):

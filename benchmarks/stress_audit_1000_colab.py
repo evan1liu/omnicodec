@@ -222,20 +222,25 @@ def run_image_audit(max_photos: int = 450, max_ui: int = 150) -> dict[str, Any]:
     # Gather real photos from COCO val2017 / DIV2K / Kodak24 cached in train_cache_photo (if present) + demo_stocks
     pool: list[tuple[str, Path]] = []
     for p in sorted(Path("demo_stocks/images").glob("*")):
-        if p.is_file():
+        if p.is_file() and not p.name.startswith("._"):
             pool.append(("stock_img", p))
     for p in sorted(Path("demo_stocks/adversarial/images").glob("*")):
-        if p.is_file():
+        if p.is_file() and not p.name.startswith("._"):
             pool.append(("adv_img", p))
 
-    # Real Kodak24 + DIV2K Val + COCO val2017
+    # Real Kodak24 + DIV2K Val + COCO val2017 + Real Multi-Domain (Wave-UI, ScreenSpot, DocVQA, ChartQA, WikiArt)!
     for cat, glob_dir, lim in [
         ("kodak24", Path("train_cache_photo/kodak24"), 24),
         ("div2k_val", Path("train_cache_photo/DIV2K_valid_HR"), 60),
         ("coco_val", Path("train_cache_photo/val2017"), max_photos),
+        ("real_ui_wave", Path("train_cache_photo/real_multidomain/ui_wave"), 60),
+        ("real_ui_screenspot", Path("train_cache_photo/real_multidomain/ui_screenspot"), 50),
+        ("real_docvqa", Path("train_cache_photo/real_multidomain/doc_vqa"), 50),
+        ("real_chartqa", Path("train_cache_photo/real_multidomain/chart_qa"), 50),
+        ("real_wikiart", Path("train_cache_photo/real_multidomain/wikiart"), 50),
     ]:
         if glob_dir.exists():
-            imgs = sorted(list(glob_dir.glob("*.png")) + list(glob_dir.glob("*.jpg")))
+            imgs = sorted(p for p in (list(glob_dir.glob("*.png")) + list(glob_dir.glob("*.jpg"))) if not p.name.startswith("._"))
             random.Random(2026).shuffle(imgs)
             for p in imgs[:lim]:
                 pool.append((cat, p))
@@ -366,10 +371,10 @@ def run_audio_audit(max_clips: int = 200) -> dict[str, Any]:
     td = Path(tempfile.mkdtemp(prefix="omni_audit_aud_"))
     pool: list[tuple[str, Path]] = []
     for p in sorted(Path("demo_stocks/audio").glob("*")):
-        if p.is_file():
+        if p.is_file() and not p.name.startswith("._"):
             pool.append(("stock_audio", p))
     for p in sorted(Path("demo_stocks/adversarial/audio").glob("*")):
-        if p.is_file():
+        if p.is_file() and not p.name.startswith("._"):
             pool.append(("adv_audio", p))
 
     # Stream real diverse clips from ESC-50 (specifically including clapping/applause, rain, sea_waves, birds, drums, siren, clock_tick!) + LibriSpeech
@@ -480,10 +485,10 @@ def run_video_audit() -> dict[str, Any]:
     td = Path(tempfile.mkdtemp(prefix="omni_audit_vid_"))
     pool: list[tuple[str, Path]] = []
     for p in sorted(Path("demo_stocks/video").glob("*")):
-        if p.is_file():
+        if p.is_file() and not p.name.startswith("._"):
             pool.append(("stock_vid", p))
     for p in sorted(Path("demo_stocks/adversarial/video").glob("*")):
-        if p.is_file():
+        if p.is_file() and not p.name.startswith("._"):
             pool.append(("adv_vid", p))
 
     # Synthesize hard video failure modes from DCVC-FM literature: scrolling 10px code, flash cuts, dark low-light, vertical 9:16

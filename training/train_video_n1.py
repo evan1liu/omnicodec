@@ -42,7 +42,7 @@ def extract_video_sequences(crop: int = 256, seq_len: int = 4) -> tuple[list[np.
     for vdir in [Path("demo_stocks/video"), Path("demo_stocks/adversarial/video")]:
         if not vdir.exists():
             continue
-        for vp in sorted(vdir.glob("*.mp4")):
+        for vp in sorted(p for p in vdir.glob("*.mp4") if not p.name.startswith("._")):
             cap = cv2.VideoCapture(str(vp))
             frames: list[np.ndarray] = []
             while len(frames) < 60:
@@ -60,7 +60,8 @@ def extract_video_sequences(crop: int = 256, seq_len: int = 4) -> tuple[list[np.
     for pdir in [
         Path("train_cache_photo/DIV2K_train_HR"),
         Path("train_cache_photo/val2017"),
-        Path("train_cache_photo/multidomain_ui_crops"),
+        Path("train_cache_photo/real_multidomain/ui_wave"),
+        Path("train_cache_photo/real_multidomain/doc_vqa"),
         Path("demo_stocks/images"),
     ]:
         if not pdir.exists():

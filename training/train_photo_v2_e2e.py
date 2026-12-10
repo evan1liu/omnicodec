@@ -118,13 +118,72 @@ def ensure_datasets() -> tuple[list[Path], list[Path], list[Path]]:
         train_paths.extend(coco_all)
         print(f">>> Added COCO val2017: +{len(coco_all)} photos (total train pool={len(train_paths)})", flush=True)
 
-    # Generate 600 diverse Multi-Domain Screen Content, Hybrid UI (Apple Weather clouds+glass,
-    # Retina Mail dark/light, 9px-14px non-Retina Code IDE, Spreadsheets, Signage, Starfields)
-    # so ONE unified end-to-end neural OmniImage-v2 nails BOTH photos AND screenshots/UI together!
-    adv_dir = DATA_DIR / "multidomain_ui_crops"
-    adv_dir.mkdir(parents=True, exist_ok=True)
-    if len(list(adv_dir.glob("*.png"))) < 500:
-        from PIL import ImageFilter, ImageFont
+    # Stream 2,800+ REAL public Multi-Domain images across 7 diverse real-world datasets so ONE
+    # unified end-to-end neural OmniImage-v2 learns REAL photos, REAL Retina/desktop/mobile UI
+    # screenshots, REAL scanned documents/PDFs/tables, REAL charts, REAL infographics/posters,
+    # REAL scene-text signage, and REAL paintings/illustrations (NOT narrow synthetic drawings!).
+    real_md_root = DATA_DIR / "real_multidomain"
+    real_md_root.mkdir(parents=True, exist_ok=True)
+    hf_specs: list[tuple[str, str, str | None, str, int]] = [
+        ("ui_wave", "agentsea/wave-ui", None, "train", 450),
+        ("ui_screenspot", "rootsautomation/ScreenSpot", None, "test", 350),
+        ("doc_vqa", "nielsr/docvqa_1200_examples", None, "train", 400),
+        ("chart_qa", "HuggingFaceM4/ChartQA", None, "train", 400),
+        ("wikiart", "huggan/wikiart", None, "train", 400),
+        ("textvqa", "lmms-lab/textvqa", None, "validation", 400),
+        ("infovqa", "lmms-lab/DocVQA", "InfographicVQA", "validation", 300),
+    ]
+    real_md_train: list[Path] = []
+    real_md_val: list[Path] = []
+    try:
+        from datasets import load_dataset
+
+        for tag, repo, cfg, split, target_n in hf_specs:
+            sdir = real_md_root / tag
+            sdir.mkdir(parents=True, exist_ok=True)
+            existing = sorted(sdir.glob("*.png"))
+            if len(existing) < int(target_n * 0.8):
+                print(f">>> Streaming real multi-domain dataset {tag} ({repo}, target={target_n})...", flush=True)
+                try:
+                    ds = load_dataset(repo, cfg, split=split, streaming=True) if cfg else load_dataset(repo, split=split, streaming=True)
+                    saved = len(existing)
+                    for ex in ds:
+                        im = ex.get("image")
+                        if im is None:
+                            continue
+                        if not isinstance(im, Image.Image):
+                            continue
+                        im = im.convert("RGB")
+                        if min(im.size) < 256:
+                            continue
+                        # Cap ultra-huge screenshots to 1600px max dim so disk cache stays fast
+                        if max(im.size) > 1600:
+                            sc = 1600.0 / float(max(im.size))
+                            im = im.resize((max(256, int(im.width * sc)), max(256, int(im.height * sc))), Image.Resampling.LANCZOS)
+                        out_p = sdir / f"{tag}_{saved:04d}.png"
+                        im.save(out_p, format="PNG", compress_level=1)
+                        saved += 1
+                        if saved >= target_n:
+                            break
+                except Exception as e:
+                    print(f"  [{tag} note] {e}", flush=True)
+                existing = sorted(sdir.glob("*.png"))
+            # Hold out last 4 real unseen images from each real non-photo domain for validation!
+            if len(existing) > 8:
+                real_md_train.extend(existing[:-4])
+                real_md_val.extend(existing[-4:])
+            else:
+                real_md_train.extend(existing)
+            print(f"    {tag:14s}: {len(existing)} real images cached", flush=True)
+    except Exception as e:
+        print(f"  [real multi-domain streaming note] {e}", flush=True)
+
+    # Small (~5%) synthetic hard edge-case slice ONLY for rare mathematical stress patterns
+    # (1px astrophotography starfields & 9px non-Retina dark IDE text)
+    edge_dir = DATA_DIR / "edge_hard_crops"
+    edge_dir.mkdir(parents=True, exist_ok=True)
+    if len(list(edge_dir.glob("*.png"))) < 120:
+        from PIL import ImageFont
 
         def _f(sz: int) -> Any:
             for c in ["/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf", "/System/Library/Fonts/Helvetica.ttc"]:
@@ -136,146 +195,38 @@ def ensure_datasets() -> tuple[list[Path], list[Path], list[Path]]:
             return ImageFont.load_default()
 
         rng = np.random.default_rng(2026)
-        for idx in range(600):
-            kind = idx % 6
-            if kind == 0:  # Starfield + nebula
-                arr = np.zeros((512, 512, 3), dtype=np.float32)
-                arr[:, :, 0] = rng.integers(5, 25)
-                arr[:, :, 1] = rng.integers(5, 30)
-                arr[:, :, 2] = rng.integers(12, 45)
-                yy, xx = np.mgrid[0:512, 0:512]
-                arr[:, :, 2] += 42.0 * np.exp(-((xx - 256) ** 2 + (yy - 256) ** 2) / (2 * 140**2))
+        for idx in range(120):
+            if idx % 2 == 0:  # Astrophotography starfield
+                arr = np.zeros((512, 512, 3), dtype=np.float32) + np.array([6, 8, 20], dtype=np.float32)
                 for _ in range(280):
                     sx, sy = int(rng.integers(2, 510)), int(rng.integers(2, 510))
                     br = float(rng.uniform(160, 255))
                     arr[sy, sx] = [br, br * 0.96, br * 0.92]
                 im = Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8))
-            elif kind == 1:  # Dark/Light Retina Email / Chat / Web Text (16px-36px + blue links!)
-                dark = (idx % 12) < 6
-                bg = (15, 16, 20) if dark else (250, 251, 253)
-                fg = (238, 240, 246) if dark else (22, 24, 30)
-                lk = (85, 155, 255) if dark else (20, 90, 220)
-                im = Image.new("RGB", (512, 512), bg)
-                dr = ImageDraw.Draw(im)
-                fsz = int(rng.choice([14, 18, 24, 30]))
-                fn = _f(fsz)
-                for y in range(16, 480, fsz + 12):
-                    dr.text((16, y), f"Final exam {idx}: oo aa ee 089 Van Vleck B102", fill=lk if (y % 3 == 0) else fg, font=fn)
-            elif kind == 2:  # Hybrid Frosted Glass over Wispy Clouds (Apple Weather style!)
-                cloud = rng.normal(0, 1, (24, 24)).astype(np.float32)
-                cim = Image.fromarray(np.clip(cloud * 45 + 128, 0, 255).astype(np.uint8)).resize((512, 512), Image.Resampling.BICUBIC).filter(ImageFilter.GaussianBlur(14))
-                ca = (np.asarray(cim, dtype=np.float32) - 128.0) / 128.0
-                b_c = rng.integers(25, 85, size=3).astype(np.float32)
-                sky = np.stack([np.clip(b_c[k] + 45 * np.maximum(0, ca), 0, 255) for k in range(3)], axis=-1)
-                sky[140:490, 24:488] = sky[140:490, 24:488] * 0.72 + np.array([28, 36, 64]) * 0.28
-                im = Image.fromarray(np.clip(sky, 0, 255).astype(np.uint8))
-                dr = ImageDraw.Draw(im)
-                dr.text((140, 32), f"Madison {idx%30}°", fill=(248, 250, 255), font=_f(32))
-                for r in range(6):
-                    y0 = 160 + r * 52
-                    dr.text((40, y0), f"Day {r}  -4°", fill=(242, 245, 252), font=_f(22))
-                    dr.ellipse((200, y0 + 2, 224, y0 + 26), fill=(255, 210, 45))
-                    dr.rounded_rectangle((260, y0 + 10, 420, y0 + 18), radius=4, fill=(95, 195, 245))
-            elif kind == 3:  # Dense 9px-12px Non-Retina Code IDE & Toolbar Icons!
+            else:  # 9px-12px non-Retina IDE code text
                 im = Image.new("RGB", (512, 512), (24, 26, 33))
                 dr = ImageDraw.Draw(im)
-                fn = _f(int(rng.choice([9, 11, 13])))
+                fn = _f(int(rng.choice([9, 10, 12])))
                 cols = [(220, 226, 240), (120, 210, 140), (110, 175, 255), (245, 190, 95)]
                 for r in range(28):
                     dr.text((10, 12 + r * 17), f"def fn_{r:02d}(x, y): return x*{r+1} + 0x{idx:03x} # ok", fill=cols[r % 4], font=fn)
-            elif kind == 4:  # Spreadsheet Grid + Crisp Numbers + Colored Header
-                im = Image.new("RGB", (512, 512), (255, 255, 255))
-                dr = ImageDraw.Draw(im)
-                fn = _f(11)
-                for r in range(20):
-                    y = 12 + r * 24
-                    dr.line([(0, y), (512, y)], fill=(210, 214, 222), width=1)
-                    for c in range(5):
-                        x = c * 102
-                        dr.line([(x, 0), (x, 512)], fill=(210, 214, 222), width=1)
-                        dr.text((x + 6, y + 5), f"{(r*c+idx)*1.37:.2f}", fill=(25, 28, 35), font=fn)
-            else:  # Crisp Vector Logo / Gradient Graphic + Signage over Photo
-                arr = np.zeros((512, 512, 3), dtype=np.uint8)
-                arr[:, :, 0] = np.linspace(25, 210, 512, dtype=np.uint8)[None, :]
-                arr[:, :, 1] = np.linspace(45, 175, 512, dtype=np.uint8)[:, None]
-                arr[:, :, 2] = int(rng.integers(80, 190))
-                im = Image.fromarray(arr)
-                dr = ImageDraw.Draw(im)
-                dr.rounded_rectangle((40, 40, 472, 472), radius=48, outline=(255, 255, 255), width=6)
-                dr.ellipse((140, 140, 372, 372), fill=(int(rng.integers(40, 240)), int(rng.integers(40, 240)), 220))
-                dr.text((120, 235), f"OMNI #{idx:03d}", fill=(255, 255, 255), font=_f(38))
-            im.save(adv_dir / f"ui_{idx:03d}.png")
-    # Held-out Multi-Domain UI/Text/Hybrid-Weather validation set (separate seed=9999, NEVER in train!)
-    ui_val_dir = DATA_DIR / "multidomain_ui_val"
-    ui_val_dir.mkdir(parents=True, exist_ok=True)
-    if len(list(ui_val_dir.glob("*.png"))) < 12:
-        from PIL import ImageFilter, ImageFont
+            im.save(edge_dir / f"edge_{idx:03d}.png")
+    edge_paths = sorted(edge_dir.glob("*.png"))
 
-        def _fv(sz: int) -> Any:
-            for c in ["/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf", "/System/Library/Fonts/Helvetica.ttc"]:
-                if Path(c).exists():
-                    try:
-                        return ImageFont.truetype(c, sz)
-                    except Exception:
-                        pass
-            return ImageFont.load_default()
-
-        rng_v = np.random.default_rng(9999)
-        for idx in range(12):
-            kind = idx % 6
-            if kind == 0:
-                arr = np.zeros((512, 512, 3), dtype=np.float32) + np.array([8, 10, 24], dtype=np.float32)
-                for _ in range(240):
-                    sx, sy = int(rng_v.integers(2, 510)), int(rng_v.integers(2, 510))
-                    arr[sy, sx] = rng_v.uniform(175, 255)
-                im = Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8))
-            elif kind == 1:
-                dark = (idx < 6)
-                im = Image.new("RGB", (512, 512), (14, 15, 19) if dark else (250, 251, 253))
-                dr = ImageDraw.Draw(im)
-                fg = (240, 242, 248) if dark else (20, 22, 28)
-                lk = (85, 155, 255) if dark else (20, 90, 220)
-                fn = _fv(18 if dark else 14)
-                for y in range(20, 480, 32):
-                    dr.text((18, y), f"Val Mail {idx}: access oo aa ee 089 Van Vleck", fill=lk if (y % 64 == 20) else fg, font=fn)
-            elif kind == 2:
-                cloud = rng_v.normal(0, 1, (24, 24)).astype(np.float32)
-                cim = Image.fromarray(np.clip(cloud * 45 + 128, 0, 255).astype(np.uint8)).resize((512, 512), Image.Resampling.BICUBIC).filter(ImageFilter.GaussianBlur(14))
-                ca = (np.asarray(cim, dtype=np.float32) - 128.0) / 128.0
-                sky = np.stack([np.clip(35 + 45 * np.maximum(0, ca), 0, 255), np.clip(48 + 48 * np.maximum(0, ca), 0, 255), np.clip(78 + 52 * np.maximum(0, ca), 0, 255)], axis=-1)
-                sky[140:490, 24:488] = sky[140:490, 24:488] * 0.72 + np.array([28, 36, 64]) * 0.28
-                im = Image.fromarray(np.clip(sky, 0, 255).astype(np.uint8))
-                dr = ImageDraw.Draw(im)
-                dr.text((130, 32), f"Madison -2°", fill=(248, 250, 255), font=_fv(32))
-                for r in range(6):
-                    dr.text((40, 160 + r * 52), f"Day {r}  -3° -> 4°", fill=(242, 245, 252), font=_fv(22))
-            elif kind == 3:
-                im = Image.new("RGB", (512, 512), (24, 26, 33))
-                dr = ImageDraw.Draw(im)
-                fn = _fv(11)
-                for r in range(26):
-                    dr.text((10, 12 + r * 18), f"def codec_{r:02d}(a, b): return a*b + {idx} # crisp", fill=(220, 230, 245), font=fn)
-            elif kind == 4:
-                im = Image.new("RGB", (512, 512), (255, 255, 255))
-                dr = ImageDraw.Draw(im)
-                fn = _fv(11)
-                for r in range(18):
-                    y = 14 + r * 26
-                    dr.line([(0, y), (512, y)], fill=(210, 214, 222), width=1)
-                    for c in range(4):
-                        dr.text((c * 124 + 8, y + 6), f"{(r*c+idx)*2.19:.2f}", fill=(20, 24, 30), font=fn)
-            else:
-                im = Image.new("RGB", (512, 512), (18, 24, 42))
-                dr = ImageDraw.Draw(im)
-                dr.rounded_rectangle((48, 48, 464, 464), radius=48, outline=(96, 165, 250), width=6)
-                dr.text((120, 230), f"OMNI VAL {idx}", fill=(255, 255, 255), font=_fv(36))
-            im.save(ui_val_dir / f"val_ui_{idx:02d}.png")
-    ui_val_paths = sorted(ui_val_dir.glob("*.png"))
-
-    adv_paths = sorted(adv_dir.glob("*.png"))
-    # Balanced Multi-Domain Corpus: ~65% Real High-Res Photos (DIV2K + COCO) + ~35% Screen/Hybrid UI/Code/Logos!
-    weighted_train = (sorted(div2k_tr_dir.glob("*.png")) * 4 if div2k_tr_dir.exists() else []) + train_paths + (adv_paths * 4)
+    # Balanced ~98% REAL Multi-Domain Corpus:
+    #   ~58% Real Photos (DIV2K 2K x3 + COCO val2017)
+    #   ~40% REAL Multi-Domain (Wave-UI + ScreenSpot + DocVQA + ChartQA + WikiArt + TextVQA + InfographicVQA x2)
+    #   ~2%  Edge-case stress crops (starfields + 9px code)
+    div2k_list = sorted(div2k_tr_dir.glob("*.png")) if div2k_tr_dir.exists() else []
+    weighted_train = (div2k_list * 3) + train_paths + (real_md_train * 2) + edge_paths
     val_paths = kodak_paths if len(kodak_paths) >= 12 else div2k_val[:24]
+    ui_val_paths = real_md_val[:24] if len(real_md_val) >= 8 else edge_paths[:12]
+    print(
+        f">>> FINAL UNIFIED MULTI-DOMAIN CORPUS: {len(div2k_list)} DIV2K + {len(train_paths)-len(div2k_list)} COCO "
+        f"+ {len(real_md_train)} REAL UI/Docs/Charts/Art/Signage + {len(edge_paths)} Edge | "
+        f"Held-out val: {len(val_paths)} Kodak24 + {len(ui_val_paths)} REAL Multi-Domain!",
+        flush=True,
+    )
     return weighted_train, val_paths, ui_val_paths
 
 

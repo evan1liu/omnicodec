@@ -40,7 +40,7 @@ OUT_CKPT = Path("models/omni_audio_v2_dac44k.pt")
 def prepare_wav_corpus(max_clips: int = 1800, clip_sec: float = 1.5) -> tuple[list[np.ndarray], list[Path]]:
     """Cache diverse 44.1 kHz raw audio clips (speech, ocean/nature/SFX, music) for fast E2E training."""
     cache_file = WAV_CACHE_DIR / "clips_44k.npy"
-    val_paths = sorted(Path("demo_stocks/audio").glob("*.wav"))
+    val_paths = sorted(p for p in Path("demo_stocks/audio").glob("*.wav") if not p.name.startswith("._"))
     if cache_file.exists():
         arr = np.load(cache_file, allow_pickle=False)
         clips = [arr[i] for i in range(len(arr))]
