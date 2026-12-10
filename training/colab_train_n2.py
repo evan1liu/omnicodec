@@ -18,8 +18,8 @@ DATA_TRAIN = Path("/content/omni_data/train")
 DATA_VAL = Path("/content/omni_data/val")
 OUT_DIR = Path("/content/omnicodec_n2_release")
 
-PHASE_A_STEPS = int(os.environ.get("OMNI_PHASE_A_STEPS", "2000"))
-PHASE_B_STEPS = int(os.environ.get("OMNI_PHASE_B_STEPS", "3000"))
+PHASE_A_STEPS = int(os.environ.get("OMNI_PHASE_A_STEPS", "1200"))
+PHASE_B_STEPS = int(os.environ.get("OMNI_PHASE_B_STEPS", "1400"))
 
 
 def run(cmd: list[str], cwd: Path | None = None, env: dict[str, str] | None = None) -> None:
@@ -90,9 +90,9 @@ def main() -> None:
         div_tr_zip = Path("/content/DIV2K_train_HR.zip")
         div_va_zip = Path("/content/DIV2K_valid_HR.zip")
         if not div_tr_zip.exists():
-            run(["curl", "-sSL", "-o", str(div_tr_zip), "https://data.vision.ee.ethz.ch/cvl/DIV2K/DIV2K_train_HR.zip"])
+            run(["curl", "-L", "--fail", "--progress-bar", "-o", str(div_tr_zip), "https://data.vision.ee.ethz.ch/cvl/DIV2K/DIV2K_train_HR.zip"])
         if not div_va_zip.exists():
-            run(["curl", "-sSL", "-o", str(div_va_zip), "https://data.vision.ee.ethz.ch/cvl/DIV2K/DIV2K_valid_HR.zip"])
+            run(["curl", "-L", "--fail", "--progress-bar", "-o", str(div_va_zip), "https://data.vision.ee.ethz.ch/cvl/DIV2K/DIV2K_valid_HR.zip"])
 
         with zipfile.ZipFile(div_tr_zip) as zf:
             for member in zf.namelist():
@@ -220,9 +220,9 @@ for q in [10, 35, 65, 90]:
             "--out-dir",
             str(OUT_DIR / "omnicodec_n2"),
             "--steps",
-            os.environ.get("OMNI_DISTILL_STEPS", "2000"),
+            os.environ.get("OMNI_DISTILL_STEPS", "1200"),
             "--batch-size",
-            "4",
+            "6" if vram_gb >= 36 else "4",
         ],
         cwd=WORK_DIR,
     )

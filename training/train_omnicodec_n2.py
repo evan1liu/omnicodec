@@ -120,17 +120,20 @@ def train_omnicodec_n2(
     # PHASE B: End-to-End OneDC + DiffO 1-Step Generative Diffusion + PatchGAN
     # ------------------------------------------------------------------
     if phase_b_steps > 0:
-        print(f"\n[Phase B] End-to-End OneDC + DiffO 1-Step Diffusion ({phase_b_steps} steps, bs={batch_size})...", flush=True)
-        # Cut activation VRAM >55% cleanly so 24 GB L4 runs smoothly with room to spare!
-        if hasattr(sys_model.unet, "enable_gradient_checkpointing"):
-            sys_model.unet.enable_gradient_checkpointing()
-        if hasattr(sys_model.vae, "enable_gradient_checkpointing"):
-            sys_model.vae.enable_gradient_checkpointing()
-        if hasattr(sys_model.vae, "enable_slicing"):
-            sys_model.vae.enable_slicing()
+        vram_gb = (torch.cuda.get_device_properties(0).total_memory / (1024**3)) if torch.cuda.is_available() else 16.0
+        low_vram = vram_gb < 36.0
+        phase_b_bs = min(batch_size, 2) if low_vram else min(batch_size, 6)
+        print(f"\n[Phase B] End-to-End OneDC + DiffO 1-Step Diffusion ({phase_b_steps} steps, bs={phase_b_bs}, vram={vram_gb:.0f}GB)...", flush=True)
+        # Only enable gradient checkpointing on <=24GB GPUs; A100 40/80GB runs 2.5x faster without it!
+        if low_vram:
+            if hasattr(sys_model.unet, "enable_gradient_checkpointing"):
+                sys_model.unet.enable_gradient_checkpointing()
+            if hasattr(sys_model.vae, "enable_gradient_checkpointing"):
+                sys_model.vae.enable_gradient_checkpointing()
+            if hasattr(sys_model.vae, "enable_slicing"):
+                sys_model.vae.enable_slicing()
         torch.cuda.empty_cache()
 
-        phase_b_bs = min(batch_size, 2) if (torch.cuda.is_available() and torch.cuda.get_device_properties(0).total_memory < 36 * (1024**3)) else batch_size
         loader_b = DataLoader(dataset, batch_size=phase_b_bs, shuffle=True, num_workers=4, pin_memory=True, drop_last=True)
 
         disc = PatchGANDiscriminator().to(dev)
@@ -194,7 +197,7 @@ def train_omnicodec_n2(
                 sched_g.step()
 
                 step += 1
-                if step % 50 == 0 or step == 1 or step == phase_b_steps:
+                if step % 25 == 0 or step == 1 or step == phase_b_steps:
                     print(
                         f"[Phase B] step {step:4d}/{phase_b_steps} ({time.time()-t0:.0f}s) | "
                         f"g={loss_g.item():.4f} d={loss_d.item():.4f} | "
