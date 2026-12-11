@@ -1,18 +1,8 @@
-"""Video Auto-Routing Neural Codecs:
-  - Route V-1 (VIDEO_TALKING_HEAD): Static-BG Lock (encoded ONCE via OmniCodec
-    Image Photo!) + tight cropped foreground SVT-AV1 stream + Mimi 1.1 kbps voice
-    -> 40x-150x smaller than H.264 MP4 with crisp background & zero flicker!
-  - Route V-2 (VIDEO_SCREEN): VFR duplicate-frame dropping + sharp SVT-AV1 +
-    Mimi 1.1 kbps narration -> 30x-100x smaller with razor-sharp readable code!
-  - Route V-3 (VIDEO_STATIC_CAM): Security / wildlife / dashcam / timelapse /
-    tripod nature -> Static-BG Lock encoded ONCE + motion-only active crop
-    SVT-AV1 + auto-routed Omni Audio -> 50x-200x smaller than H.264!
-  - Route V-4 (VIDEO_GENERAL): Fast downsampled ultra-compact SVT-AV1 base stream +
-    neural frame restoration + auto-routed Omni Audio!
-"""
+"""Unified Neural Video Codec (.omni) with full 4K + 10-bit HDR (HLG/PQ/BT.2020) preservation."""
 
 from __future__ import annotations
 
+import json
 import subprocess
 import tempfile
 from pathlib import Path
@@ -239,6 +229,49 @@ def _normalize_animated_or_hdr_video(video_path: Path, tmp_dir: Path) -> Path:
     return video_path
 
 
+def _probe_video_color_info(video_path: Path) -> dict[str, Any]:
+    """Detect 10-bit HDR (Apple HLG / Dolby Vision / HDR10 PQ / BT.2020) metadata via ffprobe."""
+    info: dict[str, Any] = {
+        "pix_fmt": "yuv420p",
+        "color_space": "bt709",
+        "color_primaries": "bt709",
+        "color_transfer": "bt709",
+        "is_hdr": False,
+    }
+    try:
+        out = subprocess.check_output(
+            [
+                "ffprobe", "-v", "error", "-select_streams", "v:0",
+                "-show_entries", "stream=pix_fmt,color_space,color_primaries,color_transfer",
+                "-of", "json", str(video_path),
+            ],
+            text=True,
+            timeout=10,
+        )
+        st = (json.loads(out).get("streams") or [{}])[0]
+        pf = str(st.get("pix_fmt") or "yuv420p")
+        cs = str(st.get("color_space") or "")
+        cp = str(st.get("color_primaries") or "")
+        ct = str(st.get("color_transfer") or "")
+        is_hdr = (
+            ("10" in pf or "12" in pf)
+            or ct in {"arib-std-b67", "smpte2084"}
+            or cp == "bt2020"
+            or cs.startswith("bt2020")
+        )
+        info["pix_fmt"] = pf
+        if cs and cs != "unknown":
+            info["color_space"] = cs
+        if cp and cp != "unknown":
+            info["color_primaries"] = cp
+        if ct and ct != "unknown":
+            info["color_transfer"] = ct
+        info["is_hdr"] = bool(is_hdr)
+    except Exception:
+        pass
+    return info
+
+
 def _encode_av1_stream(
     in_path: Path,
     out_path: Path,
@@ -246,6 +279,7 @@ def _encode_av1_stream(
     crf: int = 44,
     preset: int = 10,
     fps_out: float | None = None,
+    color_meta: dict[str, Any] | None = None,
 ) -> bytes:
     cmd = ["ffmpeg", "-y", "-v", "error", "-i", str(in_path), "-an"]
     filters: list[str] = []
@@ -257,6 +291,7 @@ def _encode_av1_stream(
         cmd += ["-vf", ",".join(filters)]
     if fps_out is None:
         cmd += ["-fps_mode", "passthrough"]
+    is_hdr = bool((color_meta or {}).get("is_hdr"))
     cmd += [
         "-c:v",
         "libsvtav1",
@@ -267,7 +302,15 @@ def _encode_av1_stream(
         "-svtav1-params",
         "tune=0",
         "-pix_fmt",
-        "yuv420p",
+        "yuv420p10le" if is_hdr else "yuv420p",
+    ]
+    if is_hdr and color_meta:
+        cmd += [
+            "-colorspace", str(color_meta.get("color_space", "bt2020nc")),
+            "-color_primaries", str(color_meta.get("color_primaries", "bt2020")),
+            "-color_trc", str(color_meta.get("color_transfer", "arib-std-b67")),
+        ]
+    cmd += [
         "-f",
         "ivf",
         str(out_path),
@@ -473,16 +516,18 @@ def encode_video_file(
         decision = route_video(p, override=route_override)
         chaos = _detect_video_chaos_or_illusion(p)
         protect_chaos = bool(chaos["is_chaos"] or chaos["is_illusion"])
+        color_meta = _probe_video_color_info(p)
+        is_hdr = bool(color_meta.get("is_hdr"))
 
         container: OmniContainer
 
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
 
-            av1_preset = 6 if (q >= 40 or protect_chaos) else 7
+            av1_preset = 8 if max(width, height) >= 2560 else (6 if (q >= 40 or protect_chaos) else 7)
 
             used_static_bg = False
-            if decision.route in {OmniRoute.VIDEO_TALKING_HEAD, OmniRoute.VIDEO_STATIC_CAM} and not protect_chaos:
+            if decision.route in {OmniRoute.VIDEO_TALKING_HEAD, OmniRoute.VIDEO_STATIC_CAM} and not protect_chaos and not is_hdr:
                 is_talking = decision.route == OmniRoute.VIDEO_TALKING_HEAD
                 bg_img, (bx1, by1, bx2, by2), width, height, fps, total_frames = _compute_static_bg_and_motion_bbox(
                     p, include_faces=is_talking
@@ -578,25 +623,25 @@ def encode_video_file(
                     container.add_chunk(ChunkType.VIDEO_AUDIO_STREAM, audio_omni, compress=False)
 
             elif not used_static_bg:
-                # General / Static-Full-Frame / Confetti / Optical Illusion / High-Motion Video:
-                # Full native resolution at 99% human-indistinguishable SVT-AV1 (tune=0 VQ) + Omni Neural Audio!
-                if protect_chaos or (q >= 35 and max(width, height) <= 1920):
+                # General / Static-Full-Frame / 10-bit HDR / Confetti / Optical Illusion / High-Motion Video:
+                # Preserve full native resolution up to 4K (and full 10-bit HDR color tags!) at default quality!
+                if protect_chaos or is_hdr or (q >= 35 and max(width, height) <= 4096):
                     scale_div = 1.0
                 else:
                     scale_div = float(np.interp(q, [1, 50, 100], [2.0, 1.35, 1.0]))
                 sw = max(128, (int(round(width / scale_div)) // 2) * 2)
                 sh = max(96, (int(round(height / scale_div)) // 2) * 2)
                 crf = int(round(np.interp(q, [1, 50, 100], [48, 38, 26])))
-                if protect_chaos:
-                    crf = min(crf, 36)  # Preserves crisp confetti/illusion detail (SSIM >= 0.94-0.98) while beating H.264/H.265!
-                target_fps = fps if (protect_chaos or chaos["high_fps"] or q >= 45) else min(fps, 24.0)
+                if protect_chaos or is_hdr:
+                    crf = min(crf, 36)
+                target_fps = fps if (protect_chaos or is_hdr or chaos["high_fps"] or q >= 45) else min(fps, 24.0)
 
-                vf = f"scale={sw}:{sh}:flags=lanczos"
+                vf = None if (sw == width and sh == height) else f"scale={sw}:{sh}:flags=lanczos"
                 fps_arg = target_fps if target_fps < fps - 0.5 else None
-                stream = _encode_av1_stream(p, tmp / "base.ivf", vf=vf, crf=crf, preset=av1_preset, fps_out=fps_arg)
+                stream = _encode_av1_stream(p, tmp / "base.ivf", vf=vf, crf=crf, preset=av1_preset, fps_out=fps_arg, color_meta=color_meta)
                 audio_omni = _extract_and_compress_audio(p, quality=q, force_speech=False)
 
-                guard_tag = " [illusion/confetti guard]" if protect_chaos else ""
+                guard_tag = (" [10-bit HDR]" if is_hdr else "") + (" [illusion/confetti guard]" if protect_chaos else "")
                 header = OmniHeader(
                     route=OmniRoute.VIDEO_GENERAL,
                     quality=q,
@@ -613,6 +658,7 @@ def encode_video_file(
                         "av1_crf": crf,
                         "photo_engine": photo_engine,
                         "has_audio": audio_omni is not None,
+                        "color_meta": color_meta,
                         "chaos_guard": chaos,
                         "router_reason": decision.reason + guard_tag,
                         "router_features": decision.features,
@@ -760,7 +806,7 @@ def decode_video_container(
             )
         )
         if route == OmniRoute.VIDEO_SCREEN or native_direct_general:
-            # Direct single-pass AV1 -> H.264 MP4 mux (zero intermediate mp4v generation loss, 8x faster decode!)
+            # Direct single-pass AV1 -> MP4 mux (preserves 10-bit Apple HLG/PQ HDR when present, 8x faster decode!)
             cmd = [
                 "ffmpeg",
                 "-y",
@@ -771,11 +817,23 @@ def decode_video_container(
             ]
             if audio_wav_path:
                 cmd += ["-i", str(audio_wav_path), "-c:a", "aac", "-b:a", "128k"]
-            cmd += [
-                "-c:v", "libx264", "-crf", "16", "-pix_fmt", "yuv420p",
-                "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
-                "-movflags", "+faststart", str(out_path),
-            ]
+            cm = extra.get("color_meta") or {}
+            if cm.get("is_hdr"):
+                cmd += [
+                    "-c:v", "libx265", "-tag:v", "hvc1", "-preset", "veryfast", "-crf", "16",
+                    "-x265-params", "log-level=error",
+                    "-pix_fmt", "yuv420p10le",
+                    "-colorspace", str(cm.get("color_space", "bt2020nc")),
+                    "-color_primaries", str(cm.get("color_primaries", "bt2020")),
+                    "-color_trc", str(cm.get("color_transfer", "arib-std-b67")),
+                    "-movflags", "+faststart", str(out_path),
+                ]
+            else:
+                cmd += [
+                    "-c:v", "libx264", "-crf", "16", "-pix_fmt", "yuv420p",
+                    "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
+                    "-movflags", "+faststart", str(out_path),
+                ]
             subprocess.run(cmd, check=True)
             return out_path
 
