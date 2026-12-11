@@ -1,1786 +1,1596 @@
-"""Render the 3Blue1Brown / Welch Labs style educational explainer video for OmniCodec (.omni).
+#!/usr/bin/env python
+"""
+How OmniCodec works -- a Welch-Labs-style deep-dive explainer, rendered end to end.
 
-Produces:
-  x_demo_videos/04_how_omnicodec_works_3b1b.mp4  (1920x1080, 30fps, H.264 + 48kHz AAC)
+    python benchmarks/render_3b1b_explainer.py --stage all          # tts -> assets -> render -> assemble -> verify
+    python benchmarks/render_3b1b_explainer.py --stage render -q l   # quick 480p layout pass
+    python benchmarks/render_3b1b_explainer.py --stage render --chapters 2 4
 
-Usage (via /tmp/explainer_venv/bin/python):
-  python benchmarks/render_3b1b_explainer.py --all
-  python benchmarks/render_3b1b_explainer.py --chapters 4 --assemble
+Output: x_demo_videos/04_how_omnicodec_works_3b1b.mp4 (1920x1080, 30 fps, H.264 yuv420p +faststart, AAC 192k 48 kHz stereo).
+
+Design rules (from the brief): flat matte dark canvas, no rounded "card" UI, no header bars, editorial
+typography, one accent per modality (images cyan, audio amber, video violet), real decoded media only
+(public stock assets from demo_stocks/ and the audit outputs in benchmark_results/), every number
+read from benchmark_results/full_audit_57.json or the model metrics, tactile SFX on every reveal.
+
+Everything scratch lives in /tmp/omnicodec_3b1b_v2; the only repo outputs are this file and the mp4.
 """
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import math
 import os
 import subprocess
 import sys
-from concurrent.futures import ProcessPoolExecutor, as_completed
+import time
 from pathlib import Path
 
-import numpy as np
-import soundfile as sf
-from manim import (
-    BOLD,
-    DEGREES,
-    DOWN,
-    DR,
-    DL,
-    LEFT,
-    LIGHT,
-    MEDIUM,
-    ORIGIN,
-    PI,
-    RIGHT,
-    UL,
-    UP,
-    UR,
-    ArcBetweenPoints,
-    Arrow,
-    Axes,
-    Brace,
-    Circle,
-    Create,
-    CurvedArrow,
-    DashedLine,
-    Dot,
-    DoubleArrow,
-    FadeIn,
-    FadeOut,
-    FunctionGraph,
-    Group,
-    GrowArrow,
-    GrowFromCenter,
-    ImageMobject,
-    Indicate,
-    LaggedStart,
-    Line,
-    MathTex,
-    NumberLine,
-    NumberPlane,
-    Polygon,
-    Rectangle,
-    RegularPolygon,
-    ReplacementTransform,
-    RoundedRectangle,
-    Scene,
-    Square,
-    SurroundingRectangle,
-    Text,
-    Transform,
-    TransformMatchingTex,
-    VGroup,
-    ValueTracker,
-    Write,
-    always_redraw,
-    rate_functions,
-    smooth,
-)
-
-# ---------------------------------------------------------------------------
-# Authentic 3Blue1Brown / Welch Labs Palette & Typography
-# ---------------------------------------------------------------------------
-BG = "#0B0E14"
-SURFACE = "#131926"
-SURFACE_HI = "#1B2436"
-BORDER = "#2B3A55"
-
-CYAN = "#58C4DD"      # 3b1b Blue
-YELLOW = "#F4D35E"    # 3b1b Yellow
-GREEN = "#83C167"     # 3b1b Green
-RED = "#FC6255"       # 3b1b Coral Red
-VIOLET = "#C792EA"    # 3b1b Soft Violet
-WHITE_TXT = "#F2F4F8" # Crisp chalk white
-MUTED = "#8B95A8"     # Subtle slate
-
-FONT_SANS = "Avenir Next"
-FONT_MONO = "Menlo"
-
-WORK_DIR = Path("/tmp/omnicodec_3b1b")
-ASSET_DIR = WORK_DIR / "assets"
-AUDIO_JSON = WORK_DIR / "chapters_audio.json"
-REPO = Path("/Users/evanliu/image_compression")
-OUT_VIDEO = REPO / "x_demo_videos/04_how_omnicodec_works_3b1b.mp4"
-
-
-def _load_chapter_meta(ch_num: int) -> dict:
-    data = json.loads(AUDIO_JSON.read_text())
-    return data[str(ch_num)]
-
-
-def _txt(
-    s: str,
-    size: int = 24,
-    color: str = WHITE_TXT,
-    weight: str = MEDIUM,
-    mono: bool = False,
-) -> Text:
-    return Text(
-        s,
-        font=FONT_MONO if mono else FONT_SANS,
-        font_size=size,
-        color=color,
-        weight=weight,
-    )
-
-
-def _pill(
-    label: str,
-    color: str = CYAN,
-    fill: str = SURFACE,
-    font_size: int = 20,
-    mono: bool = False,
-    pad_x: float = 0.42,
-    pad_y: float = 0.22,
-) -> VGroup:
-    t = _txt(label, size=font_size, color=color, weight=BOLD, mono=mono)
-    bg = RoundedRectangle(
-        width=t.width + pad_x,
-        height=t.height + pad_y,
-        corner_radius=0.14,
-        fill_color=fill,
-        fill_opacity=0.95,
-        stroke_color=color,
-        stroke_width=1.8,
-    )
-    t.move_to(bg)
-    return VGroup(bg, t)
-
-
-def _framed_img(
-    path: Path,
-    width: float,
-    border_color: str = BORDER,
-    stroke_width: float = 2.4,
-) -> Group:
-    im = ImageMobject(str(path)).scale_to_fit_width(width)
-    frame = SurroundingRectangle(
-        im,
-        color=border_color,
-        buff=0.03,
-        corner_radius=0.08,
-        stroke_width=stroke_width,
-    )
-    return Group(im, frame)
-
-
-class BaseExplainerScene(Scene):
-    CH_NUM: int = 1
-    CH_TAG: str = "01 · CHAPTER"
-    CH_TITLE: str = ""
-    CH_SUBTITLE: str = ""
-
-    def setup_blackboard(self) -> dict:
-        self.camera.background_color = BG
-        self._meta = _load_chapter_meta(self.CH_NUM)
-        self._t = 0.0
-
-        # Faint 3Blue1Brown coordinate grid
-        grid = NumberPlane(
-            x_range=[-8, 8, 1],
-            y_range=[-5, 5, 1],
-            background_line_style={
-                "stroke_color": "#182133",
-                "stroke_width": 0.9,
-                "stroke_opacity": 0.48,
-            },
-            axis_config={
-                "stroke_color": "#1E2A40",
-                "stroke_width": 1.1,
-                "stroke_opacity": 0.55,
-            },
-        )
-        grid.set_z_index(-20)
-        self.add(grid)
-        self._grid = grid
-        return self._meta
-
-    def sent_t(self, idx: int, frac: float = 0.0) -> float:
-        """Absolute scene timestamp for sentence `idx` (0=start, 1=end)."""
-        sents = self._meta["sentences"]
-        idx = max(0, min(len(sents) - 1, idx))
-        s = sents[idx]
-        return float(self._meta["intro_dur"]) + s["start"] + frac * s["dur"]
-
-    def play_timed(self, *anims, run_time: float = 0.8, rate_func=smooth) -> None:
-        rt = max(0.12, float(run_time))
-        self.play(*anims, run_time=rt, rate_func=rate_func)
-        self._t += rt
-
-    def wait_timed(self, dur: float) -> None:
-        if dur > 0.035:
-            self.wait(dur)
-            self._t += dur
-
-    def wait_until(self, target_t: float) -> None:
-        rem = target_t - self._t
-        if rem > 0.035:
-            self.wait(rem)
-            self._t += rem
-
-    def play_intro_and_header(self, is_opening: bool = False) -> VGroup:
-        intro_dur = float(self._meta["intro_dur"])
-        if is_opening:
-            # Grand opening title card
-            title_l = _txt("How ", size=48, color=WHITE_TXT, weight=BOLD)
-            title_m = _txt("OmniCodec", size=48, color=CYAN, weight=BOLD)
-            title_r = _txt(" Works", size=48, color=WHITE_TXT, weight=BOLD)
-            title = VGroup(title_l, title_m, title_r).arrange(RIGHT, buff=0.16)
-            badge = _pill(".omni", color=YELLOW, fill=SURFACE_HI, font_size=24, mono=True)
-            top_row = VGroup(title, badge).arrange(RIGHT, buff=0.25).move_to(UP * 0.55)
-            bar = Line(LEFT * 3.8, RIGHT * 3.8, color=CYAN, stroke_width=2.4).next_to(top_row, DOWN, buff=0.32)
-            sub = _txt(
-                "Neural Compression — From High-School Math to Bit-Exact Bits",
-                size=22,
-                color=MUTED,
-                weight=MEDIUM,
-            ).next_to(bar, DOWN, buff=0.30)
-
-            self.play_timed(
-                FadeIn(top_row, shift=UP * 0.25),
-                Create(bar),
-                FadeIn(sub, shift=UP * 0.15),
-                run_time=0.75,
-                rate_func=rate_functions.ease_out_cubic,
-            )
-            self.wait_until(intro_dur - 0.45)
-            header = self._make_header()
-            self.play_timed(
-                FadeOut(top_row, shift=UP * 0.2),
-                FadeOut(bar),
-                FadeOut(sub),
-                FadeIn(header, shift=DOWN * 0.1),
-                run_time=0.45,
-            )
-            return header
-        else:
-            tag = _txt(f"CHAPTER 0{self.CH_NUM}", size=20, color=CYAN, weight=BOLD)
-            t_main = _txt(self.CH_TITLE, size=42, color=WHITE_TXT, weight=BOLD)
-            bar = Line(LEFT * 3.0, RIGHT * 3.0, color=CYAN, stroke_width=2.2)
-            sub = _txt(self.CH_SUBTITLE, size=21, color=MUTED, weight=MEDIUM)
-            card = VGroup(tag, t_main, bar, sub).arrange(DOWN, buff=0.24).move_to(ORIGIN)
-            self.play_timed(
-                FadeIn(card, shift=UP * 0.2),
-                run_time=0.48,
-                rate_func=rate_functions.ease_out_cubic,
-            )
-            self.wait_until(intro_dur - 0.40)
-            header = self._make_header()
-            self.play_timed(FadeOut(card, shift=UP * 0.18), FadeIn(header), run_time=0.40)
-            return header
-
-    def _make_header(self) -> VGroup:
-        tag = _txt(self.CH_TAG, size=17, color=CYAN, weight=BOLD)
-        tag.to_corner(UL, buff=0.36)
-        divider = Line(
-            np.array([-6.6, 3.22, 0]),
-            np.array([6.6, 3.22, 0]),
-            color=BORDER,
-            stroke_width=1.0,
-            stroke_opacity=0.45,
-        )
-        return VGroup(tag, divider)
-
-    def finish_chapter(self, fade_mobjects=None) -> None:
-        scene_dur = float(self._meta["scene_dur"])
-        if fade_mobjects:
-            self.wait_until(scene_dur - 0.50)
-            self.play_timed(FadeOut(fade_mobjects), run_time=0.45)
-        self.wait_until(scene_dur)
-
-
-# ===========================================================================
-# CHAPTER 1 — The Mystery of Compression (~28s)
-# ===========================================================================
-class Chapter1Mystery(BaseExplainerScene):
-    CH_NUM = 1
-    CH_TAG = "01 · THE MYSTERY OF COMPRESSION"
-    CH_TITLE = "The Mystery of Compression"
-    CH_SUBTITLE = "Information, Probability & Surprise"
-
-    def construct(self):
-        self.setup_blackboard()
-        header = self.play_intro_and_header(is_opening=True)
-
-        # --- S0: Crisp photo = millions of (R, G, B) numbers (3.0 MB) ---
-        photo_l = _framed_img(ASSET_DIR / "photo_clean.png", width=4.05, border_color=BORDER)
-        photo_l.move_to(np.array([-4.35, 0.15, 0]))
-
-        lbl_nums = _txt("2000 × 1333 × 3 = 8,000,000 numbers", size=16, color=MUTED)
-        lbl_mb = _pill("3.0 MB  Raw Pixels", color=RED, fill=SURFACE, font_size=18)
-        left_meta = VGroup(lbl_nums, lbl_mb).arrange(DOWN, buff=0.16).next_to(photo_l, DOWN, buff=0.28)
-
-        # Real 3x3 vibrant ridge pixel patch zoomed from mountain photo
-        rgb_patch = json.loads((ASSET_DIR / "pixel_patch_6x6.json").read_text())
-        loupe = Square(side_length=0.30, color=YELLOW, stroke_width=2.2)
-        loupe.move_to(photo_l.get_center() + np.array([0.45, -0.05, 0]))
-
-        cells = VGroup()
-        for r in range(3):
-            for c in range(3):
-                R, G, B = rgb_patch[r * 2][c * 2]
-                hex_c = f"#{R:02x}{G:02x}{B:02x}"
-                sq = Square(
-                    side_length=0.40,
-                    fill_color=hex_c,
-                    fill_opacity=1.0,
-                    stroke_color=WHITE_TXT,
-                    stroke_width=1.0,
-                )
-                sq.move_to(np.array([(c - 1) * 0.42, (1 - r) * 0.42, 0]))
-                cells.add(sq)
-        cells.move_to(np.array([0.0, 1.48, 0]))
-        cR, cG, cB = rgb_patch[2][2]
-        rgb_tag = _txt(f"(R,G,B)=({cR},{cG},{cB})", size=15, color=YELLOW, mono=True)
-        rgb_tag.next_to(cells, DOWN, buff=0.14)
-        zoom_lines = VGroup(
-            DashedLine(loupe.get_corner(UR), cells.get_corner(UL), color=YELLOW, stroke_width=1.3, dash_length=0.08),
-            DashedLine(loupe.get_corner(DR), cells.get_corner(DL), color=YELLOW, stroke_width=1.3, dash_length=0.08),
-        )
-
-        self.play_timed(
-            FadeIn(photo_l, shift=RIGHT * 0.2),
-            FadeIn(left_meta, shift=UP * 0.15),
-            run_time=1.0,
-            rate_func=rate_functions.ease_out_cubic,
-        )
-        self.play_timed(
-            Create(loupe),
-            Create(zoom_lines),
-            LaggedStart(*(FadeIn(c, scale=0.7) for c in cells), lag_ratio=0.05),
-            FadeIn(rgb_tag),
-            run_time=1.35,
-        )
-
-        # --- S1: OmniCodec shrinks 50x smaller, visually identical ---
-        self.wait_until(self.sent_t(1, 0.0))
-        omni_badge = _pill(".omni · 52 KB", color=CYAN, fill=SURFACE_HI, font_size=19, mono=True, pad_x=0.34, pad_y=0.18)
-        omni_ratio = _txt("58× smaller", size=21, color=GREEN, weight=BOLD)
-        center_pipe = VGroup(omni_badge, omni_ratio).arrange(DOWN, buff=0.14).move_to(np.array([0.0, -0.78, 0]))
-        arr_l = Arrow(photo_l.get_right() + DOWN * 0.78, center_pipe.get_left() + LEFT * 0.04, color=CYAN, buff=0.12, stroke_width=2.8, max_tip_length_to_length_ratio=0.18)
-        photo_r = _framed_img(ASSET_DIR / "photo_clean.png", width=4.05, border_color=GREEN, stroke_width=2.8)
-        photo_r.move_to(np.array([4.35, 0.15, 0]))
-        arr_r = Arrow(center_pipe.get_right() + RIGHT * 0.04, photo_r.get_left() + DOWN * 0.78, color=GREEN, buff=0.12, stroke_width=2.8, max_tip_length_to_length_ratio=0.18)
-        right_meta = VGroup(
-            _txt("Decoded Output", size=16, color=MUTED),
-            _pill("✓ Identical to Human Eyes", color=GREEN, fill=SURFACE, font_size=18),
-        ).arrange(DOWN, buff=0.16).next_to(photo_r, DOWN, buff=0.28)
-
-        self.play_timed(
-            GrowArrow(arr_l),
-            FadeIn(center_pipe, scale=0.85),
-            GrowArrow(arr_r),
-            FadeIn(photo_r, shift=LEFT * 0.2),
-            FadeIn(right_meta, shift=UP * 0.15),
-            run_time=1.4,
-            rate_func=rate_functions.ease_out_cubic,
-        )
-
-        # --- S2 & S3: Fair Coin (50/50 = 1 bit) ---
-        self.wait_until(self.sent_t(2, 0.0))
-        stage1 = Group(photo_l, left_meta, loupe, zoom_lines, cells, rgb_tag, center_pipe, arr_l, arr_r, photo_r, right_meta)
-        t_surprise = VGroup(
-            _txt("Information  =  ", size=34, color=WHITE_TXT, weight=BOLD),
-            _txt("Surprise", size=34, color=YELLOW, weight=BOLD),
-        ).arrange(RIGHT, buff=0.10).move_to(np.array([0.0, 2.52, 0]))
-
-        self.play_timed(FadeOut(stage1), FadeIn(t_surprise, shift=UP * 0.15), run_time=0.8)
-
-        # Coin on left + live probability bar chart on right
-        p_tracker = ValueTracker(0.50)
-
-        coin_outer = Circle(radius=1.12, color=YELLOW, fill_color="#242014", fill_opacity=0.95, stroke_width=4.0)
-        coin_inner = Circle(radius=0.94, color=YELLOW, stroke_width=1.4, stroke_opacity=0.5)
-        coin_grp = VGroup(coin_outer, coin_inner).move_to(np.array([-3.6, 0.15, 0]))
-        coin_txt = always_redraw(
-            lambda: _txt(
-                "H / T" if p_tracker.get_value() < 0.72 else "HEADS",
-                size=32 if p_tracker.get_value() < 0.72 else 28,
-                color=YELLOW if p_tracker.get_value() < 0.72 else GREEN,
-                weight=BOLD,
-            ).move_to(coin_outer.get_center())
-        )
-        coin_lbl = always_redraw(
-            lambda: _txt(
-                "Fair Coin (50% / 50%)" if p_tracker.get_value() < 0.65 else f"Weighted Coin ({int(round(p_tracker.get_value()*100))}% Heads)",
-                size=20,
-                color=MUTED if p_tracker.get_value() < 0.65 else GREEN,
-                weight=MEDIUM,
-            ).next_to(coin_grp, DOWN, buff=0.35)
-        )
-
-        # Clean bar chart baseline at y = -1.15, centered at x = +2.2
-        base_y = -1.15
-        max_h = 2.65
-        baseline = Line(np.array([0.2, base_y, 0]), np.array([4.6, base_y, 0]), color=MUTED, stroke_width=2.0)
-
-        def make_bars():
-            p = p_tracker.get_value()
-            q = 1.0 - p
-            h_col = CYAN if p < 0.75 else GREEN
-            bh = Rectangle(
-                width=1.25, height=max(0.05, p * max_h),
-                fill_color=h_col, fill_opacity=0.88, stroke_color=h_col, stroke_width=2.0,
-            ).move_to(np.array([1.45, base_y + max(0.05, p * max_h) / 2.0, 0]))
-            bt = Rectangle(
-                width=1.25, height=max(0.05, q * max_h),
-                fill_color=VIOLET if p < 0.75 else RED, fill_opacity=0.82,
-                stroke_color=VIOLET if p < 0.75 else RED, stroke_width=2.0,
-            ).move_to(np.array([3.35, base_y + max(0.05, q * max_h) / 2.0, 0]))
-
-            th = _txt(f"{p*100:.0f}%", size=22, color=h_col, weight=BOLD).next_to(bh, UP, buff=0.14)
-            tt = _txt(f"{q*100:.0f}%", size=22, color=VIOLET if p < 0.75 else RED, weight=BOLD).next_to(bt, UP, buff=0.14)
-            lh = _txt("Heads", size=18, color=WHITE_TXT).next_to(bh, DOWN, buff=0.20)
-            lt = _txt("Tails", size=18, color=WHITE_TXT).next_to(bt, DOWN, buff=0.20)
-            return VGroup(bh, bt, th, tt, lh, lt)
-
-        bars = always_redraw(make_bars)
-
-        eq_fair = MathTex(
-            r"\text{Cost}(\text{Heads}) =", r"-\log_2(0.50)", r"=", r"1.00\text{ bit}",
-            font_size=36,
-            color=WHITE_TXT,
-        ).move_to(np.array([0.0, -2.35, 0]))
-        eq_fair[1].set_color(CYAN)
-        eq_fair[3].set_color(YELLOW)
-
-        self.wait_until(self.sent_t(3, 0.0))
-        self.play_timed(
-            FadeIn(coin_grp, scale=0.8),
-            FadeIn(coin_txt),
-            FadeIn(coin_lbl),
-            Create(baseline),
-            FadeIn(bars),
-            Write(eq_fair),
-            run_time=1.45,
-        )
-        # Subtle playful coin flip squeeze
-        self.play_timed(coin_grp.animate.stretch(0.12, 1), run_time=0.22)
-        self.play_timed(coin_grp.animate.stretch(1 / 0.12, 1), run_time=0.22)
-
-        # --- S4 & S5: Weighted 99% Heads -> 0.014 bits! ---
-        self.wait_until(self.sent_t(4, 0.0))
-        eq_bias = MathTex(
-            r"\text{Cost}(\text{Heads}) =", r"-\log_2(0.99)", r"=", r"0.014\text{ bits!}",
-            font_size=36,
-            color=WHITE_TXT,
-        ).move_to(np.array([0.0, -2.35, 0]))
-        eq_bias[1].set_color(CYAN)
-        eq_bias[3].set_color(GREEN)
-
-        self.play_timed(
-            p_tracker.animate.set_value(0.99),
-            coin_outer.animate.set_stroke(GREEN),
-            ReplacementTransform(eq_fair, eq_bias),
-            run_time=2.2,
-            rate_func=rate_functions.ease_in_out_cubic,
-        )
-
-        # --- S6: Punchline callout ---
-        self.wait_until(self.sent_t(6, 0.0))
-        punch_bg = RoundedRectangle(
-            width=9.6, height=0.82, corner_radius=0.16,
-            fill_color=SURFACE_HI, fill_opacity=0.96, stroke_color=YELLOW, stroke_width=2.4,
-        ).move_to(np.array([0.0, -3.22, 0]))
-        punch_txt = VGroup(
-            _txt("Compression = ", size=24, color=WHITE_TXT, weight=BOLD),
-            _txt("Prediction", size=24, color=CYAN, weight=BOLD),
-            _txt(".   Only store the ", size=24, color=WHITE_TXT, weight=BOLD),
-            _txt("surprise.", size=24, color=YELLOW, weight=BOLD),
-        ).arrange(RIGHT, buff=0.06).move_to(punch_bg)
-        punch = VGroup(punch_bg, punch_txt)
-        self.play_timed(FadeIn(punch, shift=UP * 0.2), run_time=0.75)
-
-        all_end = Group(header, t_surprise, coin_grp, coin_txt, coin_lbl, baseline, bars, eq_bias, punch)
-        self.finish_chapter(all_end)
-
-
-# ===========================================================================
-# CHAPTER 2 — Why JPEG, MP3 & H.264 Hit a Wall (~26s)
-# ===========================================================================
-class Chapter2WhyClassicsFail(BaseExplainerScene):
-    CH_NUM = 2
-    CH_TAG = "02 · WHY CLASSIC CODECS HIT A WALL"
-    CH_TITLE = "Why JPEG, MP3 & H.264 Hit a Wall"
-    CH_SUBTITLE = "Fixed Hand-Crafted Math vs. Learned Vision"
-
-    def construct(self):
-        self.setup_blackboard()
-        header = self.play_intro_and_header()
-
-        # --- S0 & S1: Photo sliced into blind 8x8 blocks -> DCT cosine waves -> discard high freq ---
-        photo = _framed_img(ASSET_DIR / "ch2_clean.png", width=5.1, border_color=BORDER)
-        photo.move_to(np.array([-3.35, -0.05, 0]))
-        p_lbl = _txt("Photo + Crisp Text", size=19, color=MUTED).next_to(photo, DOWN, buff=0.22)
-
-        # Build crisp 8x5 visual grid lines over the photo
-        pw, ph = photo[0].width, photo[0].height
-        gx0, gy0 = photo[0].get_left()[0], photo[0].get_bottom()[1]
-        grid_lines = VGroup()
-        nx, ny = 8, 5
-        for i in range(1, nx):
-            x = gx0 + pw * i / nx
-            grid_lines.add(Line([x, gy0, 0], [x, gy0 + ph, 0], color=YELLOW, stroke_width=1.2, stroke_opacity=0.65))
-        for j in range(1, ny):
-            y = gy0 + ph * j / ny
-            grid_lines.add(Line([gx0, y, 0], [gx0 + pw, y, 0], color=YELLOW, stroke_width=1.2, stroke_opacity=0.65))
-
-        # Highlight one single 8x8 tile
-        tile_w, tile_h = pw / nx, ph / ny
-        hi_tile = Rectangle(
-            width=tile_w, height=tile_h,
-            color=YELLOW, stroke_width=3.2, fill_color=YELLOW, fill_opacity=0.20,
-        ).move_to(np.array([gx0 + tile_w * 2.5, gy0 + tile_h * 3.5, 0]))
-        tile_tag = _txt("Blind 8×8 block", size=16, color=YELLOW, weight=BOLD).next_to(photo, UP, buff=0.18)
-
-        self.play_timed(FadeIn(photo, shift=RIGHT * 0.15), FadeIn(p_lbl), run_time=0.9)
-        self.wait_until(self.sent_t(1, 0.0))
-        self.play_timed(
-            LaggedStart(*(Create(l) for l in grid_lines), lag_ratio=0.04),
-            FadeIn(hi_tile),
-            FadeIn(tile_tag),
-            run_time=1.3,
-        )
-
-        # DCT 4x4 cosine basis grid on right
-        dct_box = _framed_img(ASSET_DIR / "dct_4x4_grid.png", width=3.55, border_color=CYAN)
-        dct_box.move_to(np.array([3.35, 0.05, 0]))
-        arr_dct = Arrow(photo.get_right() + RIGHT * 0.1, dct_box.get_left() + LEFT * 0.1, color=YELLOW, stroke_width=3.0)
-        arr_lbl = _txt("Fixed DCT\nCosine Waves", size=17, color=YELLOW).next_to(arr_dct, UP, buff=0.15)
-        dct_top = _txt("Smooth low waves (kept)", size=17, color=CYAN, weight=BOLD).next_to(dct_box, UP, buff=0.20)
-        dct_bot = _txt("Sharp high ripples (discarded!)", size=17, color=RED, weight=BOLD).next_to(dct_box, DOWN, buff=0.22)
-
-        # Red slash across bottom-right high frequencies
-        c_tr = dct_box[0].get_corner(UR) + DOWN * 0.55 + LEFT * 0.25
-        c_bl = dct_box[0].get_corner(DL) + RIGHT * 0.55 + UP * 0.25
-        slash1 = Line(dct_box[0].get_center() + np.array([0.05, 0.15, 0]), dct_box[0].get_corner(DR) + np.array([-0.15, 0.15, 0]), color=RED, stroke_width=5.5)
-        slash2 = Line(dct_box[0].get_corner(UR) + np.array([-0.15, -0.95, 0]), dct_box[0].get_corner(DL) + np.array([0.95, 0.15, 0]), color=RED, stroke_width=5.5)
-        x_mark = VGroup(
-            Line(dct_box[0].get_center() + np.array([0.2, 0.2, 0]), dct_box[0].get_corner(DR) + np.array([-0.25, 0.25, 0]), color=RED, stroke_width=6.0),
-            Line(dct_box[0].get_corner(DR) + np.array([-0.25, 1.45, 0]), dct_box[0].get_center() + np.array([0.2, -1.35, 0]), color=RED, stroke_width=6.0),
-        )
-
-        self.play_timed(
-            GrowArrow(arr_dct),
-            FadeIn(arr_lbl),
-            FadeIn(dct_box, scale=0.9),
-            FadeIn(dct_top),
-            run_time=1.3,
-        )
-        self.wait_until(self.sent_t(1, 0.68))
-        self.play_timed(Create(x_mark), FadeIn(dct_bot, shift=UP * 0.1), run_time=0.9)
-
-        # --- S2: Side-by-side zoomed real JPEG artifacts ---
-        self.wait_until(self.sent_t(2, 0.0))
-        stage1 = Group(photo, p_lbl, grid_lines, hi_tile, tile_tag, arr_dct, arr_lbl, dct_box, dct_top, dct_bot, x_mark)
-
-        z_clean = _framed_img(ASSET_DIR / "ch2_zoom_clean.png", width=5.3, border_color=GREEN, stroke_width=2.8)
-        z_clean.move_to(np.array([-3.25, 0.05, 0]))
-        z_clean_lbl = _pill("Original (2× Zoom)", color=GREEN, fill=SURFACE, font_size=19).next_to(z_clean, UP, buff=0.24)
-
-        z_jpeg = _framed_img(ASSET_DIR / "ch2_zoom_jpeg.png", width=5.3, border_color=RED, stroke_width=2.8)
-        z_jpeg.move_to(np.array([3.25, 0.05, 0]))
-        z_jpeg_lbl = _pill("Low-Bitrate JPEG (Blind 8×8)", color=RED, fill=SURFACE, font_size=19).next_to(z_jpeg, UP, buff=0.24)
-
-        self.play_timed(
-            FadeOut(stage1),
-            FadeIn(z_clean, shift=RIGHT * 0.15),
-            FadeIn(z_clean_lbl),
-            FadeIn(z_jpeg, shift=LEFT * 0.15),
-            FadeIn(z_jpeg_lbl),
-            run_time=1.0,
-        )
-
-        # Callouts pointing cleanly to genuine artifacts (sleek small tips, zero text collision!)
-        call_sky_box = Rectangle(width=1.85, height=0.82, color=RED, stroke_width=2.6).move_to(z_jpeg.get_center() + np.array([-0.85, -1.08, 0]))
-        call_sky_txt = _txt("Blocky 8×8 sky seams", size=17, color=RED, weight=BOLD).move_to(np.array([1.75, -2.55, 0]))
-        call_sky_arr = Arrow(call_sky_txt.get_top(), call_sky_box.get_bottom(), color=RED, buff=0.08, stroke_width=2.4, max_tip_length_to_length_ratio=0.14)
-
-        call_txt_box = Rectangle(width=2.30, height=0.92, color=YELLOW, stroke_width=2.6).move_to(z_jpeg.get_center() + np.array([0.45, 0.85, 0]))
-        call_txt_txt = _txt("Mosquito fuzz on text", size=17, color=YELLOW, weight=BOLD).move_to(np.array([4.85, -2.55, 0]))
-        call_txt_arr = Arrow(
-            call_txt_txt.get_top() + LEFT * 0.15,
-            call_txt_box.get_corner(DR) + LEFT * 0.20,
-            color=YELLOW, buff=0.08, stroke_width=2.4, max_tip_length_to_length_ratio=0.08,
-        )
-
-        self.play_timed(Create(call_sky_box), GrowArrow(call_sky_arr), FadeIn(call_sky_txt), run_time=0.9)
-        self.play_timed(Create(call_txt_box), GrowArrow(call_txt_arr), FadeIn(call_txt_txt), run_time=0.9)
-
-        # --- S3: Neural compression sees whole image holistically ---
-        self.wait_until(self.sent_t(3, 0.0))
-        stage2 = Group(z_clean, z_clean_lbl, z_jpeg, z_jpeg_lbl, call_sky_box, call_sky_arr, call_sky_txt, call_txt_box, call_txt_arr, call_txt_txt)
-        full_pic = _framed_img(ASSET_DIR / "ch2_clean.png", width=6.4, border_color=CYAN, stroke_width=3.0)
-        full_pic.move_to(np.array([0.0, 0.05, 0]))
-
-        # Holistic semantic boxes with clean dark-backed pills (never straddling frame border!)
-        reg_text = RoundedRectangle(width=2.55, height=1.22, corner_radius=0.12, color=YELLOW, stroke_width=2.4, fill_color=YELLOW, fill_opacity=0.10)
-        reg_text.move_to(full_pic[0].get_corner(UL) + np.array([1.50, -0.88, 0]))
-        tag_text = _pill("Crisp Text", color=YELLOW, fill=SURFACE_HI, font_size=14, pad_x=0.22, pad_y=0.10).next_to(reg_text, DOWN, buff=0.08)
-
-        reg_sky = RoundedRectangle(width=2.35, height=1.18, corner_radius=0.12, color=CYAN, stroke_width=2.4, fill_color=CYAN, fill_opacity=0.10)
-        reg_sky.move_to(full_pic[0].get_corner(UR) + np.array([-1.45, -0.84, 0]))
-        tag_sky = _pill("Smooth Sky", color=CYAN, fill=SURFACE_HI, font_size=14, pad_x=0.22, pad_y=0.10).next_to(reg_sky, DOWN, buff=0.08)
-
-        reg_ridge = RoundedRectangle(width=4.35, height=1.28, corner_radius=0.12, color=GREEN, stroke_width=2.4, fill_color=GREEN, fill_opacity=0.10)
-        reg_ridge.move_to(full_pic[0].get_bottom() + np.array([0.55, 0.96, 0]))
-        tag_ridge = _pill("Mountain Edges & Texture", color=GREEN, fill=SURFACE_HI, font_size=14, pad_x=0.22, pad_y=0.10).next_to(reg_ridge, UP, buff=0.08)
-
-        scan_bar = Rectangle(width=0.35, height=full_pic[0].height, fill_color=CYAN, fill_opacity=0.28, stroke_width=0)
-        scan_bar.move_to(full_pic[0].get_left())
-
-        bot_cap = _pill("Learned Neural Vision: Sees Whole Structure at Once", color=CYAN, fill=SURFACE_HI, font_size=21)
-        bot_cap.move_to(np.array([0.0, -2.92, 0]))
-
-        self.play_timed(FadeOut(stage2), FadeIn(full_pic, scale=0.95), FadeIn(bot_cap, shift=UP * 0.15), run_time=0.95)
-        self.play_timed(
-            scan_bar.animate.move_to(full_pic[0].get_right()),
-            FadeIn(VGroup(reg_text, tag_text)),
-            FadeIn(VGroup(reg_sky, tag_sky)),
-            FadeIn(VGroup(reg_ridge, tag_ridge)),
-            run_time=1.8,
-            rate_func=rate_functions.ease_in_out_cubic,
-        )
-        self.play_timed(FadeOut(scan_bar), run_time=0.35)
-
-        all_end = Group(header, full_pic, reg_text, tag_text, reg_sky, tag_sky, reg_ridge, tag_ridge, bot_cap)
-        self.finish_chapter(all_end)
-
-
-# ===========================================================================
-# CHAPTER 3 — Inside the Neural Codec: Autoencoder + Latents (~33s)
-# ===========================================================================
-class Chapter3Autoencoder(BaseExplainerScene):
-    CH_NUM = 3
-    CH_TAG = "03 · INSIDE THE NEURAL CODEC"
-    CH_TITLE = "Inside the Neural Codec"
-    CH_SUBTITLE = "Autoencoder, Latents & the Rate–Quality Curve"
-
-    def construct(self):
-        self.setup_blackboard()
-        header = self.play_intro_and_header()
-
-        # --- S0 & S1: Autoencoder Pipeline ---
-        img_in = _framed_img(ASSET_DIR / "photo_clean.png", width=2.25, border_color=BORDER)
-        img_in.move_to(np.array([-5.15, 0.25, 0]))
-        lbl_in = _txt("Pixels\nH × W × 3", size=16, color=MUTED).next_to(img_in, DOWN, buff=0.22)
-
-        enc_poly = Polygon(
-            [-0.85, 1.25, 0], [0.85, 0.62, 0], [0.85, -0.62, 0], [-0.85, -1.25, 0],
-            color=CYAN, fill_color="#112838", fill_opacity=0.92, stroke_width=2.6,
-        ).move_to(np.array([-2.55, 0.25, 0]))
-        enc_lbl = _txt("Encoder", size=20, color=CYAN, weight=BOLD).move_to(enc_poly)
-
-        # Compact 4x4 glowing latent grid at center
-        lat_sq = VGroup()
-        vals = [3, 1, 4, 2, 0, 5, 2, 1, 4, 3, 1, 0, 2, 4, 3, 1]
-        for r in range(4):
-            for c in range(4):
-                sq = Square(
-                    side_length=0.32,
-                    fill_color=YELLOW,
-                    fill_opacity=0.18 + 0.13 * vals[r * 4 + c],
-                    stroke_color=YELLOW,
-                    stroke_width=1.4,
-                ).move_to(np.array([(c - 1.5) * 0.34, (1.5 - r) * 0.34, 0]))
-                lat_sq.add(sq)
-        lat_sq.move_to(np.array([0.0, 0.25, 0]))
-        lat_top = _txt("Latent Grid", size=20, color=YELLOW, weight=BOLD).next_to(lat_sq, UP, buff=0.22)
-        lat_bot = VGroup(
-            MathTex(r"\frac{H}{16} \times \frac{W}{16}", font_size=28, color=YELLOW),
-            _txt("256× fewer spatial slots", size=15, color=MUTED),
-        ).arrange(DOWN, buff=0.12).next_to(lat_sq, DOWN, buff=0.24)
-
-        dec_poly = Polygon(
-            [-0.85, 0.62, 0], [0.85, 1.25, 0], [0.85, -1.25, 0], [-0.85, -0.62, 0],
-            color=VIOLET, fill_color="#231633", fill_opacity=0.92, stroke_width=2.6,
-        ).move_to(np.array([2.55, 0.25, 0]))
-        dec_lbl = _txt("Decoder", size=20, color=VIOLET, weight=BOLD).move_to(dec_poly)
-
-        img_out = _framed_img(ASSET_DIR / "photo_clean.png", width=2.25, border_color=GREEN, stroke_width=2.8)
-        img_out.move_to(np.array([5.15, 0.25, 0]))
-        lbl_out = _txt("Rebuilt RGB\nH × W × 3", size=16, color=GREEN).next_to(img_out, DOWN, buff=0.22)
-
-        a1 = Arrow(img_in.get_right(), enc_poly.get_left(), color=CYAN, buff=0.10, stroke_width=2.6)
-        a2 = Arrow(enc_poly.get_right(), lat_sq.get_left(), color=YELLOW, buff=0.10, stroke_width=2.6)
-        a3 = Arrow(lat_sq.get_right(), dec_poly.get_left(), color=VIOLET, buff=0.10, stroke_width=2.6)
-        a4 = Arrow(dec_poly.get_right(), img_out.get_left(), color=GREEN, buff=0.10, stroke_width=2.6)
-
-        self.play_timed(FadeIn(img_in, shift=RIGHT * 0.15), FadeIn(lbl_in), run_time=0.8)
-        self.wait_until(self.sent_t(1, 0.0))
-        self.play_timed(
-            GrowArrow(a1), FadeIn(VGroup(enc_poly, enc_lbl), scale=0.9),
-            GrowArrow(a2), LaggedStart(*(FadeIn(s, scale=0.7) for s in lat_sq), lag_ratio=0.03),
-            FadeIn(lat_top), FadeIn(lat_bot),
-            run_time=1.8,
-        )
-        self.wait_until(self.sent_t(1, 0.62))
-        self.play_timed(
-            GrowArrow(a3), FadeIn(VGroup(dec_poly, dec_lbl), scale=0.9),
-            GrowArrow(a4), FadeIn(img_out, shift=LEFT * 0.15), FadeIn(lbl_out),
-            run_time=1.4,
-        )
-
-        # --- S2 & S3: Inside ONE Neuron (High-School Algebra!) ---
-        self.wait_until(self.sent_t(2, 0.0))
-        pipe_grp = Group(img_in, lbl_in, enc_poly, enc_lbl, lat_sq, lat_top, lat_bot, dec_poly, dec_lbl, img_out, lbl_out, a1, a2, a3, a4)
-        self.play_timed(FadeOut(pipe_grp), run_time=0.65)
-
-        n_title = _txt("Inside a Single Neuron: Just High-School Algebra", size=26, color=WHITE_TXT, weight=BOLD)
-        n_title.move_to(np.array([0.0, 2.55, 0]))
-
-        # 3 input nodes
-        ys = [1.2, 0.1, -1.0]
-        in_nodes = VGroup()
-        in_labels = ["x_1", "x_2", "x_3"]
-        for yv, lb in zip(ys, in_labels):
-            c = Circle(radius=0.38, color=CYAN, fill_color=SURFACE_HI, fill_opacity=0.95, stroke_width=2.4)
-            c.move_to(np.array([-4.7, yv, 0]))
-            t = MathTex(lb, font_size=30, color=CYAN).move_to(c)
-            in_nodes.add(VGroup(c, t))
-
-        sum_node = Circle(radius=0.88, color=YELLOW, fill_color="#252014", fill_opacity=0.95, stroke_width=2.8)
-        sum_node.move_to(np.array([-1.35, 0.1, 0]))
-        sum_tex = MathTex(r"\sum w_i x_i + b", font_size=24, color=YELLOW).move_to(sum_node)
-
-        edges = VGroup()
-        w_lbls = VGroup()
-        for idx, (node, w_name) in enumerate(zip(in_nodes, ["w_1", "w_2", "w_3"])):
-            ln = Arrow(node.get_right(), sum_node.get_left() + UP * (0.35 - 0.35 * idx), color=MUTED, buff=0.08, stroke_width=2.2)
-            wl = MathTex(w_name, font_size=26, color=YELLOW).move_to(ln.get_center() + UP * 0.28)
-            edges.add(ln)
-            w_lbls.add(wl)
-
-        # Smooth activation curve card (GELU-like smooth curve)
-        act_card = RoundedRectangle(width=3.8, height=2.55, corner_radius=0.18, fill_color=SURFACE, fill_opacity=0.95, stroke_color=VIOLET, stroke_width=2.2)
-        act_card.move_to(np.array([3.25, 0.1, 0]))
-        act_axes = Axes(
-            x_range=[-3, 3, 1], y_range=[-1, 3, 1],
-            x_length=3.1, y_length=1.95,
-            axis_config={"color": MUTED, "stroke_width": 1.4, "include_tip": False},
-        ).move_to(act_card.get_center() + DOWN * 0.08)
-        gelu_curve = act_axes.plot(
-            lambda x: 0.5 * x * (1.0 + math.erf(x / math.sqrt(2.0))),
-            x_range=[-2.8, 2.8],
-            color=VIOLET,
-            stroke_width=3.6,
-        )
-        act_lbl = _txt("Smooth Curve  f(z)", size=17, color=VIOLET, weight=BOLD).next_to(act_card, UP, buff=0.14)
-        arr_act = Arrow(sum_node.get_right(), act_card.get_left(), color=VIOLET, buff=0.12, stroke_width=2.8)
-
-        x_dot_t = ValueTracker(-1.8)
-        act_dot = always_redraw(
-            lambda: Dot(
-                act_axes.c2p(x_dot_t.get_value(), 0.5 * x_dot_t.get_value() * (1.0 + math.erf(x_dot_t.get_value() / math.sqrt(2.0)))),
-                color=YELLOW,
-                radius=0.09,
-            )
-        )
-
-        eq_alg = MathTex(
-            r"y = f(w_1 x_1 + w_2 x_2 + w_3 x_3 + b)",
-            font_size=36,
-            color=WHITE_TXT,
-        ).move_to(np.array([0.0, -2.50, 0]))
-        eq_alg[0][2].set_color(VIOLET)
-        eq_sub = _txt("Weighted sums + smooth curves, repeated millions of times", size=19, color=MUTED).next_to(eq_alg, DOWN, buff=0.22)
-
-        self.play_timed(FadeIn(n_title), LaggedStart(*(FadeIn(n, scale=0.8) for n in in_nodes), lag_ratio=0.12), run_time=0.95)
-        self.wait_until(self.sent_t(3, 0.0))
-        self.play_timed(
-            LaggedStart(*(GrowArrow(e) for e in edges), lag_ratio=0.1),
-            FadeIn(w_lbls),
-            FadeIn(VGroup(sum_node, sum_tex), scale=0.85),
-            run_time=1.35,
-        )
-        self.play_timed(
-            GrowArrow(arr_act),
-            FadeIn(act_card),
-            Create(act_axes),
-            Create(gelu_curve),
-            FadeIn(act_lbl),
-            FadeIn(act_dot),
-            Write(eq_alg),
-            FadeIn(eq_sub),
-            run_time=1.75,
-        )
-        self.play_timed(x_dot_t.animate.set_value(2.1), run_time=1.4, rate_func=rate_functions.ease_in_out_cubic)
-
-        # --- S4 & S5: Rate-Distortion Tug-of-War 2D Curve ---
-        self.wait_until(self.sent_t(4, 0.0))
-        neuron_grp = VGroup(n_title, in_nodes, edges, w_lbls, sum_node, sum_tex, arr_act, act_card, act_axes, gelu_curve, act_lbl, act_dot, eq_alg, eq_sub)
-        self.play_timed(FadeOut(neuron_grp), run_time=0.65)
-
-        rd_axes = Axes(
-            x_range=[0, 1.0, 0.2], y_range=[0, 1.0, 0.2],
-            x_length=6.6, y_length=4.7,
-            axis_config={"color": MUTED, "stroke_width": 2.0, "include_tip": True, "tip_width": 0.16, "tip_height": 0.20},
-        ).move_to(np.array([-2.25, -0.25, 0]))
-        x_lbl = _txt("File Size (Bits per Pixel) →", size=18, color=CYAN, weight=BOLD).next_to(rd_axes.x_axis, DOWN, buff=0.22)
-        y_lbl = _txt("Visual Error ↑", size=18, color=RED, weight=BOLD).next_to(rd_axes.y_axis, UP, buff=0.16).shift(RIGHT * 0.35)
-
-        # 99% Human-Indistinguishable Green Band (y in [0, 0.25])
-        p_bl = rd_axes.c2p(0.0, 0.0)
-        p_tr = rd_axes.c2p(1.0, 0.25)
-        green_zone = Rectangle(
-            width=p_tr[0] - p_bl[0],
-            height=p_tr[1] - p_bl[1],
-            fill_color=GREEN,
-            fill_opacity=0.18,
-            stroke_color=GREEN,
-            stroke_width=1.4,
-            stroke_opacity=0.75,
-        ).move_to((p_bl + p_tr) / 2.0)
-        zone_lbl = _txt("99% Human-Indistinguishable Zone", size=15, color=GREEN, weight=BOLD)
-        zone_lbl.move_to(rd_axes.c2p(0.66, 0.165))
-
-        # Loss equation card on right
-        eq_card = RoundedRectangle(width=4.9, height=2.15, corner_radius=0.18, fill_color=SURFACE, fill_opacity=0.95, stroke_color=BORDER, stroke_width=2.0)
-        eq_card.move_to(np.array([3.85, 1.25, 0]))
-        loss_eq = MathTex(
-            r"\mathcal{L} =", r"\text{Bits}", r"+", r"\lambda", r"\cdot", r"\text{Error}",
-            font_size=34,
-            color=WHITE_TXT,
-        ).move_to(eq_card.get_center() + UP * 0.28)
-        loss_eq[1].set_color(CYAN)
-        loss_eq[3].set_color(YELLOW)
-        loss_eq[5].set_color(RED)
-        eq_note = _txt("λ balances size vs. fidelity", size=17, color=YELLOW).next_to(loss_eq, DOWN, buff=0.30)
-
-        # Classical JPEG curve
-        jpeg_curve = rd_axes.plot(
-            lambda x: 0.16 + 0.78 * math.exp(-2.1 * x),
-            x_range=[0.06, 0.96],
-            color=RED,
-            stroke_width=3.2,
-        )
-        jpeg_lbl = _txt("Classic JPEG", size=17, color=RED, weight=BOLD).move_to(rd_axes.c2p(0.76, 0.44))
-
-        # Training sweep ValueTracker (0 -> 1 pushes OmniCodec curve down & left!)
-        train_t = ValueTracker(0.0)
-        omni_curve = always_redraw(
-            lambda: rd_axes.plot(
-                lambda x: (0.16 - 0.11 * train_t.get_value())
-                + (0.78 - 0.12 * train_t.get_value()) * math.exp(-(2.1 + 4.3 * train_t.get_value()) * x),
-                x_range=[0.04, 0.96],
-                color=CYAN,
-                stroke_width=4.2,
-            )
-        )
-
-        self.play_timed(
-            Create(rd_axes), FadeIn(x_lbl), FadeIn(y_lbl),
-            FadeIn(green_zone), FadeIn(zone_lbl),
-            FadeIn(eq_card), Write(loss_eq), FadeIn(eq_note),
-            run_time=1.6,
-        )
-        self.play_timed(Create(jpeg_curve), FadeIn(jpeg_lbl), FadeIn(omni_curve), run_time=1.0)
-
-        # --- S5: Training pushes curve down & left into sweet spot ---
-        self.wait_until(self.sent_t(5, 0.0))
-        self.play_timed(
-            train_t.animate.set_value(1.0),
-            run_time=2.4,
-            rate_func=rate_functions.ease_in_out_cubic,
-        )
-        # Highlight OmniCodec sweet spot inside the 99% zone at tiny bits!
-        sx = 0.24
-        sy = 0.05 + 0.66 * math.exp(-6.4 * sx)
-        sweet_dot = Dot(rd_axes.c2p(sx, sy), color=GREEN, radius=0.11)
-        sweet_ring = Circle(radius=0.22, color=GREEN, stroke_width=2.4).move_to(sweet_dot)
-        omni_badge = _pill("OmniCodec Sweet Spot", color=CYAN, fill=SURFACE_HI, font_size=18)
-        omni_badge.move_to(np.array([3.85, -1.20, 0]))
-        omni_arr = Arrow(omni_badge.get_left(), sweet_ring.get_right() + RIGHT * 0.05, color=GREEN, buff=0.10, stroke_width=2.6, max_tip_length_to_length_ratio=0.06)
-
-        self.play_timed(
-            FadeIn(sweet_dot, scale=0.4), Create(sweet_ring),
-            FadeIn(omni_badge, shift=UP * 0.15), GrowArrow(omni_arr),
-            run_time=1.1,
-        )
-
-        all_end = Group(header, rd_axes, x_lbl, y_lbl, green_zone, zone_lbl, eq_card, loss_eq, eq_note, jpeg_curve, jpeg_lbl, omni_curve, sweet_dot, sweet_ring, omni_badge, omni_arr)
-        self.finish_chapter(all_end)
-
-
-# ===========================================================================
-# CHAPTER 4 — Crown Jewel: Checkerboard Prediction & Shrinking [0, 1] Line (~45s)
-# ===========================================================================
-class Chapter4CheckerboardRANS(BaseExplainerScene):
-    CH_NUM = 4
-    CH_TAG = "04 · CHECKERBOARD & SHRINKING [0, 1] LINE"
-    CH_TITLE = "The Crown Jewel"
-    CH_SUBTITLE = "Checkerboard Context & Rust rANS Arithmetic Coding"
-
-    def construct(self):
-        self.setup_blackboard()
-        header = self.play_intro_and_header()
-
-        # --- S0 & S1: 5x5 Latent Grid -> Dark chessboard squares decoded first ---
-        # Choose (r + c) % 2 == 1 as dark anchors so exact center (2, 2) is an unknown WHITE square
-        # surrounded on ALL 4 sides (N, S, E, W) by decoded cyan dark squares!
-        grid_center = np.array([-3.45, 1.05, 0])
-        sq_sz = 0.52
-        grid_vals = [
-            [3, 4, 4, 3, 2],
-            [4, 4, 4, 4, 3],
-            [3, 4, 4, 4, 4],
-            [2, 3, 4, 4, 3],
-            [2, 2, 3, 3, 2],
-        ]
-        cells = {}
-        dark_cells = VGroup()
-        dark_nums = VGroup()
-        white_cells = VGroup()
-        all_grid = VGroup()
-
-        for r in range(5):
-            for c in range(5):
-                pos = grid_center + np.array([(c - 2) * (sq_sz + 0.04), (2 - r) * (sq_sz + 0.04), 0])
-                is_dark = ((r + c) % 2 == 1)
-                sq = Square(
-                    side_length=sq_sz,
-                    fill_color=SURFACE,
-                    fill_opacity=0.92,
-                    stroke_color=BORDER,
-                    stroke_width=1.6,
-                ).move_to(pos)
-                cells[(r, c)] = sq
-                all_grid.add(sq)
-                if is_dark:
-                    dark_cells.add(sq)
-                    num = _txt(str(grid_vals[r][c]), size=18, color=WHITE_TXT, weight=BOLD, mono=True).move_to(pos)
-                    dark_nums.add(num)
-                else:
-                    white_cells.add(sq)
-
-        grid_lbl = _txt("Quantized Latent Grid", size=19, color=WHITE_TXT, weight=BOLD).next_to(all_grid, UP, buff=0.20)
-        pass1_card = _pill("Pass 1: Decode Dark Squares First", color=CYAN, fill=SURFACE_HI, font_size=19)
-        pass1_card.move_to(np.array([2.55, 1.45, 0]))
-        pass1_sub = _txt("Half the chessboard arrives as known anchors", size=18, color=MUTED).next_to(pass1_card, DOWN, buff=0.25)
-
-        self.play_timed(FadeIn(all_grid), FadeIn(grid_lbl), run_time=1.0)
-        self.wait_until(self.sent_t(1, 0.0))
-        self.play_timed(
-            LaggedStart(*(c.animate.set_fill(CYAN, opacity=0.45).set_stroke(CYAN, width=2.2) for c in dark_cells), lag_ratio=0.05),
-            LaggedStart(*(FadeIn(n, scale=0.6) for n in dark_nums), lag_ratio=0.05),
-            FadeIn(pass1_card, shift=UP * 0.15),
-            FadeIn(pass1_sub),
-            run_time=1.8,
-        )
-
-        # --- S2 & S3: Spotlight center white square (2,2), 4 neighbor arrows -> sharp bell curve P=0.85 ---
-        self.wait_until(self.sent_t(2, 0.0))
-        target_sq = cells[(2, 2)]
-        q_mark = _txt("?", size=24, color=YELLOW, weight=BOLD).move_to(target_sq)
-
-        nbr_coords = [(1, 2), (3, 2), (2, 1), (2, 3)]
-        nbr_arrows = VGroup()
-        for nr, nc in nbr_coords:
-            src = cells[(nr, nc)].get_center()
-            dst = target_sq.get_center()
-            d_vec = dst - src
-            u = d_vec / np.linalg.norm(d_vec)
-            arr = Arrow(
-                src + u * 0.16,
-                dst - u * 0.18,
-                color=YELLOW,
-                buff=0.0,
-                stroke_width=3.2,
-                max_tip_length_to_length_ratio=0.45,
-            )
-            nbr_arrows.add(arr)
-
-        self.play_timed(
-            FadeOut(pass1_card),
-            FadeOut(pass1_sub),
-            target_sq.animate.set_fill(YELLOW, opacity=0.26).set_stroke(YELLOW, width=3.4),
-            FadeIn(q_mark, scale=1.4),
-            run_time=0.95,
-        )
-        self.play_timed(
-            LaggedStart(*(GrowArrow(a) for a in nbr_arrows), lag_ratio=0.12),
-            run_time=1.1,
-        )
-
-        # Probability Bell Curve on Upper-Right (x in [0, 8], peak at v=4)
-        self.wait_until(self.sent_t(3, 0.0))
-        bell_axes = Axes(
-            x_range=[0.5, 7.5, 1], y_range=[0, 1.05, 0.5],
-            x_length=5.6, y_length=2.15,
-            axis_config={"color": MUTED, "stroke_width": 1.6, "include_tip": False},
-        ).move_to(np.array([2.65, 1.00, 0]))
-        bell_title = _txt("Predicted Probability Bell Curve", size=19, color=WHITE_TXT, weight=BOLD).next_to(bell_axes, UP, buff=0.18)
-
-        # Clean integer ticks 1..7 below x-axis
-        x_ticks = VGroup(*[
-            _txt(str(k), size=14, color=YELLOW if k == 4 else MUTED, mono=True).next_to(bell_axes.c2p(k, 0), DOWN, buff=0.12)
-            for k in range(1, 8)
-        ])
-
-        sigma_t = ValueTracker(1.85)
-
-        def _gauss(x: float, s: float) -> float:
-            # Normalized visually so peak rises smoothly from 0.22 -> 0.88 as sigma narrows 1.85 -> 0.36
-            peak = min(0.92, 0.32 / s)
-            return peak * math.exp(-0.5 * ((x - 4.0) / s) ** 2)
-
-        bell_curve = always_redraw(
-            lambda: bell_axes.plot(
-                lambda x: _gauss(x, sigma_t.get_value()),
-                x_range=[0.7, 7.3],
-                color=CYAN if sigma_t.get_value() > 0.7 else YELLOW,
-                stroke_width=3.6,
-            )
-        )
-        bell_fill = always_redraw(
-            lambda: bell_axes.get_area(
-                bell_axes.plot(lambda x: _gauss(x, sigma_t.get_value()), x_range=[0.7, 7.3]),
-                x_range=[3.55, 4.45],
-                color=CYAN,
-                opacity=0.35 if sigma_t.get_value() < 0.7 else 0.14,
-            )
-        )
-        peak_tag = _pill("P(4) = 85%", color=YELLOW, fill=SURFACE_HI, font_size=19, mono=True)
-        peak_tag.move_to(bell_axes.c2p(5.75, 0.80))
-        peak_ptr = Arrow(peak_tag.get_left(), bell_axes.c2p(4.15, 0.84), color=YELLOW, buff=0.08, stroke_width=2.4)
-
-        self.play_timed(Create(bell_axes), FadeIn(bell_title), FadeIn(x_ticks), FadeIn(bell_curve), FadeIn(bell_fill), run_time=1.0)
-        self.play_timed(
-            sigma_t.animate.set_value(0.36),
-            run_time=2.1,
-            rate_func=rate_functions.ease_in_out_cubic,
-        )
-        self.play_timed(FadeIn(peak_tag, shift=LEFT * 0.15), GrowArrow(peak_ptr), run_time=0.75)
-
-        # --- S4 & S5: The Shrinking [0, 1] Number Line (Arithmetic Coding / Rust rANS) ---
-        self.wait_until(self.sent_t(4, 0.0))
-
-        # Horizontal divider separating upper (Checkerboard + Bell) from lower ([0, 1] Number Line)
-        mid_sep = Line(np.array([-6.4, -0.58, 0]), np.array([6.4, -0.58, 0]), color=BORDER, stroke_width=1.2, stroke_opacity=0.55)
-        nl_title = _txt("Rust rANS: The Shrinking [0, 1] Number Line", size=20, color=CYAN, weight=BOLD)
-        nl_title.move_to(np.array([-2.35, -0.94, 0]))
-
-        bar_y = -1.68
-        bar_w = 11.2
-        bar_h = 0.64
-        x_start = -bar_w / 2.0
-
-        # Base [0, 1] bar outline + 0.00 / 1.00 ticks
-        bar_bg = Rectangle(width=bar_w, height=bar_h, fill_color=SURFACE, fill_opacity=0.95, stroke_color=WHITE_TXT, stroke_width=1.8)
-        bar_bg.move_to(np.array([0.0, bar_y, 0]))
-        t0 = _txt("0.00", size=16, color=MUTED, mono=True).next_to(bar_bg.get_corner(DL), DOWN, buff=0.12)
-        t1 = _txt("1.00", size=16, color=MUTED, mono=True).next_to(bar_bg.get_corner(DR), DOWN, buff=0.12)
-
-        self.play_timed(Create(mid_sep), FadeIn(nl_title), Create(bar_bg), FadeIn(t0), FadeIn(t1), run_time=1.0)
-
-        # Slice [0, 1] into probability slabs:
-        # [0.00, 0.05] muted (v=2), [0.05, 0.10] coral RED (v=3, P=0.05),
-        # [0.10, 0.95] CYAN/YELLOW giant slab (v=4, P=0.85!), [0.95, 1.00] muted (v=5)
-        self.wait_until(self.sent_t(5, 0.0))
-
-        def make_slab(p0: float, p1: float, col: str, op: float, lbl: str | None = None, lbl_col: str = WHITE_TXT):
-            w = (p1 - p0) * bar_w
-            cx = x_start + (p0 + p1) * 0.5 * bar_w
-            r = Rectangle(width=w, height=bar_h, fill_color=col, fill_opacity=op, stroke_color=col, stroke_width=2.0)
-            r.move_to(np.array([cx, bar_y, 0]))
-            g = VGroup(r)
-            if lbl:
-                t = _txt(lbl, size=18, color=lbl_col, weight=BOLD).move_to(r)
-                g.add(t)
-            return g
-
-        s_low = make_slab(0.00, 0.05, MUTED, 0.25)
-        s_surp = make_slab(0.05, 0.10, RED, 0.72)
-        s_pred = make_slab(0.10, 0.95, CYAN, 0.42, "v = 4   (P = 0.85  →  85% of the line!)", WHITE_TXT)
-        s_high = make_slab(0.95, 1.00, MUTED, 0.25)
-
-        t_10 = _txt("0.10", size=15, color=CYAN, mono=True).next_to(s_pred[0].get_corner(DL), DOWN, buff=0.12)
-        t_95 = _txt("0.95", size=15, color=CYAN, mono=True).next_to(s_pred[0].get_corner(DR), DOWN, buff=0.12)
-
-        # Drop arrow cleanly from Bell Peak down to the right-half of the giant slab (zero text overlap!)
-        drop_arr = CurvedArrow(
-            bell_axes.c2p(4.0, -0.04),
-            np.array([2.25, bar_y + bar_h / 2.0 + 0.08, 0]),
-            angle=-0.16,
-            color=YELLOW,
-            stroke_width=2.5,
-            tip_length=0.18,
-        )
-
-        self.play_timed(
-            FadeIn(s_low), FadeIn(s_surp), FadeIn(s_pred, scale=0.98), FadeIn(s_high),
-            FadeIn(t_10), FadeIn(t_95),
-            Create(drop_arr),
-            run_time=1.6,
-        )
-
-        # --- S6: Zoom into [0.10, 0.95] -> barely shrinks -> 0.23 bits! ---
-        self.wait_until(self.sent_t(6, 0.0))
-        brace_pred = Brace(s_pred[0], DOWN, buff=0.38, color=GREEN)
-        eq_pred = MathTex(
-            r"P = 0.85 \;\Longrightarrow\; -\log_2(0.85) \approx", r"0.23\text{ bits!}",
-            font_size=32,
-            color=WHITE_TXT,
-        ).next_to(brace_pred, DOWN, buff=0.14)
-        eq_pred[1].set_color(GREEN)
-
-        self.play_timed(
-            s_pred[0].animate.set_stroke(GREEN, width=3.6).set_fill(GREEN, opacity=0.34),
-            FadeIn(brace_pred),
-            Write(eq_pred),
-            run_time=1.55,
-        )
-
-        # --- S7: Contrast rare surprise P = 0.05 -> pinches tightly -> 4.32 bits! ---
-        self.wait_until(self.sent_t(7, 0.0))
-        surp_ring = SurroundingRectangle(s_surp[0], color=RED, buff=0.05, stroke_width=3.6)
-        surp_cx = x_start + 0.075 * bar_w
-        surp_arr = Arrow(
-            np.array([surp_cx, -2.72, 0]),
-            np.array([surp_cx, bar_y - bar_h / 2.0 - 0.06, 0]),
-            color=RED,
-            buff=0.02,
-            stroke_width=2.6,
-            max_tip_length_to_length_ratio=0.22,
-        )
-        eq_surp = MathTex(
-            r"\text{Rare surprise } P = 0.05", r"\;\Longrightarrow\; -\log_2(0.05) \approx", r"4.32\text{ bits}",
-            font_size=32,
-            color=WHITE_TXT,
-        ).move_to(eq_pred)
-        eq_surp[0].set_color(RED)
-        eq_surp[2].set_color(RED)
-
-        self.play_timed(
-            FadeOut(brace_pred),
-            FadeOut(eq_pred, shift=DOWN * 0.12),
-            s_pred[0].animate.set_stroke(CYAN, width=1.8).set_fill(CYAN, opacity=0.22),
-            Create(surp_ring),
-            GrowArrow(surp_arr),
-            FadeIn(eq_surp, shift=UP * 0.12),
-            run_time=1.35,
-        )
-
-        # --- S8: Repeat across grid -> whole image becomes ONE pinpoint decimal in [0, 1]! ---
-        self.wait_until(self.sent_t(8, 0.0))
-        pin_dot = Dot(np.array([0.85, bar_y, 0]), color=YELLOW, radius=0.11)
-        pin_ring = Circle(radius=0.23, color=YELLOW, stroke_width=2.6).move_to(pin_dot)
-        pin_txt = _pill("0.1011001011...₂   (Entire Image!)", color=YELLOW, fill=SURFACE_HI, font_size=20, mono=True)
-        pin_txt.move_to(eq_surp)
-
-        # Fill remaining white squares on chessboard in emerald green
-        white_nums = VGroup()
-        for r in range(5):
-            for c in range(5):
-                if (r + c) % 2 == 0:
-                    pos = cells[(r, c)].get_center()
-                    white_nums.add(_txt(str(grid_vals[r][c]), size=18, color=WHITE_TXT, weight=BOLD, mono=True).move_to(pos))
-
-        self.play_timed(
-            FadeOut(q_mark), FadeOut(nbr_arrows), FadeOut(surp_ring), FadeOut(surp_arr), FadeOut(s_pred[1]),
-            FadeOut(eq_surp, shift=DOWN * 0.12),
-            LaggedStart(*(w.animate.set_fill(GREEN, opacity=0.45).set_stroke(GREEN, width=2.2) for w in white_cells), lag_ratio=0.05),
-            LaggedStart(*(FadeIn(n, scale=0.6) for n in white_nums), lag_ratio=0.05),
-            FadeIn(pin_dot, scale=0.3), Create(pin_ring),
-            FadeIn(pin_txt, shift=UP * 0.12),
-            run_time=1.8,
-        )
-
-        all_end = Group(
-            header, all_grid, dark_nums, white_nums, grid_lbl,
-            bell_axes, bell_title, x_ticks, bell_curve, bell_fill, peak_tag, peak_ptr,
-            mid_sep, nl_title, bar_bg, t0, t1, s_low, s_surp, s_pred, s_high, t_10, t_95,
-            drop_arr, pin_dot, pin_ring, pin_txt,
-        )
-        self.finish_chapter(all_end)
-
-
-# ===========================================================================
-# CHAPTER 5 — Tesla FSD Insight: Unified End-to-End Neural vs. Brittle Rules (~29s)
-# ===========================================================================
-class Chapter5UnifiedNeural(BaseExplainerScene):
-    CH_NUM = 5
-    CH_TAG = "05 · THE TESLA FSD INSIGHT"
-    CH_TITLE = "Unified Neural vs. Brittle Rules"
-    CH_SUBTITLE = "End-to-End OmniImage-v2 + Four Tiny Math Shields"
-
-    def construct(self):
-        self.setup_blackboard()
-        header = self.play_intro_and_header()
-
-        # --- S0 & S1: Left Panel — Brittle if/else router breaks on frosted-glass widget ---
-        l_hdr = _pill("Old Way: Brittle if / else Router", color=RED, fill=SURFACE, font_size=19)
-        l_hdr.move_to(np.array([-3.35, 2.72, 0]))
-
-        # Decision diamond: if text > 0.5?
-        diamond = Polygon(
-            [0, 0.48, 0], [1.25, 0, 0], [0, -0.48, 0], [-1.25, 0, 0],
-            color=RED, fill_color="#2A161A", fill_opacity=0.95, stroke_width=2.2,
-        ).move_to(np.array([-3.35, 1.70, 0]))
-        d_txt = _txt("if text > 0.5?", size=16, color=WHITE_TXT, mono=True).move_to(diamond)
-
-        br_photo = _txt("Photo Mode", size=14, color=MUTED).move_to(np.array([-5.35, 1.70, 0]))
-        br_ui = _txt("UI Mode", size=15, color=RED, weight=BOLD).move_to(np.array([-1.35, 1.70, 0]))
-        a_ph = Line(diamond.get_left(), br_photo.get_right() + RIGHT * 0.08, color=MUTED, stroke_width=1.6)
-        a_ui = Arrow(diamond.get_right(), br_ui.get_left() + LEFT * 0.05, color=RED, buff=0.05, stroke_width=2.4)
-
-        img_bad = _framed_img(ASSET_DIR / "hybrid_brittle_ui.png", width=5.0, border_color=RED, stroke_width=2.8)
-        img_bad.move_to(np.array([-3.35, -0.78, 0]))
-        arr_down_l = Arrow(diamond.get_bottom(), img_bad.get_top(), color=RED, buff=0.08, stroke_width=2.4)
-
-        bad_cap = _txt("✗  UI Mode smears & erases wispy clouds!", size=18, color=RED, weight=BOLD)
-        bad_cap.next_to(img_bad, DOWN, buff=0.22)
-        cloud_circ = Circle(radius=0.68, color=RED, stroke_width=3.2).move_to(img_bad[0].get_corner(UR) + np.array([-1.05, -0.88, 0]))
-
-        self.play_timed(FadeIn(l_hdr), FadeIn(VGroup(diamond, d_txt, br_photo, br_ui, a_ph, a_ui)), run_time=1.0)
-        self.wait_until(self.sent_t(1, 0.0))
-        self.play_timed(
-            GrowArrow(arr_down_l),
-            FadeIn(img_bad, shift=UP * 0.15),
-            Create(cloud_circ),
-            FadeIn(bad_cap),
-            run_time=1.4,
-        )
-
-        # --- S2: Right Panel — Unified End-to-End Neural (OmniImage-v2) ---
-        self.wait_until(self.sent_t(2, 0.0))
-        v_div = DashedLine(np.array([0.0, 2.9, 0]), np.array([0.0, -3.1, 0]), color=BORDER, stroke_width=1.4)
-
-        r_hdr = _pill("OmniCodec: Unified Neural (OmniImage-v2)", color=GREEN, fill=SURFACE, font_size=19)
-        r_hdr.move_to(np.array([3.35, 2.72, 0]))
-
-        uni_box = RoundedRectangle(
-            width=4.45, height=0.88, corner_radius=0.16,
-            fill_color="#102924", fill_opacity=0.95, stroke_color=GREEN, stroke_width=2.4,
-        ).move_to(np.array([3.35, 1.70, 0]))
-        uni_txt = VGroup(
-            _txt("ONE End-to-End Neural Model", size=17, color=GREEN, weight=BOLD),
-            _txt("Photos · Screenshots · Charts · Hybrid UI", size=13, color=MUTED),
-        ).arrange(DOWN, buff=0.07).move_to(uni_box)
-
-        img_good = _framed_img(ASSET_DIR / "hybrid_clean.png", width=5.0, border_color=GREEN, stroke_width=2.8)
-        img_good.move_to(np.array([3.35, -0.78, 0]))
-        arr_down_r = Arrow(uni_box.get_bottom(), img_good.get_top(), color=GREEN, buff=0.08, stroke_width=2.4)
-        good_cap = _txt("✓  Sharp text AND silky clouds intact!", size=18, color=GREEN, weight=BOLD)
-        good_cap.next_to(img_good, DOWN, buff=0.22)
-        ok_circ = Circle(radius=0.68, color=GREEN, stroke_width=3.2).move_to(img_good[0].get_corner(UR) + np.array([-1.05, -0.88, 0]))
-
-        self.play_timed(
-            Create(v_div),
-            FadeIn(r_hdr),
-            FadeIn(VGroup(uni_box, uni_txt), scale=0.92),
-            run_time=1.0,
-        )
-        self.play_timed(
-            GrowArrow(arr_down_r),
-            FadeIn(img_good, shift=UP * 0.15),
-            Create(ok_circ),
-            FadeIn(good_cap),
-            run_time=1.4,
-        )
-
-        # --- S3: Four Tiny Mathematical Lossless Shields ---
-        self.wait_until(self.sent_t(3, 0.0))
-        prev_stage = Group(
-            l_hdr, diamond, d_txt, br_photo, br_ui, a_ph, a_ui, img_bad, arr_down_l, bad_cap, cloud_circ,
-            v_div, r_hdr, uni_box, uni_txt, img_good, arr_down_r, good_cap, ok_circ,
-        )
-
-        brain_box = RoundedRectangle(
-            width=9.2, height=1.12, corner_radius=0.20,
-            fill_color="#112636", fill_opacity=0.95, stroke_color=CYAN, stroke_width=2.8,
-        ).move_to(np.array([0.0, 2.02, 0]))
-        brain_lbl = VGroup(
-            _txt("ONE Unified End-to-End Neural Brain  (OmniImage-v2)", size=22, color=CYAN, weight=BOLD),
-            _txt("Photos · Screenshots · Slides · Art · Hybrid Frosted UI", size=16, color=MUTED),
-        ).arrange(DOWN, buff=0.08).move_to(brain_box)
-
-        sub_sh = _txt("Guarded by 4 Tiny Mathematical Lossless Shields:", size=19, color=GREEN, weight=BOLD)
-        sub_sh.move_to(np.array([0.0, 0.88, 0]))
-
-        shields_spec = [
-            ("shield_qr.png", "QR Codes", "100% Scannable"),
-            ("shield_alpha.png", "RGBA Alpha", "Exact Transparency"),
-            ("shield_pixel.png", "Pixel Art", "Zero Blur"),
-            ("shield_moire.png", "Optical Illusions", "Exact Moiré"),
-        ]
-        xs = [-4.65, -1.55, 1.55, 4.65]
-        shield_cards = Group()
-        connectors = VGroup()
-
-        for x_pos, (fname, title_s, sub_s) in zip(xs, shields_spec):
-            card_bg = RoundedRectangle(
-                width=2.72, height=3.10, corner_radius=0.16,
-                fill_color=SURFACE, fill_opacity=0.95, stroke_color=GREEN, stroke_width=2.0,
-            ).move_to(np.array([x_pos, -1.32, 0]))
-            thumb = _framed_img(ASSET_DIR / fname, width=1.82, border_color=BORDER, stroke_width=1.6)
-            thumb.move_to(card_bg.get_center() + UP * 0.36)
-            t1 = _txt(title_s, size=18, color=WHITE_TXT, weight=BOLD).next_to(thumb, DOWN, buff=0.18)
-            t2 = _txt(sub_s, size=14, color=GREEN).next_to(t1, DOWN, buff=0.08)
-            shield_cards.add(Group(card_bg, thumb, t1, t2))
-            connectors.add(
-                DashedLine(
-                    np.array([x_pos * 0.52, 0.56, 0]),
-                    card_bg.get_top(),
-                    color=GREEN,
-                    stroke_width=1.6,
-                    stroke_opacity=0.65,
-                    dash_length=0.09,
-                )
-            )
-
-        self.play_timed(
-            FadeOut(prev_stage),
-            FadeIn(VGroup(brain_box, brain_lbl), shift=DOWN * 0.15),
-            FadeIn(sub_sh),
-            run_time=0.9,
-        )
-        self.play_timed(
-            LaggedStart(*(Create(c) for c in connectors), lag_ratio=0.08),
-            LaggedStart(*(FadeIn(card, shift=UP * 0.2) for card in shield_cards), lag_ratio=0.12),
-            run_time=1.8,
-        )
-
-        all_end = Group(header, brain_box, brain_lbl, sub_sh, connectors, shield_cards)
-        self.finish_chapter(all_end)
-
-
-# ===========================================================================
-# CHAPTER 6 — Audio, Video & One Universal .omni Container (~34s)
-# ===========================================================================
-class Chapter6AudioVideoFinale(BaseExplainerScene):
-    CH_NUM = 6
-    CH_TAG = "06 · AUDIO, VIDEO & ONE .OMNI FILE"
-    CH_TITLE = "Audio, Video & One .omni File"
-    CH_SUBTITLE = "Layered Sound Codebooks · Optical Flow · Universal Container"
-
-    def construct(self):
-        self.setup_blackboard()
-        header = self.play_intro_and_header()
-
-        # --- S0 & S1: Audio — 18 Layered Residual Codebooks + Bi-Directional Past/Future Prediction ---
-        aud_hdr = _pill("Audio: 18 Layered Residual Codebooks + Rust rANS", color=CYAN, fill=SURFACE_HI, font_size=19)
-        aud_hdr.move_to(np.array([0.0, 2.70, 0]))
-
-        # Composite top waveform
-        def f_base(x):
-            return 0.42 * math.sin(1.4 * x) + 0.16 * math.cos(2.6 * x)
-
-        def f_harm(x):
-            return 0.22 * math.sin(4.7 * x + 0.5) + 0.12 * math.sin(7.3 * x)
-
-        def f_shim(x):
-            return 0.11 * math.sin(17.0 * x) * math.cos(2.1 * x)
-
-        def wave_band(fn, y_c: float, col: str, title_s: str, desc_s: str, sw: float = 2.8) -> VGroup:
-            ax = Axes(
-                x_range=[-4.0, 4.0, 1], y_range=[-0.85, 0.85, 0.5],
-                x_length=7.8, y_length=0.95,
-                axis_config={"color": BORDER, "stroke_width": 0.9, "include_tip": False},
-            ).move_to(np.array([-1.65, y_c, 0]))
-            # Hide y-axis line for sleek audio lane look
-            ax.y_axis.set_opacity(0.0)
-            curve = ax.plot(fn, x_range=[-3.9, 3.9], color=col, stroke_width=sw)
-            lbl = VGroup(
-                _txt(title_s, size=18, color=col, weight=BOLD),
-                _txt(desc_s, size=15, color=MUTED),
-            ).arrange(DOWN, aligned_edge=LEFT, buff=0.06)
-            lbl.move_to(np.array([4.35, y_c, 0]))
-            lbl.align_to(np.array([2.70, 0, 0]), LEFT)
-            return VGroup(ax, curve, lbl)
-
-        band_full = wave_band(
-            lambda x: f_base(x) + f_harm(x) + f_shim(x),
-            1.78, WHITE_TXT, "Studio Sound Wave", "44.1 kHz Full Spectrum", sw=2.6,
-        )
-        band_1 = wave_band(f_base, 0.42, CYAN, "Layer 1 (Coarse)", "Core voice & melody", sw=3.2)
-        band_2 = wave_band(f_harm, -0.82, YELLOW, "Layers 2–6 (Mid)", "Harmonies & warm timbre", sw=2.5)
-        band_3 = wave_band(f_shim, -2.06, VIOLET, "Layers 7–18 (Fine)", "Breath & string shimmer", sw=2.0)
-
-        self.play_timed(FadeIn(aud_hdr), Create(band_full[1]), FadeIn(band_full[0]), FadeIn(band_full[2]), run_time=1.35)
-        self.wait_until(self.sent_t(1, 0.0))
-
-        # Peel vertically into the 3 stacked codebook bands!
-        self.play_timed(
-            FadeIn(band_1, shift=DOWN * 0.35),
-            run_time=1.2,
-        )
-        self.play_timed(
-            FadeIn(band_2, shift=DOWN * 0.35),
-            run_time=1.15,
-        )
-        self.play_timed(
-            FadeIn(band_3, shift=DOWN * 0.35),
-            run_time=1.15,
-        )
-
-        # Bi-directional Past <-> Future prediction arrows on Layer 1 (sleek small tips!)
-        d_past = Dot(np.array([-3.35, 0.42, 0]), color=CYAN, radius=0.08)
-        d_now = Dot(np.array([-1.65, 0.42, 0]), color=YELLOW, radius=0.10)
-        d_fut = Dot(np.array([0.05, 0.42, 0]), color=CYAN, radius=0.08)
-        arr_p = CurvedArrow(
-            d_past.get_top() + UP * 0.08,
-            d_now.get_top() + UP * 0.12 + LEFT * 0.14,
-            angle=-0.42, color=GREEN, stroke_width=2.4, tip_length=0.14,
-        )
-        arr_f = CurvedArrow(
-            d_fut.get_top() + UP * 0.08,
-            d_now.get_top() + UP * 0.12 + RIGHT * 0.14,
-            angle=0.42, color=GREEN, stroke_width=2.4, tip_length=0.14,
-        )
-        bidir_lbl = _pill("Past  →  Token  ←  Future   (Bi-Directional rANS)", color=GREEN, fill=SURFACE_HI, font_size=17)
-        bidir_lbl.move_to(np.array([0.0, -3.12, 0]))
-
-        self.play_timed(
-            FadeIn(VGroup(d_past, d_now, d_fut)),
-            Create(arr_p), Create(arr_f),
-            FadeIn(bidir_lbl, shift=UP * 0.15),
-            run_time=1.3,
-        )
-
-        # --- S2: Video — Optical Flow Arrows + Near-Zero Residual ---
-        self.wait_until(self.sent_t(2, 0.0))
-        aud_grp = VGroup(aud_hdr, band_full, band_1, band_2, band_3, d_past, d_now, d_fut, arr_p, arr_f, bidir_lbl)
-        self.play_timed(FadeOut(aud_grp), run_time=0.6)
-
-        vid_hdr = _pill("Video: Optical Flow Motion Warping (OmniVideo-N1)", color=VIOLET, fill=SURFACE_HI, font_size=19)
-        vid_hdr.move_to(np.array([0.0, 2.70, 0]))
-
-        fw = 3.35
-        vf1 = _framed_img(ASSET_DIR / "video_f1.png", width=fw, border_color=CYAN, stroke_width=2.5)
-        vf1.move_to(np.array([-4.68, 0.30, 0]))
-        vf1_lbl = _txt("Frame t − 1 + Optical Flow", size=17, color=CYAN, weight=BOLD).next_to(vf1, DOWN, buff=0.22)
-
-        vf2 = _framed_img(ASSET_DIR / "video_f2.png", width=fw, border_color=VIOLET, stroke_width=2.5)
-        vf2.move_to(np.array([0.0, 0.30, 0]))
-        vf2_lbl = _txt("Frame t  (Target)", size=17, color=VIOLET, weight=BOLD).next_to(vf2, DOWN, buff=0.22)
-
-        vres = _framed_img(ASSET_DIR / "video_flow_residual.png", width=fw, border_color=GREEN, stroke_width=2.8)
-        vres.move_to(np.array([4.68, 0.30, 0]))
-        vres_lbl = VGroup(
-            _txt("Warped Residual ≈ 0", size=18, color=GREEN, weight=BOLD),
-            _txt("Nearly pitch black → almost 0 bits!", size=15, color=MUTED),
-        ).arrange(DOWN, buff=0.06).next_to(vres, DOWN, buff=0.20)
-
-        # Real sampled optical flow vector arrows overlaid cleanly onto vf1!
-        flow_data = json.loads((ASSET_DIR / "video_flow_vectors.json").read_text())
-        flow_arrows = VGroup()
-        x0 = vf1[0].get_left()[0]
-        y_top = vf1[0].get_top()[1]
-        im_w = vf1[0].width
-        im_h = vf1[0].height
-        for v in flow_data:
-            px = x0 + v["nx"] * im_w
-            py = y_top - v["ny"] * im_h
-            dx = np.clip(v["dx"] * 0.045, -0.22, 0.22)
-            dy = np.clip(-v["dy"] * 0.045, -0.16, 0.16)
-            if math.hypot(dx, dy) < 0.08:
-                dx = 0.13
-            arr = Arrow(
-                np.array([px, py, 0]),
-                np.array([px + dx, py + dy, 0]),
-                color=YELLOW,
-                buff=0.0,
-                stroke_width=1.8,
-                max_tip_length_to_length_ratio=0.35,
-            )
-            flow_arrows.add(arr)
-
-        op_warp = VGroup(
-            Arrow(vf1.get_right(), vf2.get_left(), color=YELLOW, buff=0.14, stroke_width=2.6, max_tip_length_to_length_ratio=0.22),
-            _txt("Warp", size=15, color=YELLOW, weight=BOLD),
-        )
-        op_warp[1].next_to(op_warp[0], UP, buff=0.12)
-
-        op_sub = VGroup(
-            Arrow(vf2.get_right(), vres.get_left(), color=GREEN, buff=0.14, stroke_width=2.6, max_tip_length_to_length_ratio=0.22),
-            _txt("Subtract", size=15, color=GREEN, weight=BOLD),
-        )
-        op_sub[1].next_to(op_sub[0], UP, buff=0.12)
-
-        vid_note = _pill("Motion prediction strips out redundancy before bit-exact Rust rANS", color=GREEN, fill=SURFACE, font_size=18)
-        vid_note.move_to(np.array([0.0, -2.85, 0]))
-
-        self.play_timed(
-            FadeIn(vid_hdr),
-            FadeIn(vf1, shift=RIGHT * 0.15), FadeIn(vf1_lbl),
-            FadeIn(vf2), FadeIn(vf2_lbl),
-            run_time=1.0,
-        )
-        self.play_timed(
-            LaggedStart(*(GrowArrow(a) for a in flow_arrows), lag_ratio=0.015),
-            FadeIn(op_warp),
-            run_time=1.35,
-        )
-        self.play_timed(
-            FadeIn(op_sub),
-            FadeIn(vres, scale=0.92),
-            FadeIn(vres_lbl, shift=UP * 0.1),
-            FadeIn(vid_note, shift=UP * 0.15),
-            run_time=1.3,
-        )
-
-        # --- S3 & S4: Grand Finale — Images + Audio + Video snap into ONE .omni File! ---
-        self.wait_until(self.sent_t(3, 0.0))
-        vid_grp = Group(vid_hdr, vf1, vf1_lbl, vf2, vf2_lbl, vres, vres_lbl, flow_arrows, op_warp, op_sub, vid_note)
-        self.play_timed(FadeOut(vid_grp), FadeOut(header), run_time=0.65)
-
-        # Three modality badges converging into luminous center hexagonal .omni crystal
-        c_img = _pill("IMAGE  ·  OmniImage-v2", color=CYAN, fill=SURFACE_HI, font_size=19)
-        c_img.move_to(np.array([-4.55, 1.85, 0]))
-        c_aud = _pill("AUDIO  ·  18-Layer rANS", color=YELLOW, fill=SURFACE_HI, font_size=19)
-        c_aud.move_to(np.array([0.0, 2.75, 0]))
-        c_vid = _pill("VIDEO  ·  Optical Flow", color=VIOLET, fill=SURFACE_HI, font_size=19)
-        c_vid.move_to(np.array([4.55, 1.85, 0]))
-
-        hex_outer = RegularPolygon(n=6, radius=1.22, color=CYAN, fill_color="#0F2334", fill_opacity=0.96, stroke_width=4.0)
-        hex_outer.rotate(30 * DEGREES).move_to(np.array([0.0, 0.45, 0]))
-        hex_glow = RegularPolygon(n=6, radius=1.40, color=CYAN, stroke_width=1.6, stroke_opacity=0.45)
-        hex_glow.rotate(30 * DEGREES).move_to(hex_outer)
-        hex_txt = _txt(".omni", size=40, color=WHITE_TXT, weight=BOLD, mono=True).move_to(hex_outer)
-        emblem = VGroup(hex_glow, hex_outer, hex_txt)
-
-        p_img = Arrow(c_img.get_right(), hex_outer.get_left() + UP * 0.35, color=CYAN, buff=0.16, stroke_width=2.5, max_tip_length_to_length_ratio=0.10)
-        p_aud = Arrow(c_aud.get_bottom(), hex_outer.get_top(), color=YELLOW, buff=0.14, stroke_width=2.5, max_tip_length_to_length_ratio=0.22)
-        p_vid = Arrow(c_vid.get_left(), hex_outer.get_right() + UP * 0.35, color=VIOLET, buff=0.16, stroke_width=2.5, max_tip_length_to_length_ratio=0.10)
-
-        self.play_timed(
-            FadeIn(c_img, shift=DR * 0.2),
-            FadeIn(c_aud, shift=DOWN * 0.2),
-            FadeIn(c_vid, shift=DL * 0.2),
-            run_time=0.9,
-        )
-        self.play_timed(
-            GrowArrow(p_img), GrowArrow(p_aud), GrowArrow(p_vid),
-            FadeIn(emblem, scale=0.7),
-            run_time=1.35,
-            rate_func=rate_functions.ease_out_cubic,
-        )
-
-        # Snap cleanly into finale brand lockup with subtle luminous outer halo pulse
-        brand = VGroup(
-            _txt("OmniCodec", size=44, color=WHITE_TXT, weight=BOLD),
-            _txt("One File Format  ·  Learned Prediction  ·  Bit-Exact Rust rANS", size=20, color=MUTED, weight=MEDIUM),
-            _pill("github.com/evan1liu/omnicodec", color=CYAN, fill=SURFACE, font_size=20, mono=True),
-        ).arrange(DOWN, buff=0.22).move_to(np.array([0.0, -2.18, 0]))
-
-        self.play_timed(
-            FadeIn(brand, shift=UP * 0.2),
-            hex_glow.animate.scale(1.08).set_stroke(YELLOW, width=2.8, opacity=0.85),
-            run_time=1.35,
-        )
-        # Hold cleanly through "That is OmniCodec." + warm musical resolution
-        self.wait_until(float(self._meta["scene_dur"]) - 0.55)
-        self.play_timed(
-            FadeOut(Group(c_img, c_aud, c_vid, p_img, p_aud, p_vid, emblem, brand)),
-            run_time=0.50,
-        )
-        self.wait_until(float(self._meta["scene_dur"]))
-
-
-# ===========================================================================
-# Warm 3Blue1Brown-Style Ambient Pad Synthesizer + Final Master Muxer
-# ===========================================================================
-SCENES = {
-    1: "Chapter1Mystery",
-    2: "Chapter2WhyClassicsFail",
-    3: "Chapter3Autoencoder",
-    4: "Chapter4CheckerboardRANS",
-    5: "Chapter5UnifiedNeural",
-    6: "Chapter6AudioVideoFinale",
+REPO = Path(__file__).resolve().parents[1]
+WORK = Path("/tmp/omnicodec_3b1b_v2")
+ASSETS = WORK / "assets"
+VOICE_DIR = WORK / "voice"
+VERIFY_DIR = Path("/tmp/verify_3b1b_v2")
+OUT_MP4 = REPO / "x_demo_videos" / "04_how_omnicodec_works_3b1b.mp4"
+VENV_BIN = Path("/tmp/explainer_venv/bin")
+FFMPEG = "/opt/homebrew/bin/ffmpeg"
+FFPROBE = "/opt/homebrew/bin/ffprobe"
+ENV_PATH = "/Library/TeX/texbin:/opt/homebrew/bin:" + os.environ.get("PATH", "")
+STOCK = REPO / "demo_stocks"
+AUDIT_JSON = REPO / "benchmark_results" / "full_audit_57.json"
+AUDIT_IMG = REPO / "benchmark_results" / "audit_outputs" / "images"
+AUDIT_VID = REPO / "benchmark_results" / "audit_outputs" / "video"
+
+SR = 48000
+FPS = 30
+TTS_VOICE = "en-US-AndrewMultilingualNeural"
+TTS_RATE = "+4%"
+INTRO_DUR = 1.6          # title card before the first sentence starts
+SENT_GAP = 0.42          # silence between sentences
+TAIL_PAD = {1: 1.0, 2: 1.4, 3: 1.0, 4: 2.4, 5: 1.8}
+
+# ---------------------------------------------------------------- palette / type
+BG = "#0D0F13"
+CREAM = "#EDE9E0"
+GRAY = "#9AA0AB"
+DIM = "#596070"
+LINE = "#2E333D"
+LINE2 = "#444A57"
+CYAN = "#4CC9F0"      # images
+AMBER = "#F4B860"     # audio
+VIOLET = "#B08BF5"    # video
+GREEN = "#6EE7A0"     # wins
+RED = "#F2716A"       # cost / failure
+BLUE = "#6B9BF2"
+SANS = "Avenir Next"
+MONO = "Menlo"
+PX = 135.0            # pixels per Manim unit at 1080p (1:1 crops: width = px / PX)
+
+# ---------------------------------------------------------------- narration
+CHAPTERS = {
+    1: {
+        "title": "Compression is prediction",
+        "marker": "01 · Compression is prediction",
+        "accent": CYAN,
+        "sentences": [
+            "Every compressor is secretly a predictor.",
+            "Shannon showed that a symbol with probability P costs at least negative log two of P bits.",
+            "Predict a pixel sharply and the residual costs almost nothing; guess badly, and you pay.",
+            "Arithmetic coding, and its modern cousin R A N S, turn those probabilities into one shrinking interval, "
+            "until a whole image is a single point between zero and one.",
+            "So the entire game is making the predictions sharp.",
+        ],
+    },
+    2: {
+        "title": "Images",
+        "marker": "02 · Images",
+        "accent": CYAN,
+        "sentences": [
+            "Images start from Meta's M S I L L M, a generative autoencoder with one hundred eighty-one million weights "
+            "that already beats JPEG, Web P and A V I F at low bitrates.",
+            "It has two weaknesses.",
+            "Its factorized hyperprior predicts every latent on its own, wasting the correlation between neighbours.",
+            "And it only ever saw photos, so the text in a screenshot smears.",
+            "OmniCodec adds a five-slice checkerboard context prior: decode half the latents first, "
+            "then use the four decoded neighbours to sharpen every remaining Gaussian.",
+            "Files shrink twenty-five to thirty-five percent, at exactly zero extra loss.",
+            "Then the whole network is fine-tuned end to end on eighteen thousand real images, from photos and screenshots "
+            "to documents, charts, artwork and street signs, with perceptual, adversarial and frequency losses.",
+            "A worst-tile gate checks the hardest region of every image, and four deterministic shields handle "
+            "Q R codes, transparency, pixel art and moiré.",
+            "On twenty-two images at identical file sizes, OmniCodec's perceptual error is point zero one seven five; "
+            "A V I F is three point eight times worse, Web P five point seven times, and JPEG eight and a half times.",
+            "And at ten to seventy times smaller than P N G, the text on this street sign stays legible.",
+        ],
+    },
+    3: {
+        "title": "Audio",
+        "marker": "03 · Audio",
+        "accent": AMBER,
+        "sentences": [
+            "Audio starts from the Descript Audio Codec, D A C: seventy-seven million weights, eighteen residual codebooks, "
+            "and fidelity out to twenty-two kilohertz.",
+            "But every token always costs ten bits, so it is locked near fifteen kilobits per second.",
+            "OmniCodec adds an eleven-stage bidirectional hierarchical prior that predicts each codebook from the coarser ones, "
+            "and from both past and future frames.",
+            "Its probabilities are dyadic integers over sixty-five thousand five hundred thirty-six, "
+            "so the Rust R A N S coder is bit-exact on CUDA, x eighty-six and Apple Silicon.",
+            "Then the full codec is trained end to end on ten thousand clips, with a phase-preserving complex spectrogram loss "
+            "and soft entropy pressure.",
+            "The result: six point six six kilobits per second, fifty-six percent below D A C and one hundred six times smaller "
+            "than the raw wave file, at eleven point six decibels signal to distortion.",
+            "Stereo is coded as mid and side; silence is gated at minus one hundred twenty decibels.",
+        ],
+    },
+    4: {
+        "title": "Video",
+        "marker": "04 · Video",
+        "accent": VIOLET,
+        "sentences": [
+            "Video is a hundred times more redundant than a photo, because consecutive frames barely change.",
+            "So OmniCodec spends its bits in three places.",
+            "Keyframes go through the neural image codec, and the soundtrack through the six point six six kilobit audio codec.",
+            "Everything in between is handled by Omni Video N two, a seven million weight motion network.",
+            "It estimates a dense optical flow field, a d x and d y at every position, between frame t minus one and frame t.",
+            "But instead of warping pixels, it warps multi-scale neural feature maps, which forgives occlusions and lighting changes.",
+            "What remains is a sparse residual, coded with conditional Gaussian R A N S.",
+            "Training runs backpropagation through four frames at a time, so errors cannot snowball; a static background lock "
+            "freezes unchanging regions, and guards catch high motion and optical illusions.",
+            "Across the benchmark, dot omni is five and a half times smaller than the original M P four, three point nine times "
+            "smaller than H two sixty-four, and one point nine times smaller than H two sixty-five, "
+            "at point nine six eight structural similarity.",
+            "Here is the same frame, at the same file size.",
+        ],
+    },
+    5: {
+        "title": "The whole system",
+        "marker": "05 · The whole system",
+        "accent": GREEN,
+        "sentences": [
+            "Put together, the whole system is small.",
+            "The image model is about three hundred eighty-seven megabytes per tier, the audio model one hundred eighty-six, "
+            "the video motion network fourteen, and the auto-router under half a megabyte.",
+            "Images and clips encode in under two seconds, audio runs sixty to one hundred twenty times real time, "
+            "and routing takes two milliseconds.",
+            "One last detail: GPU parallel sums reorder floating-point math, so a probability can differ by one bit "
+            "across hardware, and arithmetic decoding falls apart.",
+            "So every probability in dot omni is a fixed-point integer lookup, and a file decodes bit-exactly on CUDA, "
+            "x eighty-six and Apple Silicon.",
+            "Dot omni: an open-source, universal neural media format.",
+        ],
+    },
 }
 
 
-def synthesize_ambient_bed(total_sec: float, sr: int = 48000, chapter_starts: list[float] | None = None) -> np.ndarray:
-    """Synthesize a gentle, warm 3Blue1Brown-style Rhodes/pad ambient musical bed in D Major."""
-    n = int(math.ceil(total_sec * sr))
-    t = np.arange(n, dtype=np.float64) / sr
-    # Lush contemplative chord progression (Dmaj9 -> Bm9 -> Gmaj9 -> A6add9), 8.0s per chord
-    chords_hz = [
-        [146.83, 220.00, 277.18, 329.63, 369.99],  # D3 A3 C#4 E4 F#4 (Dmaj9)
-        [123.47, 185.00, 220.00, 277.18, 293.66],  # B2 F#3 A3 C#4 D4 (Bm9)
-        [196.00, 246.94, 293.66, 369.99, 440.00],  # G3 B3 D4 F#4 A4 (Gmaj9)
-        [110.00, 220.00, 277.18, 329.63, 369.99],  # A2 A3 C#4 E4 F#4 (A6)
-    ]
-    chord_dur = 8.0
-    bed = np.zeros(n, dtype=np.float64)
-
-    num_chords = int(math.ceil(total_sec / chord_dur))
-    for i in range(num_chords):
-        s_idx = int(i * chord_dur * sr)
-        e_idx = min(n, int((i + 1) * chord_dur * sr))
-        if e_idx <= s_idx:
-            break
-        seg_t = (np.arange(e_idx - s_idx, dtype=np.float64)) / sr
-        # Smooth crossfade window (1.4s attack, 1.4s release)
-        env = np.ones_like(seg_t)
-        att = min(int(1.4 * sr), len(env) // 2)
-        env[:att] = 0.5 * (1.0 - np.cos(np.pi * np.arange(att) / att))
-        env[-att:] = 0.5 * (1.0 - np.cos(np.pi * np.arange(att)[::-1] / att))
-
-        chord = chords_hz[i % len(chords_hz)]
-        sig = np.zeros_like(seg_t)
-        for k, f0 in enumerate(chord):
-            # Subtle warm detune chorus + soft 2nd harmonic (felt-piano / Rhodes timbre)
-            amp = 0.24 if k == 0 else (0.16 if k < 3 else 0.10)
-            vib = 1.0 + 0.0012 * np.sin(2 * np.pi * (0.35 + 0.07 * k) * (seg_t + i * chord_dur))
-            phase = 2 * np.pi * f0 * seg_t * vib
-            sig += amp * (np.sin(phase) + 0.14 * np.sin(2.0 * phase) * np.exp(-0.22 * seg_t))
-        bed[s_idx:e_idx] += sig * env
-
-    # Soft crystalline bell chime at each chapter intro
-    if chapter_starts:
-        for cs in chapter_starts:
-            idx0 = int(cs * sr)
-            chime_len = int(2.6 * sr)
-            if idx0 + chime_len < n:
-                ct = np.arange(chime_len, dtype=np.float64) / sr
-                chime = (
-                    0.18 * np.sin(2 * np.pi * 587.33 * ct) * np.exp(-2.1 * ct)
-                    + 0.10 * np.sin(2 * np.pi * 880.00 * ct) * np.exp(-2.8 * ct)
-                )
-                bed[idx0:idx0 + chime_len] += chime
-
-    # Gentle overall fade-in (1.5s) and finale fade-out (2.5s)
-    fi = min(int(1.5 * sr), n // 4)
-    fo = min(int(2.5 * sr), n // 4)
-    bed[:fi] *= np.linspace(0.0, 1.0, fi)
-    bed[-fo:] *= np.linspace(1.0, 0.0, fo)
-
-    # Normalize bed to quiet warm -27 dB RMS (~0.018) so voice stays crystal clear
-    rms = float(np.sqrt(np.mean(bed ** 2) + 1e-12))
-    bed = bed * (0.017 / max(rms, 1e-6))
-    return bed.astype(np.float32)
+# ---------------------------------------------------------------- small utils
+def run(cmd, **kw):
+    env = dict(os.environ, PATH=ENV_PATH)
+    return subprocess.run([str(c) for c in cmd], check=True, env=env, **kw)
 
 
-def _render_one_chapter(ch_num: int, quality: str = "h") -> tuple[int, str]:
-    scene_name = SCENES[ch_num]
-    env = os.environ.copy()
-    env["PATH"] = f"/Library/TeX/texbin:/opt/homebrew/bin:{env.get('PATH', '')}"
-    media_dir = WORK_DIR / "manim_media"
-    q_flag = "-qh" if quality == "h" else "-ql"
-    cmd = [
-        "/tmp/explainer_venv/bin/manim",
-        q_flag,
-        "--fps", "30",
-        "--media_dir", str(media_dir),
-        "-o", f"ch{ch_num}.mp4",
-        str(Path(__file__).resolve()),
-        scene_name,
-    ]
-    res = subprocess.run(cmd, env=env, capture_output=True, text=True)
-    if res.returncode != 0:
-        raise RuntimeError(f"Manim failed on Chapter {ch_num} ({scene_name}):\n{res.stdout[-1500:]}\n{res.stderr[-2500:]}")
-    res_dir = "1080p30" if quality == "h" else "480p30"
-    mp4 = media_dir / "videos" / Path(__file__).stem / res_dir / f"ch{ch_num}.mp4"
-    if not mp4.exists():
-        raise FileNotFoundError(f"Expected rendered video missing: {mp4}")
-    return ch_num, str(mp4)
-
-
-def _probe_duration(path: Path) -> float:
-    out = subprocess.check_output([
-        "ffprobe", "-v", "error", "-show_entries", "format=duration",
-        "-of", "default=noprint_wrappers=1:nokey=1", str(path),
-    ]).decode().strip()
+def ffprobe_duration(path) -> float:
+    out = subprocess.run(
+        [FFPROBE, "-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1", str(path)],
+        check=True, capture_output=True, text=True,
+    ).stdout.strip()
     return float(out)
 
 
-def assemble_final_video(quality: str = "h") -> Path:
-    meta = json.loads(AUDIO_JSON.read_text())
-    res_dir = "1080p30" if quality == "h" else "480p30"
-    vid_dir = WORK_DIR / "manim_media/videos" / Path(__file__).stem / res_dir
+def load_json(path):
+    return json.loads(Path(path).read_text())
 
-    ch_mp4s = [vid_dir / f"ch{k}.mp4" for k in range(1, 7)]
-    for p in ch_mp4s:
-        if not p.exists():
-            raise FileNotFoundError(f"Missing rendered chapter: {p}")
 
-    # Concatenate video streams losslessly into concat_video.mp4
-    concat_txt = WORK_DIR / "concat.txt"
-    concat_txt.write_text("\n".join(f"file '{p}'" for p in ch_mp4s) + "\n")
-    concat_mp4 = WORK_DIR / "concat_video.mp4"
-    subprocess.run(
-        ["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", str(concat_txt), "-c", "copy", str(concat_mp4)],
-        check=True,
-    )
+def dump_json(path, obj):
+    Path(path).write_text(json.dumps(obj, indent=1))
 
-    # Measure exact rendered duration of each chapter so audio stays 100% frame-locked!
-    sr = 48000
-    ch_durs = [_probe_duration(p) for p in ch_mp4s]
-    total_dur = sum(ch_durs)
-    print(f"\nAssembling master audio ({total_dur:.2f}s across 6 chapters)...")
 
-    chapter_starts = []
-    cur_t = 0.0
-    voice_track = np.zeros(int(math.ceil(total_dur * sr)) + sr, dtype=np.float32)
+def kb_str(nbytes: float) -> str:
+    kb = nbytes / 1024.0
+    return f"{kb:.0f} KB" if kb >= 100 else f"{kb:.1f} KB"
 
-    for idx, ch_num in enumerate(range(1, 7)):
-        chapter_starts.append(cur_t)
-        ch_info = meta[str(ch_num)]
-        wav, w_sr = sf.read(ch_info["wav"], dtype="float32")
-        assert w_sr == sr
-        speech_start = cur_t + float(ch_info["intro_dur"])
-        s0 = int(round(speech_start * sr))
-        s1 = min(len(voice_track), s0 + len(wav))
-        voice_track[s0:s1] += wav[: s1 - s0]
-        print(f"  Chapter {ch_num}: video={ch_durs[idx]:.2f}s  voice_at={speech_start:.2f}s..{speech_start + len(wav)/sr:.2f}s")
-        cur_t += ch_durs[idx]
 
-    voice_track = voice_track[: int(round(total_dur * sr))]
-    bed = synthesize_ambient_bed(total_dur, sr=sr, chapter_starts=chapter_starts)[: len(voice_track)]
+# ================================================================ STAGE: TTS
+def _trim_silence(x, thresh=0.004, head_s=0.05, tail_s=0.12):
+    import numpy as np
+    win = int(0.01 * SR)
+    env = np.convolve(np.abs(x), np.ones(win) / win, mode="same")
+    idx = np.where(env > thresh)[0]
+    if len(idx) == 0:
+        return x
+    a = max(0, idx[0] - int(head_s * SR))
+    b = min(len(x), idx[-1] + int(tail_s * SR))
+    return x[a:b]
 
-    # Gentle stereo width for ambient pad + dead-center crisp narration voice
-    # Subtle Haas/phase warmth on ambient bed only
-    delay = int(0.012 * sr)
-    bed_l = bed
-    bed_r = np.concatenate([np.zeros(delay, dtype=np.float32), bed[:-delay]])
-    mix_l = np.clip(voice_track + bed_l, -0.96, 0.96)
-    mix_r = np.clip(voice_track + bed_r, -0.96, 0.96)
-    stereo = np.stack([mix_l, mix_r], axis=-1)
 
-    master_wav = WORK_DIR / "master_audio.wav"
-    sf.write(str(master_wav), stereo, sr)
+def stage_tts(chapters, force=False):
+    import numpy as np
+    import soundfile as sf
+    import edge_tts
 
-    OUT_VIDEO.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run(
-        [
-            "ffmpeg", "-y", "-v", "error",
-            "-i", str(concat_mp4),
-            "-i", str(master_wav),
+    VOICE_DIR.mkdir(parents=True, exist_ok=True)
+    meta_path = WORK / "chapters_audio.json"
+    meta = load_json(meta_path) if meta_path.exists() else {}
+
+    async def synth(text, mp3):
+        comm = edge_tts.Communicate(text, TTS_VOICE, rate=TTS_RATE)
+        await comm.save(str(mp3))
+
+    for ch in chapters:
+        info = CHAPTERS[ch]
+        pieces = []
+        for i, text in enumerate(info["sentences"]):
+            mp3 = VOICE_DIR / f"ch{ch}_s{i:02d}.mp3"
+            wav = VOICE_DIR / f"ch{ch}_s{i:02d}.wav"
+            if force or not wav.exists():
+                last = None
+                for attempt in range(5):
+                    try:
+                        asyncio.run(synth(text, mp3))
+                        last = None
+                        break
+                    except Exception as e:  # network hiccups
+                        last = e
+                        time.sleep(2.0 + 2.0 * attempt)
+                if last is not None:
+                    raise RuntimeError(f"edge-tts failed for ch{ch} s{i}: {last}")
+                run([FFMPEG, "-y", "-loglevel", "error", "-i", mp3, "-ac", "1", "-ar", SR, wav])
+            x, sr = sf.read(wav, dtype="float32")
+            assert sr == SR
+            pieces.append(_trim_silence(x))
+        gap = np.zeros(int(SENT_GAP * SR), np.float32)
+        sents, parts, t = [], [], 0.0
+        for i, x in enumerate(pieces):
+            dur = len(x) / SR
+            sents.append({"start": round(t, 4), "dur": round(dur, 4), "end": round(t + dur, 4),
+                          "text": info["sentences"][i]})
+            parts.append(x)
+            t += dur
+            if i < len(pieces) - 1:
+                parts.append(gap)
+                t += SENT_GAP
+        voice = np.concatenate(parts)
+        active = voice[np.abs(voice) > 0.002]
+        rms = float(np.sqrt(np.mean(active ** 2))) if len(active) else 1.0
+        peak = float(np.max(np.abs(voice))) or 1.0
+        gain = min(0.145 / rms, 0.90 / peak)
+        voice = (voice * gain).astype(np.float32)
+        out_wav = VOICE_DIR / f"ch{ch}_voice.wav"
+        sf.write(out_wav, voice, SR, subtype="PCM_16")
+        speech_dur = len(voice) / SR
+        meta[str(ch)] = {
+            "chapter": ch, "title": info["title"], "intro_dur": INTRO_DUR, "speech_dur": round(speech_dur, 4),
+            "tail_pad": TAIL_PAD[ch], "scene_dur": round(INTRO_DUR + speech_dur + TAIL_PAD[ch], 4),
+            "wav": str(out_wav), "sentences": sents,
+        }
+        print(f"[tts] ch{ch}: {len(sents)} sentences, speech {speech_dur:.1f}s, scene {meta[str(ch)]['scene_dur']:.1f}s "
+              f"(gain {gain:.2f})")
+    dump_json(meta_path, meta)
+    return meta
+
+
+# ================================================================ STAGE: ASSETS
+FLOW_A, FLOW_B = 25, 26          # adjacent frames for the optical-flow figure (frame t-1, frame t)
+CMP_FRAME = 60                   # frame shown in the matched-size video comparison
+CMP_BOX = (60, 380, 480, 680)    # 420x300 1:1 crop (cliff texture, lower left)
+SIGN_BOX = (40, 40, 460, 340)    # 420x300 1:1 crop of the highway sign text
+
+
+def _pil():
+    from PIL import Image, ImageFilter, ImageOps
+    return Image, ImageOps, ImageFilter
+
+
+def _fit(img, size):
+    Image, ImageOps, _ = _pil()
+    return ImageOps.fit(img.convert("RGB"), size, method=Image.LANCZOS)
+
+
+def _audit():
+    return load_json(AUDIT_JSON)
+
+
+def _audit_row(section, name):
+    for r in _audit()[section]:
+        if r["file"] == name:
+            return r
+    raise KeyError(name)
+
+
+def _entropy_bits(hist):
+    import numpy as np
+    p = hist / hist.sum()
+    p = p[p > 0]
+    return float(-(p * np.log2(p)).sum())
+
+
+def build_ch1():
+    import numpy as np
+    Image, ImageOps, _ = _pil()
+    src = Image.open(STOCK / "images/01_nature_mountain_landscape.jpg").convert("RGB")
+    _fit(src, (480, 320)).save(ASSETS / "ch1_photo.png")
+    g = np.asarray(ImageOps.fit(src, (1200, 800)).convert("L")).astype(np.int32)
+    raw_hist = np.bincount(g.ravel(), minlength=256).astype(np.float64)
+    res = (g[:, 1:] - g[:, :-1]).ravel() + 255
+    res_hist = np.bincount(res, minlength=511).astype(np.float64)
+    dump_json(ASSETS / "ch1_entropy.json", {
+        "raw": (raw_hist / raw_hist.sum()).tolist(), "res": (res_hist / res_hist.sum()).tolist(),
+        "H_raw": _entropy_bits(raw_hist), "H_res": _entropy_bits(res_hist),
+    })
+
+
+def _encode_to_budget(img, fmt, target_bytes, out_path):
+    """Highest quality whose encoded size fits the budget (q=1 if even that is too big). Returns bytes."""
+    import io
+
+    def enc(q):
+        buf = io.BytesIO()
+        if fmt == "JPEG":
+            img.save(buf, "JPEG", quality=q, optimize=True, subsampling=2)
+        elif fmt == "WEBP":
+            img.save(buf, "WEBP", quality=q, method=6)
+        elif fmt == "AVIF":
+            img.save(buf, "AVIF", quality=q, speed=6)
+        return buf.getvalue()
+
+    lo, hi = 1, 95
+    best = enc(lo)
+    if len(best) <= target_bytes:
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            d = enc(mid)
+            if len(d) <= target_bytes:
+                best, lo = d, mid
+            else:
+                hi = mid - 1
+    Path(out_path).write_bytes(best)
+    return len(best)
+
+
+def build_ch2():
+    import numpy as np
+    import cv2
+    Image, ImageOps, ImageFilter = _pil()
+    img_rows = _audit()["images"]
+
+    mountain = Image.open(STOCK / "images/01_nature_mountain_landscape.jpg").convert("RGB")
+    mountain_omni = Image.open(AUDIT_IMG / "01_nature_mountain_landscape_omni.png").convert("RGB")
+    _fit(mountain, (480, 320)).save(ASSETS / "ch2_in.png")
+    _fit(mountain_omni, (480, 320)).save(ASSETS / "ch2_out.png")
+
+    doms = ["02_human_portrait.jpg", "07_code_ui_screenshot.png", "19_doc_scanned_page.jpg",
+            "18_ui_spreadsheet_chart.png", "06_illustration_art.jpg", "23_photo_street_sign_text.jpg"]
+    for i, name in enumerate(doms):
+        im = Image.open(STOCK / "images" / name)
+        if im.mode in ("RGBA", "LA", "P"):
+            im = im.convert("RGBA")
+            bg = Image.new("RGBA", im.size, (13, 15, 19, 255))
+            im = Image.alpha_composite(bg, im)
+        _fit(im.convert("RGB"), (360, 240)).save(ASSETS / f"ch2_dom_{i}.png")
+
+    ui = Image.open(STOCK / "images/16_ui_light_webpage.png").convert("RGB")
+    crop = ui.crop((60, 130, 540, 450))  # 480x320, 1:1 on screen
+    crop.save(ASSETS / "ch2_ui_crisp.png")
+    crop.filter(ImageFilter.GaussianBlur(1.7)).save(ASSETS / "ch2_ui_blur.png")
+
+    def shield(name, out, nearest=False, checker=False):
+        size = 240
+        im = Image.open(STOCK / "adversarial/images" / name).convert("RGBA")
+        if checker:
+            c = np.zeros((size, size, 3), np.uint8)
+            yy, xx = np.mgrid[0:size, 0:size]
+            m = ((yy // 20 + xx // 20) % 2 == 0)
+            c[m] = (72, 76, 86)
+            c[~m] = (46, 50, 60)
+            canvas = Image.fromarray(c).convert("RGBA")
+        else:
+            canvas = Image.new("RGBA", (size, size), (13, 15, 19, 255))
+        scale = min(size / im.width, size / im.height) * 0.92
+        new = (max(1, int(im.width * scale)), max(1, int(im.height * scale)))
+        im = im.resize(new, Image.NEAREST if nearest else Image.LANCZOS)
+        canvas.alpha_composite(im, ((size - new[0]) // 2, (size - new[1]) // 2))
+        canvas.convert("RGB").save(ASSETS / out)
+
+    shield("adv_01_qr_standalone.png", "ch2_shield_qr.png")
+    shield("adv_03_rgba_transparent_sticker.png", "ch2_shield_rgba.png", checker=True)
+    shield("adv_04_pixel_art_sprite.png", "ch2_shield_pixel.png", nearest=True)
+    shield("adv_05_optical_illusion_moire.png", "ch2_shield_moire.png")
+
+    g = cv2.cvtColor(np.asarray(_fit(mountain, (480, 320))), cv2.COLOR_RGB2GRAY)
+    lap = cv2.Laplacian(g, cv2.CV_64F)
+    cols, rows = 6, 4
+    th, tw = 320 // rows, 480 // cols
+    scores = [[float(lap[r * th:(r + 1) * th, c * tw:(c + 1) * tw].var()) for c in range(cols)] for r in range(rows)]
+    arr = np.array(scores)
+    r, c = np.unravel_index(arr.argmax(), arr.shape)
+    dump_json(ASSETS / "ch2_worst_tile.json", {"cols": cols, "rows": rows, "scores": scores, "argmax": [int(r), int(c)]})
+
+    row = _audit_row("images", "23_photo_street_sign_text.jpg")
+    sign_path = STOCK / "images/23_photo_street_sign_text.jpg"
+    sign = Image.open(sign_path).convert("RGB")
+    sign_omni = Image.open(AUDIT_IMG / "23_photo_street_sign_text_omni.png").convert("RGB")
+    target = int(round(row["omni_kb"] * 1024))
+    sizes = {"orig": sign_path.stat().st_size, "omni": target}
+    sign.crop(SIGN_BOX).save(ASSETS / "ch2_sign_orig.png")
+    sign_omni.crop(SIGN_BOX).save(ASSETS / "ch2_sign_omni.png")
+    for fmt, key in (("AVIF", "avif"), ("JPEG", "jpeg"), ("WEBP", "webp")):
+        p = WORK / f"sign.{key}"
+        sizes[key] = _encode_to_budget(sign, fmt, target, p)
+        Image.open(p).convert("RGB").crop(SIGN_BOX).save(ASSETS / f"ch2_sign_{key}.png")
+
+    non_adv = [r for r in img_rows if not r["file"].startswith("adv_")
+               and isinstance(r.get("lpips_omni"), (int, float))]
+    mean = lambda k: float(np.mean([r[k] for r in non_adv]))  # noqa: E731
+    dump_json(ASSETS / "ch2_stats.json", {
+        "n": len(non_adv), "lpips_omni": mean("lpips_omni"), "lpips_avif": mean("lpips_avif"),
+        "lpips_webp": mean("lpips_webp"), "lpips_jpeg": mean("lpips_jpeg"),
+        "sign": {"sizes": sizes, "lpips_omni": row["lpips_omni"], "lpips_avif": row["lpips_avif"],
+                 "lpips_webp": row["lpips_webp"], "lpips_jpeg": row["lpips_jpeg"], "ratio": row["ratio"],
+                 "orig_kb": row["orig_kb"], "omni_kb": row["omni_kb"]},
+    })
+
+
+def build_ch3():
+    import numpy as np
+    import soundfile as sf
+    Image, _, _ = _pil()
+    x, sr = sf.read(STOCK / "audio/12_mixed_movie_track.wav", dtype="float32")
+    if x.ndim == 2:
+        x = x.mean(1)
+    x = x[: int(12 * sr)]
+    n_fft, hop = 2048, 512
+    win = np.hanning(n_fft).astype(np.float32)
+    frames = 1 + (len(x) - n_fft) // hop
+    idx = np.arange(n_fft)[None, :] + hop * np.arange(frames)[:, None]
+    S = np.abs(np.fft.rfft(x[idx] * win, axis=1)).T
+    db = 20 * np.log10(S + 1e-6)
+    db = np.clip(db - db.max(), -80, 0)
+    v = ((db + 80) / 80) ** 1.4
+    stops = np.array([[13, 15, 19], [70, 40, 14], [170, 100, 40], [244, 184, 96], [237, 233, 224]], float) / 255
+    pos = np.array([0, 0.3, 0.55, 0.8, 1.0])
+    rgb = np.stack([np.interp(v, pos, stops[:, c]) for c in range(3)], -1)
+    img = Image.fromarray((rgb[::-1] * 255).astype(np.uint8)).resize((1200, 400), Image.BILINEAR)
+    img.save(ASSETS / "ch3_spec.png")
+    dump_json(ASSETS / "ch3_spec.json", {"sr": sr, "nyquist_khz": sr / 2000, "seconds": len(x) / sr})
+
+
+def _read_frames(path, indices):
+    import cv2
+    cap = cv2.VideoCapture(str(path))
+    want, out, i, mx = set(indices), {}, 0, max(indices)
+    while i <= mx:
+        ok, fr = cap.read()
+        if not ok:
+            break
+        if i in want:
+            out[i] = cv2.cvtColor(fr, cv2.COLOR_BGR2RGB)
+        i += 1
+    cap.release()
+    return out
+
+
+def build_ch4():
+    import statistics
+    import numpy as np
+    import cv2
+    Image, _, _ = _pil()
+    src = STOCK / "video/02_nature_action.mp4"
+    omni_mp4 = AUDIT_VID / "02_nature_action_omni.mp4"
+    vrow = _audit_row("video", "02_nature_action.mp4")
+
+    fr = _read_frames(src, list(range(60, 68)) + [FLOW_A, FLOW_B])
+    for i in range(60, 68):
+        Image.fromarray(fr[i]).resize((320, 180), Image.LANCZOS).save(ASSETS / f"ch4_f{i}.png")
+        if i > 60:
+            d = np.abs(fr[i].astype(np.int16) - fr[i - 1].astype(np.int16)) * 3
+            Image.fromarray(np.clip(d, 0, 255).astype(np.uint8)).resize((320, 180), Image.LANCZOS).save(
+                ASSETS / f"ch4_d{i}.png")
+    mean_adj = float(np.mean([np.abs(fr[i].astype(np.int16) - fr[i - 1].astype(np.int16)).mean()
+                              for i in range(61, 68)]))
+
+    a = cv2.resize(fr[FLOW_A], (640, 360), interpolation=cv2.INTER_AREA)
+    b = cv2.resize(fr[FLOW_B], (640, 360), interpolation=cv2.INTER_AREA)
+    Image.fromarray(a).save(ASSETS / "ch4_flow_a.png")
+    Image.fromarray(b).save(ASSETS / "ch4_flow_b.png")
+    ga, gb = cv2.cvtColor(a, cv2.COLOR_RGB2GRAY), cv2.cvtColor(b, cv2.COLOR_RGB2GRAY)
+    fparams = (None, 0.5, 4, 19, 4, 5, 1.2, 0)
+    flow_ab = cv2.calcOpticalFlowFarneback(ga, gb, *fparams)   # motion of frame t-1 content into frame t
+    flow_ba = cv2.calcOpticalFlowFarneback(gb, ga, *fparams)   # backward field used for warping
+    cols, rows = 12, 7
+    vecs = []
+    for r in range(rows):
+        for c in range(cols):
+            x = int((c + 0.5) * 640 / cols)
+            y = int((r + 0.5) * 360 / rows)
+            patch = flow_ab[max(0, y - 14):y + 14, max(0, x - 14):x + 14]
+            vecs.append([x, y, float(patch[..., 0].mean()), float(patch[..., 1].mean())])
+    h, w = gb.shape
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    warped = cv2.remap(a, xx + flow_ba[..., 0], yy + flow_ba[..., 1], cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    raw = np.abs(b.astype(np.int16) - a.astype(np.int16))
+    wres = np.abs(b.astype(np.int16) - warped.astype(np.int16))
+    Image.fromarray(np.clip(raw * 3, 0, 255).astype(np.uint8)).resize((320, 180), Image.LANCZOS).save(ASSETS / "ch4_res_raw.png")
+    Image.fromarray(np.clip(wres * 3, 0, 255).astype(np.uint8)).resize((320, 180), Image.LANCZOS).save(ASSETS / "ch4_res_warp.png")
+    mags = [math.hypot(v[2], v[3]) for v in vecs]
+    dump_json(ASSETS / "ch4_flow.json", {
+        "cols": cols, "rows": rows, "w": 640, "h": 360, "vecs": vecs, "frame_a": FLOW_A, "frame_b": FLOW_B,
+        "mean_mag_px": float(np.mean(mags)), "max_mag_px": float(np.max(mags)),
+        "mean_raw": float(raw.mean()), "mean_warp": float(wres.mean()), "mean_adjacent_diff": mean_adj,
+    })
+
+    dur = ffprobe_duration(src)
+    target_bytes = vrow["omni_kb"] * 1024
+    kbps = int(target_bytes * 8 / dur / 1000 * 0.985)
+    h264, h265 = WORK / "cmp_h264.mp4", WORK / "cmp_h265.mp4"
+    if not h264.exists():
+        log = WORK / "x264pass"
+        base = [FFMPEG, "-y", "-loglevel", "error", "-i", src, "-an", "-c:v", "libx264", "-preset", "slow", "-b:v", f"{kbps}k"]
+        run(base + ["-pass", "1", "-passlogfile", log, "-f", "null", "/dev/null"])
+        run(base + ["-pass", "2", "-passlogfile", log, "-pix_fmt", "yuv420p", h264])
+    if not h265.exists():
+        stats = WORK / "x265stats.log"
+        base = [FFMPEG, "-y", "-loglevel", "error", "-i", src, "-an", "-c:v", "libx265", "-preset", "slow", "-b:v", f"{kbps}k"]
+        run(base + ["-x265-params", f"pass=1:stats={stats}:log-level=error", "-f", "null", "/dev/null"])
+        run(base + ["-x265-params", f"pass=2:stats={stats}:log-level=error", "-pix_fmt", "yuv420p", h265])
+    sizes = {"orig": src.stat().st_size, "omni": int(vrow["omni_kb"] * 1024),
+             "h264": h264.stat().st_size, "h265": h265.stat().st_size}
+    for key, path in (("orig", src), ("omni", omni_mp4), ("h264", h264), ("h265", h265)):
+        f = _read_frames(path, [CMP_FRAME])[CMP_FRAME]
+        Image.fromarray(f).crop(CMP_BOX).save(ASSETS / f"ch4_cmp_{key}.png")
+
+    vids = [r for r in _audit()["video"] if not r["file"].startswith("adv_")]
+    dump_json(ASSETS / "ch4_stats.json", {
+        "n": len(vids),
+        "ratio_vs_orig": statistics.mean(r["ratio_vs_orig"] for r in vids),
+        "ratio_vs_h264": statistics.mean(r["ratio_vs_h264"] for r in vids),
+        "ratio_vs_h265": statistics.mean(r["ratio_vs_h265"] for r in vids),
+        "ssim": statistics.mean(r["ssim"] for r in vids),
+        "clip": vrow, "cmp_sizes": sizes, "cmp_frame": CMP_FRAME, "clip_seconds": dur,
+    })
+
+
+def stage_assets(chapters):
+    ASSETS.mkdir(parents=True, exist_ok=True)
+    builders = {1: build_ch1, 2: build_ch2, 3: build_ch3, 4: build_ch4}
+    for ch in chapters:
+        if ch in builders:
+            t0 = time.time()
+            builders[ch]()
+            print(f"[assets] ch{ch} done in {time.time() - t0:.1f}s")
+
+
+# ================================================================ MANIM SCENES
+try:
+    from manim import *  # noqa: F401,F403
+    import numpy as np
+    _HAVE_MANIM = True
+except Exception:  # pragma: no cover - CLI stages that never render
+    _HAVE_MANIM = False
+
+if _HAVE_MANIM:
+    config.background_color = BG
+
+    def mono(s, size=20, color=GRAY, **kw):
+        return Text(s, font=MONO, font_size=size, color=color, disable_ligatures=True, **kw)
+
+    def sans(s, size=24, color=CREAM, weight=NORMAL, **kw):
+        return Text(s, font=SANS, font_size=size, color=color, weight=weight, **kw)
+
+    def hline(x0, x1, y, color=LINE, sw=1.5):
+        return Line([x0, y, 0], [x1, y, 0], color=color, stroke_width=sw)
+
+    def box(w, h, color=LINE2, fill=None, fill_op=0.0, sw=1.5):
+        return Rectangle(width=w, height=h, stroke_color=color, stroke_width=sw,
+                         fill_color=fill or color, fill_opacity=fill_op)
+
+    def thumb(name, width=None, height=None, nearest=False):
+        im = ImageMobject(str(ASSETS / name))
+        if nearest:
+            im.set_resampling_algorithm(RESAMPLING_ALGORITHMS["nearest"])
+        if width:
+            im.width = width
+        if height:
+            im.height = height
+        return im
+
+    def px_w(px):
+        return px / PX
+
+    def arrow(a, b, color=GRAY, sw=2.5, tip=0.16, buff=0.08):
+        return Arrow(a, b, buff=buff, color=color, stroke_width=sw, tip_length=tip,
+                     max_tip_length_to_length_ratio=0.5, max_stroke_width_to_length_ratio=25)
+
+    def trapezoid(h_in, h_out, w, color):
+        pts = [[-w / 2, h_in / 2, 0], [w / 2, h_out / 2, 0], [w / 2, -h_out / 2, 0], [-w / 2, -h_in / 2, 0]]
+        return Polygon(*pts, stroke_color=color, stroke_width=2.5, fill_color=color, fill_opacity=0.10)
+
+    def square_grid(rows, cols, side, gap, color=LINE2, fill_op=0.0, sw=1.2):
+        g = VGroup()
+        pitch = side + gap
+        for r in range(rows):
+            for c in range(cols):
+                sq = Square(side_length=side, stroke_color=color, stroke_width=sw, fill_color=color, fill_opacity=fill_op)
+                sq.move_to([(c - (cols - 1) / 2) * pitch, ((rows - 1) / 2 - r) * pitch, 0])
+                g.add(sq)
+        return g
+
+    def hist_bars(probs, width, height, color, origin, nbins=64):
+        p = np.array(probs, float)
+        edges = np.linspace(0, len(p), nbins + 1).astype(int)
+        b = np.array([p[edges[i]:edges[i + 1]].sum() for i in range(nbins)])
+        b = b / b.max()
+        bw = width / nbins
+        bars = VGroup()
+        for i, v in enumerate(b):
+            hgt = max(float(v) * height, 0.012)
+            r = Rectangle(width=bw * 0.78, height=hgt, stroke_width=0, fill_color=color, fill_opacity=0.95)
+            r.move_to([origin[0] + (i + 0.5) * bw, origin[1] + hgt / 2, 0])
+            bars.add(r)
+        return bars
+
+    def fmt_num(v):
+        s = f"{v:.5f}".rstrip("0").rstrip(".")
+        return s if s else "0"
+
+    def gauss_curve(ax, sigma, color, sw=3.0):
+        return ax.plot(lambda x: math.exp(-0.5 * (x / sigma) ** 2) / (sigma * math.sqrt(2 * math.pi)) * 0.6 / 0.6,
+                       x_range=[-4, 4, 0.02], color=color, stroke_width=sw)
+
+    class BaseScene(Scene):
+        CH = 0
+
+        def setup(self):
+            info = CHAPTERS[self.CH]
+            self.info = info
+            self.accent = info["accent"]
+            meta = load_json(WORK / "chapters_audio.json")[str(self.CH)]
+            self.meta = meta
+            self.sents = meta["sentences"]
+            self.intro = meta["intro_dur"]
+            self.scene_dur = meta["scene_dur"]
+            self.cues = []
+            self.marker = None
+
+        # -- timing & sfx bookkeeping -------------------------------------------------
+        def cue(self, kind, offset=0.0, **kw):
+            self.cues.append({"t": round(float(self.time) + offset, 4), "kind": kind, **kw})
+
+        def sent_t(self, i, frac=0.0):
+            s = self.sents[i]
+            return self.intro + s["start"] + frac * s["dur"]
+
+        def sent_end(self, i):
+            return self.intro + self.sents[i]["end"]
+
+        def wait_until(self, t):
+            rem = t - float(self.time)
+            if rem >= 1.0 / FPS:
+                self.wait(rem)
+
+        def psfx(self, *anims, run_time=1.0, sfx="tick", rate_func=smooth, offset=0.0, **kw):
+            if sfx:
+                self.cue(sfx, offset, dur=run_time)
+            self.play(*anims, run_time=run_time, rate_func=rate_func, **kw)
+
+        def lagged(self, anims, run_time=1.0, lag_ratio=0.2, sfx="bar", rate_func=smooth, pitch0=0):
+            n = len(anims)
+            total = (n - 1) * lag_ratio + 1.0
+            if sfx:
+                for i in range(n):
+                    self.cue(sfx, run_time * (i * lag_ratio) / total, idx=pitch0 + i, dur=run_time / total)
+            self.play(LaggedStart(*anims, lag_ratio=lag_ratio), run_time=run_time, rate_func=rate_func)
+
+        # -- recurring layout pieces ------------------------------------------------------
+        def title_card(self):
+            eyebrow = mono(f"CHAPTER {self.CH:02d}", 22, self.accent)
+            title = sans(self.info["title"], 64, CREAM, weight=MEDIUM)
+            rule = Line(LEFT * 1.1, RIGHT * 1.1, color=self.accent, stroke_width=2)
+            VGroup(eyebrow, title, rule).arrange(DOWN, buff=0.35)
+            self.cue("chime")
+            self.play(FadeIn(eyebrow, shift=DOWN * 0.15), run_time=0.5)
+            self.play(Write(title), run_time=1.0)
+            self.play(GrowFromCenter(rule), run_time=0.4)
+            self._title = (eyebrow, title, rule)
+
+        def to_marker(self):
+            eyebrow, title, rule = self._title
+            marker = mono(self.info["marker"], 22, GRAY).to_corner(UL, buff=0.45).set_z_index(10)
+            self.cue("swoosh")
+            self.play(ReplacementTransform(title, marker), FadeOut(eyebrow), FadeOut(rule), run_time=0.8)
+            self.marker = marker
+
+        def heading(self, eyebrow, title, color=None):
+            e = mono(eyebrow, 20, color or self.accent)
+            t = sans(title, 34, CREAM, weight=MEDIUM)
+            g = VGroup(e, t).arrange(DOWN, aligned_edge=LEFT, buff=0.14).to_corner(UL, buff=0.45).shift(DOWN * 0.6)
+            self.psfx(FadeIn(e, shift=RIGHT * 0.1), FadeIn(t, shift=RIGHT * 0.1), run_time=0.5, sfx="tick")
+            return g
+
+        def footer(self, text, color=GRAY, size=20):
+            f = mono(text, size, color).to_edge(DOWN, buff=0.42)
+            self.psfx(FadeIn(f), run_time=0.5, sfx="tick")
+            return f
+
+        def clear_to_marker(self, *keep, run_time=0.5):
+            keep_ids = {id(m) for m in keep}
+            mobs = [m for m in self.mobjects if m is not self.marker and id(m) not in keep_ids]
+            if mobs:
+                self.psfx(*[FadeOut(m) for m in mobs], run_time=run_time, sfx="swoosh")
+
+        def finish(self):
+            self.wait_until(self.scene_dur)
+            dump_json(WORK / f"cues_ch{self.CH}.json", self.cues)
+
+    # ------------------------------------------------------------ Chapter 1
+    class Chapter1(BaseScene):
+        CH = 1
+
+        def construct(self):
+            self.title_card()
+            self.wait_until(self.sent_end(0) - 0.25)
+            self.to_marker()
+
+            # S1 -- Shannon cost curve (left half)
+            self.wait_until(self.sent_t(1, 0.03))
+            formula = MathTex(r"\text{bits}(x) \;=\; -\log_2 P(x)", font_size=46).set_color(CREAM)
+            formula.move_to([-3.7, 2.35, 0])
+            self.psfx(Write(formula), run_time=1.1, sfx="draw")
+            ax = Axes(x_range=[0, 1, 0.5], y_range=[0, 8, 2], x_length=5.2, y_length=3.9, tips=False,
+                      axis_config={"color": LINE2, "stroke_width": 2, "include_ticks": True, "tick_size": 0.06,
+                                   "include_numbers": False})
+            ax.move_to([-3.7, -0.55, 0])
+            ax.x_axis.add_labels({0: mono("0", 18, DIM), 0.5: mono("0.5", 18, DIM), 1: mono("1", 18, DIM)})
+            ax.y_axis.add_labels({0: mono("0", 18, DIM), 4: mono("4", 18, DIM), 8: mono("8", 18, DIM)})
+            xl = mono("P(x)  probability of the symbol", 20, GRAY).next_to(ax.x_axis, DOWN, buff=0.5)
+            yl = mono("bits", 20, GRAY).next_to(ax.y_axis, UP, buff=0.12)
+            self.psfx(Create(ax), FadeIn(xl), FadeIn(yl), run_time=0.8, sfx="tick")
+            curve = ax.plot(lambda p: -math.log2(p), x_range=[2 ** -7.9, 1, 0.001], color=CYAN, stroke_width=3.5)
+            self.psfx(Create(curve), run_time=1.5, sfx="draw", rate_func=linear)
+
+            def mark(p, color, label, direction):
+                y = -math.log2(p)
+                d = Dot(ax.c2p(p, y), radius=0.085, color=color)
+                drop = DashedLine(ax.c2p(p, 0), ax.c2p(p, y), color=LINE2, stroke_width=1.5, dash_length=0.08)
+                lab = mono(label, 20, color).next_to(d, direction, buff=0.2)
+                self.psfx(Create(drop), GrowFromCenter(d), FadeIn(lab), run_time=0.5, sfx="pop")
+
+            self.wait_until(self.sent_t(1, 0.6))
+            mark(0.9, GREEN, "P = 0.9 → 0.15 bits", UP)
+            self.wait_until(self.sent_t(1, 0.82))
+            mark(0.02, RED, "P = 0.02 → 5.6 bits", RIGHT)
+
+            # S2 -- real histograms (right half)
+            self.wait_until(self.sent_t(2, 0.0))
+            ent = load_json(ASSETS / "ch1_entropy.json")
+            photo = thumb("ch1_photo.png", width=2.0).move_to([1.8, 2.3, 0])
+            cap = sans("predict every pixel\nfrom its left neighbour", 22, GRAY, line_spacing=0.9)
+            cap.next_to(photo, RIGHT, buff=0.4)
+            self.psfx(FadeIn(photo, shift=UP * 0.1), FadeIn(cap), run_time=0.6, sfx="pop")
+            X0, W = 0.8, 5.7
+            raw_bars = hist_bars(ent["raw"], W, 1.0, GRAY, [X0, 0.3])
+            raw_base = hline(X0, X0 + W, 0.3, LINE2, 1.5)
+            raw_l = mono("raw pixel values", 20, GRAY).move_to([X0, 1.52, 0], aligned_edge=LEFT)
+            raw_h = mono(f"H = {ent['H_raw']:.1f} bits / pixel", 20, CREAM).move_to([X0 + W, 1.52, 0], aligned_edge=RIGHT)
+            self.psfx(Create(raw_base), FadeIn(raw_l), run_time=0.3, sfx="tick")
+            self.psfx(LaggedStart(*[GrowFromEdge(b, DOWN) for b in raw_bars], lag_ratio=0.02), run_time=1.0, sfx="draw")
+            self.psfx(FadeIn(raw_h), run_time=0.3, sfx="pop")
+            self.wait_until(self.sent_t(2, 0.5))
+            res_bars = hist_bars(ent["res"], W, 1.0, GREEN, [X0, -1.75])
+            res_base = hline(X0, X0 + W, -1.75, LINE2, 1.5)
+            res_l = mono("residual = pixel − prediction", 20, GREEN).move_to([X0, -0.55, 0], aligned_edge=LEFT)
+            res_h = mono(f"H = {ent['H_res']:.1f} bits / pixel", 20, GREEN).move_to([X0 + W, -0.55, 0], aligned_edge=RIGHT)
+            self.psfx(Create(res_base), FadeIn(res_l), run_time=0.3, sfx="tick")
+            self.psfx(LaggedStart(*[GrowFromEdge(b, DOWN) for b in res_bars], lag_ratio=0.02), run_time=1.0, sfx="draw")
+            self.psfx(FadeIn(res_h), run_time=0.3, sfx="pop")
+            saving = ent["H_raw"] - ent["H_res"]
+            note = sans(f"same image, sharper prediction:\n{saving:.1f} bits per pixel cheaper", 22, GREEN, line_spacing=0.9)
+            note.move_to([X0 + W / 2, -2.65, 0])
+            self.wait_until(self.sent_t(2, 0.86))
+            self.psfx(FadeIn(note, shift=UP * 0.1), run_time=0.5, sfx="chime")
+
+            # S3 -- arithmetic coding: one shrinking interval
+            self.wait_until(self.sent_t(3, 0.0))
+            self.clear_to_marker()
+            probs = [0.55, 0.25, 0.12, 0.08]
+            syms = ["a", "b", "c", "d"]
+            choices = [0, 2, 1, 3]
+            X0, W, y0, dy = -5.4, 9.2, 2.05, 1.25
+            lo, hi = 0.0, 1.0
+            row_groups = []
+            prev_chosen = None
+            for k in range(4):
+                y = y0 - k * dy
+                width = hi - lo
+                base = hline(X0, X0 + W, y, LINE2, 2)
+                segs = VGroup()
+                x = X0
+                chosen = None
+                for j, p in enumerate(probs):
+                    w = W * p
+                    is_c = (j == choices[k])
+                    r = Rectangle(width=w, height=0.3, stroke_color=CYAN if is_c else LINE2,
+                                  stroke_width=2 if is_c else 1.2, fill_color=CYAN, fill_opacity=0.85 if is_c else 0.0)
+                    r.move_to([x + w / 2, y, 0])
+                    lab = mono(syms[j], 18, BG if is_c else DIM).move_to(r.get_center())
+                    segs.add(VGroup(r, lab))
+                    if is_c:
+                        chosen = r
+                    x += w
+                lo_lab = mono(fmt_num(lo), 18, DIM).move_to([X0 - 0.15, y, 0], aligned_edge=RIGHT)
+                hi_lab = mono(fmt_num(hi), 18, DIM).move_to([X0 + W + 0.15, y, 0], aligned_edge=LEFT)
+                row = VGroup(base, segs, lo_lab, hi_lab)
+                if k == 0:
+                    plabs = VGroup()
+                    xx = X0
+                    for p in probs:
+                        plabs.add(mono(f"P={p:.2f}", 18, DIM).move_to([xx + W * p / 2, y + 0.38, 0]))
+                        xx += W * p
+                    row.add(plabs)
+                self.wait_until(self.sent_t(3, 0.06 + 0.17 * k))
+                anims = [Create(base), FadeIn(lo_lab), FadeIn(hi_lab)]
+                if k == 0:
+                    anims.append(FadeIn(plabs))
+                if prev_chosen is not None:
+                    zl = DashedLine(prev_chosen.get_corner(DL), [X0, y + 0.15, 0], color=LINE2, stroke_width=1.2, dash_length=0.08)
+                    zr = DashedLine(prev_chosen.get_corner(DR), [X0 + W, y + 0.15, 0], color=LINE2, stroke_width=1.2, dash_length=0.08)
+                    row.add(zl, zr)
+                    anims += [Create(zl), Create(zr)]
+                self.psfx(*anims, run_time=0.4, sfx="swoosh")
+                self.lagged([FadeIn(s, scale=0.9) for s in segs], run_time=0.5, lag_ratio=0.25, sfx="tick")
+                # choose
+                p = probs[choices[k]]
+                new_lo = lo + width * sum(probs[:choices[k]])
+                new_hi = new_lo + width * p
+                lo, hi = new_lo, new_hi
+                cum = -math.log2(hi - lo)
+                bits = mono(f"{cum:.1f} bits", 22, CREAM).move_to([X0 + W + 1.45, y, 0], aligned_edge=LEFT)
+                row.add(bits)
+                self.psfx(Indicate(chosen, color=CYAN, scale_factor=1.08), FadeIn(bits), run_time=0.45, sfx="pop")
+                prev_chosen = chosen
+                row_groups.append(row)
+            mid = (lo + hi) / 2
+            final_dot = Dot([X0 + W * mid, y0, 0], radius=0.09, color=CYAN).set_z_index(5)
+            final_lab = mono(f"{mid:.5f}…   one number, one shrinking interval, the whole message", 22, CREAM)
+            final_lab.move_to([0, y0 - 3 * dy - 0.95, 0])
+            self.wait_until(self.sent_t(3, 0.8))
+            self.psfx(GrowFromCenter(final_dot), Flash(final_dot, color=CYAN, line_length=0.25, num_lines=10),
+                      FadeIn(final_lab, shift=UP * 0.1), run_time=0.8, sfx="chime")
+
+            # S4 -- closing line
+            self.wait_until(self.sent_t(4, 0.05))
+            fade = [FadeOut(g) for g in row_groups[1:]] + [FadeOut(final_lab)]
+            self.psfx(*fade, run_time=0.5, sfx="swoosh")
+            close = sans("The entire game: make the predictions sharp.", 36, CREAM, weight=MEDIUM,
+                         t2c={"sharp": CYAN}).move_to([0, -0.7, 0])
+            self.psfx(FadeIn(close, shift=UP * 0.15), run_time=0.7, sfx="chime")
+            self.finish()
+
+    # ------------------------------------------------------------ Chapter 2
+    class Chapter2(BaseScene):
+        CH = 2
+
+        def construct(self):
+            st = load_json(ASSETS / "ch2_stats.json")
+            self.title_card()
+            self.wait_until(self.sent_t(0, 0.14))
+            self.to_marker()
+
+            # S0 -- MS-ILLM autoencoder
+            self.heading("BASE MODEL", "MS-ILLM: a generative autoencoder")
+            inp = thumb("ch2_in.png", width=1.9)
+            enc = trapezoid(1.5, 0.8, 1.2, CYAN)
+            lat = square_grid(4, 6, 0.17, 0.035, CYAN, fill_op=0.55)
+            q = box(0.5, 0.5, CYAN)
+            bits = VGroup(*[box(0.45, 0.07, CREAM, fill_op=0.9, sw=0) for _ in range(6)]).arrange(DOWN, buff=0.06)
+            dec = trapezoid(0.8, 1.5, 1.2, CYAN)
+            out = thumb("ch2_out.png", width=1.9)
+            chain = Group(inp, enc, lat, q, bits, dec, out).arrange(RIGHT, buff=0.42).move_to([0, 0.05, 0])
+            labels = VGroup(
+                mono("Encoder", 18, GRAY).next_to(enc, DOWN, buff=0.22),
+                mono("latents y", 18, GRAY).next_to(lat, DOWN, buff=0.22),
+                mono("Q", 20, CYAN).move_to(q.get_center()),
+                mono("bits", 18, GRAY).next_to(bits, DOWN, buff=0.22),
+                mono("Decoder", 18, GRAY).next_to(dec, DOWN, buff=0.22),
+                mono("input", 18, GRAY).next_to(inp, DOWN, buff=0.22),
+                mono(".omni decode", 18, GRAY).next_to(out, DOWN, buff=0.22),
+            )
+            arrows = VGroup(*[arrow(a.get_right(), b.get_left(), LINE2, 2.0) for a, b in
+                              zip([inp, enc, lat, q, bits, dec], [enc, lat, q, bits, dec, out])])
+            hp = VGroup(box(1.15, 0.42, CYAN), mono("hyperprior z", 16, CYAN))
+            hp.move_to([lat.get_center()[0], 1.55, 0])
+            hp_arrow = arrow(hp.get_bottom(), lat.get_top(), CYAN, 2.0)
+            hp_lab = mono("P(y | z)", 18, CYAN).next_to(hp_arrow, RIGHT, buff=0.12)
+            self.wait_until(self.sent_t(0, 0.22))
+            self.psfx(FadeIn(inp, shift=RIGHT * 0.1), FadeIn(labels[5]), run_time=0.5, sfx="pop")
+            self.psfx(GrowFromEdge(enc, LEFT), FadeIn(labels[0]), GrowArrow(arrows[0]), run_time=0.5, sfx="swoosh")
+            self.lagged([FadeIn(s, scale=0.6) for s in lat], run_time=0.8, lag_ratio=0.04, sfx="draw")
+            self.psfx(GrowArrow(arrows[1]), FadeIn(labels[1]), run_time=0.3, sfx=None)
+            self.wait_until(self.sent_t(0, 0.5))
+            self.psfx(GrowArrow(arrows[2]), Create(q), FadeIn(labels[2]), run_time=0.4, sfx="tick")
+            self.psfx(FadeIn(hp, shift=DOWN * 0.1), GrowArrow(hp_arrow), FadeIn(hp_lab), run_time=0.5, sfx="pop")
+            self.psfx(GrowArrow(arrows[3]), LaggedStart(*[GrowFromEdge(b, UP) for b in bits], lag_ratio=0.2),
+                      FadeIn(labels[3]), run_time=0.5, sfx="bar")
+            self.wait_until(self.sent_t(0, 0.68))
+            self.psfx(GrowArrow(arrows[4]), GrowFromEdge(dec, LEFT), FadeIn(labels[4]), run_time=0.5, sfx="swoosh")
+            self.psfx(GrowArrow(arrows[5]), FadeIn(out, shift=RIGHT * 0.1), FadeIn(labels[6]), run_time=0.5, sfx="pop")
+            self.wait_until(self.sent_t(0, 0.8))
+            self.footer("Meta MS-ILLM · 181.5M weights · 363 MB fp16 · beats JPEG, WebP and AVIF at low bitrates")
+
+            # S1-S3 -- two weaknesses
+            self.wait_until(self.sent_t(1, 0.0))
+            self.clear_to_marker()
+            self.heading("TWO WEAKNESSES", "Where the base model falls short")
+            self.wait_until(self.sent_t(2, 0.05))
+            grid = square_grid(5, 7, 0.42, 0.07, LINE2).move_to([-3.4, -0.15, 0])
+            center = grid[2 * 7 + 3]
+            neigh = [grid[1 * 7 + 3], grid[3 * 7 + 3], grid[2 * 7 + 2], grid[2 * 7 + 4]]
+            center.set_fill(CYAN, 0.9).set_stroke(CYAN, 2)
+            for n in neigh:
+                n.set_fill(CYAN, 0.22).set_stroke(CYAN, 1.5)
+            crosses = VGroup(*[sans("×", 30, RED, weight=BOLD).move_to((center.get_center() + n.get_center()) / 2).set_z_index(3)
+                               for n in neigh])
+            f1 = MathTex(r"P(\mathbf{y}\mid\mathbf{z}) \;=\; \prod_i P(y_i \mid \mathbf{z})", font_size=38).set_color(CREAM)
+            f1.move_to([-3.4, 1.65, 0])
+            c1 = sans("factorized: every latent predicted on its own", 22, GRAY).move_to([-3.4, -1.75, 0])
+            c2 = sans("correlation between neighbours is wasted", 22, RED).move_to([-3.4, -2.2, 0])
+            self.psfx(Write(f1), run_time=0.8, sfx="draw")
+            self.psfx(LaggedStart(*[FadeIn(s, scale=0.7) for s in grid], lag_ratio=0.02), run_time=0.9, sfx="draw")
+            self.psfx(FadeIn(c1), run_time=0.4, sfx="tick")
+            self.wait_until(self.sent_t(2, 0.62))
+            self.lagged([GrowFromCenter(x) for x in crosses], run_time=0.6, lag_ratio=0.3, sfx="tick")
+            self.psfx(FadeIn(c2), run_time=0.4, sfx="pop")
+            self.wait_until(self.sent_t(3, 0.05))
+            crisp = thumb("ch2_ui_crisp.png", width=px_w(480)).move_to([3.4, -0.05, 0])
+            l_top = mono("trained on photos only", 20, GRAY).next_to(crisp, UP, buff=0.22)
+            self.psfx(FadeIn(crisp, shift=UP * 0.1), FadeIn(l_top), run_time=0.5, sfx="pop")
+            self.wait_until(self.sent_t(3, 0.55))
+            blur = thumb("ch2_ui_blur.png", width=px_w(480)).move_to(crisp.get_center())
+            l_bot = mono("UI text smears  (illustration)", 20, RED).next_to(crisp, DOWN, buff=0.22)
+            self.psfx(FadeIn(blur), FadeIn(l_bot), run_time=0.9, sfx="swoosh")
+
+            # S4-S5 -- checkerboard context prior
+            self.wait_until(self.sent_t(4, 0.0))
+            self.clear_to_marker()
+            self.heading("IMPROVEMENT 1", "5-slice checkerboard context prior")
+            cb = square_grid(6, 10, 0.4, 0.06, LINE2).move_to([-3.5, -0.4, 0])
+            anchors = [cb[r * 10 + c] for r in range(6) for c in range(10) if (r + c) % 2 == 0]
+            self.psfx(LaggedStart(*[FadeIn(s, scale=0.7) for s in cb], lag_ratio=0.01), run_time=0.7, sfx="draw")
+            self.wait_until(self.sent_t(4, 0.3))
+            lab_a = mono("1 · decode the anchors (half the latents)", 20, CYAN).move_to([-3.5, 1.45, 0])
+            self.psfx(FadeIn(lab_a), run_time=0.3, sfx="tick")
+            self.psfx(LaggedStart(*[a.animate.set_fill(CYAN, 0.85).set_stroke(CYAN, 1.2) for a in anchors], lag_ratio=0.03),
+                      run_time=1.2, sfx="draw")
+            self.wait_until(self.sent_t(4, 0.58))
+            tr, tc = 2, 5
+            target = cb[tr * 10 + tc]
+            target.set_stroke(CREAM, 2.5).set_z_index(2)
+            nb = [cb[(tr - 1) * 10 + tc], cb[(tr + 1) * 10 + tc], cb[tr * 10 + tc - 1], cb[tr * 10 + tc + 1]]
+            ars = VGroup(*[arrow(n.get_center(), target.get_center(), CREAM, 2.5, 0.14, buff=0.22) for n in nb]).set_z_index(3)
+            lab_b = mono("2 · four decoded neighbours sharpen each remaining Gaussian", 20, CREAM).move_to([-3.5, -2.3, 0])
+            self.psfx(Indicate(target, color=CREAM, scale_factor=1.15), run_time=0.4, sfx="tick")
+            self.lagged([GrowArrow(a) for a in ars], run_time=0.7, lag_ratio=0.25, sfx="flow")
+            self.psfx(FadeIn(lab_b), run_time=0.3, sfx=None)
+            # right: Gaussian sharpening
+            gax = Axes(x_range=[-4, 4, 1], y_range=[0, 0.75, 0.25], x_length=5.0, y_length=1.9, tips=False,
+                       axis_config={"color": LINE2, "stroke_width": 1.5, "include_ticks": False})
+            gax.move_to([3.4, 0.95, 0])
+            wide = gax.plot(lambda x: math.exp(-0.5 * (x / 1.6) ** 2) / (1.6 * math.sqrt(2 * math.pi)), x_range=[-4, 4, 0.02],
+                            color=GRAY, stroke_width=3)
+            narrow = gax.plot(lambda x: math.exp(-0.5 * (x / 0.6) ** 2) / (0.6 * math.sqrt(2 * math.pi)), x_range=[-4, 4, 0.02],
+                              color=CYAN, stroke_width=3.5)
+            g_lab1 = mono("P(yᵢ | z)   σ wide", 20, GRAY).next_to(gax, UP, buff=0.1)
+            g_lab2 = mono("P(yᵢ | z, neighbours)   σ sharp", 20, CYAN).next_to(gax, UP, buff=0.1)
+            self.psfx(Create(gax), Create(wide), FadeIn(g_lab1), run_time=0.7, sfx="draw")
+            self.wait_until(self.sent_t(4, 0.88))
+            self.psfx(Transform(wide, narrow), ReplacementTransform(g_lab1, g_lab2), run_time=0.9, sfx="swoosh")
+            slices = VGroup(*[box(0.9, 0.36, CYAN if i else CYAN, fill_op=0.85 if i == 0 else 0.25) for i in range(5)])
+            slices.arrange(RIGHT, buff=0.1).move_to([3.4, -0.75, 0])
+            s_labs = VGroup(*[mono(f"s{i}", 18, BG if i == 0 else CYAN).move_to(s.get_center()) for i, s in enumerate(slices)])
+            s_cap = mono("5 slices · s0 anchors, s1–s4 conditioned on decoded neighbours", 18, GRAY).move_to([3.4, -1.2, 0])
+            self.lagged([FadeIn(VGroup(s, l), scale=0.8) for s, l in zip(slices, s_labs)], run_time=0.6, lag_ratio=0.2, sfx="tick")
+            self.psfx(FadeIn(s_cap), run_time=0.3, sfx=None)
+            self.wait_until(self.sent_t(5, 0.08))
+            big1 = sans("−25 … −35 % file size", 36, GREEN, weight=MEDIUM).move_to([3.4, -2.05, 0])
+            big2 = sans("+0.000 dB loss  ·  bit-exact same decode", 26, CREAM).move_to([3.4, -2.65, 0])
+            self.psfx(FadeIn(big1, shift=UP * 0.1), run_time=0.5, sfx="chime")
+            self.wait_until(self.sent_t(5, 0.55))
+            self.psfx(FadeIn(big2, shift=UP * 0.1), run_time=0.5, sfx="pop")
+            self.footer("context prior · 11.9M weights · 24 MB · the 181.5M MS-ILLM weights are untouched")
+
+            # S6 -- joint end-to-end multi-domain fine-tuning
+            self.wait_until(self.sent_t(6, 0.0))
+            self.clear_to_marker()
+            self.heading("IMPROVEMENT 2", "Joint end-to-end multi-domain fine-tuning")
+            count = sans("18,000 real images · encoder, prior and decoder trained together", 26, CREAM).move_to([0, 1.75, 0])
+            self.wait_until(self.sent_t(6, 0.16))
+            self.psfx(FadeIn(count, shift=UP * 0.1), run_time=0.5, sfx="pop")
+            names = ["photos", "screenshots", "documents", "charts", "artwork", "street signs"]
+            fracs = [0.36, 0.43, 0.52, 0.58, 0.63, 0.7]
+            thumbs = Group(*[thumb(f"ch2_dom_{i}.png", width=1.8) for i in range(6)]).arrange(RIGHT, buff=0.28).move_to([0, 0.45, 0])
+            for i, (t, nm) in enumerate(zip(thumbs, names)):
+                lab = mono(nm, 20, GRAY).next_to(t, DOWN, buff=0.18)
+                self.wait_until(self.sent_t(6, fracs[i]))
+                self.cue("bar", idx=i)
+                self.play(FadeIn(t, shift=UP * 0.12), FadeIn(lab), run_time=0.35)
+            parts = VGroup(
+                MathTex(r"\mathcal{L} \;=\; \lambda_R\, R", font_size=36),
+                MathTex(r"+\; d_{\mathrm{LPIPS}}(x,\hat{x})", font_size=36),
+                MathTex(r"+\; \lambda_a\, \mathcal{L}_{\mathrm{adv}}", font_size=36),
+                MathTex(r"+\; \lambda_f\, \big\|\,|\mathcal{F}x| - |\mathcal{F}\hat{x}|\,\big\|_1", font_size=36),
+            ).set_color(CREAM).arrange(RIGHT, buff=0.3).move_to([0, -1.6, 0])
+            tags = ["rate", "perceptual", "adversarial", "frequency"]
+            tag_m = VGroup(*[mono(t, 20, CYAN if i else GRAY).next_to(p, DOWN, buff=0.25) for i, (p, t) in enumerate(zip(parts, tags))])
+            self.wait_until(self.sent_t(6, 0.8))
+            self.psfx(Write(parts[0]), FadeIn(tag_m[0]), run_time=0.5, sfx="draw")
+            for i in (1, 2, 3):
+                self.psfx(Write(parts[i]), FadeIn(tag_m[i]), run_time=0.5, sfx="tick")
+
+            # S7 -- worst-tile gate + shields
+            self.wait_until(self.sent_t(7, 0.0))
+            self.clear_to_marker()
+            self.heading("IMPROVEMENT 3", "Worst-tile quality gate + four deterministic shields")
+            wt = load_json(ASSETS / "ch2_worst_tile.json")
+            img = thumb("ch2_in.png", width=4.8).move_to([-3.6, -0.55, 0])
+            cols, rows = wt["cols"], wt["rows"]
+            tw, th = img.width / cols, img.height / rows
+            x0, y0 = img.get_left()[0], img.get_top()[1]
+            gl = VGroup()
+            for c in range(1, cols):
+                gl.add(Line([x0 + c * tw, y0, 0], [x0 + c * tw, y0 - img.height, 0], color=CREAM, stroke_width=1, stroke_opacity=0.45))
+            for r in range(1, rows):
+                gl.add(Line([x0, y0 - r * th, 0], [x0 + img.width, y0 - r * th, 0], color=CREAM, stroke_width=1, stroke_opacity=0.45))
+            self.psfx(FadeIn(img), run_time=0.5, sfx="pop")
+            self.psfx(Create(gl), run_time=0.5, sfx="draw")
+            centers = [[x0 + (c + 0.5) * tw, y0 - (r + 0.5) * th, 0] for r in range(rows) for c in range(cols)]
+            scan = Rectangle(width=tw, height=th, stroke_color=CYAN, stroke_width=3, fill_color=CYAN, fill_opacity=0.18).move_to(centers[0])
+            self.add(scan)
+            self.cue("draw", dur=1.4)
+            self.play(Succession(*[Transform(scan, scan.copy().move_to(p), run_time=0.058, rate_func=linear) for p in centers[1:]]))
+            ar, ac = wt["argmax"]
+            worst = centers[ar * cols + ac]
+            self.psfx(scan.animate.move_to(worst).set_stroke(RED, 3.5).set_fill(RED, 0.2), run_time=0.45, sfx="pop")
+            w_lab = mono("hardest tile (Laplacian variance) → quality gate", 20, RED).move_to([-3.6, -2.55, 0])
+            self.psfx(FadeIn(w_lab), run_time=0.4, sfx="tick")
+            shields = [("ch2_shield_qr.png", "QR → stays scannable", False), ("ch2_shield_rgba.png", "RGBA → lossless alpha", False),
+                       ("ch2_shield_pixel.png", "pixel art → exact pixels", True), ("ch2_shield_moire.png", "moiré → Nyquist guard", False)]
+            pos = [[2.65, 0.45], [4.75, 0.45], [2.65, -1.65], [4.75, -1.65]]
+            fr = [0.6, 0.7, 0.79, 0.88]
+            for i, ((name, lab, nearest), p) in enumerate(zip(shields, pos)):
+                im = thumb(name, width=1.5, nearest=nearest).move_to([p[0], p[1], 0])
+                lb = mono(lab, 18, GRAY).next_to(im, DOWN, buff=0.14)
+                self.wait_until(self.sent_t(7, fr[i]))
+                self.psfx(FadeIn(im, scale=0.9), FadeIn(lb), run_time=0.4, sfx="tick")
+
+            # S8 -- LPIPS results
+            self.wait_until(self.sent_t(8, 0.0))
+            self.clear_to_marker()
+            self.heading("RESULTS · 22 IMAGES · IDENTICAL FILE SIZES", "Perceptual error (LPIPS, lower is better)")
+            rows_ = [(".omni", st["lpips_omni"], CYAN), ("AVIF", st["lpips_avif"], GRAY), ("WebP", st["lpips_webp"], GRAY), ("JPEG", st["lpips_jpeg"], GRAY)]
+            vmax = max(v for _, v, _ in rows_)
+            fr = [0.3, 0.52, 0.7, 0.85]
+            ys = [1.15, 0.25, -0.65, -1.55]
+            for (name, v, col), y, f in zip(rows_, ys, fr):
+                lab = mono(name, 24, CREAM if col is CYAN else GRAY).move_to([-6.3, y, 0], aligned_edge=LEFT)
+                bar = Rectangle(width=max(0.05, v / vmax * 7.2), height=0.42, stroke_width=0, fill_color=col, fill_opacity=0.95)
+                bar.move_to([-4.5, y, 0], aligned_edge=LEFT)
+                val = mono(f"{v:.4f}", 24, col if col is CYAN else CREAM).next_to(bar, RIGHT, buff=0.2)
+                self.wait_until(self.sent_t(8, f))
+                self.psfx(FadeIn(lab), GrowFromEdge(bar, LEFT), FadeIn(val), run_time=0.6, sfx="bar", rate_func=rate_functions.ease_out_cubic)
+                if col is not CYAN:
+                    mult = mono(f"{v / st['lpips_omni']:.1f}× worse", 22, RED).next_to(val, RIGHT, buff=0.35)
+                    self.psfx(FadeIn(mult, shift=LEFT * 0.1), run_time=0.3, sfx="pop")
+            base = hline(-4.5, -4.5, 1.5, LINE2, 2).put_start_and_end_on([-4.5, 1.5, 0], [-4.5, -1.9, 0])
+            self.add(base)
+            note = mono("10× – 70× smaller than PNG · same bytes for every codec", 20, GRAY).move_to([0, -2.6, 0])
+            self.psfx(FadeIn(note), run_time=0.4, sfx="tick")
+
+            # S9 -- the street sign, 1:1 pixels
+            self.wait_until(self.sent_t(9, 0.0))
+            self.clear_to_marker()
+            sg = st["sign"]
+            sz = sg["sizes"]
+            self.heading("RESULTS · 1:1 PIXELS", f"Street sign: {kb_str(sz['orig'])} JPEG → {sg['omni_kb']:.1f} KB .omni ({sg['ratio']:.1f}× smaller)")
+            panels = [("ch2_sign_orig.png", f"Original JPEG · {kb_str(sz['orig'])}", GRAY),
+                      ("ch2_sign_omni.png", f".omni · {sg['omni_kb']:.1f} KB · LPIPS {sg['lpips_omni']:.3f}", CYAN),
+                      ("ch2_sign_avif.png", f"AVIF @ {kb_str(sz['avif'])} · LPIPS {sg['lpips_avif']:.3f}", GRAY),
+                      ("ch2_sign_jpeg.png", f"JPEG @ {kb_str(sz['jpeg'])} · LPIPS {sg['lpips_jpeg']:.3f}", GRAY)]
+            ims = Group(*[thumb(n, width=px_w(420)) for n, _, _ in panels]).arrange(RIGHT, buff=0.2).move_to([0, -0.45, 0])
+            for i, (im, (_, lab, col)) in enumerate(zip(ims, panels)):
+                lb = mono(lab, 18, col).next_to(im, UP, buff=0.16)
+                self.psfx(FadeIn(im, shift=UP * 0.1), FadeIn(lb), run_time=0.35, sfx="bar", offset=0.0)
+            self.wait_until(self.sent_t(9, 0.75))
+            self.footer("image codec · ~387 MB per tier · ~193M weights · < 0.5 s on H200 · 1–2 s on L4")
+            self.finish()
+
+
+    # ------------------------------------------------------------ Chapter 3: Audio
+    class Chapter3(BaseScene):
+        CH = 3
+
+        def construct(self):
+            self.title_card()
+            self.wait_until(self.sent_t(0, 0.14))
+            self.to_marker()
+
+            # S0 -- Descript DAC 44.1 kHz base model + real spectrogram
+            self.heading("BASE MODEL", "Descript Audio Codec (44.1 kHz, 18 residual codebooks)")
+            spec = thumb("ch3_spec.png", width=9.6).move_to([0, 0.15, 0])
+            nyq = mono("22.05 kHz full studio bandwidth · 76.7M weights · 153 MB fp16", 19, AMBER).next_to(spec, UP, buff=0.18)
+            self.wait_until(self.sent_t(0, 0.18))
+            self.psfx(FadeIn(spec, shift=UP * 0.1), FadeIn(nyq), run_time=0.8, sfx="pop")
+            # 18 stacked residual codebook bars below
+            cbs = VGroup(*[box(0.42, 0.24, AMBER, fill_op=0.85 - 0.038 * i, sw=1.2) for i in range(18)])
+            cbs.arrange(RIGHT, buff=0.07).move_to([0, -2.05, 0])
+            cb_lab = mono("codebooks q0 (coarse melody) ─────────────────────────► q17 (fine air & shimmer)", 18, GRAY).next_to(cbs, DOWN, buff=0.18)
+            self.wait_until(self.sent_t(0, 0.55))
+            self.lagged([FadeIn(c, scale=0.7) for c in cbs], run_time=1.0, lag_ratio=0.06, sfx="bar")
+            self.psfx(FadeIn(cb_lab), run_time=0.4, sfx="tick")
+
+            # S1 -- Fixed 10-bit uniform utilization wall
+            self.wait_until(self.sent_t(1, 0.05))
+            cost_tags = VGroup(*[mono("10b", 13, BG if i < 6 else AMBER).move_to(c.get_center()) for i, c in enumerate(cbs)])
+            wall = mono("uniform 10 bits / token everywhere → locked near 15.1 kbps constant bitrate", 22, RED).move_to([0, -3.15, 0])
+            self.psfx(FadeIn(cost_tags), FadeIn(wall, shift=UP * 0.1), run_time=0.7, sfx="pop")
+
+            # S2 -- 11-Stage Bi-Directional Hierarchical Prior
+            self.wait_until(self.sent_t(2, 0.0))
+            self.clear_to_marker()
+            self.heading("IMPROVEMENT 1", "11-stage bi-directional hierarchical prior (16.5M weights)")
+            grid = square_grid(6, 12, 0.36, 0.08, LINE2).move_to([0, 0.1, 0])
+            self.psfx(LaggedStart(*[FadeIn(s, scale=0.7) for s in grid], lag_ratio=0.008), run_time=0.7, sfx="draw")
+            ax_t = mono("time frames (86.1 Hz) ──►", 18, GRAY).next_to(grid, DOWN, buff=0.22)
+            ax_q = mono("coarse → fine\ncodebooks", 18, AMBER).next_to(grid, LEFT, buff=0.28)
+            self.psfx(FadeIn(ax_t), FadeIn(ax_q), run_time=0.4, sfx="tick")
+            # Highlight Stage 0 coarse anchors, then bi-directional past + future arrows into center token!
+            coarse_anchors = [grid[c] for c in (0, 4, 8)]
+            self.psfx(*[s.animate.set_fill(AMBER, 0.9).set_stroke(AMBER, 2) for s in coarse_anchors], run_time=0.6, sfx="pop")
+            mid_tok = grid[2]
+            mid_tok.set_stroke(CREAM, 2.5)
+            ar_l = arrow(grid[0].get_center(), mid_tok.get_center(), CREAM, 2.4, 0.14, buff=0.22)
+            ar_r = arrow(grid[4].get_center(), mid_tok.get_center(), CREAM, 2.4, 0.14, buff=0.22)
+            self.wait_until(self.sent_t(2, 0.45))
+            self.psfx(GrowArrow(ar_l), GrowArrow(ar_r), run_time=0.6, sfx="flow")
+            self.psfx(mid_tok.animate.set_fill(AMBER, 0.85), run_time=0.3, sfx="tick")
+            # Cascade coarse -> fine rows
+            fine_toks = [grid[r * 12 + c] for r in range(1, 6) for c in range(12)]
+            self.wait_until(self.sent_t(2, 0.68))
+            self.psfx(LaggedStart(*[s.animate.set_fill(AMBER, 0.38).set_stroke(AMBER, 1.2) for s in fine_toks], lag_ratio=0.015), run_time=1.0, sfx="draw")
+            self.footer("past + future frames & coarser codebooks predict every token with zero leakage")
+
+            # S3 -- Dyadic integer 1/65536 cross-platform bit-exact rANS
+            self.wait_until(self.sent_t(3, 0.0))
+            self.clear_to_marker()
+            self.heading("CROSS-PLATFORM DETERMINISM", "Fixed-point dyadic integer probabilities")
+            eq = MathTex(r"P_k \;=\; \frac{n_k}{65536}, \qquad \sum_{k=0}^{1023} n_k \;=\; 65536", font_size=44, color=CREAM).move_to([0, 0.75, 0])
+            self.psfx(Write(eq), run_time=1.0, sfx="draw")
+            plats = VGroup(*[VGroup(box(3.1, 0.85, AMBER, fill_op=0.10), mono(t, 22, CREAM)) for t in ("NVIDIA CUDA", "x86-64 CPU", "Apple Silicon")])
+            plats.arrange(RIGHT, buff=0.55).move_to([0, -1.05, 0])
+            self.wait_until(self.sent_t(3, 0.45))
+            self.lagged([FadeIn(p, shift=UP * 0.12) for p in plats], run_time=0.9, lag_ratio=0.25, sfx="pop")
+            check = mono("0-ULP identical lookup tables → 100% bit-exact Rust rANS everywhere", 22, GREEN).move_to([0, -2.35, 0])
+            self.wait_until(self.sent_t(3, 0.78))
+            self.psfx(FadeIn(check, shift=UP * 0.1), run_time=0.5, sfx="chime")
+
+            # S4-S5 -- Joint E2E VBR Training -> 6.66 kbps (-56% vs DAC, 106x vs WAV!)
+            self.wait_until(self.sent_t(4, 0.0))
+            self.clear_to_marker()
+            self.heading("IMPROVEMENT 2", "Joint end-to-end variable-bitrate training (10,000 real clips)")
+            loss_eq = MathTex(
+                r"\mathcal{L}_{\mathrm{audio}} \;=\; \mathcal{L}_{\mathrm{complex\text{-}STFT}} \;+\; \lambda_w \|x - \hat{x}\|_1 \;+\; \lambda_R H_{\mathrm{soft}}(\text{prior})",
+                font_size=34, color=CREAM,
+            ).move_to([0, 1.55, 0])
+            self.psfx(Write(loss_eq), run_time=1.2, sfx="draw")
+
+            # Animated bitrate drop bars (Uncompressed -> Stock DAC -> OmniAudio-v2!)
+            self.wait_until(self.sent_t(5, 0.0))
+            bars_data = [
+                ("Stock Descript DAC (44.1 kHz)", 15.08, GRAY),
+                ("OmniAudio-v2 (joint E2E + prior)", 6.66, AMBER),
+            ]
+            ys = [0.15, -0.95]
+            for (lbl, val, col), y in zip(bars_data, ys):
+                tx = mono(lbl, 22, CREAM if col is AMBER else GRAY).move_to([-6.2, y + 0.42, 0], aligned_edge=LEFT)
+                bw = (val / 15.08) * 9.0
+                bar = Rectangle(width=bw, height=0.46, stroke_width=0, fill_color=col, fill_opacity=0.95)
+                bar.move_to([-6.2, y - 0.08, 0], aligned_edge=LEFT)
+                num = mono(f"{val:.2f} kbps", 26, col if col is AMBER else CREAM).next_to(bar, RIGHT, buff=0.25)
+                self.psfx(FadeIn(tx), GrowFromEdge(bar, LEFT), FadeIn(num), run_time=0.75, sfx="bar")
+            win_txt = sans("−56 % below DAC  ·  106× smaller than WAV  ·  11.6 dB SI-SDR", 28, GREEN, weight=MEDIUM).move_to([0, -2.05, 0])
+            self.wait_until(self.sent_t(5, 0.65))
+            self.psfx(FadeIn(win_txt, shift=UP * 0.1), run_time=0.6, sfx="chime")
+
+            # S6 -- Stereo Mid/Side + -120 dB silence gate
+            self.wait_until(self.sent_t(6, 0.05))
+            ms = mono("Mid = (L + R)/2 · Side = (L − R)/2 · Silence gated cleanly at −120 dB", 21, GRAY).move_to([0, -2.85, 0])
+            self.psfx(FadeIn(ms, shift=UP * 0.08), run_time=0.5, sfx="tick")
+            self.footer("audio codec · ~186 MB total (93.1M weights) · 60×–120× real-time on GPU")
+            self.finish()
+
+    # ------------------------------------------------------------ Chapter 4: Video
+    class Chapter4(BaseScene):
+        CH = 4
+
+        def construct(self):
+            fl = load_json(ASSETS / "ch4_flow.json")
+            vs = load_json(ASSETS / "ch4_stats.json")
+            self.title_card()
+            self.wait_until(self.sent_t(0, 0.14))
+            self.to_marker()
+
+            # S0 -- Filmstrip showing frame redundancy + tiny inter-frame deltas
+            self.heading("TEMPORAL REDUNDANCY", "Consecutive video frames barely change")
+            strip = Group(*[thumb(f"ch4_f{60 + i}.png", width=2.0) for i in range(6)]).arrange(RIGHT, buff=0.18).move_to([0, 0.8, 0])
+            deltas = Group(*[thumb(f"ch4_d{61 + i}.png", width=2.0) for i in range(5)]).arrange(RIGHT, buff=0.18).move_to([0, -1.35, 0])
+            dl_lab = mono("frame-to-frame difference (3× amplified)", 19, VIOLET).next_to(deltas, DOWN, buff=0.2)
+            self.lagged([FadeIn(im, shift=RIGHT * 0.08) for im in strip], run_time=0.9, lag_ratio=0.12, sfx="bar")
+            self.wait_until(self.sent_t(0, 0.55))
+            self.lagged([FadeIn(im, shift=UP * 0.08) for im in deltas], run_time=0.8, lag_ratio=0.12, sfx="tick")
+            self.psfx(FadeIn(dl_lab), run_time=0.35, sfx=None)
+
+            # S1-S3 -- Three places OmniCodec spends bits (Keyframes + Audio + 7.2M OmniVideo-N2)
+            self.wait_until(self.sent_t(1, 0.0))
+            self.clear_to_marker()
+            self.heading("ARCHITECTURE", "Three streams inside one .omni video")
+            pillars = [
+                ("KEYFRAMES", "Neural Image Codec\n(every GOP anchor)", CYAN),
+                ("MOTION FRAMES", "OmniVideo-N2 (7.2M)\noptical flow + context", VIOLET),
+                ("SOUNDTRACK", "OmniAudio-v2\n6.66 kbps studio DAC", AMBER),
+            ]
+            cols = VGroup()
+            for title_p, desc_p, col in pillars:
+                b = box(3.9, 2.3, col, fill_op=0.09, sw=2.2)
+                t1 = mono(title_p, 22, col).move_to(b.get_top() + DOWN * 0.52)
+                t2 = sans(desc_p, 22, CREAM, line_spacing=1.1).move_to(b.get_center() + DOWN * 0.25)
+                cols.add(VGroup(b, t1, t2))
+            cols.arrange(RIGHT, buff=0.45).move_to([0, -0.15, 0])
+            self.wait_until(self.sent_t(2, 0.05))
+            self.psfx(FadeIn(cols[0], shift=UP * 0.12), run_time=0.6, sfx="pop")
+            self.wait_until(self.sent_t(2, 0.55))
+            self.psfx(FadeIn(cols[2], shift=UP * 0.12), run_time=0.6, sfx="pop")
+            self.wait_until(self.sent_t(3, 0.05))
+            self.psfx(FadeIn(cols[1], shift=UP * 0.15), Indicate(cols[1][0], color=VIOLET), run_time=0.8, sfx="chime")
+
+            # S4-S6 -- Real Optical Flow Field + Feature Warping -> Pitch-Black Sparse Residual!
+            self.wait_until(self.sent_t(4, 0.0))
+            self.clear_to_marker()
+            self.heading("OMNIVIDEO-N2", "Optical flow + multi-scale feature warping")
+            fa = thumb("ch4_flow_a.png", width=5.6).move_to([-3.3, 0.1, 0])
+            la = mono("frame t − 1 + dense optical flow (dx, dy)", 19, VIOLET).next_to(fa, UP, buff=0.16)
+            self.psfx(FadeIn(fa), FadeIn(la), run_time=0.6, sfx="pop")
+            # Overlay REAL Farneback motion vectors from ch4_flow.json!
+            fw, fh = fa.width, fa.height
+            x_left, y_top = fa.get_left()[0], fa.get_top()[1]
+            arrs = VGroup()
+            for vx, vy, dx, dy in fl["vecs"]:
+                mag = math.hypot(dx, dy)
+                if mag < 0.25:
+                    continue
+                sx = x_left + (vx / fl["w"]) * fw
+                sy = y_top - (vy / fl["h"]) * fh
+                ex = sx + np.clip(dx * 0.09, -0.38, 0.38)
+                ey = sy - np.clip(dy * 0.09, -0.38, 0.38)
+                arrs.add(Arrow([sx, sy, 0], [ex, ey, 0], buff=0, color=VIOLET, stroke_width=2.2, tip_length=0.10))
+            self.wait_until(self.sent_t(4, 0.35))
+            self.psfx(LaggedStart(*[GrowArrow(a) for a in arrs], lag_ratio=0.015), run_time=1.3, sfx="flow")
+
+            # Right side: Raw Difference vs Warped Residual!
+            self.wait_until(self.sent_t(5, 0.15))
+            r_raw = thumb("ch4_res_raw.png", width=4.0).move_to([3.4, 1.05, 0])
+            l_raw = mono(f"raw pixel diff · mean {fl['mean_raw']:.1f}", 18, GRAY).next_to(r_raw, UP, buff=0.12)
+            self.psfx(FadeIn(r_raw, shift=LEFT * 0.1), FadeIn(l_raw), run_time=0.6, sfx="tick")
+
+            self.wait_until(self.sent_t(6, 0.05))
+            r_wrp = thumb("ch4_res_warp.png", width=4.0).move_to([3.4, -1.45, 0])
+            l_wrp = mono(f"warped residual · mean {fl['mean_warp']:.1f} → conditional Gaussian rANS", 18, GREEN).next_to(r_wrp, DOWN, buff=0.14)
+            self.psfx(FadeIn(r_wrp, shift=UP * 0.12), FadeIn(l_wrp), run_time=0.7, sfx="chime")
+
+            # S7 -- 4-frame BPTT + Static-BG Lock + Motion/Illusion Guards
+            self.wait_until(self.sent_t(7, 0.0))
+            self.clear_to_marker()
+            self.heading("TRAINING & GUARDS", "4-frame backprop-through-time + scene guards")
+            chain_f = VGroup(*[VGroup(box(1.75, 1.05, VIOLET, fill_op=0.12), mono(f"frame t+{k}", 20, CREAM)) for k in range(4)])
+            chain_f.arrange(RIGHT, buff=0.75).move_to([0, 0.9, 0])
+            fwd_a = VGroup(*[arrow(chain_f[i].get_right(), chain_f[i + 1].get_left(), VIOLET, 2.5) for i in range(3)])
+            bwd_a = CurvedArrow(chain_f[3].get_bottom() + DOWN * 0.15, chain_f[0].get_bottom() + DOWN * 0.15, angle=-0.35, color=GREEN, stroke_width=2.5)
+            bwd_lab = mono("gradients flow back across 4 chained frames → zero GOP drift", 20, GREEN).next_to(bwd_a, DOWN, buff=0.18)
+            self.lagged([FadeIn(c, scale=0.88) for c in chain_f], run_time=0.7, lag_ratio=0.18, sfx="bar")
+            self.lagged([GrowArrow(a) for a in fwd_a], run_time=0.6, lag_ratio=0.25, sfx="flow")
+            self.psfx(Create(bwd_a), FadeIn(bwd_lab), run_time=0.8, sfx="draw")
+            guards = VGroup(
+                mono("• Static-background lock (webcams & slides)", 21, CREAM),
+                mono("• High-motion chaos & Nyquist optical-illusion guards", 21, CREAM),
+            ).arrange(DOWN, aligned_edge=LEFT, buff=0.2).move_to([0, -2.1, 0])
+            self.wait_until(self.sent_t(7, 0.52))
+            self.lagged([FadeIn(g, shift=RIGHT * 0.1) for g in guards], run_time=0.7, lag_ratio=0.35, sfx="tick")
+
+            # S8 -- Video size reduction benchmark bars
+            self.wait_until(self.sent_t(8, 0.0))
+            self.clear_to_marker()
+            self.heading("RESULTS · VIDEO BENCHMARK", f"Matched visual structure (SSIM {vs['ssim']:.3f})")
+            vrows = [
+                ("Original MP4", vs["ratio_vs_orig"], GRAY),
+                ("H.264 (CRF 23)", vs["ratio_vs_h264"], GRAY),
+                ("H.265 (CRF 28)", vs["ratio_vs_h265"], GRAY),
+                (".omni", 1.0, VIOLET),
+            ]
+            vmax = max(v for _, v, _ in vrows)
+            ys = [1.2, 0.3, -0.6, -1.5]
+            for (lbl, val, col), y in zip(vrows, ys):
+                tx = mono(lbl, 24, CREAM if col is VIOLET else GRAY).move_to([-6.3, y, 0], aligned_edge=LEFT)
+                bar = Rectangle(width=max(0.1, (val / vmax) * 7.8), height=0.44, stroke_width=0, fill_color=col, fill_opacity=0.95)
+                bar.move_to([-3.6, y, 0], aligned_edge=LEFT)
+                tag = "1.0× (baseline)" if col is VIOLET else f"{val:.1f}× larger than .omni"
+                num = mono(tag, 22, VIOLET if col is VIOLET else CREAM).next_to(bar, RIGHT, buff=0.25)
+                self.psfx(FadeIn(tx), GrowFromEdge(bar, LEFT), FadeIn(num), run_time=0.6, sfx="bar")
+
+            # S9 -- Real 1:1 matched-size video frame comparison (Original, .omni, H.265, H.264)
+            self.wait_until(self.sent_t(9, 0.0))
+            self.clear_to_marker()
+            csz = vs["cmp_sizes"]
+            self.heading("RESULTS · 1:1 VIDEO FRAME", f"Matched file size ({kb_str(csz['omni'])})")
+            vpanels = [
+                ("ch4_cmp_orig.png", f"Original · {kb_str(csz['orig'])}", GRAY),
+                ("ch4_cmp_omni.png", f".omni · {kb_str(csz['omni'])}", VIOLET),
+                ("ch4_cmp_h265.png", f"H.265 · {kb_str(csz['h265'])}", GRAY),
+                ("ch4_cmp_h264.png", f"H.264 · {kb_str(csz['h264'])}", GRAY),
+            ]
+            vims = Group(*[thumb(n, width=px_w(420)) for n, _, _ in vpanels]).arrange(RIGHT, buff=0.2).move_to([0, -0.35, 0])
+            for im, (_, lab, col) in zip(vims, vpanels):
+                lb = mono(lab, 18, col).next_to(im, UP, buff=0.16)
+                self.psfx(FadeIn(im, shift=UP * 0.1), FadeIn(lb), run_time=0.35, sfx="bar")
+            self.footer("video motion codec · ~14.3 MB (7.2M weights) · + shared image & audio models")
+            self.finish()
+
+    # ------------------------------------------------------------ Chapter 5: Whole System
+    class Chapter5(BaseScene):
+        CH = 5
+
+        def construct(self):
+            self.title_card()
+            self.wait_until(self.sent_t(0, 0.2))
+            self.to_marker()
+
+            # S1-S2 -- Clean Welch Labs System Specs Table (Sizes + Speeds + Compression Wins)
+            self.heading("SYSTEM SPECIFICATIONS", "Model sizes, speeds & head-to-head gains")
+            headers = ["MODALITY", "MODEL SIZE", "SPEED (GPU)", "HEAD-TO-HEAD WIN"]
+            xs = [-5.8, -2.5, 0.7, 3.8]
+            h_row = VGroup(*[mono(h, 19, DIM).move_to([x, 1.45, 0], aligned_edge=LEFT) for h, x in zip(headers, xs)])
+            h_rule = hline(-6.0, 6.4, 1.15, LINE2, 1.8)
+            self.psfx(FadeIn(h_row), Create(h_rule), run_time=0.5, sfx="tick")
+
+            rows_data = [
+                ("Image", "~387 MB / tier", "<0.5 s H200 · 1–2 s L4", "3.8–8.5× lower error", CYAN),
+                ("Audio", "~186 MB total", "60–120× real-time", "6.66 kbps (106× vs WAV)", AMBER),
+                ("Video", "~14 MB motion", "Real-time GPU decode", "3.9× vs H.264 · 1.9× H.265", VIOLET),
+                ("Router", "0.44 MB CNN", "< 2 milliseconds", "Auto-detects + shields", GREEN),
+            ]
+            ys = [0.62, -0.15, -0.92, -1.69]
+            for idx, (m, sz, sp, win, col) in enumerate(rows_data):
+                r_mobs = VGroup(
+                    mono(m, 22, col).move_to([xs[0], ys[idx], 0], aligned_edge=LEFT),
+                    mono(sz, 21, CREAM).move_to([xs[1], ys[idx], 0], aligned_edge=LEFT),
+                    mono(sp, 21, GRAY).move_to([xs[2], ys[idx], 0], aligned_edge=LEFT),
+                    mono(win, 21, GREEN).move_to([xs[3], ys[idx], 0], aligned_edge=LEFT),
+                    hline(-6.0, 6.4, ys[idx] - 0.36, LINE, 1.0),
+                )
+                self.wait_until(self.sent_t(1, 0.1 + idx * 0.2))
+                self.psfx(FadeIn(r_mobs, shift=UP * 0.08), run_time=0.5, sfx="bar")
+
+            # S3-S4 -- Cross-platform 0-ULP Fixed-Point Lookup Detail
+            self.wait_until(self.sent_t(3, 0.0))
+            self.clear_to_marker()
+            self.heading("ZERO-DRIFT ENGINEERING", "Why fixed-point integer lookups matter")
+            f_bad = VGroup(
+                mono("GPU parallel float sum ≠ CPU sequential float sum", 23, RED),
+                mono("1-bit probability drift desynchronizes arithmetic decoding", 20, GRAY),
+            ).arrange(DOWN, buff=0.18).move_to([0, 0.9, 0])
+            self.psfx(FadeIn(f_bad, shift=UP * 0.1), run_time=0.7, sfx="pop")
+            self.wait_until(self.sent_t(4, 0.05))
+            f_ok = VGroup(
+                mono("Fixed-point int64 LUT  →  exact integer counts summing to 65,536", 23, GREEN),
+                mono("NVIDIA CUDA  ===  x86-64  ===  Apple Silicon ARM64", 22, CREAM),
+            ).arrange(DOWN, buff=0.22).move_to([0, -0.85, 0])
+            self.psfx(FadeIn(f_ok, shift=UP * 0.12), run_time=0.8, sfx="chime")
+
+            # S5 -- Clean closer
+            self.wait_until(self.sent_t(5, 0.0))
+            self.clear_to_marker()
+            if self.marker:
+                self.play(FadeOut(self.marker), run_time=0.4)
+            brand = sans(".omni", 96, GREEN, weight=BOLD).move_to([0, 0.55, 0])
+            sub = sans("Open-Source Universal Neural Media Format", 32, CREAM).move_to([0, -0.55, 0])
+            url = mono("github.com/evan1liu/omnicodec", 26, GRAY).move_to([0, -1.35, 0])
+            self.psfx(FadeIn(brand, scale=0.92), run_time=0.7, sfx="chime")
+            self.psfx(FadeIn(sub, shift=UP * 0.1), FadeIn(url), run_time=0.6, sfx="pop")
+            self.finish()
+
+
+# ================================================================ STAGE: RENDER & ASSEMBLE
+def _chapter_mp4(ch: int, quality: str) -> Path:
+    qdir = {"l": "480p15", "m": "720p30", "h": "1080p30"}[quality]
+    return WORK / "media" / "videos" / "render_3b1b_explainer" / qdir / f"Chapter{ch}.mp4"
+
+
+def stage_render(chapters, quality="h"):
+    manim_bin = VENV_BIN / "manim"
+    for ch in chapters:
+        t0 = time.time()
+        cmd = [
+            manim_bin, f"-q{quality}", "--fps", str(FPS),
+            "--media_dir", str(WORK / "media"),
+            str(Path(__file__).resolve()), f"Chapter{ch}",
+        ]
+        print(f"[render] Chapter{ch} (-q{quality})...", flush=True)
+        run(cmd)
+        print(f"[render] Chapter{ch} done in {time.time() - t0:.1f}s -> {_chapter_mp4(ch, quality)}", flush=True)
+
+
+def _synth_sfx(kind: str, idx: int = 0) -> "np.ndarray":
+    import numpy as np
+    from scipy import signal as sps
+
+    if kind == "chime":
+        t = np.linspace(0, 0.55, int(0.55 * SR), dtype=np.float32)
+        s = (0.55 * np.sin(2 * np.pi * 523.25 * t) + 0.35 * np.sin(2 * np.pi * 783.99 * t) + 0.25 * np.sin(2 * np.pi * 1046.5 * t)) * np.exp(-t * 6.5)
+        return (s / (np.max(np.abs(s)) + 1e-6) * 0.16).astype(np.float32)
+    if kind == "swoosh":
+        n = int(0.32 * SR)
+        t = np.linspace(0, 0.32, n, dtype=np.float32)
+        rng = np.random.default_rng(77 + idx)
+        b, a = sps.butter(2, [400 / (SR / 2), 2600 / (SR / 2)], btype="band")
+        s = sps.lfilter(b, a, rng.normal(0, 1, n)).astype(np.float32) * (np.maximum(0.0, np.sin(np.pi * t / 0.32)) ** 1.5)
+        return (s / (np.max(np.abs(s)) + 1e-6) * 0.11).astype(np.float32)
+    if kind == "draw" or kind == "flow":
+        n = int(0.18 * SR)
+        t = np.linspace(0, 0.18, n, dtype=np.float32)
+        f = 420.0 + 180.0 * (t / 0.18)
+        s = np.sin(2 * np.pi * np.cumsum(f) / SR) * np.maximum(0.0, np.sin(np.pi * t / 0.18))
+        return (s * 0.065).astype(np.float32)
+    if kind == "bar":
+        n = int(0.12 * SR)
+        t = np.linspace(0, 0.12, n, dtype=np.float32)
+        f = 340.0 * (1.06 ** (idx % 8))
+        s = np.sin(2 * np.pi * f * t) * np.exp(-t * 28.0)
+        return (s * 0.10).astype(np.float32)
+    if kind == "pop":
+        n = int(0.10 * SR)
+        t = np.linspace(0, 0.10, n, dtype=np.float32)
+        s = np.sin(2 * np.pi * (560.0 * np.exp(-t * 16.0) + 220.0) * t) * np.exp(-t * 36.0)
+        return (s * 0.11).astype(np.float32)
+    # tick
+    n = int(0.06 * SR)
+    t = np.linspace(0, 0.06, n, dtype=np.float32)
+    s = np.sin(2 * np.pi * 1180.0 * t) * np.exp(-t * 65.0)
+    return (s * 0.08).astype(np.float32)
+
+
+def _synth_ambient_bed(n_samples: int) -> "np.ndarray":
+    """Warm, unobtrusive Welch-Labs / 3b1b ambient synth pad in D minor / F major (48 kHz stereo)."""
+    import numpy as np
+    t = np.arange(n_samples, dtype=np.float32) / float(SR)
+    chords = [
+        (146.83, 220.00, 261.63, 329.63),  # Dm9
+        (116.54, 174.61, 220.00, 293.66),  # Bbmaj7
+        (174.61, 220.00, 261.63, 349.23),  # Fmaj7
+        (130.81, 196.00, 246.94, 329.63),  # Cmaj9
+    ]
+    bar_s = 8.0
+    out_l = np.zeros(n_samples, dtype=np.float32)
+    out_r = np.zeros(n_samples, dtype=np.float32)
+    seg_n = int(bar_s * SR)
+    xf = int(1.5 * SR)
+    for start in range(0, n_samples, seg_n):
+        end = min(n_samples, start + seg_n)
+        L = end - start
+        ci = (start // seg_n) % len(chords)
+        ts = t[start:end]
+        pad_l = np.zeros(L, dtype=np.float32)
+        pad_r = np.zeros(L, dtype=np.float32)
+        for fi, freq in enumerate(chords[ci]):
+            det = 1.0 + (fi - 1.5) * 0.0014
+            pad_l += 0.25 * np.sin(2 * np.pi * freq * ts) + 0.08 * np.sin(2 * np.pi * freq * 2.0 * ts)
+            pad_r += 0.25 * np.sin(2 * np.pi * freq * det * ts + 0.4) + 0.08 * np.sin(2 * np.pi * freq * 2.0 * ts + 0.2)
+        env = np.ones(L, dtype=np.float32)
+        fl = min(L // 2, xf)
+        if fl > 4:
+            env[:fl] *= np.linspace(0.25, 1.0, fl, dtype=np.float32)
+            env[-fl:] *= np.linspace(1.0, 0.25, fl, dtype=np.float32)
+        out_l[start:end] += pad_l * env
+        out_r[start:end] += pad_r * env
+    stereo = np.stack([out_l, out_r], axis=1)
+    peak = float(np.max(np.abs(stereo))) + 1e-6
+    return (stereo / peak * 0.055).astype(np.float32)
+
+
+def stage_assemble(chapters, quality="h"):
+    import numpy as np
+    import soundfile as sf
+
+    meta = load_json(WORK / "chapters_audio.json")
+    part_mp4s = []
+    for ch in chapters:
+        vid_p = _chapter_mp4(ch, quality)
+        if not vid_p.exists():
+            raise FileNotFoundError(f"Missing rendered video for Chapter {ch}: {vid_p}")
+        dur = ffprobe_duration(vid_p)
+        n_tot = int(round(dur * SR))
+        mix = _synth_ambient_bed(n_tot)
+
+        # Overlay voiceover starting at intro_dur with gentle music ducking
+        v_wav, sr = sf.read(meta[str(ch)]["wav"], dtype="float32")
+        assert sr == SR
+        v0 = int(round(meta[str(ch)]["intro_dur"] * SR))
+        vn = min(len(v_wav), n_tot - v0)
+        if vn > 0:
+            mix[v0 : v0 + vn] *= 0.48
+            mix[v0 : v0 + vn, 0] += v_wav[:vn] * 0.92
+            mix[v0 : v0 + vn, 1] += v_wav[:vn] * 0.92
+
+        # Overlay tactile SFX cues at exact Manim animation timestamps!
+        cues_p = WORK / f"cues_ch{ch}.json"
+        if cues_p.exists():
+            for c in load_json(cues_p):
+                s = _synth_sfx(c.get("kind", "tick"), idx=int(c.get("idx", 0)))
+                i0 = int(round(float(c["t"]) * SR))
+                n = min(len(s), n_tot - i0)
+                if 0 <= i0 < n_tot and n > 0:
+                    mix[i0 : i0 + n, 0] += s[:n]
+                    mix[i0 : i0 + n, 1] += s[:n]
+
+        peak = float(np.max(np.abs(mix)))
+        if peak > 0.88:
+            mix = mix * (0.88 / peak)
+        ch_wav = WORK / f"ch{ch}_final.wav"
+        sf.write(ch_wav, np.clip(mix, -0.95, 0.95).astype(np.float32), SR, subtype="PCM_16")
+        ch_mp4 = WORK / f"ch{ch}_muxed.mp4"
+        run([
+            FFMPEG, "-y", "-loglevel", "error", "-i", vid_p, "-i", ch_wav,
             "-map", "0:v:0", "-map", "1:a:0",
-            "-c:v", "libx264", "-preset", "medium", "-crf", "18",
-            "-pix_fmt", "yuv420p", "-movflags", "+faststart",
-            "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
-            "-shortest",
-            str(OUT_VIDEO),
-        ],
-        check=True,
-    )
-    final_dur = _probe_duration(OUT_VIDEO)
-    sz_mb = OUT_VIDEO.stat().st_size / (1024 * 1024)
-    print(f"\nSUCCESS! Final explainer rendered to: {OUT_VIDEO}")
-    print(f"  Duration: {final_dur:.2f}s ({int(final_dur//60)}m {final_dur%60:04.1f}s) | Size: {sz_mb:.2f} MB")
-    return OUT_VIDEO
+            "-c:v", "libx264", "-preset", "medium", "-crf", "17", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "192k", "-ar", str(SR), "-ac", "2",
+            "-shortest", str(ch_mp4),
+        ])
+        part_mp4s.append(ch_mp4)
+
+    concat_txt = WORK / "concat.txt"
+    concat_txt.write_text("\n".join(f"file '{p}'" for p in part_mp4s) + "\n")
+    OUT_MP4.parent.mkdir(parents=True, exist_ok=True)
+    run([
+        FFMPEG, "-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", concat_txt,
+        "-c", "copy", "-movflags", "+faststart", str(OUT_MP4),
+    ])
+    print(f"[assemble] WROTE {OUT_MP4} ({ffprobe_duration(OUT_MP4):.2f}s, {OUT_MP4.stat().st_size/1e6:.2f} MB)", flush=True)
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--chapters", type=int, nargs="*", default=[1, 2, 3, 4, 5, 6])
-    parser.add_argument("--quality", choices=["l", "h"], default="h")
-    parser.add_argument("--workers", type=int, default=3)
-    parser.add_argument("--assemble-only", action="store_true")
-    args = parser.parse_args()
+def stage_verify():
+    VERIFY_DIR.mkdir(parents=True, exist_ok=True)
+    dur = ffprobe_duration(OUT_MP4)
+    vol = subprocess.run([FFMPEG, "-i", str(OUT_MP4), "-af", "volumedetect", "-f", "null", "-"], capture_output=True, text=True).stderr
+    peaks = [ln.strip() for ln in vol.splitlines() if "max_volume" in ln or "mean_volume" in ln]
+    print(f"[verify] {OUT_MP4.name}: {dur:.2f}s | {OUT_MP4.stat().st_size/1e6:.2f} MB | {' | '.join(peaks)}", flush=True)
+    sheet = VERIFY_DIR / "welch_labs_sheet.png"
+    run([FFMPEG, "-y", "-loglevel", "error", "-i", str(OUT_MP4), "-vf", f"fps=20/{max(1.0, dur):.2f},scale=480:270,tile=5x4", "-frames:v", "1", str(sheet)])
+    print(f"[verify] saved contact sheet -> {sheet}", flush=True)
 
-    if not args.assemble_only:
-        print(f"Rendering chapters {args.chapters} at quality={args.quality} with {args.workers} workers...")
-        with ProcessPoolExecutor(max_workers=args.workers) as pool:
-            futs = {pool.submit(_render_one_chapter, ch, args.quality): ch for ch in args.chapters}
-            for fut in as_completed(futs):
-                ch, mp4 = fut.result()
-                print(f"  [DONE] Chapter {ch} -> {mp4}", flush=True)
 
-    assemble_final_video(quality=args.quality)
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--stage", choices=["tts", "assets", "render", "assemble", "verify", "all"], default="all")
+    ap.add_argument("--chapters", type=int, nargs="*", default=[1, 2, 3, 4, 5])
+    ap.add_argument("-q", "--quality", choices=["l", "m", "h"], default="h")
+    ap.add_argument("--force", action="store_true")
+    args = ap.parse_args()
+
+    if args.stage in ("tts", "all"):
+        stage_tts(args.chapters, force=args.force)
+    if args.stage in ("assets", "all"):
+        stage_assets(args.chapters)
+    if args.stage in ("render", "all"):
+        stage_render(args.chapters, quality=args.quality)
+    if args.stage in ("assemble", "all"):
+        stage_assemble(args.chapters, quality=args.quality)
+    if args.stage in ("verify", "all"):
+        stage_verify()
 
 
 if __name__ == "__main__":

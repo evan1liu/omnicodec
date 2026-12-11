@@ -1,66 +1,484 @@
-"""Render the 3-Video Viral X Thread for OmniCodec (.omni) at 1080p30 H.264 + AAC.
+#!/usr/bin/env python
+"""OmniCodec X launch demo videos (3 x 1920x1080 @ 30 fps).
 
-Uses ONLY clean public free stock media (`demo_stocks/`) + adversarial edge cases
-(`demo_stocks/adversarial/`) + 100% real `.omni` compressed/decoded artifacts from
-`benchmark_results/audit_outputs/` and freshly verified numbers from
-`benchmark_results/full_audit_57.json`.
+Kinetic, beat-synced (120 BPM), file-sizes-only design:
 
-Outputs:
-  1. x_demo_videos/01_hero_omnicodec_showcase.mp4   (~46s) — Hero multi-modality showcase
-  2. x_demo_videos/02_edge_cases_stress_test.mp4    (~33s) — Real-world edge-case protections
-  3. x_demo_videos/03_head_to_head_vs_all_codecs.mp4 (~31s) — Matched-KB head-to-head vs all codecs
+  01_hero_omnicodec_showcase.mp4      ~49.5 s   images -> audio -> video -> gallery
+  02_edge_cases_stress_test.mp4       ~34.5 s   QR / alpha / pixel art / moire / stars / stereo / silence
+  03_head_to_head_vs_all_codecs.mp4   ~39.5 s   Original -> JPEG -> WebP -> AVIF -> .omni, MP3/Opus, H.264/H.265
+
+HONESTY LAW: every byte count, decoded image, decoded audio and decoded video shown in the
+videos comes from actually running `omnicodec.engine.compress_file / decompress_file` on the exact
+stock files under `demo_stocks/viral_media/` (plus the existing `demo_stocks/adversarial/` edge
+cases).  Competitor baselines (JPEG/WebP/AVIF/MP3/Opus/H.264/H.265) are real encodes matched to the
+`.omni` byte size.  Nothing is estimated or hard-coded.
+
+PRIVACY: only CC0 / public-domain / CC-BY stock media from Wikimedia Commons, archive.org and
+download.blender.org (see SOURCES + demo_stocks/viral_media/MANIFEST.json).
+
+Stages (all idempotent, cached on disk):
+
+    uv run python -I benchmarks/render_x_thread_videos.py --stage download   # fetch raw stock
+    uv run python -I benchmarks/render_x_thread_videos.py --stage prepare    # cut/resize inputs
+    uv run python -I benchmarks/render_x_thread_videos.py --stage encode     # real .omni + baselines
+    uv run python -I benchmarks/render_x_thread_videos.py --stage render     # the 3 MP4s
+    uv run python -I benchmarks/render_x_thread_videos.py --stage verify     # ffprobe + sheets
+    uv run python -I benchmarks/render_x_thread_videos.py                    # everything
 """
-
 from __future__ import annotations
 
+import argparse
+import io
 import json
 import math
+import shutil
 import subprocess
+import sys
 import tempfile
+import time
+import urllib.parse
+import urllib.request
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import cv2
 import numpy as np
 import soundfile as sf
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
+from scipy import signal as sps
 
-from omnicodec.codecs.audio import _to_mono, load_audio_file
-from omnicodec.codecs.edge_guards import load_image_with_edge_metadata
-from omnicodec.engine import make_matched_size_baseline
-from omnicodec.metrics import compute_psnr, compute_ssim
+try:  # AVIF decode/encode for the matched-size baselines
+    import pillow_avif  # noqa: F401
+except Exception:  # pragma: no cover
+    pass
 
-W, H = 1920, 1080
-FPS = 30
-SR = 44100
-HUD_H = 112
+REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO))
 
-# Refined dark studio palette
-BG = (8, 9, 12)
-SURF = (16, 18, 24)
-CARD = (20, 22, 30)
-ACCENT = (52, 211, 153)       # Emerald
-ACCENT_DARK = (5, 28, 20)
-CYAN = (56, 189, 248)         # Sky Cyan
-AMBER = (251, 191, 36)        # Warm Amber
-ROSE = (251, 113, 133)        # Coral Rose
-WHITE = (248, 250, 252)
-MUTED = (156, 163, 175)
-DIM = (100, 110, 126)
+MEDIA = REPO / "demo_stocks" / "viral_media"
+RAW_DIR, IMG_DIR, AUD_DIR, VID_DIR, WORK = (MEDIA / "raw", MEDIA / "images", MEDIA / "audio", MEDIA / "video", MEDIA / "work")
+ADV_IMG = REPO / "demo_stocks" / "adversarial" / "images"
+ADV_AUD = REPO / "demo_stocks" / "adversarial" / "audio"
+OUT_DIR = REPO / "x_demo_videos"
+VERIFY_DIR = Path("/tmp/verify_x_demos")
+RESULTS_JSON = WORK / "results.json"
 
-OUT_DIR = Path("x_demo_videos")
-OUT_DIR.mkdir(parents=True, exist_ok=True)
-AUDIT_DIR = Path("benchmark_results/audit_outputs")
+W, H, FPS, SR = 1920, 1080, 30, 44100
+BPM = 120.0
+BEAT = 60.0 / BPM          # 0.5 s
+BEAT_F = int(round(BEAT * FPS))  # 15 frames
+BAR_F = 4 * BEAT_F         # 60 frames
+
+UA = {"User-Agent": "OmniCodecDemoBot/1.0 (https://github.com/evan1liu/omnicodec; evan20050827@gmail.com)"}
+COMMONS_API = "https://commons.wikimedia.org/w/api.php"
+
+# --------------------------------------------------------------------------------------------
+# 1. Stock sources (all free licences). `width` = Commons thumbnail width (None = original file).
+# --------------------------------------------------------------------------------------------
+SOURCES: list[dict[str, Any]] = [
+    # ---- images (Wikimedia Commons) ----
+    dict(raw="neon_portrait_boston_cc0_3840.jpg", title="File:Glass Fractals (Unsplash).jpg", author="Alex Iby", license="CC0", width=3840),
+    dict(raw="tears_portrait_cc0_3840.jpg", title="File:Tears of emotion (Unsplash).jpg", author="Christian Sterk", license="CC0", width=3840),
+    dict(raw="neon_streets_aerial_cc0_3840.jpg", title="File:Neon streets (Unsplash).jpg", author="JINDONG H", license="CC0", width=3840),
+    dict(raw="siberian_cat_cc0_3840.jpg", title="File:Siberian portrait (Unsplash).jpg", author="Mona Magnussen", license="CC0", width=None),
+    dict(raw="intense_stares_cc0_full.jpg", title="File:Intense Stares (Unsplash).jpg", author="Yamon Figurs", license="CC0", width=None),
+    dict(raw="neon_open_sign_cc0_3840.jpg", title="File:Neon vibes (Unsplash).jpg", author="Benedikt Matern", license="CC0", width=3840),
+    dict(raw="kingfisher_full.jpg", title="File:Common kingfisher on a branch opening its wings.jpg", author="Alexis Lours", license="CC BY 2.0", width=None),
+    dict(raw="kde_neon6.png", title="File:KDE neon 6 Breeze Desktop English.png", author="KDE", license="GPL", width=None),
+    dict(raw="julia_set.jpg", title="File:Julia set (highres 01).jpg", author="Solkoll", license="Public domain", width=None),
+    dict(raw="buddhabrot.jpg", title="File:Buddhabrot-W1000000-B100000-L20000-2000.jpg", author="UnreifeKirsche", license="CC BY 3.0", width=None),
+    dict(raw="hk_night_street_cc0.jpg", title="File:Hong Kong night street.jpg", author="Wilfredo Rodríguez (Wilfredor)", license="CC0", width=None),
+    dict(raw="lynx_pd_2560.jpg", title="File:Lynx lynx-4.JPG", author="David Castor", license="Public domain", width=2560),
+    dict(raw="bearded_man_cc0_2560.jpg", title="File:Bearded man smoking pipe-3013924.jpg", author="ThuyHaBich", license="CC0", width=3840),
+    # ---- video (Wikimedia Commons + Blender Foundation) ----
+    dict(raw="falcon9_bluebird_pd.webm", title="File:Falcon 9 - BlueBird 8-10 Launch (1011935).webm", author="U.S. Space Force (Gwendolyn Kurzen)", license="Public domain", width=None),
+    dict(raw="falcon9_starlink_pd.webm", title="File:Falcon 9 - Starlink 10-31 Launch (1007898).webm", author="U.S. Space Force (Gwendolyn Kurzen)", license="Public domain", width=None),
+    dict(raw="skate_hippy_flip_ccby3.webm", title="File:Hippy Flip on arms.webm", author="BoarderleinTV", license="CC BY 3.0", width=None),
+    dict(raw="kamakura_fireworks_cc0.webm", title="File:Kamakura underwater fireworks 2.webm", author="Yoshi Canopus", license="CC0", width=None),
+    dict(raw="sintel_trailer_1080p_ccby3.mp4", url="https://download.blender.org/durian/trailer/sintel_trailer-1080p.mp4", author="Blender Foundation (Sintel, durian.blender.org)", license="CC BY 3.0"),
+    # ---- audio ----
+    dict(raw="lfm_high_technologic_cc0.ogg", title="File:Loyalty Freak Music - 02 - High Technologic Beat Explosion.ogg", author="Loyalty Freak Music", license="CC0", width=None),
+    dict(raw="better_days_vocals_cc0.flac", url="https://archive.org/download/femaleacapellavocals/Better%20Days%20140bpm.flac", author="Courtney Odom (archive.org femaleacapellavocals)", license="CC0"),
+]
+
+# Exact codec inputs derived from the raw stock (dest, raw, max_side or None)
+IMAGE_PREP: list[tuple[str, str, int | None]] = [
+    ("01_portrait_neon_boston.jpg", "neon_portrait_boston_cc0_3840.jpg", None),
+    ("02_wildlife_kingfisher.jpg", "kingfisher_full.jpg", None),
+    ("03_interface_kde_neon.png", "kde_neon6.png", None),
+    ("04_artwork_julia_set.jpg", "julia_set.jpg", None),
+    ("05_portrait_tears_neon.jpg", "tears_portrait_cc0_3840.jpg", None),
+    ("06_street_neon_hong_kong.jpg", "hk_night_street_cc0.jpg", None),
+    ("07_city_neon_aerial.jpg", "neon_streets_aerial_cc0_3840.jpg", 2560),
+    ("08_cat_siberian.jpg", "siberian_cat_cc0_3840.jpg", 2560),
+    ("09_portrait_intense_bw.jpg", "intense_stares_cc0_full.jpg", 2560),
+    ("10_neon_open_sign.jpg", "neon_open_sign_cc0_3840.jpg", 2560),
+    ("11_wildlife_lynx.jpg", "lynx_pd_2560.jpg", 2560),
+    ("12_artwork_buddhabrot.jpg", "buddhabrot.jpg", None),
+    ("13_portrait_bearded_man.jpg", "bearded_man_cc0_2560.jpg", 2560),
+]
+# (dest, raw, start_s, dur_s, channels)
+AUDIO_PREP: list[tuple[str, str, float, float, int]] = [
+    ("01_electro_beat_6s.wav", "lfm_high_technologic_cc0.ogg", 64.0, 6.0, 2),
+    ("02_vocals_better_days_6s.wav", "better_days_vocals_cc0.flac", 58.5, 6.0, 1),
+    ("03_electro_beat_10s.wav", "lfm_high_technologic_cc0.ogg", 108.0, 10.0, 2),
+]
+# (dest, raw, start_s, dur_s, width, fps_out or None, volume)
+VIDEO_PREP: list[tuple[str, str, float, float, int, float | None, float]] = [
+    ("01_sintel_dragon_6s.mp4", "sintel_trailer_1080p_ccby3.mp4", 26.0, 6.0, 1920, None, 0.85),
+    ("02_falcon9_liftoff_6s.mp4", "falcon9_bluebird_pd.webm", 9.5, 6.0, 1920, None, 1.0),
+    ("03_fireworks_kamakura_10s.mp4", "kamakura_fireworks_cc0.webm", 3.0, 10.0, 1280, 30.0, 0.9),
+    ("04_skate_flip_6s.mp4", "skate_hippy_flip_ccby3.webm", 0.0, 5.9, 1920, None, 1.0),
+    ("05_falcon9_starlink_6s.mp4", "falcon9_starlink_pd.webm", 9.0, 6.0, 1920, None, 1.0),
+]
+ADV_IMAGES = ["adv_02_photo_with_qr_badge.png", "adv_03_rgba_transparent_sticker.png", "adv_04_pixel_art_sprite.png",
+              "adv_05_optical_illusion_moire.png", "adv_06_starfield_night.png"]
+ADV_AUDIOS = ["adv_01_true_stereo_split.wav", "adv_04_speech_with_dead_silence.wav"]
+
+# which inputs get which competitor baselines
+IMAGE_BASELINES = {"05_portrait_tears_neon": ["JPEG", "WEBP", "AVIF"], "06_street_neon_hong_kong": ["JPEG", "WEBP", "AVIF"],
+                   "adv_05_optical_illusion_moire": ["JPEG"]}
+AUDIO_BASELINES = {"03_electro_beat_10s": ["MP3", "OPUS"]}
+VIDEO_BASELINES = {"03_fireworks_kamakura_10s": ["H264", "H265"]}
 
 
-# ---------------------------------------------------------------------------
-# Easing, Typography & Geometry Helpers
-# ---------------------------------------------------------------------------
+def _log(msg: str) -> None:
+    print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
 
-def _ease_in_out(t: float) -> float:
-    t = max(0.0, min(1.0, t))
-    return t * t * (3.0 - 2.0 * t)
+
+def _run(cmd: list[str], **kw) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, check=True, capture_output=True, **kw)
+
+
+# --------------------------------------------------------------------------------------------
+# 2. Download
+# --------------------------------------------------------------------------------------------
+def _commons_info(title: str, width: int | None) -> dict[str, Any]:
+    params = {"action": "query", "titles": title, "prop": "imageinfo", "iiprop": "url|size|mime", "format": "json"}
+    if width:
+        params["iiurlwidth"] = str(width)
+    req = urllib.request.Request(COMMONS_API + "?" + urllib.parse.urlencode(params), headers=UA)
+    with urllib.request.urlopen(req, timeout=60) as r:
+        data = json.loads(r.read())
+    page = next(iter(data["query"]["pages"].values()))
+    return page["imageinfo"][0]
+
+
+def _fetch(url: str, dest: Path, tries: int = 4) -> None:
+    for t in range(tries):
+        try:
+            req = urllib.request.Request(url, headers=UA)
+            with urllib.request.urlopen(req, timeout=120) as r, open(dest, "wb") as f:
+                shutil.copyfileobj(r, f, 1 << 20)
+            if dest.stat().st_size < 20_000:
+                raise RuntimeError(f"suspiciously small download ({dest.stat().st_size} B)")
+            return
+        except Exception as e:  # pragma: no cover - network
+            _log(f"  retry {t + 1}/{tries} for {url}: {e}")
+            time.sleep(4 * (t + 1))
+    raise RuntimeError(f"failed to download {url}")
+
+
+def download_assets() -> None:
+    RAW_DIR.mkdir(parents=True, exist_ok=True)
+    manifest = []
+    for src in SOURCES:
+        dest = RAW_DIR / src["raw"]
+        entry = dict(src)
+        if "title" in src:
+            entry["page"] = "https://commons.wikimedia.org/wiki/" + urllib.parse.quote(src["title"].replace(" ", "_"))
+        if not dest.exists():
+            if "title" in src:
+                info = _commons_info(src["title"], src.get("width"))
+                url = info.get("thumburl") if src.get("width") else info.get("url")
+                url = url or info["url"]
+                time.sleep(2.0)  # be polite to Commons (parallel requests get 429s)
+            else:
+                url = src["url"]
+            _log(f"downloading {src['raw']} <- {url}")
+            _fetch(url, dest)
+            time.sleep(1.5)
+        entry["bytes"] = dest.stat().st_size
+        manifest.append(entry)
+    (MEDIA / "MANIFEST.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False))
+    _log(f"raw stock ready: {len(manifest)} files, manifest written")
+
+
+# --------------------------------------------------------------------------------------------
+# 3. Prepare exact codec inputs
+# --------------------------------------------------------------------------------------------
+def _ffmpeg_decode_audio(path: Path, start: float, dur: float, channels: int) -> np.ndarray:
+    cmd = ["ffmpeg", "-v", "error", "-ss", f"{start:.3f}", "-t", f"{dur:.3f}", "-i", str(path),
+           "-f", "wav", "-acodec", "pcm_f32le", "-ar", str(SR), "-ac", str(channels), "pipe:1"]
+    raw = _run(cmd).stdout
+    x, sr = sf.read(io.BytesIO(raw), dtype="float32")
+    assert sr == SR
+    return x if x.ndim == 2 else x[:, None]
+
+
+def prepare_assets() -> None:
+    for d in (IMG_DIR, AUD_DIR, VID_DIR, WORK):
+        d.mkdir(parents=True, exist_ok=True)
+    for dest_name, raw_name, max_side in IMAGE_PREP:
+        dest, raw = IMG_DIR / dest_name, RAW_DIR / raw_name
+        if dest.exists():
+            continue
+        if max_side is None:
+            shutil.copyfile(raw, dest)
+        else:
+            im = ImageOps.exif_transpose(Image.open(raw)).convert("RGB")
+            im.thumbnail((max_side, max_side), Image.LANCZOS)
+            im.save(dest, quality=95, subsampling=0)
+        _log(f"image ready: {dest_name} ({dest.stat().st_size:,} B)")
+    for dest_name, raw_name, start, dur, ch in AUDIO_PREP:
+        dest = AUD_DIR / dest_name
+        if dest.exists():
+            continue
+        x = _ffmpeg_decode_audio(RAW_DIR / raw_name, start, dur, ch)
+        n = int(round(dur * SR))
+        x = x[:n]
+        x *= 10 ** (-1.0 / 20) / max(1e-6, float(np.abs(x).max()))  # normalise to -1 dBFS peak
+        fade = int(0.01 * SR)
+        ramp = np.linspace(0, 1, fade, dtype=np.float32)[:, None]
+        x[:fade] *= ramp
+        x[-fade:] *= ramp[::-1]
+        sf.write(str(dest), x, SR, subtype="PCM_16")
+        _log(f"audio ready: {dest_name} ({dest.stat().st_size:,} B, {ch} ch, {dur:.1f} s)")
+    for dest_name, raw_name, start, dur, width, fps_out, vol in VIDEO_PREP:
+        dest = VID_DIR / dest_name
+        if dest.exists():
+            continue
+        vf = f"scale={width}:-2:flags=lanczos"
+        if fps_out:
+            vf = f"fps={fps_out:g}," + vf
+        cmd = ["ffmpeg", "-y", "-v", "error", "-ss", f"{start:.3f}", "-i", str(RAW_DIR / raw_name), "-t", f"{dur:.3f}",
+               "-vf", vf, "-c:v", "libx264", "-preset", "slow", "-crf", "16", "-pix_fmt", "yuv420p",
+               "-c:a", "aac", "-b:a", "256k", "-ar", "48000", "-ac", "2", "-af", f"volume={vol:g}",
+               "-movflags", "+faststart", str(dest)]
+        _run(cmd)
+        _log(f"video ready: {dest_name} ({dest.stat().st_size:,} B)")
+
+
+# --------------------------------------------------------------------------------------------
+# 4. Real .omni encodes + matched-size competitor baselines
+# --------------------------------------------------------------------------------------------
+def _file_bytes(p: Path) -> int:
+    return p.stat().st_size
+
+
+def _qr_decode(img_path: Path) -> str:
+    im = cv2.imread(str(img_path), cv2.IMREAD_COLOR)
+    if im is None:
+        return ""
+    det = cv2.QRCodeDetector()
+    txt, pts, _ = det.detectAndDecode(im)
+    return txt or ""
+
+
+def _qr_points(img_path: Path) -> list[list[float]] | None:
+    im = cv2.imread(str(img_path), cv2.IMREAD_COLOR)
+    det = cv2.QRCodeDetector()
+    txt, pts, _ = det.detectAndDecode(im)
+    if not txt or pts is None:
+        return None
+    return pts.reshape(-1, 2).tolist()
+
+
+def _size_search(encode: Callable[[float], Path], lo: float, hi: float, target: int, iters: int = 9) -> tuple[Path, int, float]:
+    """Binary-search a bitrate/quality knob so the encoded file lands at or just under `target` bytes."""
+    best: tuple[Path, int, float] | None = None
+    for _ in range(iters):
+        mid = math.sqrt(lo * hi)
+        p = encode(mid)
+        sz = _file_bytes(p)
+        if sz <= target * 1.03:
+            if best is None or sz > best[1]:
+                best = (p, sz, mid)
+            lo = mid
+        else:
+            hi = mid
+        if hi / lo < 1.02:
+            break
+    if best is None:
+        p = encode(lo)
+        best = (p, _file_bytes(p), lo)
+    return best
+
+
+def _encode_audio_baselines(stem: str, wav: Path, target: int) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    mp3 = WORK / f"{stem}_mp3_32k.mp3"
+    _run(["ffmpeg", "-y", "-v", "error", "-i", str(wav), "-c:a", "libmp3lame", "-b:a", "32k", str(mp3)])
+    mp3_wav = WORK / f"{stem}_mp3_32k.wav"
+    _run(["ffmpeg", "-y", "-v", "error", "-i", str(mp3), "-ar", str(SR), "-c:a", "pcm_s16le", str(mp3_wav)])
+    out["MP3"] = {"path": str(mp3), "decoded": str(mp3_wav), "bytes": _file_bytes(mp3), "setting": "libmp3lame CBR 32 kbps"}
+
+    def enc_opus(kbps: float) -> Path:
+        p = WORK / f"{stem}_opus_tmp.opus"
+        _run(["ffmpeg", "-y", "-v", "error", "-i", str(wav), "-c:a", "libopus", "-b:a", f"{kbps:.1f}k", "-vbr", "on",
+              "-application", "audio", "-frame_duration", "20", str(p)])
+        return p
+
+    p, sz, kbps = _size_search(enc_opus, 4.0, 96.0, target)
+    opus = WORK / f"{stem}_opus_matched.opus"
+    shutil.copyfile(p, opus)
+    opus_wav = WORK / f"{stem}_opus_matched.wav"
+    _run(["ffmpeg", "-y", "-v", "error", "-i", str(opus), "-ar", str(SR), "-c:a", "pcm_s16le", str(opus_wav)])
+    out["OPUS"] = {"path": str(opus), "decoded": str(opus_wav), "bytes": _file_bytes(opus), "setting": f"libopus VBR {kbps:.1f} kbps (size-matched)"}
+    return out
+
+
+def _encode_video_baselines(stem: str, mp4: Path, target: int) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, vcodec, extra in (("H264", "libx264", []), ("H265", "libx265", ["-tag:v", "hvc1", "-x265-params", "log-level=error"])):
+        def enc(kbps: float, vcodec=vcodec, extra=extra, key=key) -> Path:
+            p = WORK / f"{stem}_{key.lower()}_tmp.mp4"
+            _run(["ffmpeg", "-y", "-v", "error", "-i", str(mp4), "-c:v", vcodec, "-preset", "slow", "-b:v", f"{kbps:.0f}k",
+                  "-maxrate", f"{kbps * 2:.0f}k", "-bufsize", f"{kbps * 4:.0f}k", "-pix_fmt", "yuv420p", *extra,
+                  "-c:a", "aac", "-b:a", "32k", "-ar", "44100", "-movflags", "+faststart", str(p)])
+            return p
+
+        p, sz, kbps = _size_search(enc, 16.0, 4000.0, target)
+        final = WORK / f"{stem}_{key.lower()}_matched.mp4"
+        shutil.copyfile(p, final)
+        out[key] = {"path": str(final), "bytes": _file_bytes(final), "setting": f"{vcodec} preset slow ABR {kbps:.0f} kbps + AAC 32k (size-matched)"}
+    return out
+
+
+def _encode_image_baselines(stem: str, src: Path, target: int, fmts: list[str]) -> dict[str, Any]:
+    from omnicodec.engine import load_image_rgb_clean, make_matched_size_baseline
+
+    img = load_image_rgb_clean(src)
+    out: dict[str, Any] = {}
+    ext = {"JPEG": "jpg", "WEBP": "webp", "AVIF": "avif"}
+    for fmt in fmts:
+        dec, raw, q = make_matched_size_baseline(img, target, fmt=fmt)
+        p = WORK / f"{stem}_{fmt.lower()}_matched.{ext[fmt]}"
+        p.write_bytes(raw)
+        out[fmt] = {"path": str(p), "bytes": len(raw), "setting": f"{fmt} quality {q} (size-matched)"}
+    return out
+
+
+def encode_assets(force: bool = False) -> dict[str, Any]:
+    from omnicodec.engine import compress_file, decompress_file
+
+    WORK.mkdir(parents=True, exist_ok=True)
+    results: dict[str, Any] = json.loads(RESULTS_JSON.read_text()) if RESULTS_JSON.exists() and not force else {"images": {}, "audio": {}, "video": {}}
+
+    def do(kind: str, src: Path, dec_ext: str) -> dict[str, Any]:
+        stem = src.stem
+        rec = results[kind].get(stem)
+        omni = WORK / f"{stem}.omni"
+        decoded = WORK / f"{stem}_omni.{dec_ext}"
+        if rec and omni.exists() and decoded.exists() and rec.get("orig_bytes") == _file_bytes(src) and not force:
+            return rec
+        _log(f"compress {kind}: {src.name} ({_file_bytes(src):,} B)")
+        t0 = time.time()
+        cr = compress_file(src, omni)
+        t1 = time.time()
+        dr = decompress_file(omni, decoded)
+        t2 = time.time()
+        rec = {
+            "orig_path": str(src), "orig_bytes": _file_bytes(src), "omni_path": str(omni), "omni_bytes": _file_bytes(omni),
+            "decoded_path": str(decoded), "ratio": _file_bytes(src) / max(1, _file_bytes(omni)),
+            "route": cr.route, "router_reason": getattr(cr, "router_reason", ""), "media_type": cr.media_type,
+            "encode_s": round(t1 - t0, 2), "decode_s": round(t2 - t1, 2), "baselines": {},
+        }
+        results[kind][stem] = rec
+        _log(f"   -> {rec['omni_bytes']:,} B  ({rec['ratio']:.1f}x smaller)  route={cr.route}  enc {rec['encode_s']}s dec {rec['decode_s']}s")
+        RESULTS_JSON.write_text(json.dumps(results, indent=2))
+        return rec
+
+    for dest_name, _, _ in IMAGE_PREP:
+        do("images", IMG_DIR / dest_name, "png")
+    for name in ADV_IMAGES:
+        do("images", ADV_IMG / name, "png")
+    for dest_name, *_ in AUDIO_PREP:
+        do("audio", AUD_DIR / dest_name, "wav")
+    for name in ADV_AUDIOS:
+        do("audio", ADV_AUD / name, "wav")
+    for dest_name, *_ in VIDEO_PREP:
+        do("video", VID_DIR / dest_name, "mp4")
+
+    # QR scannability (deterministic check on the actual decoded image)
+    qr = results["images"].get("adv_02_photo_with_qr_badge")
+    if qr is not None and "qr_omni" not in qr:
+        qr["qr_original"] = _qr_decode(Path(qr["orig_path"]))
+        qr["qr_omni"] = _qr_decode(Path(qr["decoded_path"]))
+        qr["qr_points"] = _qr_points(Path(qr["decoded_path"]))
+        _log(f"QR original={qr['qr_original']!r} omni={qr['qr_omni']!r}")
+        RESULTS_JSON.write_text(json.dumps(results, indent=2))
+
+    for stem, fmts in IMAGE_BASELINES.items():
+        rec = results["images"][stem]
+        if all(f in rec["baselines"] for f in fmts) and not force:
+            continue
+        _log(f"image baselines for {stem}: {fmts} @ {rec['omni_bytes']:,} B")
+        rec["baselines"].update(_encode_image_baselines(stem, Path(rec["orig_path"]), rec["omni_bytes"], fmts))
+        RESULTS_JSON.write_text(json.dumps(results, indent=2))
+    for stem, fmts in AUDIO_BASELINES.items():
+        rec = results["audio"][stem]
+        if all(f in rec["baselines"] for f in fmts) and not force:
+            continue
+        _log(f"audio baselines for {stem} @ {rec['omni_bytes']:,} B")
+        rec["baselines"].update(_encode_audio_baselines(stem, Path(rec["orig_path"]), rec["omni_bytes"]))
+        RESULTS_JSON.write_text(json.dumps(results, indent=2))
+    for stem, fmts in VIDEO_BASELINES.items():
+        rec = results["video"][stem]
+        if all(f in rec["baselines"] for f in fmts) and not force:
+            continue
+        _log(f"video baselines for {stem} @ {rec['omni_bytes']:,} B")
+        rec["baselines"].update(_encode_video_baselines(stem, Path(rec["orig_path"]), rec["omni_bytes"]))
+        RESULTS_JSON.write_text(json.dumps(results, indent=2))
+    RESULTS_JSON.write_text(json.dumps(results, indent=2))
+    return results
+
+
+# --------------------------------------------------------------------------------------------
+# 5. Nike / Apple Commercial Kinetic Video Renderer (1920x1080 @ 30fps, 120 BPM, File Sizes Only)
+# --------------------------------------------------------------------------------------------
+FONT_CANDIDATES_BOLD = [
+    "/System/Library/Fonts/SFNS.ttf",
+    "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+    "/System/Library/Fonts/HelveticaNeue.ttc",
+    "/System/Library/Fonts/Helvetica.ttc",
+]
+FONT_CANDIDATES_MONO = [
+    "/System/Library/Fonts/SFNSMono.ttf",
+    "/System/Library/Fonts/Menlo.ttc",
+    "/System/Library/Fonts/Monaco.ttf",
+]
+
+
+@lru_cache(maxsize=64)
+def _font(size: int, mono: bool = False) -> ImageFont.FreeTypeFont:
+    cands = FONT_CANDIDATES_MONO if mono else FONT_CANDIDATES_BOLD
+    for p in cands:
+        if Path(p).exists():
+            try:
+                idx = 1 if p.endswith("HelveticaNeue.ttc") else 0
+                f = ImageFont.truetype(p, size=size, index=idx)
+                try:
+                    # Prefer bold/heavy axis on Apple variable SFNS font!
+                    axes = f.get_variation_axes()
+                    if axes:
+                        f.set_variation_by_axes([760.0] + [a["default"] for a in axes[1:]])
+                except Exception:
+                    pass
+                return f
+            except Exception:
+                pass
+    return ImageFont.load_default()
+
+
+def _fmt_size(n: int) -> str:
+    if n < 1024:
+        return f"{n} B"
+    if n < 1024 * 1024:
+        kb = n / 1024.0
+        return f"{kb:.0f} KB" if kb >= 100 else f"{kb:.1f} KB"
+    return f"{n / (1024.0 * 1024.0):.1f} MB"
 
 
 def _ease_out_cubic(t: float) -> float:
@@ -68,1641 +486,934 @@ def _ease_out_cubic(t: float) -> float:
     return 1.0 - (1.0 - t) ** 3
 
 
-def _ease_out_quint(t: float) -> float:
+def _ease_in_out_cubic(t: float) -> float:
     t = max(0.0, min(1.0, t))
-    return 1.0 - (1.0 - t) ** 5
+    return 4 * t * t * t if t < 0.5 else 1 - ((-2 * t + 2) ** 3) / 2
 
 
-@lru_cache(maxsize=256)
-def _font(size: int, mono: bool = False, weight: str = "Regular") -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
-    """Load crisp Apple SF Pro (variable weight) or Menlo Bold/Regular with full symbol support."""
-    if mono:
-        menlo = Path("/System/Library/Fonts/Menlo.ttc")
-        if menlo.exists():
-            try:
-                idx = 1 if weight.lower() in {"bold", "semibold", "heavy"} else 0
-                return ImageFont.truetype(str(menlo), size, index=idx)
-            except Exception:
-                pass
-        sfmono = Path("/System/Library/Fonts/SFNSMono.ttf")
-        if sfmono.exists():
-            try:
-                return ImageFont.truetype(str(sfmono), size)
-            except Exception:
-                pass
-    else:
-        sfns = Path("/System/Library/Fonts/SFNS.ttf")
-        if sfns.exists():
-            try:
-                f = ImageFont.truetype(str(sfns), size)
-                w_map = {
-                    "regular": b"Regular",
-                    "medium": b"Medium",
-                    "semibold": b"Semibold",
-                    "bold": b"Bold",
-                    "heavy": b"Heavy",
-                }
-                f.set_variation_by_name(w_map.get(weight.lower(), b"Regular"))
-                return f
-            except Exception:
-                pass
-        hn = Path("/System/Library/Fonts/HelveticaNeue.ttc")
-        if hn.exists():
-            try:
-                idx = 1 if weight.lower() in {"bold", "semibold", "heavy"} else 0
-                return ImageFont.truetype(str(hn), size, index=idx)
-            except Exception:
-                pass
-    return ImageFont.load_default()
+def _cover_fit(img: Image.Image, tw: int = W, th: int = H, zoom: float = 1.0, cx: float = 0.5, cy: float = 0.5) -> np.ndarray:
+    """Resize & crop RGB image to cover (tw, th) cleanly with optional subtle kinetic zoom."""
+    im = ImageOps.exif_transpose(img).convert("RGB")
+    iw, ih = im.size
+    scale = max(tw / iw, th / ih) * zoom
+    nw, nh = max(tw, int(round(iw * scale))), max(th, int(round(ih * scale)))
+    rs = im.resize((nw, nh), Image.Resampling.LANCZOS)
+    x0 = int(round((nw - tw) * cx))
+    y0 = int(round((nh - th) * cy))
+    x0 = max(0, min(nw - tw, x0))
+    y0 = max(0, min(nh - th, y0))
+    return np.asarray(rs.crop((x0, y0, x0 + tw, y0 + th)), dtype=np.uint8)
 
 
-def _text_size(draw: ImageDraw.ImageDraw, text: str, font: Any) -> tuple[int, int]:
-    bb = draw.textbbox((0, 0), text, font=font)
-    return bb[2] - bb[0], bb[3] - bb[1]
+def _crop_detail_pair(
+    orig: Image.Image,
+    alt: Image.Image,
+    zoom: float = 2.0,
+    cx: float = 0.5,
+    cy: float = 0.45,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Extract identical high-detail zoomed 1920x1080 crops from two aligned images."""
+    return _cover_fit(orig, W, H, zoom=zoom, cx=cx, cy=cy), _cover_fit(alt, W, H, zoom=zoom, cx=cx, cy=cy)
 
 
-def _draw_text_centered(
+def _apply_scrims(frame: np.ndarray, top_alpha: float = 0.42, bot_alpha: float = 0.55) -> np.ndarray:
+    """Subtle cinematic edge vignette/scrim so big editorial typography pops with ZERO boxy AI cards."""
+    out = frame.astype(np.float32)
+    top_h = 220
+    bot_h = 240
+    if top_alpha > 0:
+        g = np.linspace(1.0 - top_alpha, 1.0, top_h, dtype=np.float32)[:, None, None]
+        out[:top_h] *= g
+    if bot_alpha > 0:
+        g = np.linspace(1.0, 1.0 - bot_alpha, bot_h, dtype=np.float32)[:, None, None]
+        out[-bot_h:] *= g
+    return np.clip(out, 0, 255).astype(np.uint8)
+
+
+def _draw_text_shadow(
     draw: ImageDraw.ImageDraw,
-    cx: int,
-    cy: int,
+    xy: tuple[int, int],
     text: str,
-    fill: tuple[int, ...],
-    font: Any,
+    font: ImageFont.FreeTypeFont,
+    fill: tuple[int, int, int, int] = (255, 255, 255, 255),
+    shadow: int = 3,
+    anchor: str = "la",
 ) -> None:
-    bb = draw.textbbox((0, 0), text, font=font)
-    tw, th = bb[2] - bb[0], bb[3] - bb[1]
-    draw.text((cx - tw // 2 - bb[0], cy - th // 2 - bb[1]), text, fill=fill, font=font)
+    x, y = xy
+    if shadow > 0:
+        draw.text((x, y + shadow), text, font=font, fill=(0, 0, 0, 190), anchor=anchor)
+        draw.text((x + 1, y + shadow + 1), text, font=font, fill=(0, 0, 0, 130), anchor=anchor)
+    draw.text((x, y), text, font=font, fill=fill, anchor=anchor)
 
 
-def _fmt_kb(kb: float) -> str:
-    return f"{kb / 1024:.2f} MB" if kb >= 1024 else f"{kb:.1f} KB"
+def _draw_pill(
+    overlay: Image.Image,
+    xy: tuple[int, int],
+    label: str,
+    size_txt: str,
+    accent: bool = False,
+    align_right: bool = False,
+    big: bool = False,
+) -> None:
+    """Minimal, crisp Apple/Nike translucent size pill (format name + file size ONLY)."""
+    dr = ImageDraw.Draw(overlay, "RGBA")
+    f_lab = _font(44 if big else 32)
+    f_sz = _font(58 if big else 44, mono=True)
+    lb = dr.textbbox((0, 0), label, font=f_lab)
+    sb = dr.textbbox((0, 0), size_txt, font=f_sz)
+    lw, lh = lb[2] - lb[0], lb[3] - lb[1]
+    sw, sh = sb[2] - sb[0], sb[3] - sb[1]
+    pad_x = 34 if big else 26
+    pad_y = 20 if big else 16
+    gap = 24 if big else 18
+    pw = pad_x * 2 + lw + gap + sw
+    ph = max(lh, sh) + pad_y * 2
+    x0 = xy[0] - pw if align_right else xy[0]
+    y0 = xy[1] - ph
+    bg = (6, 26, 18, 212) if accent else (10, 10, 14, 198)
+    border = (52, 211, 153, 240) if accent else (255, 255, 255, 95)
+    dr.rounded_rectangle((x0, y0, x0 + pw, y0 + ph), radius=18, fill=bg, outline=border, width=3 if accent else 2)
+    cy = y0 + ph // 2
+    lab_col = (52, 211, 153, 255) if accent else (215, 218, 228, 255)
+    sz_col = (255, 255, 255, 255)
+    dr.text((x0 + pad_x, cy), label, font=f_lab, fill=lab_col, anchor="lm")
+    dr.text((x0 + pad_x + lw + gap, cy), size_txt, font=f_sz, fill=sz_col, anchor="lm")
 
 
-def _checkerboard(w: int, h: int, sq: int = 20) -> np.ndarray:
-    yy, xx = np.mgrid[0:h, 0:w]
-    pat = (((xx // sq) + (yy // sq)) % 2).astype(np.uint8)
-    out = np.empty((h, w, 3), dtype=np.uint8)
-    out[pat == 0] = (26, 28, 36)
-    out[pat == 1] = (46, 50, 62)
-    return out
+def _composite_overlay(base_rgb: np.ndarray, overlay_rgba: Image.Image) -> np.ndarray:
+    im = Image.fromarray(base_rgb, mode="RGB").convert("RGBA")
+    im.alpha_composite(overlay_rgba)
+    return np.asarray(im.convert("RGB"), dtype=np.uint8)
 
 
-def _fit_box(
-    img: Image.Image,
-    bw: int,
-    bh: int,
-    checkerboard: bool = False,
-    nearest: bool = False,
+def _draw_vertical_wipe_frame(
+    orig_rgb: np.ndarray,
+    omni_rgb: np.ndarray,
+    split_x: int,
+    category: str,
+    orig_bytes: int,
+    omni_bytes: int,
+    reveal_alpha: float = 1.0,
+    left_label: str = "Original",
+    right_label: str = ".omni",
 ) -> np.ndarray:
-    if checkerboard and img.mode == "RGBA":
-        bg = Image.fromarray(_checkerboard(img.width, img.height, sq=12), mode="RGB")
-        bg.paste(img, mask=img.split()[3])
-        rgb = bg
-    elif img.mode == "RGBA":
-        bg = Image.new("RGB", img.size, (255, 255, 255))
-        bg.paste(img, mask=img.split()[3])
-        rgb = bg
-    else:
-        rgb = img.convert("RGB")
-
-    sc = min(bw / rgb.width, bh / rgb.height)
-    nw = max(2, int(round(rgb.width * sc)))
-    nh = max(2, int(round(rgb.height * sc)))
-    resample = Image.Resampling.NEAREST if nearest else Image.Resampling.LANCZOS
-    res = np.asarray(rgb.resize((nw, nh), resample), dtype=np.uint8)
-
-    if checkerboard:
-        canvas = _checkerboard(bw, bh, sq=22)
-    else:
-        canvas = np.full((bh, bw, 3), BG, dtype=np.uint8)
-    ox = (bw - nw) // 2
-    oy = (bh - nh) // 2
-    canvas[oy : oy + nh, ox : ox + nw] = res
-    return canvas
-
-
-def _fit_cover(img: Image.Image, bw: int, bh: int, nearest: bool = False) -> np.ndarray:
-    if img.mode == "RGBA":
-        bg = Image.fromarray(_checkerboard(img.width, img.height, sq=14), mode="RGB")
-        bg.paste(img, mask=img.split()[3])
-        rgb = bg
-    else:
-        rgb = img.convert("RGB")
-    sc = max(bw / rgb.width, bh / rgb.height)
-    nw = max(bw, int(round(rgb.width * sc)))
-    nh = max(bh, int(round(rgb.height * sc)))
-    resample = Image.Resampling.NEAREST if nearest else Image.Resampling.LANCZOS
-    res = np.asarray(rgb.resize((nw, nh), resample), dtype=np.uint8)
-    ox = (nw - bw) // 2
-    oy = (nh - bh) // 2
-    return res[oy : oy + bh, ox : ox + bw].copy()
-
-
-# ---------------------------------------------------------------------------
-# Collision-Proof Persistent Top HUD Bar
-# ---------------------------------------------------------------------------
-
-def _draw_top_hud(
-    canvas: np.ndarray,
-    title: str,
-    subtitle: str,
-    orig_size_str: str,
-    omni_size_str: str,
-    ratio_str: str,
-    extra_badge: str = "",
-    badge_color: tuple[int, int, int] = CYAN,
-) -> np.ndarray:
-    """Always-on glassy top HUD bar with dynamic collision-proof sizing."""
-    im = Image.fromarray(canvas)
-    d = ImageDraw.Draw(im, "RGBA")
-
-    # Dark studio header + subtle emerald top accent strip
-    d.rectangle([(0, 0), (W, HUD_H)], fill=(9, 10, 14, 246))
-    d.rectangle([(0, 0), (W, 3)], fill=(*ACCENT, 220))
-    d.line([(0, HUD_H - 1), (W, HUD_H - 1)], fill=(255, 255, 255, 28), width=1)
-
-    # Measure right-side persistent Size Comparison Pill dynamically from right edge
-    f_lbl = _font(14, mono=True, weight="Bold")
-    f_val = _font(25, mono=True, weight="Bold")
-    f_arr = _font(26, mono=True, weight="Bold")
-    f_rat = _font(22, mono=True, weight="Bold")
-
-    w_orig_lbl, _ = _text_size(d, "ORIGINAL", f_lbl)
-    w_orig_val, _ = _text_size(d, orig_size_str, f_val)
-    col_orig = max(w_orig_lbl, w_orig_val)
-
-    w_arr, _ = _text_size(d, "→", f_arr)
-
-    w_omni_lbl, _ = _text_size(d, ".OMNI", f_lbl)
-    w_omni_val, _ = _text_size(d, omni_size_str, f_val)
-    col_omni = max(w_omni_lbl, w_omni_val)
-
-    w_rat, _ = _text_size(d, ratio_str, f_rat)
-    rat_box_w = w_rat + 34
-
-    pill_pad_l = 22
-    gap_a = 18
-    gap_r = 22
-    pill_pad_r = 12
-    pill_w = pill_pad_l + col_orig + gap_a + w_arr + gap_a + col_omni + gap_r + rat_box_w + pill_pad_r
-    pill_x2 = W - 28
-    pill_x1 = pill_x2 - pill_w
-    pill_y1, pill_y2 = 18, HUD_H - 16
-
-    d.rounded_rectangle(
-        [(pill_x1, pill_y1), (pill_x2, pill_y2)],
-        radius=16,
-        fill=(20, 22, 30, 250),
-        outline=(255, 255, 255, 36),
-        width=1,
-    )
-
-    cx = pill_x1 + pill_pad_l
-    d.text((cx, pill_y1 + 10), "ORIGINAL", fill=(*MUTED, 255), font=f_lbl)
-    d.text((cx, pill_y1 + 32), orig_size_str, fill=(*WHITE, 255), font=f_val)
-
-    cx += col_orig + gap_a
-    d.text((cx, pill_y1 + 26), "→", fill=(*MUTED, 230), font=f_arr)
-
-    cx += w_arr + gap_a
-    d.text((cx, pill_y1 + 10), ".OMNI", fill=(*ACCENT, 255), font=f_lbl)
-    d.text((cx, pill_y1 + 32), omni_size_str, fill=(*ACCENT, 255), font=f_val)
-
-    rx1 = pill_x2 - pill_pad_r - rat_box_w
-    rx2 = pill_x2 - pill_pad_r
-    d.rounded_rectangle([(rx1, pill_y1 + 11), (rx2, pill_y2 - 11)], radius=11, fill=(*ACCENT, 255))
-    _draw_text_centered(d, (rx1 + rx2) // 2, (pill_y1 + pill_y2) // 2, ratio_str, (*ACCENT_DARK, 255), f_rat)
-
-    # Optional extra badge positioned dynamically left of size pill
-    left_limit = pill_x1 - 24
-    if extra_badge:
-        f_bdg = _font(18, mono=True, weight="Bold")
-        bw_txt, _ = _text_size(d, extra_badge, f_bdg)
-        bw = bw_txt + 30
-        bx2 = pill_x1 - 16
-        bx1 = bx2 - bw
-        by1, by2 = 30, HUD_H - 28
-        d.rounded_rectangle(
-            [(bx1, by1), (bx2, by2)],
-            radius=12,
-            fill=(*badge_color, 26),
-            outline=(*badge_color, 175),
-            width=1,
-        )
-        _draw_text_centered(d, (bx1 + bx2) // 2, (by1 + by2) // 2, extra_badge, (*badge_color, 255), f_bdg)
-        left_limit = bx1 - 24
-
-    # Left section: Emerald dot + Title + Subtitle (auto-fitted inside left_limit so overlap is impossible!)
-    d.ellipse([(32, 26), (46, 40)], fill=(*ACCENT, 255))
-    avail_w = max(240, left_limit - 62)
-
-    title_sz = 33
-    f_ttl = _font(title_sz, weight="Bold")
-    while title_sz > 20 and _text_size(d, title, f_ttl)[0] > avail_w:
-        title_sz -= 2
-        f_ttl = _font(title_sz, weight="Bold")
-    d.text((60, 16 + (33 - title_sz) // 2), title, fill=(*WHITE, 255), font=f_ttl)
-
-    sub_sz = 20
-    f_sub = _font(sub_sz, weight="Regular")
-    while sub_sz > 14 and _text_size(d, subtitle, f_sub)[0] > avail_w:
-        sub_sz -= 1
-        f_sub = _font(sub_sz, weight="Regular")
-    d.text((60, 62), subtitle, fill=(*MUTED, 255), font=f_sub)
-
-    return np.asarray(im.convert("RGB"))
-
-
-# ---------------------------------------------------------------------------
-# Smooth Transitions & Title Cards
-# ---------------------------------------------------------------------------
-
-def _transition_wipe(frame_a: np.ndarray, frame_b: np.ndarray, n_frames: int = 11) -> list[np.ndarray]:
-    """Smooth diagonal motion-eased wipe transition with glowing emerald edge."""
-    out = []
-    yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
-    diag = (xx / W) * 0.84 + (yy / H) * 0.16
-    accent_arr = np.array(ACCENT, dtype=np.float32)
-    for i in range(n_frames):
-        p = _ease_in_out((i + 1) / (n_frames + 1))
-        mask = diag <= p
-        blended = np.where(mask[:, :, None], frame_b, frame_a).astype(np.float32)
-        # Soft emerald glow band around the leading wipe edge
-        dist = np.abs(diag - p)
-        glow = np.clip(1.0 - dist / 0.022, 0.0, 1.0) ** 2.2
-        blended = blended * (1.0 - glow[:, :, None] * 0.85) + accent_arr * (glow[:, :, None] * 0.85)
-        core = dist <= 0.0035
-        blended[core] = accent_arr
-        out.append(np.clip(blended, 0, 255).astype(np.uint8))
-    return out
-
-
-def _transition_slide(frame_a: np.ndarray, frame_b: np.ndarray, n_frames: int = 10) -> list[np.ndarray]:
-    """Silky horizontal push-slide transition with crisp vertical emerald seam."""
-    out = []
-    for i in range(n_frames):
-        p = _ease_out_quint((i + 1) / (n_frames + 1))
-        shift = int(round(W * p))
-        canvas = np.empty((H, W, 3), dtype=np.uint8)
-        if shift < W:
-            canvas[:, : W - shift] = frame_a[:, shift:]
-        if shift > 0:
-            canvas[:, W - shift :] = frame_b[:, :shift]
-        seam = max(0, min(W - 4, W - shift - 2))
-        canvas[:, seam : seam + 4] = ACCENT
-        out.append(canvas)
-    return out
-
-
-def _render_title_card(
-    headline: str,
-    sub: str,
-    tag: str,
-    sec: float = 2.4,
-    footer_pill: str = "",
-) -> list[np.ndarray]:
-    n = int(round(sec * FPS))
-    frames = []
-    for i in range(n):
-        p = _ease_out_cubic(min(1.0, i / (FPS * 0.65)))
-        fade_out = 1.0 if i < n - 8 else max(0.0, (n - i) / 8.0)
-        vis = p * fade_out
-        canvas = np.full((H, W, 3), BG, dtype=np.uint8)
-        im = Image.fromarray(canvas)
-        d = ImageDraw.Draw(im, "RGBA")
-
-        # Subtle dot-matrix engineering grid in background
-        grid_a = int(16 * vis)
-        if grid_a > 1:
-            for gx in range(80, W, 80):
-                for gy in range(80, H, 80):
-                    d.point((gx, gy), fill=(120, 140, 155, grid_a))
-
-        # Soft emerald radial bloom
-        for r in range(380, 40, -34):
-            a = int(16 * (1.0 - r / 400.0) * vis)
-            d.ellipse([(W // 2 - int(r * 2.1), H // 2 - r), (W // 2 + int(r * 2.1), H // 2 + r)], fill=(*ACCENT, a))
-
-        # Tag pill (dynamically sized!)
-        f_tag = _font(20, mono=True, weight="Bold")
-        tw_txt, _ = _text_size(d, tag, f_tag)
-        tw = tw_txt + 56
-        ty = int(H // 2 - 148 + (1.0 - p) * 24)
-        d.rounded_rectangle(
-            [(W // 2 - tw // 2, ty), (W // 2 + tw // 2, ty + 46)],
-            radius=23,
-            fill=(52, 211, 153, int(34 * vis)),
-            outline=(*ACCENT, int(190 * vis)),
-            width=2,
-        )
-        _draw_text_centered(d, W // 2, ty + 23, tag, (*ACCENT, int(255 * vis)), f_tag)
-
-        # Giant crisp bold headline
-        hy = int(H // 2 - 58 + (1.0 - p) * 30)
-        hl_sz = 84
-        f_hl = _font(hl_sz, weight="Bold")
-        while hl_sz > 48 and _text_size(d, headline, f_hl)[0] > W - 180:
-            hl_sz -= 4
-            f_hl = _font(hl_sz, weight="Bold")
-        _draw_text_centered(d, W // 2, hy + hl_sz // 2, headline, (*WHITE, int(255 * vis)), f_hl)
-
-        # Subtitle
-        sy = hy + hl_sz + 36
-        sub_sz = 30
-        f_sub = _font(sub_sz, weight="Medium")
-        while sub_sz > 20 and _text_size(d, sub, f_sub)[0] > W - 200:
-            sub_sz -= 2
-            f_sub = _font(sub_sz, weight="Medium")
-        _draw_text_centered(d, W // 2, sy, sub, (*MUTED, int(255 * vis)), f_sub)
-
-        if footer_pill:
-            f_ft = _font(26, mono=True, weight="Bold")
-            fw_txt, _ = _text_size(d, footer_pill, f_ft)
-            fw = fw_txt + 56
-            fy = sy + 64
-            d.rounded_rectangle(
-                [(W // 2 - fw // 2, fy), (W // 2 + fw // 2, fy + 58)],
-                radius=15,
-                fill=(*ACCENT, int(255 * vis)),
-            )
-            _draw_text_centered(d, W // 2, fy + 29, footer_pill, (*ACCENT_DARK, int(255 * vis)), f_ft)
-
-        frames.append(np.asarray(im.convert("RGB")))
-    return frames
-
-
-# ---------------------------------------------------------------------------
-# Image Side-by-Side Curtain Comparison
-# ---------------------------------------------------------------------------
-
-def _render_image_side_by_side_pair(
-    orig_img: Image.Image,
-    omni_img: Image.Image,
-    title: str,
-    subtitle: str,
-    orig_sz: str,
-    omni_sz: str,
-    ratio_str: str,
-    extra_badge: str = "",
-    badge_color: tuple[int, int, int] = CYAN,
-    sec: float = 3.3,
-    checkerboard: bool = False,
-    nearest: bool = False,
-    bottom_callout: str = "",
-) -> list[np.ndarray]:
-    """Full-bleed split-curtain comparison with persistent top size HUD."""
-    view_h = H - HUD_H
-    left_arr = _fit_box(orig_img, W, view_h, checkerboard=checkerboard, nearest=nearest)
-    right_arr = _fit_box(omni_img, W, view_h, checkerboard=checkerboard, nearest=nearest)
-
-    n = int(round(sec * FPS))
-    frames = []
-    f_side = _font(20, mono=True, weight="Bold")
-    f_hdl = _font(22, mono=True, weight="Bold")
-    f_call = _font(21, mono=True, weight="Bold")
-
-    for i in range(n):
-        t = i / max(1, n - 1)
-        if t < 0.24:
-            frac = 0.50 - 0.30 * _ease_in_out(t / 0.24)
-        elif t < 0.72:
-            frac = 0.20 + 0.60 * _ease_in_out((t - 0.24) / 0.48)
-        else:
-            frac = 0.80 - 0.30 * _ease_in_out((t - 0.72) / 0.28)
-
-        sx = int(round(W * frac))
-        body = right_arr.copy()
-        body[:, :sx] = left_arr[:, :sx]
-
-        full = np.full((H, W, 3), BG, dtype=np.uint8)
-        full[HUD_H:, :] = body
-        full = _draw_top_hud(
-            full, title, subtitle, orig_sz, omni_sz, ratio_str,
-            extra_badge=extra_badge, badge_color=badge_color,
-        )
-
-        im = Image.fromarray(full)
-        d = ImageDraw.Draw(im, "RGBA")
-
-        # Glowing split divider + handle
-        d.line([(sx, HUD_H), (sx, H)], fill=(*ACCENT, 85), width=7)
-        d.line([(sx, HUD_H), (sx, H)], fill=(255, 255, 255, 245), width=3)
-        cy = HUD_H + view_h // 2
-        d.ellipse([(sx - 24, cy - 24), (sx + 24, cy + 24)], fill=(9, 10, 14, 225), outline=(*ACCENT, 240), width=3)
-        _draw_text_centered(d, sx, cy, "↔", (*WHITE, 255), f_hdl)
-
-        # Dynamic corner pills inside viewport
-        lbl_l = f"ORIGINAL · {orig_sz}"
-        lw, _ = _text_size(d, lbl_l, f_side)
-        d.rounded_rectangle([(28, HUD_H + 20), (28 + lw + 32, HUD_H + 66)], radius=11, fill=(9, 10, 14, 220), outline=(255, 255, 255, 65), width=1)
-        _draw_text_centered(d, 28 + (lw + 32) // 2, HUD_H + 43, lbl_l, (*WHITE, 255), f_side)
-
-        lbl_r = f".OMNI · {omni_sz}"
-        rw, _ = _text_size(d, lbl_r, f_side)
-        d.rounded_rectangle([(W - 28 - rw - 32, HUD_H + 20), (W - 28, HUD_H + 66)], radius=11, fill=(5, 28, 20, 232), outline=(*ACCENT, 210), width=2)
-        _draw_text_centered(d, W - 28 - (rw + 32) // 2, HUD_H + 43, lbl_r, (*ACCENT, 255), f_side)
-
-        # Optional bottom callout pill (e.g., QR decoded payload verification!)
-        if bottom_callout:
-            cw_txt, _ = _text_size(d, bottom_callout, f_call)
-            cw = cw_txt + 44
-            cx1 = (W - cw) // 2
-            cy1 = H - 76
-            d.rounded_rectangle(
-                [(cx1, cy1), (cx1 + cw, cy1 + 50)],
-                radius=14,
-                fill=(5, 28, 20, 238),
-                outline=(*ACCENT, 235),
-                width=2,
-            )
-            _draw_text_centered(d, W // 2, cy1 + 25, bottom_callout, (*ACCENT, 255), f_call)
-
-        frames.append(np.asarray(im.convert("RGB")))
-    return frames
-
-
-# ---------------------------------------------------------------------------
-# Sequential Audio A/B Comparison (ORIGINAL first -> .OMNI second)
-# ---------------------------------------------------------------------------
-
-def _render_audio_sequential_pair(
-    orig_wav_path: Path,
-    omni_wav_path: Path,
-    title: str,
-    subtitle: str,
-    orig_sz: str,
-    omni_sz: str,
-    ratio_str: str,
-    extra_badge: str = "",
-    badge_color: tuple[int, int, int] = CYAN,
-    clip_sec: float = 3.3,
-    start_sec: float = 0.0,
-    show_stereo_meters: bool = False,
-    silence_gate_callout: bool = False,
-    comparison_bars: list[tuple[str, str, float, tuple[int, int, int]]] | None = None,
-) -> tuple[list[np.ndarray], np.ndarray]:
-    """Plays ORIGINAL first, then smooth switch -> .OMNI COMPRESSED.
-
-    Applies ONE shared loudness gain computed from Original to BOTH tracks so
-    playback is comfortably audible on phones/laptops while remaining 100% fair.
-    """
-    w_orig, _ = load_audio_file(orig_wav_path, target_sr=SR, preserve_stereo=True)
-    w_omni, _ = load_audio_file(omni_wav_path, target_sr=SR, preserve_stereo=True)
-
-    def _to_st(w: np.ndarray) -> np.ndarray:
-        return np.stack([w, w], axis=1) if w.ndim == 1 else w[:, :2].copy()
-
-    s0 = int(round(start_sec * SR))
-    n_samp = int(round(clip_sec * SR))
-    ao = _to_st(w_orig)[s0 : s0 + n_samp]
-    ac = _to_st(w_omni)[s0 : s0 + n_samp]
-    if len(ao) < n_samp:
-        ao = np.pad(ao, ((0, n_samp - len(ao)), (0, 0)))
-    if len(ac) < n_samp:
-        ac = np.pad(ac, ((0, n_samp - len(ac)), (0, 0)))
-
-    # Shared loudness normalization (exact same gain for Original & .omni!)
-    active_samples = ao[np.abs(ao) > 1e-3]
-    rms_ref = float(np.sqrt(np.mean(active_samples ** 2))) if len(active_samples) > 128 else float(np.sqrt(np.mean(ao ** 2) + 1e-8))
-    peak_both = max(float(np.max(np.abs(ao))), float(np.max(np.abs(ac))), 1e-4)
-    gain = min(0.15 / max(rms_ref, 1e-4), 0.88 / peak_both, 9.0)
-    ao = np.clip(ao * gain, -0.95, 0.95).astype(np.float32)
-    ac = np.clip(ac * gain, -0.95, 0.95).astype(np.float32)
-
-    gap_sec = 0.40
-    gap_n = int(round(gap_sec * SR))
-    fade = int(round(0.035 * SR))
-    ramp = np.linspace(0.0, 1.0, fade, dtype=np.float32)[:, None]
-    ao[:fade] *= ramp
-    ao[-fade:] *= ramp[::-1]
-    ac[:fade] *= ramp
-    ac[-fade:] *= ramp[::-1]
-
-    audio_track = np.concatenate([ao, np.zeros((gap_n, 2), dtype=np.float32), ac], axis=0)
-    total_frames = int(round(len(audio_track) / SR * FPS))
-    # Lock audio_track exact length to video frames!
-    exact_samps = int(round(total_frames / FPS * SR))
-    if len(audio_track) < exact_samps:
-        audio_track = np.pad(audio_track, ((0, exact_samps - len(audio_track)), (0, 0)))
-    else:
-        audio_track = audio_track[:exact_samps]
-
-    orig_end_f = int(round(clip_sec * FPS))
-    omni_start_f = int(round((clip_sec + gap_sec) * FPS))
-    mono_track = _to_mono(audio_track)
-
-    # Pre-compute static waveform envelopes (120 bins) for each clip so both cards show clean timeline shape
-    def _env(sig: np.ndarray, n_bins: int = 120) -> list[float]:
-        m = _to_mono(sig)
-        chunks = np.array_split(np.abs(m), n_bins)
-        vals = [float(np.sqrt(np.mean(c ** 2))) for c in chunks]
-        mx = max(max(vals), 1e-5)
-        return [min(1.0, v / mx) for v in vals]
-
-    env_orig = _env(ao)
-    env_omni = _env(ac)
-
-    card_y1 = HUD_H + 42
-    card_y2 = H - (250 if comparison_bars else 68)
-
-    f_st = _font(19, mono=True, weight="Bold")
-    f_ct = _font(28, weight="Bold")
-    f_sz = _font(42, mono=True, weight="Bold")
-    f_sm = _font(17, mono=True, weight="Bold")
-
-    frames = []
-    for f in range(total_frames):
-        canvas = np.full((H, W, 3), BG, dtype=np.uint8)
-        canvas = _draw_top_hud(
-            canvas, title, subtitle, orig_sz, omni_sz, ratio_str,
-            extra_badge=extra_badge, badge_color=badge_color,
-        )
-        im = Image.fromarray(canvas)
-        d = ImageDraw.Draw(im, "RGBA")
-
-        playing_orig = f < orig_end_f
-        in_gap = orig_end_f <= f < omni_start_f
-        playing_omni = f >= omni_start_f
-
-        pos = int(f / FPS * SR)
-        seg_st = audio_track[max(0, pos - 1024) : pos + 1024]
-        seg = mono_track[max(0, pos - 1024) : pos + 1024]
-        if len(seg) < 2048:
-            seg = np.pad(seg, (0, 2048 - len(seg)))
-        mag = np.abs(np.fft.rfft(seg * np.hanning(len(seg))))
-        bins = np.array_split(mag[:360], 44)
-        bars = [min(1.0, float(np.log1p(np.mean(b) * 14.0)) / 3.6) for b in bins]
-
-        # Instantaneous RMS & L/R levels
-        inst_rms = float(np.sqrt(np.mean(seg ** 2) + 1e-12))
-        inst_db = max(-120.0, 20.0 * math.log10(max(inst_rms / max(gain, 1.0), 1e-6)))
-        l_rms = float(np.sqrt(np.mean(seg_st[:, 0] ** 2) + 1e-12)) if len(seg_st) else 0.0
-        r_rms = float(np.sqrt(np.mean(seg_st[:, 1] ** 2) + 1e-12)) if len(seg_st) else 0.0
-
-        cards = [
-            (56, card_y1, 932, card_y2, "1 · ORIGINAL AUDIO", orig_sz, playing_orig, WHITE, (255, 255, 255, 210), env_orig),
-            (988, card_y1, 1864, card_y2, "2 · .OMNI NEURAL", f"{omni_sz}  ({ratio_str})", playing_omni, ACCENT, (*ACCENT, 235), env_omni),
-        ]
-
-        for idx, (x1, y1, x2, y2, label, sz_lbl, active, col, outline_col, env) in enumerate(cards):
-            # Subtle outer glow for active card
-            if active:
-                d.rounded_rectangle([(x1 - 4, y1 - 4), (x2 + 4, y2 + 4)], radius=26, fill=(*col, 24))
-            fill_c = (21, 24, 33, 255) if active else (13, 14, 19, 235)
-            br_c = outline_col if active else (255, 255, 255, 24)
-            d.rounded_rectangle([(x1, y1), (x2, y2)], radius=22, fill=fill_c, outline=br_c, width=3 if active else 1)
-
-            # Status pill
-            if active:
-                st_txt = f"▶  PLAYING {'ORIGINAL' if idx == 0 else '.OMNI'}"
-            elif idx == 0 and (in_gap or playing_omni):
-                st_txt = "✓  ORIGINAL PLAYED"
-            elif idx == 1 and in_gap:
-                st_txt = "→  SWITCHING TO .OMNI..."
-            else:
-                st_txt = "UP NEXT"
-            stw, _ = _text_size(d, st_txt, f_st)
-            st_bg = (*col, 46) if active else ((52, 211, 153, 35) if (idx == 1 and in_gap) else (255, 255, 255, 14))
-            st_fg = (*col, 255) if (active or (idx == 1 and in_gap)) else (*MUTED, 210)
-            d.rounded_rectangle(
-                [(x1 + 32, y1 + 28), (x1 + 32 + stw + 34, y1 + 72)],
-                radius=12,
-                fill=st_bg,
-                outline=(*col, 180 if active else 45),
-                width=2 if active else 1,
-            )
-            _draw_text_centered(d, x1 + 32 + (stw + 34) // 2, y1 + 50, st_txt, st_fg, f_st)
-
-            # Card Title & Prominent File Size
-            d.text((x1 + 32, y1 + 94), label, fill=(*WHITE, 255 if active else 135), font=f_ct)
-            # Fit size label safely inside card
-            sz_pt = 42
-            f_sz_use = _font(sz_pt, mono=True, weight="Bold")
-            while sz_pt > 24 and _text_size(d, sz_lbl, f_sz_use)[0] > (x2 - x1 - 64):
-                sz_pt -= 2
-                f_sz_use = _font(sz_pt, mono=True, weight="Bold")
-            d.text((x1 + 32, y1 + 136), sz_lbl, fill=(*col, 255 if active else 115), font=f_sz_use)
-
-            # Stereo L/R live meters if enabled
-            viz_top = y1 + 206
-            if show_stereo_meters:
-                meter_y = viz_top
-                mw_max = (x2 - x1 - 160) // 2
-                l_lvl = min(1.0, l_rms * 4.5) if active else 0.0
-                r_lvl = min(1.0, r_rms * 4.5) if active else 0.0
-                d.text((x1 + 32, meter_y), "L · PIANO", fill=(*CYAN, 255 if active else 120), font=f_sm)
-                d.rounded_rectangle([(x1 + 32, meter_y + 26), (x1 + 32 + mw_max, meter_y + 44)], radius=6, fill=(255, 255, 255, 20))
-                if l_lvl > 0.01:
-                    d.rounded_rectangle([(x1 + 32, meter_y + 26), (x1 + 32 + max(8, int(mw_max * l_lvl)), meter_y + 44)], radius=6, fill=(*CYAN, 240))
-                rx0 = x1 + 96 + mw_max
-                d.text((rx0, meter_y), "R · GUITAR", fill=(*AMBER, 255 if active else 120), font=f_sm)
-                d.rounded_rectangle([(rx0, meter_y + 26), (rx0 + mw_max, meter_y + 44)], radius=6, fill=(255, 255, 255, 20))
-                if r_lvl > 0.01:
-                    d.rounded_rectangle([(rx0, meter_y + 26), (rx0 + max(8, int(mw_max * r_lvl)), meter_y + 44)], radius=6, fill=(*AMBER, 240))
-                viz_top += 66
-
-            # Silence-gate live dBFS callout badge if enabled
-            if silence_gate_callout and active:
-                is_sil = inst_db < -55.0
-                db_txt = f"FLOOR: -120.0 dB · SILENCE GATE ACTIVE" if (is_sil and idx == 1) else (f"SILENCE WINDOW ({inst_db:.0f} dB)" if is_sil else f"LIVE LEVEL: {inst_db:.1f} dB")
-                dc = ACCENT if (is_sil and idx == 1) else (CYAN if is_sil else WHITE)
-                dtw, _ = _text_size(d, db_txt, f_sm)
-                d.rounded_rectangle([(x2 - 32 - dtw - 26, y1 + 30), (x2 - 32, y1 + 68)], radius=10, fill=(*dc, 36), outline=(*dc, 180), width=1)
-                _draw_text_centered(d, x2 - 32 - (dtw + 26) // 2, y1 + 49, db_txt, (*dc, 255), f_sm)
-
-            # Live FFT Bars + Progress Waveform Strip
-            bar_bottom = y2 - 128
-            max_h = max(90, bar_bottom - viz_top - 16)
-            bar_x0 = x1 + 34
-            bar_w = (x2 - x1 - 68) / float(len(bars))
-            for bi, bv in enumerate(bars):
-                idle = 0.07 + 0.04 * math.sin(bi * 0.42 + f * 0.04)
-                h_val = int(max(10, (bv if active else idle) * max_h))
-                bx = int(bar_x0 + bi * bar_w)
-                c_bar = (*col, 235 if active else 42)
-                d.rounded_rectangle([(bx + 2, bar_bottom - h_val), (bx + max(5, int(bar_w) - 4), bar_bottom)], radius=4, fill=c_bar)
-
-            # Mini envelope waveform scrubber at card bottom
-            prog = 0.0
-            if idx == 0:
-                prog = min(1.0, f / max(1, orig_end_f))
-            elif playing_omni:
-                prog = min(1.0, (f - omni_start_f) / max(1, total_frames - omni_start_f))
-
-            wf_y = y2 - 64
-            wf_x0 = x1 + 34
-            wf_w = x2 - x1 - 68
-            step_w = wf_w / float(len(env))
-            for ei, ev in enumerate(env):
-                ex = int(wf_x0 + ei * step_w)
-                eh = max(4, int(ev * 34))
-                played = (ei / float(len(env))) <= prog
-                wc = (*col, 245 if (active and played) else (130 if played else 45))
-                d.line([(ex, wf_y - eh // 2), (ex, wf_y + eh // 2)], fill=wc, width=max(2, int(step_w) - 2))
-
-        # Center glowing transition badge during switch beat
-        if in_gap:
-            gt = "ORIGINAL  →  .OMNI"
-            gw, _ = _text_size(d, gt, _font(24, mono=True, weight="Bold"))
-            bx1 = W // 2 - gw // 2 - 30
-            bx2 = W // 2 + gw // 2 + 30
-            by1 = (card_y1 + card_y2) // 2 - 34
-            by2 = by1 + 68
-            d.rounded_rectangle([(bx1, by1), (bx2, by2)], radius=18, fill=(5, 28, 20, 245), outline=(*ACCENT, 255), width=3)
-            _draw_text_centered(d, W // 2, (by1 + by2) // 2, gt, (*ACCENT, 255), _font(24, mono=True, weight="Bold"))
-
-        # Optional bottom metric comparison strip (for Video 3 Audio Showdown!)
-        if comparison_bars:
-            sy1 = card_y2 + 22
-            sy2 = H - 28
-            d.rounded_rectangle([(56, sy1), (W - 56, sy2)], radius=18, fill=(16, 18, 25, 250), outline=(255, 255, 255, 30), width=1)
-            d.text((84, sy1 + 14), "ALL 8 REAL-STOCK CLIPS · MEAN SPECTRAL ERROR (MSpecL1 ↓ · LOWER = CLOSER TO ORIGINAL)", fill=(*MUTED, 255), font=_font(16, mono=True, weight="Bold"))
-            p_anim = _ease_out_cubic(min(1.0, f / (FPS * 0.9)))
-            n_rows = len(comparison_bars)
-            row_h = 44
-            max_metric = max(v for _, _, v, _ in comparison_bars) * 1.08
-            f_rl = _font(19, mono=True, weight="Bold")
-            for ri, (clbl, note, val, ccol) in enumerate(comparison_bars):
-                ry = sy1 + 46 + ri * row_h
-                d.text((84, ry + 6), clbl, fill=(*WHITE, 255), font=f_rl)
-                bar_x = 490
-                bar_max = 620
-                bw = int(max(14, (val / max(max_metric, 1e-4)) * bar_max * p_anim))
-                d.rounded_rectangle([(bar_x, ry + 4), (bar_x + bw, ry + row_h - 8)], radius=7, fill=(*ccol, 235))
-                d.text((bar_x + bw + 18, ry + 6), note, fill=(*ccol, 255), font=f_rl)
-            d.text(
-                (84, sy2 - 32),
-                "This Orchestra clip: .omni 15.5 KB (0.0245) beats Opus 16k 15.4 KB (0.0377) & Opus 32k 30.3 KB (0.0268) · 8.1× smaller than MP3 128k (126.2 KB)",
-                fill=(*ACCENT, 235),
-                font=_font(16, mono=True, weight="Bold"),
-            )
-
-        frames.append(np.asarray(im.convert("RGB")))
-    return frames, audio_track
-
-
-# ---------------------------------------------------------------------------
-# Side-by-Side Synchronized Video Playback
-# ---------------------------------------------------------------------------
-
-def _render_video_side_by_side_pair(
-    orig_vid: Path,
-    omni_vid: Path,
-    title: str,
-    subtitle: str,
-    orig_sz: str,
-    omni_sz: str,
-    ratio_str: str,
-    extra_badge: str = "",
-    badge_color: tuple[int, int, int] = CYAN,
-    sec: float = 4.0,
-) -> list[np.ndarray]:
-    """Synchronized dual-panel video playback with persistent top HUD & progress rail."""
-    c1 = cv2.VideoCapture(str(orig_vid))
-    c2 = cv2.VideoCapture(str(omni_vid))
-    fps1 = float(c1.get(cv2.CAP_PROP_FPS) or 25.0)
-    fps2 = float(c2.get(cv2.CAP_PROP_FPS) or 25.0)
-    n1 = max(1, int(c1.get(cv2.CAP_PROP_FRAME_COUNT)))
-    n2 = max(1, int(c2.get(cv2.CAP_PROP_FRAME_COUNT)))
-
-    n_out = int(round(sec * FPS))
-    panel_w = (W - 96) // 2
-    panel_h = H - HUD_H - 126
-    y0 = HUD_H + 66
-
-    f_hdr = _font(22, mono=True, weight="Bold")
-    frames = []
-    for i in range(n_out):
-        t_sec = i / FPS
-        f1 = int(t_sec * fps1) % n1
-        f2 = int(t_sec * fps2) % n2
-        c1.set(cv2.CAP_PROP_POS_FRAMES, f1)
-        c2.set(cv2.CAP_PROP_POS_FRAMES, f2)
-        ok1, b1 = c1.read()
-        ok2, b2 = c2.read()
-        if not ok1 or b1 is None:
-            b1 = np.zeros((360, 640, 3), dtype=np.uint8)
-        if not ok2 or b2 is None:
-            b2 = b1
-
-        p1 = _fit_box(Image.fromarray(cv2.cvtColor(b1, cv2.COLOR_BGR2RGB)), panel_w, panel_h)
-        p2 = _fit_box(Image.fromarray(cv2.cvtColor(b2, cv2.COLOR_BGR2RGB)), panel_w, panel_h)
-
-        canvas = np.full((H, W, 3), BG, dtype=np.uint8)
-        canvas[y0 : y0 + panel_h, 32 : 32 + panel_w] = p1
-        canvas[y0 : y0 + panel_h, 64 + panel_w : 64 + 2 * panel_w] = p2
-        canvas = _draw_top_hud(
-            canvas, title, subtitle, orig_sz, omni_sz, ratio_str,
-            extra_badge=extra_badge, badge_color=badge_color,
-        )
-
-        im = Image.fromarray(canvas)
-        d = ImageDraw.Draw(im, "RGBA")
-        d.text((36, HUD_H + 24), f"ORIGINAL  ({orig_sz})", fill=(*WHITE, 255), font=f_hdr)
-        d.text((68 + panel_w, HUD_H + 24), f".OMNI DECODED  ({omni_sz} · {ratio_str})", fill=(*ACCENT, 255), font=f_hdr)
-        d.rectangle([(32, y0), (32 + panel_w, y0 + panel_h)], outline=(255, 255, 255, 48), width=2)
-        d.rectangle([(64 + panel_w, y0), (64 + 2 * panel_w, y0 + panel_h)], outline=(*ACCENT, 210), width=3)
-
-        # Synced progress bar along bottom
-        prog = i / max(1, n_out - 1)
-        by = H - 30
-        d.rounded_rectangle([(32, by), (W - 32, by + 8)], radius=4, fill=(255, 255, 255, 25))
-        d.rounded_rectangle([(32, by), (32 + max(8, int((W - 64) * prog)), by + 8)], radius=4, fill=(*ACCENT, 235))
-
-        frames.append(np.asarray(im.convert("RGB")))
-    c1.release()
-    c2.release()
-    return frames
-
-
-# ---------------------------------------------------------------------------
-# Grand Multi-Modality Gallery Finale (Images + Live Videos + Live Audio Tiles)
-# ---------------------------------------------------------------------------
-
-def _render_gallery_finale(audit: dict[str, Any], sec: float = 5.6) -> list[np.ndarray]:
-    """12-tile multi-modal mosaic (Images + Live HD Videos + Animated Audio Tiles) -> CTA Card."""
-    img_rows = audit["images"]
-    aud_rows = audit["audio"]
-    vid_rows = audit["video"]
-
-    rmap_i = {Path(r["file"]).stem: r for r in img_rows}
-    rmap_a = {Path(r["file"]).stem: r for r in aud_rows}
-    rmap_v = {Path(r["file"]).stem: r for r in vid_rows}
-
-    tw, th = W // 4, H // 3
-
-    pick_imgs = [
-        ("02_human_portrait", "PHOTO · PORTRAIT", False),
-        ("12_photo_lion_wildlife", "PHOTO · WILDLIFE", False),
-        ("04_city_architecture", "PHOTO · ARCHITECTURE", False),
-        ("07_code_ui_screenshot", "UI · DESKTOP DAW", False),
-        ("03_animal_dog_closeup", "PHOTO · PUPPY FUR", False),
-        ("06_illustration_art", "ART · ILLUSTRATION", False),
-        ("adv_02_photo_with_qr_badge", "QR · 100% SCANNABLE", False),
-        ("adv_04_pixel_art_sprite", "PIXEL ART · 99 dB", True),
+    """Render full-bleed kinetic vertical sweep (Original on left -> sweeps left revealing .omni on right)."""
+    sx = max(0, min(W, int(split_x)))
+    frame = omni_rgb.copy()
+    if sx > 0:
+        frame[:, :sx] = orig_rgb[:, :sx]
+    frame = _apply_scrims(frame, top_alpha=0.45, bot_alpha=0.58)
+
+    # Sleek glowing emerald/white laser wipe bar while sweeping!
+    if 2 < sx < W - 2:
+        glow_w = 28
+        x0, x1 = max(0, sx - glow_w), min(W, sx + glow_w)
+        xs = np.arange(x0, x1, dtype=np.float32)
+        g = np.exp(-((xs - sx) ** 2) / (2.0 * 9.5**2))[None, :, None]
+        bar_col = np.array([52.0, 211.0, 153.0], dtype=np.float32)
+        seg = frame[:, x0:x1].astype(np.float32)
+        frame[:, x0:x1] = np.clip(seg * (1.0 - 0.55 * g) + bar_col * (0.9 * g), 0, 255).astype(np.uint8)
+        frame[:, max(0, sx - 2) : min(W, sx + 3)] = (240, 255, 248)
+
+    ov = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    dr = ImageDraw.Draw(ov, "RGBA")
+    # ONLY ONE clean editorial category title top-left
+    if category:
+        _draw_text_shadow(dr, (68, 58), category.upper(), _font(64), fill=(255, 255, 255, int(255 * reveal_alpha)), shadow=4)
+    # File sizes ONLY at bottom corners!
+    if sx > 240:
+        _draw_pill(ov, (68, H - 56), left_label, _fmt_size(orig_bytes), accent=False, align_right=False)
+    if sx < W - 240:
+        _draw_pill(ov, (W - 68, H - 56), right_label, _fmt_size(omni_bytes), accent=True, align_right=True)
+    return _composite_overlay(frame, ov)
+
+
+# ---- Sound Design Engine (120 BPM upbeat CC0 music + crisp tactile SFX on every cut/wipe/switch) ----
+class AudioTimeline:
+    """Sample-accurate 44.1 kHz stereo audio mixer for upbeat music, real media tracks, and crisp SFX."""
+
+    def __init__(self, total_frames: int) -> None:
+        self.n_samples = int(round((total_frames / float(FPS)) * SR)) + SR
+        self.buf = np.zeros((self.n_samples, 2), dtype=np.float32)
+        self.music_mask = np.ones(self.n_samples, dtype=np.float32)
+
+    def _idx(self, frame: float) -> int:
+        return max(0, min(self.n_samples, int(round((frame / float(FPS)) * SR))))
+
+    def add_clip(self, start_frame: float, wav: np.ndarray, gain: float = 1.0, duck_music: bool = False, fade_ms: float = 12.0) -> None:
+        w = wav.astype(np.float32)
+        if w.ndim == 1:
+            w = np.stack([w, w], axis=1)
+        elif w.shape[1] == 1:
+            w = np.repeat(w, 2, axis=1)
+        w = w[:, :2] * float(gain)
+        s0 = self._idx(start_frame)
+        n = min(len(w), self.n_samples - s0)
+        if n <= 0:
+            return
+        seg = w[:n].copy()
+        fl = min(n // 4, int(round(SR * fade_ms / 1000.0)))
+        if fl > 4:
+            r = np.linspace(0.0, 1.0, fl, dtype=np.float32)[:, None]
+            seg[:fl] *= r
+            seg[-fl:] *= r[::-1]
+        self.buf[s0 : s0 + n] += seg
+        if duck_music:
+            # Smoothly fade upbeat music completely out during real audio/video clips!
+            pad = int(round(SR * 0.12))
+            d0, d1 = max(0, s0 - pad), min(self.n_samples, s0 + n + pad)
+            ramp_in = min(pad, s0 - d0)
+            ramp_out = min(pad, d1 - (s0 + n))
+            self.music_mask[s0 : s0 + n] = 0.0
+            if ramp_in > 4:
+                self.music_mask[d0:s0] = np.minimum(self.music_mask[d0:s0], np.linspace(1.0, 0.0, ramp_in, dtype=np.float32))
+            if ramp_out > 4:
+                self.music_mask[s0 + n : d1] = np.minimum(self.music_mask[s0 + n : d1], np.linspace(0.0, 1.0, ramp_out, dtype=np.float32))
+
+    def add_sfx_whoosh(self, frame: float, dur_s: float = 0.36, gain: float = 0.24) -> None:
+        n = int(round(dur_s * SR))
+        t = np.linspace(0.0, dur_s, n, dtype=np.float32)
+        rng = np.random.default_rng(int(frame * 17) + 11)
+        noise = rng.normal(0.0, 1.0, n).astype(np.float32)
+        # Sweeping resonant band-pass air swoosh
+        b, a = sps.butter(2, [450 / (SR / 2), 3800 / (SR / 2)], btype="band")
+        filt = sps.lfilter(b, a, noise).astype(np.float32)
+        env = np.maximum(0.0, np.sin(np.pi * (t / dur_s))) ** 1.6
+        # Subtle upward pitch shimmer underneath
+        shimmer = 0.18 * np.sin(2 * np.pi * (240 + 480 * (t / dur_s) ** 1.5) * t)
+        sig = (filt * 2.2 + shimmer) * env
+        sig /= max(1e-5, float(np.max(np.abs(sig))))
+        stereo = np.stack([sig * np.linspace(0.7, 1.0, n), sig * np.linspace(1.0, 0.7, n)], axis=1)
+        self.add_clip(frame, stereo, gain=gain, duck_music=False, fade_ms=4.0)
+
+    def add_sfx_click(self, frame: float, bright: bool = True, gain: float = 0.34) -> None:
+        n = int(round(0.09 * SR))
+        t = np.linspace(0.0, 0.09, n, dtype=np.float32)
+        f0 = 1560.0 if bright else 880.0
+        f1 = 2340.0 if bright else 1180.0
+        click = (0.65 * np.sin(2 * np.pi * f0 * t) + 0.35 * np.sin(2 * np.pi * f1 * t)) * np.exp(-t * 55.0)
+        pop = 0.45 * np.sin(2 * np.pi * 165.0 * t * np.exp(-t * 14.0)) * np.exp(-t * 32.0)
+        sig = click + pop
+        sig /= max(1e-5, float(np.max(np.abs(sig))))
+        self.add_clip(frame, sig, gain=gain, duck_music=False, fade_ms=1.5)
+
+    def add_sfx_hit(self, frame: float, gain: float = 0.42) -> None:
+        """Nike-commercial punchy sub-bass drop + crisp top transient."""
+        n = int(round(0.32 * SR))
+        t = np.linspace(0.0, 0.32, n, dtype=np.float32)
+        freq = 135.0 * np.exp(-t * 11.0) + 42.0
+        phase = 2 * np.pi * np.cumsum(freq) / SR
+        sub = np.sin(phase) * np.exp(-t * 8.5)
+        snap = np.sin(2 * np.pi * 1950.0 * t) * np.exp(-t * 85.0) * 0.25
+        sig = sub + snap
+        sig /= max(1e-5, float(np.max(np.abs(sig))))
+        self.add_clip(frame, sig, gain=gain, duck_music=False, fade_ms=2.0)
+
+    def add_sfx_chime(self, frame: float, gain: float = 0.24) -> None:
+        n = int(round(0.45 * SR))
+        t = np.linspace(0.0, 0.45, n, dtype=np.float32)
+        sig = (
+            0.55 * np.sin(2 * np.pi * 523.25 * t)
+            + 0.35 * np.sin(2 * np.pi * 659.25 * t)
+            + 0.30 * np.sin(2 * np.pi * 1046.50 * t)
+        ) * np.exp(-t * 7.0)
+        sig /= max(1e-5, float(np.max(np.abs(sig))))
+        self.add_clip(frame, sig, gain=gain, duck_music=False, fade_ms=3.0)
+
+    def mix_bg_music(self, bg_track_path: Path, start_sec: float = 12.0, gain: float = 0.26) -> np.ndarray:
+        dur_s = self.n_samples / float(SR) + 1.0
+        bg = _ffmpeg_decode_audio(bg_track_path, start_sec, dur_s, 2)
+        if len(bg) < self.n_samples:
+            reps = (self.n_samples // max(1, len(bg))) + 2
+            bg = np.tile(bg, (reps, 1))
+        bg = bg[: self.n_samples].copy()
+        bg /= max(1e-5, float(np.max(np.abs(bg))))
+        # Fade in opener & fade out tail smoothly
+        fi = min(self.n_samples // 10, int(0.35 * SR))
+        fo = min(self.n_samples // 6, int(1.2 * SR))
+        bg[:fi] *= np.linspace(0.0, 1.0, fi, dtype=np.float32)[:, None]
+        bg[-fo:] *= np.linspace(1.0, 0.0, fo, dtype=np.float32)[:, None]
+        mixed = self.buf + bg * (self.music_mask[:, None] * float(gain))
+        # Soft limiter so peaks never clip (target <= -1.0 dBFS)
+        peak = float(np.max(np.abs(mixed)))
+        if peak > 0.88:
+            mixed = np.tanh(mixed / peak * 1.15) * 0.88 / np.tanh(1.15)
+        return np.clip(mixed, -0.95, 0.95).astype(np.float32)
+
+
+def _read_video_frames(path: Path, max_frames: int) -> list[np.ndarray]:
+    """Decode video cleanly to 1920x1080 30fps RGB frames via ffmpeg."""
+    cmd = [
+        "ffmpeg", "-v", "error", "-i", str(path),
+        "-vf", f"fps={FPS},scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H}",
+        "-frames:v", str(max_frames), "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
     ]
-    tiles_img: list[tuple[np.ndarray, str, str]] = []
-    for stem, lbl, near in pick_imgs:
-        p = AUDIT_DIR / "images" / f"{stem}_omni.png"
-        if p.exists():
-            im = Image.open(p)
-            tile = _fit_cover(im, tw, th, nearest=near)
-            r = rmap_i.get(stem, {})
-            badge = f"{_fmt_kb(r.get('omni_kb', 0))} · {r.get('ratio', 1):.1f}×"
-            tiles_img.append((tile, lbl, badge))
-
-    # 2 live HD video tiles
-    caps = []
-    for vstem, vlbl in [
-        ("02_nature_action", "VIDEO · ICELAND 720p"),
-        ("03_static_cam_timelapse", "VIDEO · TIMELAPSE 720p"),
-    ]:
-        vp = AUDIT_DIR / "video" / f"{vstem}_omni.mp4"
-        if vp.exists():
-            r = rmap_v.get(vstem, {})
-            bdg = f"{_fmt_kb(r.get('omni_kb', 0))} · {r.get('ratio_vs_orig', 1):.1f}×"
-            caps.append((cv2.VideoCapture(str(vp)), vlbl, bdg))
-
-    # 2 animated audio tiles
-    aud_tiles_meta = [
-        ("04_speech_female", "AUDIO · STUDIO SPEECH"),
-        ("02_piano_music", "AUDIO · CONCERT PIANO"),
-    ]
-
-    n = int(round(sec * FPS))
-    f_tile = _font(15, mono=True, weight="Bold")
-    f_at = _font(22, weight="Bold")
-    f_as = _font(28, mono=True, weight="Bold")
-    frames = []
-
-    for i in range(n):
-        grid = np.full((H, W, 3), BG, dtype=np.uint8)
-        all_tiles: list[tuple[np.ndarray, str, str]] = list(tiles_img[:8])
-
-        for cap, vlbl, vbdg in caps:
-            nf = max(1, int(cap.get(cv2.CAP_PROP_FRAME_COUNT)))
-            cap.set(cv2.CAP_PROP_POS_FRAMES, (i * 2) % nf)
-            ok, bgr = cap.read()
-            if ok and bgr is not None:
-                t_arr = _fit_cover(Image.fromarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)), tw, th)
-            else:
-                t_arr = np.full((th, tw, 3), SURF, dtype=np.uint8)
-            all_tiles.append((t_arr, vlbl, vbdg))
-
-        # Render 2 sleek live animated audio waveform tiles
-        for aidx, (astem, albl) in enumerate(aud_tiles_meta):
-            r = rmap_a.get(astem, {})
-            abdg = f"{_fmt_kb(r.get('omni_kb', 0))} · {r.get('ratio_vs_wav', 45):.0f}× WAV"
-            t_im = Image.new("RGB", (tw, th), (13, 17, 23))
-            td = ImageDraw.Draw(t_im, "RGBA")
-            # Subtle waveform bars animated smoothly
-            col = ACCENT if aidx == 0 else CYAN
-            td.text((24, 24), albl, fill=(*WHITE, 255), font=f_at)
-            td.text((24, 58), f"{r.get('omni_kbps', 15.0):.1f} kbps · 44.1 kHz", fill=(*col, 255), font=_font(18, mono=True, weight="Bold"))
-            for bi in range(28):
-                val = 0.25 + 0.65 * abs(math.sin(i * 0.14 + bi * 0.38 + aidx * 1.7)) * (0.55 + 0.45 * math.cos(bi * 0.22))
-                bh_px = int(val * 145)
-                bx = 24 + bi * 15
-                td.rounded_rectangle([(bx, th - 72 - bh_px), (bx + 9, th - 72)], radius=3, fill=(*col, 220))
-            all_tiles.append((np.asarray(t_im), albl, abdg))
-
-        for idx, (t_arr, lbl, bdg) in enumerate(all_tiles[:12]):
-            r_i, c_i = divmod(idx, 4)
-            y0, x0 = r_i * th, c_i * tw
-            grid[y0 : y0 + th, x0 : x0 + tw] = t_arr
-
-        im = Image.fromarray(grid)
-        d = ImageDraw.Draw(im, "RGBA")
-        for idx, (_, lbl, bdg) in enumerate(all_tiles[:12]):
-            r_i, c_i = divmod(idx, 4)
-            y0, x0 = r_i * th, c_i * tw
-            d.rectangle([(x0, y0), (x0 + tw, y0 + th)], outline=(8, 9, 12, 255), width=4)
-            d.rounded_rectangle([(x0 + 10, y0 + th - 46), (x0 + tw - 10, y0 + th - 10)], radius=8, fill=(8, 9, 14, 224))
-            d.text((x0 + 20, y0 + th - 37), f"{lbl}  ·  {bdg}", fill=(*ACCENT, 255), font=f_tile)
-
-        # Frosted-glass finale CTA card gliding in after 1.7s
-        if i >= int(1.7 * FPS):
-            p = _ease_out_cubic(min(1.0, (i - int(1.7 * FPS)) / (FPS * 0.65)))
-            d.rectangle([(0, 0), (W, H)], fill=(8, 9, 13, int(205 * p)))
-            dy = int((1.0 - p) * 32)
-            bx1, by1, bx2, by2 = W // 2 - 580, H // 2 - 205 + dy, W // 2 + 580, H // 2 + 205 + dy
-            d.rounded_rectangle(
-                [(bx1, by1), (bx2, by2)],
-                radius=28,
-                fill=(13, 15, 22, int(248 * p)),
-                outline=(*ACCENT, int(230 * p)),
-                width=2,
-            )
-            hl = ".omni — One format. Indistinguishable."
-            _draw_text_centered(d, W // 2, by1 + 88, hl, (*WHITE, int(255 * p)), _font(54, weight="Bold"))
-
-            sub = "Images · Audio · Video · Unified End-to-End Neural · Open Source"
-            _draw_text_centered(d, W // 2, by1 + 162, sub, (*ACCENT, int(255 * p)), _font(26, weight="Medium"))
-
-            link = "github.com/evan1liu/omnicodec"
-            f_lk = _font(30, mono=True, weight="Bold")
-            lw, _ = _text_size(d, link, f_lk)
-            d.rounded_rectangle(
-                [(W // 2 - lw // 2 - 36, by1 + 228), (W // 2 + lw // 2 + 36, by1 + 300)],
-                radius=16,
-                fill=(*ACCENT, int(255 * p)),
-            )
-            _draw_text_centered(d, W // 2, by1 + 264, link, (*ACCENT_DARK, int(255 * p)), f_lk)
-
-            cap_txt = "MIT Licensed · Local Apple Silicon & CUDA · Zero Cloud Lock-in"
-            _draw_text_centered(d, W // 2, by1 + 346, cap_txt, (*MUTED, int(240 * p)), _font(20, weight="Regular"))
-
-        frames.append(np.asarray(im.convert("RGB")))
-
-    for cap, _, _ in caps:
-        cap.release()
-    return frames
+    raw = _run(cmd).stdout
+    frame_bytes = W * H * 3
+    n = len(raw) // frame_bytes
+    arr = np.frombuffer(raw[: n * frame_bytes], dtype=np.uint8).reshape(n, H, W, 3)
+    return [arr[i].copy() for i in range(n)]
 
 
-# ---------------------------------------------------------------------------
-# Video 3 Special: Matched-KB 3-Way Live Video Showdown (H.264 vs H.265 vs .omni)
-# ---------------------------------------------------------------------------
-
-def _render_video_3way_showdown(
-    orig_vid: Path,
-    omni_vid: Path,
-    vid_row: dict[str, Any],
-    sec: float = 4.5,
-) -> list[np.ndarray]:
-    """Real matched-KB H.264 & H.265 vs .omni synchronized crop showdown + CRF size bars."""
-    target_kb = float(vid_row["omni_kb"])
-
-    def _eval_ssim_psnr(ref_p: Path, cmp_p: Path) -> tuple[float, float]:
-        ca, cb = cv2.VideoCapture(str(ref_p)), cv2.VideoCapture(str(cmp_p))
-        na = max(1, int(ca.get(cv2.CAP_PROP_FRAME_COUNT)))
-        nb = max(1, int(cb.get(cv2.CAP_PROP_FRAME_COUNT)))
-        ss, ps = [], []
-        for fi in np.linspace(0, min(na, nb) - 1, 8, dtype=int):
-            ca.set(cv2.CAP_PROP_POS_FRAMES, int(fi))
-            cb.set(cv2.CAP_PROP_POS_FRAMES, int(fi))
-            o1, b1 = ca.read()
-            o2, b2 = cb.read()
-            if o1 and o2 and b1 is not None and b2 is not None:
-                i1 = Image.fromarray(cv2.cvtColor(b1, cv2.COLOR_BGR2RGB))
-                i2 = Image.fromarray(cv2.cvtColor(b2, cv2.COLOR_BGR2RGB)).resize(i1.size, Image.Resampling.LANCZOS)
-                ss.append(compute_ssim(i1, i2))
-                ps.append(compute_psnr(i1, i2))
-        ca.release()
-        cb.release()
-        return round(float(np.mean(ss)), 4), round(float(np.mean(ps)), 1)
-
-    with tempfile.TemporaryDirectory() as td:
-        p264 = Path(td) / "matched_h264.mp4"
-        p265 = Path(td) / "matched_h265.mp4"
-        # Give H.264 & H.265 strictly >= target_kb (285k video + 32k audio ~= 209-216 KB, MORE generous than .omni!)
-        for vcodec, dst in [("libx264", p264), ("libx265", p265)]:
-            subprocess.run(
-                [
-                    "ffmpeg", "-y", "-v", "error", "-i", str(orig_vid),
-                    "-c:v", vcodec, "-b:v", "285k", "-c:a", "aac", "-b:a", "32k",
-                    "-pix_fmt", "yuv420p", str(dst),
-                ],
-                check=True,
-            )
-        kb264 = p264.stat().st_size / 1024.0
-        kb265 = p265.stat().st_size / 1024.0
-        ss264, ps264 = _eval_ssim_psnr(orig_vid, p264)
-        ss265, ps265 = _eval_ssim_psnr(orig_vid, p265)
-        ss_omni = float(vid_row["ssim"])
-        ps_omni = float(vid_row["psnr"])
-
-        c264 = cv2.VideoCapture(str(p264))
-        c265 = cv2.VideoCapture(str(p265))
-        c_om = cv2.VideoCapture(str(omni_vid))
-        fps_v = float(c_om.get(cv2.CAP_PROP_FPS) or 25.0)
-        nv = max(1, min(
-            int(c264.get(cv2.CAP_PROP_FRAME_COUNT)),
-            int(c265.get(cv2.CAP_PROP_FRAME_COUNT)),
-            int(c_om.get(cv2.CAP_PROP_FRAME_COUNT)),
-        ))
-
-        pw = (W - 112) // 3
-        ph = 560
-        py0 = HUD_H + 36
-        n_out = int(round(sec * FPS))
-        f_lbl = _font(17, mono=True, weight="Bold")
-        f_bar = _font(20, mono=True, weight="Bold")
-        frames = []
-
-        for i in range(n_out):
-            fi = int((i / FPS) * fps_v) % nv
-            p_anim = _ease_out_cubic(min(1.0, i / (FPS * 0.9)))
-            canvas = np.full((H, W, 3), BG, dtype=np.uint8)
-
-            panels_spec = [
-                (c264, f"H.264 · {kb264:.0f} KB", f"SSIM {ss264:.3f} · {ps264:.1f} dB", ROSE, False),
-                (c265, f"H.265 · {kb265:.0f} KB", f"SSIM {ss265:.3f} · {ps265:.1f} dB", CYAN, False),
-                (c_om, f".OMNI · {target_kb:.0f} KB", f"SSIM {ss_omni:.3f} · {ps_omni:.1f} dB  ★", ACCENT, True),
-            ]
-            for pidx, (cap, _, _, _, _) in enumerate(panels_spec):
-                cap.set(cv2.CAP_PROP_POS_FRAMES, fi)
-                ok, bgr = cap.read()
-                if not ok or bgr is None:
-                    bgr = np.zeros((360, 640, 3), dtype=np.uint8)
-                rgb_im = Image.fromarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
-                # 1.8x zoomed crop on coastline waves & rocky cliffs
-                rw, rh = rgb_im.size
-                crop = rgb_im.crop((int(rw * 0.22), int(rh * 0.16), int(rw * 0.78), int(rh * 0.86)))
-                x0 = 32 + pidx * (pw + 24)
-                canvas[py0 : py0 + ph, x0 : x0 + pw] = _fit_cover(crop, pw, ph)
-
-            canvas = _draw_top_hud(
-                canvas,
-                "VIDEO SHOWDOWN · MATCHED ~200 KB (1.8× ZOOM)",
-                "Iceland Coast 720p · Higher SSIM/PSNR at equal size & beats H.265 CRF28 at <half size",
-                _fmt_kb(vid_row["orig_kb"]),
-                _fmt_kb(vid_row["omni_kb"]),
-                f"{vid_row['ratio_vs_orig']:.1f}× SMALLER",
-                extra_badge=f"5.2× vs H.264",
-            )
-
-            im = Image.fromarray(canvas)
-            d = ImageDraw.Draw(im, "RGBA")
-            for pidx, (_, plbl, pmet, pcol, is_win) in enumerate(panels_spec):
-                x0 = 32 + pidx * (pw + 24)
-                d.rectangle([(x0, py0), (x0 + pw, py0 + ph)], outline=(*pcol, 245 if is_win else 125), width=4 if is_win else 2)
-                # Top pill
-                d.rounded_rectangle([(x0 + 12, py0 + 12), (x0 + pw - 12, py0 + 58)], radius=10, fill=(8, 9, 14, 228), outline=(*pcol, 200), width=1)
-                _draw_text_centered(d, x0 + pw // 2, py0 + 35, f"{plbl}  |  {pmet}", (*pcol, 255), f_lbl)
-
-            # Bottom panel: Standard-Quality File Size Bar Chart (H.264 CRF23 vs H.265 CRF28 vs .OMNI)
-            by1 = py0 + ph + 26
-            by2 = H - 28
-            d.rounded_rectangle([(32, by1), (W - 32, by2)], radius=18, fill=(16, 18, 25, 250), outline=(255, 255, 255, 30), width=1)
-            d.text((60, by1 + 16), "STANDARD-QUALITY FILE SIZE COMPARISON (ICELAND COAST 720p · LOWER KB = BETTER)", fill=(*MUTED, 255), font=_font(16, mono=True, weight="Bold"))
-
-            vbars = [
-                (".omni (SSIM 0.955)", float(vid_row["omni_kb"]), ACCENT, f"{vid_row['omni_kb']:.1f} KB  ★ 5.2× smaller than H.264"),
-                ("H.265 CRF 28 (SSIM 0.954)", float(vid_row["h265_crf28_kb"]), CYAN, f"{vid_row['h265_crf28_kb']:.1f} KB  (2.1× larger, lower SSIM!)"),
-                ("H.264 CRF 23 (SSIM 0.975)", float(vid_row["h264_crf23_kb"]), ROSE, f"{vid_row['h264_crf23_kb']:.1f} KB  (5.2× larger)"),
-            ]
-            mx_kb = float(vid_row["h264_crf23_kb"])
-            for bi, (blbl, bkb, bcol, bnote) in enumerate(vbars):
-                ry = by1 + 56 + bi * 66
-                d.text((60, ry + 8), blbl, fill=(*WHITE, 255), font=f_bar)
-                bx0 = 460
-                bw_max = 820
-                bw = int(max(16, (bkb / mx_kb) * bw_max * p_anim))
-                d.rounded_rectangle([(bx0, ry + 4), (bx0 + bw, ry + 44)], radius=8, fill=(*bcol, 235))
-                d.text((bx0 + bw + 18, ry + 8), bnote, fill=(*bcol, 255), font=f_bar)
-
-            frames.append(np.asarray(im.convert("RGB")))
-
-        c264.release()
-        c265.release()
-        c_om.release()
-    return frames
+def _read_media_audio(path: Path, dur_s: float) -> np.ndarray:
+    w = _ffmpeg_decode_audio(path, 0.0, dur_s, 2)
+    peak = float(np.max(np.abs(w)))
+    if peak > 1e-5:
+        w = w * (0.82 / peak)
+    return w
 
 
-# ---------------------------------------------------------------------------
-# Raw-RGB24 Pipe -> Single-Pass H.264 CRF 17 + AAC 192k Muxer (Zero Double-Compression!)
-# ---------------------------------------------------------------------------
-
-def _write_video_with_audio(frames: list[np.ndarray], audio_st: np.ndarray, out_mp4: Path) -> None:
-    exact_samps = int(round(len(frames) / FPS * SR))
-    if len(audio_st) < exact_samps:
-        audio_st = np.pad(audio_st, ((0, exact_samps - len(audio_st)), (0, 0)))
-    else:
-        audio_st = audio_st[:exact_samps]
-
-    with tempfile.TemporaryDirectory() as td:
-        raw_a = Path(td) / "a.wav"
-        sf.write(str(raw_a), np.clip(audio_st, -0.98, 0.98).astype(np.float32), SR, subtype="PCM_16")
+def _encode_mp4(out_path: Path, frames: list[np.ndarray], audio_stereo: np.ndarray) -> None:
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    n_samples = int(round((len(frames) / float(FPS)) * SR))
+    aud = audio_stereo[:n_samples]
+    if len(aud) < n_samples:
+        aud = np.pad(aud, ((0, n_samples - len(aud)), (0, 0)))
+    with tempfile.NamedTemporaryFile(suffix=".wav", delete=True) as tmp_wav:
+        sf.write(tmp_wav.name, aud, SR, subtype="PCM_16")
         cmd = [
             "ffmpeg", "-y", "-v", "error",
-            "-f", "rawvideo", "-vcodec", "rawvideo",
-            "-pix_fmt", "rgb24", "-s", f"{W}x{H}", "-r", str(FPS),
-            "-i", "pipe:0",
-            "-i", str(raw_a),
+            "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}", "-r", str(FPS), "-i", "pipe:0",
+            "-i", tmp_wav.name,
+            "-map", "0:v:0", "-map", "1:a:0",
             "-c:v", "libx264", "-preset", "medium", "-crf", "17", "-pix_fmt", "yuv420p",
-            "-c:a", "aac", "-b:a", "192k", "-ar", str(SR),
-            "-shortest", "-movflags", "+faststart",
-            str(out_mp4),
+            "-c:a", "aac", "-b:a", "192k", "-ar", str(SR), "-ac", "2",
+            "-movflags", "+faststart", "-shortest", str(out_path),
         ]
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
         assert proc.stdin is not None
         for fr in frames:
-            proc.stdin.write(np.ascontiguousarray(fr, dtype=np.uint8).tobytes())
+            proc.stdin.write(fr.tobytes())
         proc.stdin.close()
         rc = proc.wait()
         if rc != 0:
-            raise RuntimeError(f"ffmpeg failed with exit code {rc} for {out_mp4}")
-
-    print(f"Rendered {out_mp4} ({out_mp4.stat().st_size / 1024 / 1024:.2f} MB, {len(frames) / FPS:.1f}s)", flush=True)
-
-
-def _silent_for(n_frames: int) -> np.ndarray:
-    return np.zeros((int(round(n_frames / FPS * SR)), 2), dtype=np.float32)
+            raise RuntimeError(f"ffmpeg failed ({rc}) writing {out_path}")
+    _log(f"RENDERED {out_path.name}: {len(frames)/FPS:.2f}s | {out_path.stat().st_size/1e6:.2f} MB")
 
 
-# ---------------------------------------------------------------------------
-# VIDEO 1: Hero Multi-Modality Showcase (~46s)
-# ---------------------------------------------------------------------------
+def _title_card(title: str, subtitle: str, t: float, accent_word: str = "") -> np.ndarray:
+    """Sleek stark dark Nike/Apple title card with kinetic scale-in and emerald glow."""
+    bg = np.zeros((H, W, 3), dtype=np.uint8)
+    bg[:] = (8, 9, 12)
+    yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
+    dist = np.sqrt(((xx - W * 0.5) / (W * 0.45)) ** 2 + ((yy - H * 0.5) / (H * 0.45)) ** 2)
+    glow = np.exp(-dist * dist * 2.2)[:, :, None] * (0.65 + 0.35 * _ease_out_cubic(t * 2.0))
+    bg = np.clip(bg.astype(np.float32) + glow * np.array([14.0, 56.0, 38.0]), 0, 255).astype(np.uint8)
+    ov = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    dr = ImageDraw.Draw(ov, "RGBA")
+    a = int(255 * _ease_out_cubic(min(1.0, t * 3.5)))
+    dy = int(round((1.0 - _ease_out_cubic(min(1.0, t * 3.0))) * 26))
+    if accent_word and accent_word in title:
+        pre, post = title.split(accent_word, 1)
+        f = _font(118)
+        w_pre = dr.textbbox((0, 0), pre, font=f)[2]
+        w_acc = dr.textbbox((0, 0), accent_word, font=f)[2]
+        w_post = dr.textbbox((0, 0), post, font=f)[2]
+        x0 = (W - (w_pre + w_acc + w_post)) // 2
+        y0 = H // 2 - 36 + dy
+        dr.text((x0, y0), pre, font=f, fill=(250, 250, 252, a), anchor="lm")
+        dr.text((x0 + w_pre, y0), accent_word, font=f, fill=(52, 211, 153, a), anchor="lm")
+        dr.text((x0 + w_pre + w_acc, y0), post, font=f, fill=(250, 250, 252, a), anchor="lm")
+    else:
+        dr.text((W // 2, H // 2 - 36 + dy), title, font=_font(118), fill=(250, 250, 252, a), anchor="mm")
+    if subtitle:
+        dr.text((W // 2, H // 2 + 64 + dy // 2), subtitle, font=_font(40, mono=True), fill=(180, 188, 200, a), anchor="mm")
+    return _composite_overlay(bg, ov)
 
-def render_video_1_hero(audit: dict[str, Any]) -> Path:
-    img_map = {r["file"]: r for r in audit["images"]}
-    aud_map = {r["file"]: r for r in audit["audio"]}
-    vid_map = {r["file"]: r for r in audit["video"]}
 
-    segments_v: list[list[np.ndarray]] = []
-    segments_a: list[np.ndarray] = []
+def _whip_transition(a: np.ndarray, b: np.ndarray, n_frames: int = 5) -> list[np.ndarray]:
+    """Snappy 5-frame Nike-style horizontal whip-slide transition with directional blur."""
+    out = []
+    for i in range(n_frames):
+        p = _ease_in_out_cubic((i + 1) / float(n_frames + 1))
+        dx = int(round(W * p))
+        fr = np.empty((H, W, 3), dtype=np.uint8)
+        if dx < W:
+            fr[:, : W - dx] = a[:, dx:]
+        if dx > 0:
+            fr[:, W - dx :] = b[:, :dx]
+        # Subtle motion blur at peak velocity
+        k = 21 if abs(p - 0.5) < 0.25 else 9
+        fr = cv2.blur(fr, (k, 1))
+        out.append(fr)
+    return out
 
-    def add_seg(vf: list[np.ndarray], af: np.ndarray | None = None, transition: str = "wipe") -> None:
-        if segments_v and transition != "none":
-            tr = _transition_slide(segments_v[-1][-1], vf[0], n_frames=9) if transition == "slide" else _transition_wipe(segments_v[-1][-1], vf[0], n_frames=11)
-            segments_v.append(tr)
-            segments_a.append(_silent_for(len(tr)))
-        segments_v.append(vf)
-        segments_a.append(af if af is not None else _silent_for(len(vf)))
 
-    # 1. Crisp animated opener
-    add_seg(
-        _render_title_card(
-            "One format. Indistinguishable.",
-            "Meet .omni — Unified End-to-End Neural Compression for Images, Audio & Video",
-            "99% HUMAN-INDISTINGUISHABLE",
-            sec=2.6,
-        ),
-        transition="none",
-    )
+def _render_continuous_audio_segment(
+    frames: list[np.ndarray],
+    mix: AudioTimeline,
+    category: str,
+    tracks: list[tuple[str, Path, int, bool]],  # (label, wav_path, file_bytes, is_omni)
+    total_sec: float,
+    accent_bg: tuple[int, int, int] = (14, 48, 36),
+    stereo_meters: bool = False,
+) -> None:
+    """Continuous non-repeating audio showcase: plays forward seamlessly switching live between codecs!"""
+    n_tot = int(round(total_sec * FPS))
+    n_tr = len(tracks)
+    seg_f = n_tot // n_tr
+    wavs = []
+    for _, wp, _, _ in tracks:
+        w = _read_media_audio(wp, total_sec + 0.2)
+        n_need = int(round((total_sec + 0.2) * SR))
+        if len(w) < n_need:
+            w = np.pad(w, ((0, n_need - len(w)), (0, 0)))
+        wavs.append(w)
 
-    # 2. 4 Diverse Image Pairs (Photo Portrait, Wildlife Fur, High-Res Desktop UI, Illustration)
-    img_specs = [
-        ("02_human_portrait.jpg", "IMAGE · PORTRAIT PHOTO", "Unified End-to-End Neural · Hardest-Region Quality Gated", "wipe"),
-        ("12_photo_lion_wildlife.jpg", "IMAGE · WILDLIFE FUR", "Unified End-to-End Neural · 4.0× Lower LPIPS vs AVIF", "slide"),
-        ("07_code_ui_screenshot.png", "IMAGE · HIGH-RES DESKTOP UI", "Unified End-to-End Neural · Crisp Micro-Typography & Waveforms", "slide"),
-        ("06_illustration_art.jpg", "IMAGE · DIGITAL ILLUSTRATION", "Unified End-to-End Neural · 7.9× Cleaner Than Same-KB AVIF", "slide"),
+    # Assemble ONE continuous non-repeating stereo stream with tiny 8ms crossfades at exact switch points!
+    tot_s = int(round((n_tot / float(FPS)) * SR))
+    joined = np.zeros((tot_s, 2), dtype=np.float32)
+    xf = int(round(0.008 * SR))
+    for idx in range(n_tr):
+        f0 = idx * seg_f
+        f1 = n_tot if idx == n_tr - 1 else (idx + 1) * seg_f
+        s0, s1 = int(round((f0 / float(FPS)) * SR)), int(round((f1 / float(FPS)) * SR))
+        s1 = min(tot_s, s1)
+        seg = wavs[idx][s0:s1].copy()
+        if idx > 0 and s1 - s0 > xf * 2:
+            r = np.linspace(0.0, 1.0, xf, dtype=np.float32)[:, None]
+            seg[:xf] = wavs[idx - 1][s0 : s0 + xf] * (1.0 - r) + seg[:xf] * r
+        joined[s0:s1] = seg
+
+    start_f = len(frames)
+    mix.add_clip(start_f, joined, gain=0.95, duck_music=True, fade_ms=10.0)
+    for idx in range(1, n_tr):
+        mix.add_sfx_click(start_f + idx * seg_f, bright=tracks[idx][3], gain=0.22)
+
+    # Precompute 64-bar reactive FFT spectrum + L/R RMS per frame from the ACTUAL live audio playing!
+    n_bars = 56
+    for fi in range(n_tot):
+        cur_idx = min(n_tr - 1, fi // seg_f)
+        lab, _, fbytes, is_omni = tracks[cur_idx]
+        s_center = int(round((fi / float(FPS)) * SR))
+        win = joined[max(0, s_center - 1024) : min(tot_s, s_center + 1024)]
+        if len(win) < 512:
+            win = np.pad(win, ((0, 512 - len(win)), (0, 0)))
+        mono_w = 0.5 * (win[:, 0] + win[:, 1])
+        spec = np.abs(np.fft.rfft(mono_w * np.hanning(len(mono_w))))
+        # Log-spaced energy bands
+        bins = np.geomspace(2, len(spec) - 1, n_bars + 1).astype(int)
+        bars = [float(np.sqrt(np.mean(spec[bins[b] : max(bins[b] + 1, bins[b + 1])] ** 2))) for b in range(n_bars)]
+        bars_arr = np.log1p(np.array(bars) * 0.14) / 3.0
+        bars_arr = np.clip(bars_arr, 0.04, 1.0)
+
+        bg = np.zeros((H, W, 3), dtype=np.uint8)
+        bg[:] = (8, 10, 14)
+        # Subtle pulse glow reacting to active audio energy
+        energy = float(np.mean(bars_arr[:12]))
+        glow_col = np.array([22.0, 95.0, 65.0]) if is_omni else np.array([38.0, 44.0, 58.0])
+        yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
+        d = np.sqrt(((xx - W * 0.5) / (W * 0.42)) ** 2 + ((yy - H * 0.54) / (H * 0.36)) ** 2)
+        bg = np.clip(bg.astype(np.float32) + np.exp(-d * d * 2.0)[:, :, None] * glow_col * (0.45 + 0.85 * energy), 0, 255).astype(np.uint8)
+
+        ov = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        dr = ImageDraw.Draw(ov, "RGBA")
+        # Clean category title top-left
+        _draw_text_shadow(dr, (68, 58), category.upper(), _font(64), fill=(255, 255, 255, 255), shadow=4)
+
+        # Giant centered format + file size ONLY!
+        col_main = (52, 211, 153, 255) if is_omni else (255, 255, 255, 255)
+        dr.text((W // 2, 270), lab, font=_font(96), fill=col_main, anchor="mm")
+        dr.text((W // 2, 378), _fmt_size(fbytes), font=_font(76, mono=True), fill=(240, 244, 248, 255), anchor="mm")
+
+        # Sleek kinetic centered waveform bars
+        if stereo_meters:
+            rms_l = min(1.0, float(np.sqrt(np.mean(win[:, 0] ** 2))) * 2.8)
+            rms_r = min(1.0, float(np.sqrt(np.mean(win[:, 1] ** 2))) * 2.8)
+            bar_col = (52, 211, 153, 240) if is_omni else (235, 240, 248, 235)
+            for row_i, (ch_lbl, val) in enumerate([("LEFT", rms_l), ("RIGHT", rms_r)]):
+                ry = 560 + row_i * 115
+                dr.text((220, ry + 26), ch_lbl, font=_font(34, mono=True), fill=(170, 178, 190, 255), anchor="rm")
+                dr.rounded_rectangle((250, ry, W - 220, ry + 52), radius=14, fill=(255, 255, 255, 26))
+                fw = max(18, int((W - 470) * val))
+                dr.rounded_rectangle((250, ry, 250 + fw, ry + 52), radius=14, fill=bar_col)
+        else:
+            bx0, bx1 = 160, W - 160
+            bw = (bx1 - bx0) / float(n_bars)
+            cy = 670
+            bar_col = (52, 211, 153, 240) if is_omni else (235, 240, 248, 225)
+            for b in range(n_bars):
+                bh = int(bars_arr[b] * 280)
+                x_l = int(bx0 + b * bw + 4)
+                x_r = int(bx0 + (b + 1) * bw - 4)
+                dr.rounded_rectangle((x_l, cy - bh // 2, x_r, cy + bh // 2), radius=6, fill=bar_col)
+
+        # Minimal progress scrub line at bottom showing continuous non-repeating playback!
+        px0, px1, py = 160, H - 108, H - 108
+        pw = W - 320
+        prog = fi / float(max(1, n_tot - 1))
+        dr.rounded_rectangle((160, py, 160 + pw, py + 8), radius=4, fill=(255, 255, 255, 42))
+        dr.rounded_rectangle((160, py, 160 + int(pw * prog), py + 8), radius=4, fill=col_main)
+        # Switch tick markers
+        for idx in range(1, n_tr):
+            tx = 160 + int(pw * (idx * seg_f / float(n_tot)))
+            dr.rectangle((tx - 2, py - 10, tx + 2, py + 18), fill=(255, 255, 255, 190))
+
+        frames.append(_composite_overlay(bg, ov))
+
+
+def _render_continuous_video_segment(
+    frames: list[np.ndarray],
+    mix: AudioTimeline,
+    category: str,
+    streams: list[tuple[str, Path, int, bool]],  # (label, mp4_path, file_bytes, is_omni)
+    total_sec: float,
+    sweep_wipe: bool = True,
+) -> None:
+    """Full-screen continuous non-repeating video showcase WITH REAL AUDIO — NO side-by-side boxes!"""
+    n_tot = int(round(total_sec * FPS))
+    n_st = len(streams)
+    seg_f = n_tot // n_st
+    all_vframes = [_read_video_frames(p, n_tot) for _, p, _, _ in streams]
+    n_tot = min(n_tot, *(len(vf) for vf in all_vframes))
+    seg_f = max(1, n_tot // n_st)
+
+    # Real continuous audio switching seamlessly at exact video switch frames!
+    tot_s = int(round((n_tot / float(FPS)) * SR))
+    auds = []
+    for _, mp4_p, _, _ in streams:
+        a = _read_media_audio(mp4_p, total_sec + 0.2)
+        if len(a) < tot_s:
+            a = np.pad(a, ((0, tot_s - len(a)), (0, 0)))
+        auds.append(a[:tot_s])
+
+    joined_a = np.zeros((tot_s, 2), dtype=np.float32)
+    xf = int(round(0.012 * SR))
+    for idx in range(n_st):
+        f0 = idx * seg_f
+        f1 = n_tot if idx == n_st - 1 else (idx + 1) * seg_f
+        s0, s1 = int(round((f0 / float(FPS)) * SR)), min(tot_s, int(round((f1 / float(FPS)) * SR)))
+        seg = auds[idx][s0:s1].copy()
+        if idx > 0 and s1 - s0 > xf * 2:
+            r = np.linspace(0.0, 1.0, xf, dtype=np.float32)[:, None]
+            seg[:xf] = auds[idx - 1][s0 : s0 + xf] * (1.0 - r) + seg[:xf] * r
+        joined_a[s0:s1] = seg
+
+    start_f = len(frames)
+    mix.add_clip(start_f, joined_a, gain=0.92, duck_music=True, fade_ms=10.0)
+    wipe_len = 12
+    for idx in range(1, n_st):
+        sw_f = start_f + idx * seg_f
+        if sweep_wipe and n_st == 2:
+            mix.add_sfx_whoosh(sw_f - wipe_len // 2, dur_s=0.34, gain=0.22)
+        else:
+            mix.add_sfx_click(sw_f, bright=streams[idx][3], gain=0.24)
+
+    for fi in range(n_tot):
+        cur_idx = min(n_st - 1, fi // seg_f)
+        lab, _, fbytes, is_omni = streams[cur_idx]
+        # Optional live vertical sweep wipe across moving video!
+        if sweep_wipe and n_st == 2:
+            sw = seg_f
+            if sw - wipe_len // 2 <= fi <= sw + wipe_len // 2:
+                p = _ease_in_out_cubic((fi - (sw - wipe_len // 2)) / float(wipe_len))
+                sx = int(round(W * (1.0 - p)))
+                fr = _draw_vertical_wipe_frame(
+                    all_vframes[0][fi], all_vframes[1][fi], sx,
+                    category, streams[0][2], streams[1][2],
+                    left_label=streams[0][0], right_label=streams[1][0],
+                )
+                frames.append(fr)
+                continue
+        fr = _apply_scrims(all_vframes[cur_idx][fi], top_alpha=0.42, bot_alpha=0.56)
+        ov = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        dr = ImageDraw.Draw(ov, "RGBA")
+        if category:
+            _draw_text_shadow(dr, (68, 58), category.upper(), _font(64), fill=(255, 255, 255, 255), shadow=4)
+        _draw_pill(ov, (W - 68 if is_omni else 68, H - 56), lab, _fmt_size(fbytes), accent=is_omni, align_right=is_omni, big=(n_st > 2))
+        frames.append(_composite_overlay(fr, ov))
+
+
+def _render_image_wipe(
+    frames: list[np.ndarray],
+    mix: AudioTimeline,
+    category: str,
+    orig_path: Path,
+    omni_path: Path,
+    orig_bytes: int,
+    omni_bytes: int,
+    hold_orig_f: int = 34,
+    sweep_f: int = 24,
+    hold_omni_f: int = 44,
+    zoom_base: float = 1.0,
+) -> None:
+    """Kinetic full-bleed image reveal: Original + size -> laser bar sweeps left -> .omni + tiny size."""
+    im_o = Image.open(orig_path)
+    im_d = Image.open(omni_path)
+    total_f = hold_orig_f + sweep_f + hold_omni_f
+    start_f = len(frames)
+    mix.add_sfx_whoosh(start_f + hold_orig_f - 2, dur_s=0.38, gain=0.26)
+    mix.add_sfx_click(start_f + hold_orig_f + sweep_f, bright=True, gain=0.22)
+
+    # Pre-render 1.0x and 1.05x slight kinetic push-in using smooth warp
+    base_o = _cover_fit(im_o, W, H, zoom=zoom_base * 1.05)
+    base_d = _cover_fit(im_d, W, H, zoom=zoom_base * 1.05)
+
+    for fi in range(total_f):
+        # Smooth continuous 1.00 -> 1.045 kinetic camera push-in
+        z = 1.0 + 0.045 * (fi / float(max(1, total_f - 1)))
+        cw, ch = int(round(W / z)), int(round(H / z))
+        x0, y0 = (W - cw) // 2, (H - ch) // 2
+        fo = cv2.resize(base_o[y0 : y0 + ch, x0 : x0 + cw], (W, H), interpolation=cv2.INTER_LINEAR)
+        fd = cv2.resize(base_d[y0 : y0 + ch, x0 : x0 + cw], (W, H), interpolation=cv2.INTER_LINEAR)
+
+        if fi < hold_orig_f:
+            sx = W
+        elif fi < hold_orig_f + sweep_f:
+            p = _ease_in_out_cubic((fi - hold_orig_f) / float(sweep_f))
+            sx = int(round(W * (1.0 - p)))
+        else:
+            sx = 0
+        frames.append(_draw_vertical_wipe_frame(fo, fd, sx, category, orig_bytes, omni_bytes))
+
+
+def render_video_1(results: dict[str, Any]) -> Path:
+    """Video 1 — Hero Showcase (~48s): Nike-energy beat-synced images -> continuous audio -> continuous full-screen video -> rich gallery."""
+    frames: list[np.ndarray] = []
+    mix = AudioTimeline(58 * FPS)
+
+    img_items = [
+        ("Portraits", "01_portrait_neon_boston"),
+        ("Wildlife", "02_wildlife_kingfisher"),
+        ("Interface", "03_interface_kde_neon"),
+        ("Artwork", "04_artwork_julia_set"),
     ]
-    for fname, ttl, sub, tr_kind in img_specs:
-        r = img_map[fname]
-        orig_rgb, _, _ = load_image_with_edge_metadata(Path("demo_stocks/images") / fname)
-        omni_im = Image.open(AUDIT_DIR / "images" / f"{Path(fname).stem}_omni.png")
-        vf = _render_image_side_by_side_pair(
-            orig_rgb, omni_im, ttl, sub,
-            _fmt_kb(r["orig_kb"]), _fmt_kb(r["omni_kb"]), f"{r['ratio']:.1f}× SMALLER",
-            extra_badge=f"LPIPS {r['lpips_omni']:.4f} · SSIM {r['ssim_omni']:.3f}",
-            sec=3.2,
-        )
-        add_seg(vf, transition=tr_kind)
 
-    # 3. 2 Diverse Audio Pairs (Sequential: ORIGINAL first -> .OMNI second, shared gain!)
-    aud_specs = [
-        ("04_speech_female.wav", "AUDIO · STUDIO SPEECH", "OmniAudioPrior-DAC44k + Bit-Exact FP64 Rust rANS · Beats Opus@15k", 1.05, 3.70, "wipe"),
-        ("02_piano_music.wav", "AUDIO · CONCERT PIANO", "44.1 kHz Studio DAC + 16.5M Transformer Prior · Beats Opus@16k", 0.50, 3.30, "slide"),
+    # 1. Punchy 1.8s opener (54 frames)
+    mix.add_sfx_hit(0, gain=0.45)
+    for fi in range(54):
+        frames.append(_title_card("One format. Indistinguishable.", ".omni", fi / 54.0, accent_word="Indistinguishable."))
+
+    # 2. Four diverse full-bleed image vertical wipes (Portraits, Wildlife, Interface, Artwork)
+    for cat, stem in img_items:
+        rec = results["images"][stem]
+        preview_next = _draw_vertical_wipe_frame(
+            _cover_fit(Image.open(rec["orig_path"]), W, H, zoom=1.05),
+            _cover_fit(Image.open(rec["decoded_path"]), W, H, zoom=1.05),
+            W, cat, rec["orig_bytes"], rec["omni_bytes"],
+        )
+        mix.add_sfx_whoosh(len(frames), dur_s=0.22, gain=0.20)
+        frames.extend(_whip_transition(frames[-1], preview_next, 5))
+        _render_image_wipe(
+            frames, mix, cat, Path(rec["orig_path"]), Path(rec["decoded_path"]),
+            rec["orig_bytes"], rec["omni_bytes"], hold_orig_f=28, sweep_f=22, hold_omni_f=38,
+        )
+
+    # 3. Two exciting continuous non-repeating audio comparisons (Electro Beat + Vocals)
+    for cat, stem in [("Electronic Music", "01_electro_beat_6s"), ("Studio Vocals", "02_vocals_better_days_6s")]:
+        rec = results["audio"][stem]
+        mix.add_sfx_hit(len(frames), gain=0.30)
+        _render_continuous_audio_segment(
+            frames, mix, cat,
+            [("Original", Path(rec["orig_path"]), rec["orig_bytes"], False),
+             (".omni", Path(rec["decoded_path"]), rec["omni_bytes"], True)],
+            total_sec=5.8,
+        )
+
+    # 4. Two exciting full-screen continuous non-repeating videos WITH REAL AUDIO (Dragon Action + Falcon 9 Liftoff!)
+    for cat, stem in [("Cinema Action", "01_sintel_dragon_6s"), ("Rocket Launch", "02_falcon9_liftoff_6s")]:
+        rec = results["video"][stem]
+        mix.add_sfx_hit(len(frames), gain=0.30)
+        _render_continuous_video_segment(
+            frames, mix, cat,
+            [("Original", Path(rec["orig_path"]), rec["orig_bytes"], False),
+             (".omni", Path(rec["decoded_path"]), rec["omni_bytes"], True)],
+            total_sec=5.8, sweep_wipe=True,
+        )
+
+    # 5. Vibrant Diverse Multi-Photo + Live Action Video Gallery Finale (5.5s!)
+    mix.add_sfx_hit(len(frames), gain=0.45)
+    mix.add_sfx_chime(len(frames) + 4, gain=0.28)
+    gal_stems = [
+        "01_portrait_neon_boston", "02_wildlife_kingfisher", "03_interface_kde_neon", "04_artwork_julia_set",
+        "05_portrait_tears_neon", "06_street_neon_hong_kong", "07_city_neon_aerial", "08_cat_siberian",
+        "09_portrait_intense_bw", "10_neon_open_sign", "11_wildlife_lynx", "12_artwork_buddhabrot",
+        "13_portrait_bearded_man",
     ]
-    for fname, ttl, sub, st, csec, tr_kind in aud_specs:
-        r = aud_map[fname]
-        vf, af = _render_audio_sequential_pair(
-            Path("demo_stocks/audio") / fname,
-            AUDIT_DIR / "audio" / f"{Path(fname).stem}_omni.wav",
-            ttl, sub,
-            _fmt_kb(r["orig_kb"]), _fmt_kb(r["omni_kb"]), f"{r['ratio_vs_wav']:.0f}× vs WAV",
-            extra_badge=f"{r['omni_kbps']:.1f} kbps · 44.1 kHz",
-            clip_sec=csec, start_sec=st,
-        )
-        add_seg(vf, af, transition=tr_kind)
-
-    # 4. 2 Diverse HD 720p Video Pairs (Synchronized Side-by-Side Playback)
-    vid_specs = [
-        ("02_nature_action.mp4", "VIDEO · ICELAND COAST 720p", "Beats H.265 CRF28 Quality at <Half the Size · 5.2× vs H.264", "wipe"),
-        ("03_static_cam_timelapse.mp4", "VIDEO · CLOUD TIMELAPSE 720p", "Static-BG Neural Lock + Motion-Adaptive Pipeline · 4.1× vs H.264", "slide"),
+    cols, rows = 5, 3  # 15 vibrant tiles: 13 unique .omni photos + 2 live moving .omni action videos!
+    tw, th = W // cols, H // rows
+    static_tiles = [
+        _cover_fit(Image.open(results["images"][st]["decoded_path"]), tw - 8, th - 8, zoom=1.04)
+        for st in gal_stems
     ]
-    for fname, ttl, sub, tr_kind in vid_specs:
-        r = vid_map[fname]
-        vf = _render_video_side_by_side_pair(
-            Path("demo_stocks/video") / fname,
-            AUDIT_DIR / "video" / f"{Path(fname).stem}_omni.mp4",
-            ttl, sub,
-            _fmt_kb(r["orig_kb"]), _fmt_kb(r["omni_kb"]), f"{r['ratio_vs_orig']:.1f}× SMALLER",
-            extra_badge=f"SSIM {r['ssim']:.3f} · {r['ratio_vs_h264']:.1f}× vs H.264",
-            sec=3.9,
-        )
-        add_seg(vf, transition=tr_kind)
+    v_skate = _read_video_frames(Path(results["video"]["04_skate_flip_6s"]["decoded_path"]), 135)
+    v_f9 = _read_video_frames(Path(results["video"]["05_falcon9_starlink_6s"]["decoded_path"]), 135)
+    n_gal = 125
+    for fi in range(n_gal):
+        canvas = np.full((H, W, 3), 8, dtype=np.uint8)
+        for idx in range(15):
+            r, c = divmod(idx, cols)
+            # Staggered kinetic tile pop-in
+            appear = _ease_out_cubic((fi - idx * 1.8) / 14.0)
+            if appear <= 0.01:
+                continue
+            if idx == 7:
+                tile = cv2.resize(v_skate[fi % len(v_skate)], (tw - 8, th - 8), interpolation=cv2.INTER_AREA)
+            elif idx == 12:
+                tile = cv2.resize(v_f9[fi % len(v_f9)], (tw - 8, th - 8), interpolation=cv2.INTER_AREA)
+            else:
+                si = idx if idx < 7 else (idx - 1 if idx < 12 else idx - 2)
+                tile = static_tiles[si % len(static_tiles)]
+            tile_f = (tile.astype(np.float32) * appear).astype(np.uint8)
+            y0, x0 = r * th + 4, c * tw + 4
+            canvas[y0 : y0 + th - 8, x0 : x0 + tw - 8] = tile_f
+        # Subtle dark center veil + crisp glowing closer fade in last 45 frames
+        if fi >= 65:
+            fade = _ease_out_cubic((fi - 65) / 22.0)
+            canvas = (canvas.astype(np.float32) * (1.0 - 0.68 * fade)).astype(np.uint8)
+            ov = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+            dr = ImageDraw.Draw(ov, "RGBA")
+            a = int(255 * fade)
+            _draw_text_shadow(dr, (W // 2, H // 2 - 44), ".omni", _font(150), fill=(52, 211, 153, a), shadow=6, anchor="mm")
+            _draw_text_shadow(dr, (W // 2, H // 2 + 78), "github.com/evan1liu/omnicodec", _font(44, mono=True), fill=(250, 250, 252, a), shadow=4, anchor="mm")
+            canvas = _composite_overlay(canvas, ov)
+        frames.append(canvas)
 
-    # 5. Grand Multi-Modality Gallery Finale + Clean CTA Card
-    add_seg(_render_gallery_finale(audit, sec=5.6), transition="wipe")
-
-    all_v = [fr for seg in segments_v for fr in seg]
-    all_a = np.concatenate(segments_a, axis=0)
+    bg_music = RAW_DIR / "lfm_high_technologic_cc0.ogg"
+    audio = mix.mix_bg_music(bg_music, start_sec=14.0, gain=0.26)
     out = OUT_DIR / "01_hero_omnicodec_showcase.mp4"
-    _write_video_with_audio(all_v, all_a, out)
+    _encode_mp4(out, frames, audio)
     return out
 
 
-# ---------------------------------------------------------------------------
-# VIDEO 2: Real-World Edge-Case Protections (~33s)
-# ---------------------------------------------------------------------------
+def render_video_2(results: dict[str, Any]) -> Path:
+    """Video 2 — Edge-Case Stress Tests (~33s): Minimalist Nike-energy, file sizes ONLY, upbeat music + SFX."""
+    frames: list[np.ndarray] = []
+    mix = AudioTimeline(40 * FPS)
 
-def render_video_2_edge_cases(audit: dict[str, Any]) -> Path:
-    img_map = {r["file"]: r for r in audit["images"]}
-    aud_map = {r["file"]: r for r in audit["audio"]}
+    mix.add_sfx_hit(0, gain=0.45)
+    for fi in range(48):
+        frames.append(_title_card("Edge Cases. Protected.", ".omni", fi / 48.0, accent_word="Protected."))
 
-    segments_v: list[list[np.ndarray]] = []
-    segments_a: list[np.ndarray] = []
-
-    def add_seg(vf: list[np.ndarray], af: np.ndarray | None = None, transition: str = "wipe") -> None:
-        if segments_v and transition != "none":
-            tr = _transition_slide(segments_v[-1][-1], vf[0], n_frames=9) if transition == "slide" else _transition_wipe(segments_v[-1][-1], vf[0], n_frames=11)
-            segments_v.append(tr)
-            segments_a.append(_silent_for(len(tr)))
-        segments_v.append(vf)
-        segments_a.append(af if af is not None else _silent_for(len(vf)))
-
-    # 1. Opener
-    add_seg(
-        _render_title_card(
-            "Built for Every Edge Case.",
-            "QR Codes · RGBA Alpha · Pixel Art · Nyquist Moiré · Stars · Stereo · Silence",
-            "REAL-WORLD ADVERSARIAL STRESS TEST",
-            sec=2.3,
-        ),
-        transition="none",
+    # 1. QR Code Embedded in Photo (full-bleed wipe + glowing scannable lock!)
+    qr = results["images"]["adv_02_photo_with_qr_badge"]
+    _render_image_wipe(
+        frames, mix, "QR Codes", Path(qr["orig_path"]), Path(qr["decoded_path"]),
+        qr["orig_bytes"], qr["omni_bytes"], hold_orig_f=24, sweep_f=20, hold_omni_f=34,
     )
 
-    # 2. Five Visual Edge-Case Guards
-    r_qr = img_map["adv_02_photo_with_qr_badge.png"]
-    qr_payload = r_qr.get("qr_payload") or "https://github.com/evan1liu/omnicodec"
-    edge_imgs = [
-        (
-            "adv_02_photo_with_qr_badge.png",
-            "EDGE GUARD · SCANNABLE QR IN PHOTO",
-            "Lossless 1-Bit QR Patch Guard · 100% Phone-Scannable Inside Neural Photo",
-            "✓ QR VERIFIED",
-            False,
-            False,
-            f"✓ LIVE QR DECODED: {qr_payload}",
-            3.3,
-            "wipe",
-        ),
-        (
-            "adv_03_rgba_transparent_sticker.png",
-            "EDGE GUARD · RGBA TRANSPARENCY",
-            "Dedicated Lossless Alpha Plane Over Checkerboard · Zero Solid-Box Destruction",
-            "✓ RGBA ALPHA",
-            True,
-            False,
-            "",
-            2.9,
-            "slide",
-        ),
-        (
-            "adv_04_pixel_art_sprite.png",
-            "EDGE GUARD · PIXEL-EXACT PIXEL ART",
-            "Discrete Palette Lossless Guard · Bit-Exact 1:1 Pixels (99.0 dB PSNR)",
-            "✓ BIT-EXACT 99 dB",
-            False,
-            True,
-            "",
-            2.9,
-            "slide",
-        ),
-        (
-            "adv_05_optical_illusion_moire.png",
-            "EDGE GUARD · NYQUIST MOIRÉ ILLUSION",
-            f"Optical-Illusion Guard · LPIPS {img_map['adv_05_optical_illusion_moire.png']['lpips_omni']:.4f} (160× Cleaner Than AVIF 0.207)",
-            f"✓ SSIM {img_map['adv_05_optical_illusion_moire.png']['ssim_omni']:.3f}",
-            False,
-            True,
-            "",
-            3.0,
-            "slide",
-        ),
-        (
-            "adv_06_starfield_night.png",
-            "EDGE GUARD · ASTROPHOTOGRAPHY STARS",
-            f"Starfield Point-Source Guard · Zero Erased 1-px Stars (PSNR {img_map['adv_06_starfield_night.png']['psnr_omni']:.1f} dB)",
-            "✓ STARS INTACT",
-            False,
-            False,
-            "",
-            2.9,
-            "slide",
-        ),
-    ]
-    for fname, ttl, sub, badge, chk, near, callout, dur, tr_kind in edge_imgs:
-        r = img_map[fname]
-        orig_raw = Image.open(Path("demo_stocks/adversarial/images") / fname)
-        omni_im = Image.open(AUDIT_DIR / "images" / f"{Path(fname).stem}_omni.png")
-        vf = _render_image_side_by_side_pair(
-            orig_raw, omni_im, ttl, sub,
-            _fmt_kb(r["orig_kb"]), _fmt_kb(r["omni_kb"]), f"{r['ratio']:.1f}× SMALLER",
-            extra_badge=badge, badge_color=ACCENT,
-            sec=dur, checkerboard=chk, nearest=near, bottom_callout=callout,
-        )
-        add_seg(vf, transition=tr_kind)
+    # 2. Transparency (RGBA cutout over sleek crisp studio checkerboard!)
+    alpha_rec = results["images"]["adv_03_rgba_transparent_sticker"]
+    def _on_checker(p: Path) -> np.ndarray:
+        im = Image.open(p).convert("RGBA")
+        # Build crisp 32px dark-mode studio checkerboard
+        yy, xx = np.mgrid[0:H, 0:W]
+        chk = (((xx // 36) + (yy // 36)) % 2).astype(np.uint8)
+        bg = np.where(chk[:, :, None] == 0, 26, 38).astype(np.uint8)
+        bg = np.repeat(bg, 3, axis=2)
+        bg_im = Image.fromarray(bg, mode="RGB").convert("RGBA")
+        sc = min((W * 0.65) / im.width, (H * 0.65) / im.height)
+        rs = im.resize((int(im.width * sc), int(im.height * sc)), Image.Resampling.LANCZOS)
+        bg_im.alpha_composite(rs, ((W - rs.width) // 2, (H - rs.height) // 2))
+        return np.asarray(bg_im.convert("RGB"), dtype=np.uint8)
 
-    # 3. True Wide Stereo Audio (L: Piano / R: Guitar)
-    r_st = aud_map["adv_01_true_stereo_split.wav"]
-    vf, af = _render_audio_sequential_pair(
-        Path("demo_stocks/adversarial/audio/adv_01_true_stereo_split.wav"),
-        AUDIT_DIR / "audio" / "adv_01_true_stereo_split_omni.wav",
-        "EDGE GUARD · TRUE WIDE STEREO",
-        "Peak-Normalized Mid/Side Neural Stereo · Zero Mono Collapse or Phase Swirl",
-        _fmt_kb(r_st["orig_kb"]), _fmt_kb(r_st["omni_kb"]), f"{r_st['ratio_vs_wav']:.0f}× vs WAV",
-        extra_badge=f"✓ TRUE STEREO · {r_st['omni_kbps']:.1f}k", badge_color=ACCENT,
-        clip_sec=2.6, start_sec=1.0, show_stereo_meters=True,
-    )
-    add_seg(vf, af, transition="wipe")
+    ao, ad = _on_checker(Path(alpha_rec["orig_path"])), _on_checker(Path(alpha_rec["decoded_path"]))
+    mix.add_sfx_whoosh(len(frames) + 20, dur_s=0.35, gain=0.25)
+    for fi in range(72):
+        sx = W if fi < 22 else (0 if fi >= 42 else int(round(W * (1.0 - _ease_in_out_cubic((fi - 22) / 20.0)))))
+        frames.append(_draw_vertical_wipe_frame(ao, ad, sx, "Transparency", alpha_rec["orig_bytes"], alpha_rec["omni_bytes"]))
 
-    # 4. Dead Silence Gating (Clean complete spoken phrase -> 1.5s of -120 dB Dead Silence!)
-    r_sil = aud_map["adv_04_speech_with_dead_silence.wav"]
-    sil_db = r_sil.get("silence_floor_db", -120.0)
-    vf, af = _render_audio_sequential_pair(
-        Path("demo_stocks/adversarial/audio/adv_04_speech_with_dead_silence.wav"),
-        AUDIT_DIR / "audio" / "adv_04_speech_with_dead_silence_omni.wav",
-        "EDGE GUARD · SILENCE-FRAME GATING",
-        f"Measured Silence Floor: {sil_db:.1f} dB · Zero Neural Breathing or Hiss",
-        _fmt_kb(r_sil["orig_kb"]), _fmt_kb(r_sil["omni_kb"]), f"{r_sil['ratio_vs_wav']:.0f}× vs WAV",
-        extra_badge=f"✓ FLOOR {sil_db:.0f} dB", badge_color=ACCENT,
-        clip_sec=3.0, start_sec=0.50, silence_gate_callout=True,
-    )
-    add_seg(vf, af, transition="slide")
+    # 3. Pixel Art (crisp nearest-neighbor 1:1 exact grid!)
+    px_rec = results["images"]["adv_04_pixel_art_sprite"]
+    def _pixel_stage(p: Path) -> np.ndarray:
+        im = Image.open(p).convert("RGB")
+        bg = np.full((H, W, 3), 12, dtype=np.uint8)
+        sc = max(1, min((W - 360) // im.width, (H - 280) // im.height))
+        rs = im.resize((im.width * sc, im.height * sc), Image.Resampling.NEAREST)
+        y0, x0 = (H - rs.height) // 2, (W - rs.width) // 2
+        bg[y0 : y0 + rs.height, x0 : x0 + rs.width] = np.asarray(rs, dtype=np.uint8)
+        return bg
 
-    # 5. Closer
-    add_seg(
-        _render_title_card(
-            "Zero Weak Spots.",
-            "57 / 57 Real-Stock & Adversarial Tests Passed on Unified .omni",
-            "VERIFIED EDGE-CASE PROTECTION",
-            sec=2.4,
-            footer_pill="github.com/evan1liu/omnicodec",
-        ),
-        transition="wipe",
+    po, pd = _pixel_stage(Path(px_rec["orig_path"])), _pixel_stage(Path(px_rec["decoded_path"]))
+    mix.add_sfx_whoosh(len(frames) + 20, dur_s=0.35, gain=0.25)
+    for fi in range(72):
+        sx = W if fi < 22 else (0 if fi >= 42 else int(round(W * (1.0 - _ease_in_out_cubic((fi - 22) / 20.0)))))
+        frames.append(_draw_vertical_wipe_frame(po, pd, sx, "Pixel Art", px_rec["orig_bytes"], px_rec["omni_bytes"]))
+
+    # 4. Optical Illusions (show crushed JPEG vs razor-sharp .omni at exact same KB!)
+    moi = results["images"]["adv_05_optical_illusion_moire"]
+    jpg_b = moi["baselines"]["JPEG"]
+    mj = _cover_fit(Image.open(jpg_b["path"]), W, H, zoom=1.0)
+    md = _cover_fit(Image.open(moi["decoded_path"]), W, H, zoom=1.0)
+    mix.add_sfx_whoosh(len(frames) + 22, dur_s=0.35, gain=0.25)
+    for fi in range(78):
+        sx = W if fi < 24 else (0 if fi >= 44 else int(round(W * (1.0 - _ease_in_out_cubic((fi - 24) / 20.0)))))
+        frames.append(_draw_vertical_wipe_frame(mj, md, sx, "Optical Illusions", jpg_b["bytes"], moi["omni_bytes"], left_label="JPEG", right_label=".omni"))
+
+    # 5. Starfields (tiny 1-pixel stars preserved!)
+    st_rec = results["images"]["adv_06_starfield_night"]
+    _render_image_wipe(
+        frames, mix, "Starfields", Path(st_rec["orig_path"]), Path(st_rec["decoded_path"]),
+        st_rec["orig_bytes"], st_rec["omni_bytes"], hold_orig_f=22, sweep_f=20, hold_omni_f=30,
     )
 
-    all_v = [fr for seg in segments_v for fr in seg]
-    all_a = np.concatenate(segments_a, axis=0)
+    # 6. Wide Stereo (continuous Original -> .omni switch with independent Left & Right meters!)
+    ste = results["audio"]["adv_01_true_stereo_split"]
+    mix.add_sfx_hit(len(frames), gain=0.28)
+    _render_continuous_audio_segment(
+        frames, mix, "Wide Stereo",
+        [("Original", Path(ste["orig_path"]), ste["orig_bytes"], False),
+         (".omni", Path(ste["decoded_path"]), ste["omni_bytes"], True)],
+        total_sec=4.6, stereo_meters=True,
+    )
+
+    # 7. Dead Silence (continuous Original -> .omni switch!)
+    sil = results["audio"]["adv_04_speech_with_dead_silence"]
+    mix.add_sfx_hit(len(frames), gain=0.28)
+    _render_continuous_audio_segment(
+        frames, mix, "Pure Silence",
+        [("Original", Path(sil["orig_path"]), sil["orig_bytes"], False),
+         (".omni", Path(sil["decoded_path"]), sil["omni_bytes"], True)],
+        total_sec=4.6,
+    )
+
+    # Closer
+    mix.add_sfx_hit(len(frames), gain=0.45)
+    for fi in range(54):
+        frames.append(_title_card("Zero Weak Spots.", "github.com/evan1liu/omnicodec", fi / 54.0, accent_word="Zero"))
+
+    bg_music = RAW_DIR / "lfm_high_technologic_cc0.ogg"
+    audio = mix.mix_bg_music(bg_music, start_sec=38.0, gain=0.25)
     out = OUT_DIR / "02_edge_cases_stress_test.mp4"
-    _write_video_with_audio(all_v, all_a, out)
+    _encode_mp4(out, frames, audio)
     return out
 
 
-# ---------------------------------------------------------------------------
-# VIDEO 3: Head-to-Head Matched-KB Showdown vs All Codecs (~31s)
-# ---------------------------------------------------------------------------
+def render_video_3(results: dict[str, Any]) -> Path:
+    """Video 3 — Head-to-Head vs All Codecs (~40s):
+    STRICTLY ORIGINAL FIRST -> ONE FORMAT AT A TIME, FULL-SCREEN, GIANT LEGIBLE LABELS, FILE SIZES ONLY!
+    """
+    frames: list[np.ndarray] = []
+    mix = AudioTimeline(46 * FPS)
 
-def render_video_3_head_to_head(audit: dict[str, Any]) -> Path:
-    img_map = {r["file"]: r for r in audit["images"]}
-    aud_map = {r["file"]: r for r in audit["audio"]}
-    vid_map = {r["file"]: r for r in audit["video"]}
+    mix.add_sfx_hit(0, gain=0.45)
+    for fi in range(48):
+        frames.append(_title_card("Same Size. No Contest.", ".omni vs everything", fi / 48.0, accent_word="No Contest."))
 
-    segments_v: list[list[np.ndarray]] = []
-    segments_a: list[np.ndarray] = []
-
-    def add_seg(vf: list[np.ndarray], af: np.ndarray | None = None, transition: str = "wipe") -> None:
-        if segments_v and transition != "none":
-            tr = _transition_slide(segments_v[-1][-1], vf[0], n_frames=9) if transition == "slide" else _transition_wipe(segments_v[-1][-1], vf[0], n_frames=11)
-            segments_v.append(tr)
-            segments_a.append(_silent_for(len(tr)))
-        segments_v.append(vf)
-        segments_a.append(af if af is not None else _silent_for(len(vf)))
-
-    # 1. Opener
-    add_seg(
-        _render_title_card(
-            ".omni vs Everything.",
-            "Matched File Size: JPEG · WebP · AVIF · Opus · MP3 · H.264 · H.265",
-            "HEAD-TO-HEAD BENCHMARK",
-            sec=2.1,
-        ),
-        transition="none",
-    )
-
-    # 2. Two 2x2 Matched-KB 4-Way Zoomed Image Crop Showdowns
-    crop_specs = [
-        (
-            "12_photo_lion_wildlife.jpg",
-            "SAME FILE SIZE · WILDLIFE FUR",
-            (0.22, 0.16, 0.76, 0.84),
-            "2× Zoom · Eyes, Whiskers & Fur · Identical Exact File Size",
-            "wipe",
-        ),
-        (
-            "23_photo_street_sign_text.jpg",
-            "SAME FILE SIZE · SIGNAGE & TEXT",
-            (0.01, 0.03, 0.45, 0.65),
-            "2.3× Zoom · Sharp Highway Sign Text · Identical Exact File Size",
-            "slide",
-        ),
+    # 1 & 2. Images: Original FIRST -> JPEG -> WebP -> AVIF -> .omni (ONE AT A TIME, zoomed detail so every artifact screams!)
+    img_showdowns = [
+        ("Neon Street", "06_street_neon_hong_kong", 2.1, 0.48, 0.44),
+        ("Neon Portrait", "05_portrait_tears_neon", 1.85, 0.50, 0.38),
     ]
-    for fname, ttl, (fx1, fy1, fx2, fy2), sub, tr_kind in crop_specs:
-        r = img_map[fname]
-        orig_rgb, _, _ = load_image_with_edge_metadata(Path("demo_stocks/images") / fname)
-        omni_im = Image.open(AUDIT_DIR / "images" / f"{Path(fname).stem}_omni.png").convert("RGB")
-        target_b = int(round(r["omni_kb"] * 1024))
-        jm, _, _ = make_matched_size_baseline(orig_rgb, target_b, fmt="JPEG")
-        wm, _, _ = make_matched_size_baseline(orig_rgb, target_b, fmt="WEBP")
-        am, _, _ = make_matched_size_baseline(orig_rgb, target_b, fmt="AVIF")
-
-        cw, ch = orig_rgb.width, orig_rgb.height
-        box = (int(cw * fx1), int(ch * fy1), int(cw * fx2), int(ch * fy2))
-        qw = (W - 96) // 2
-        qh = (H - HUD_H - 72) // 2
-        kb_s = _fmt_kb(r["omni_kb"])
-
-        quads = [
-            (jm.crop(box), f"JPEG · {kb_s}", f"LPIPS {r['lpips_jpeg']:.4f} ({r['lpips_jpeg']/max(r['lpips_omni'],1e-4):.1f}× worse)", ROSE),
-            (wm.crop(box), f"WEBP · {kb_s}", f"LPIPS {r['lpips_webp']:.4f} ({r['lpips_webp']/max(r['lpips_omni'],1e-4):.1f}× worse)", AMBER),
-            (am.crop(box), f"AVIF · {kb_s}", f"LPIPS {r['lpips_avif']:.4f} ({r['lpips_avif']/max(r['lpips_omni'],1e-4):.1f}× worse)", CYAN),
-            (omni_im.crop(box), f".OMNI · {kb_s}", f"LPIPS {r['lpips_omni']:.4f}  ★ WINNER", ACCENT),
+    for cat, stem, zm, cx, cy in img_showdowns:
+        rec = results["images"][stem]
+        steps = [
+            ("Original", Path(rec["orig_path"]), rec["orig_bytes"], False, 48),
+            ("JPEG", Path(rec["baselines"]["JPEG"]["path"]), rec["baselines"]["JPEG"]["bytes"], False, 44),
+            ("WebP", Path(rec["baselines"]["WEBP"]["path"]), rec["baselines"]["WEBP"]["bytes"], False, 44),
+            ("AVIF", Path(rec["baselines"]["AVIF"]["path"]), rec["baselines"]["AVIF"]["bytes"], False, 44),
+            (".omni", Path(rec["decoded_path"]), rec["omni_bytes"], True, 60),
         ]
+        for s_i, (lbl, pth, fbytes, is_omni, dur_f) in enumerate(steps):
+            img_rgb = _cover_fit(Image.open(pth), W, H, zoom=zm, cx=cx, cy=cy)
+            if s_i == 0:
+                mix.add_sfx_hit(len(frames), gain=0.35)
+            elif is_omni:
+                mix.add_sfx_hit(len(frames), gain=0.40)
+                mix.add_sfx_chime(len(frames) + 2, gain=0.22)
+            else:
+                mix.add_sfx_click(len(frames), bright=False, gain=0.30)
 
-        canvas = np.full((H, W, 3), BG, dtype=np.uint8)
-        for idx, (qim, _, _, _) in enumerate(quads):
-            ri, ci = divmod(idx, 2)
-            x0 = 32 + ci * (qw + 32)
-            y0 = HUD_H + 24 + ri * (qh + 24)
-            canvas[y0 : y0 + qh, x0 : x0 + qw] = _fit_cover(qim, qw, qh)
+            for fi in range(dur_f):
+                fr = _apply_scrims(img_rgb, top_alpha=0.48, bot_alpha=0.60)
+                ov = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+                dr = ImageDraw.Draw(ov, "RGBA")
+                _draw_text_shadow(dr, (68, 56), cat.upper(), _font(64), fill=(255, 255, 255, 255), shadow=4)
+                # Giant, unmistakably legible single-format badge (format name + file size ONLY!)
+                _draw_pill(ov, (68, H - 54), lbl, _fmt_size(fbytes), accent=is_omni, align_right=False, big=True)
+                frames.append(_composite_overlay(fr, ov))
 
-        canvas = _draw_top_hud(
-            canvas, ttl, sub,
-            _fmt_kb(r["orig_kb"]), kb_s, f"{r['ratio']:.1f}× SMALLER",
-            extra_badge=f"{r['lpips_avif']/max(r['lpips_omni'],1e-4):.1f}× BETTER vs AVIF",
-            badge_color=ACCENT,
-        )
-        im = Image.fromarray(canvas)
-        d = ImageDraw.Draw(im, "RGBA")
-        f_qb = _font(19, mono=True, weight="Bold")
-        for idx, (_, ql, qm, qcol) in enumerate(quads):
-            ri, ci = divmod(idx, 2)
-            x0 = 32 + ci * (qw + 32)
-            y0 = HUD_H + 24 + ri * (qh + 24)
-            is_win = idx == 3
-            d.rectangle([(x0, y0), (x0 + qw, y0 + qh)], outline=(*qcol, 245 if is_win else 120), width=4 if is_win else 2)
-            txt = f"{ql}   |   {qm}"
-            tw_q, _ = _text_size(d, txt, f_qb)
-            bw_q = min(qw - 24, tw_q + 30)
-            d.rounded_rectangle([(x0 + 12, y0 + 12), (x0 + 12 + bw_q, y0 + 58)], radius=10, fill=(8, 9, 14, 232), outline=(*qcol, 215), width=2 if is_win else 1)
-            _draw_text_centered(d, x0 + 12 + bw_q // 2, y0 + 35, txt, (*qcol, 255), f_qb)
-
-        fr_base = np.asarray(im.convert("RGB"))
-        # Subtle pulse on the winner outline so the viewer's eye snaps right to .OMNI
-        n_q = int(round(3.6 * FPS))
-        add_seg([fr_base] * n_q, transition=tr_kind)
-
-    # 3. Animated 22-Image Aggregate Bar Chart (All Real-Stock Images at Identical KB)
-    real_imgs = [r for r in audit["images"] if not r["file"].startswith("adv_")]
-    avg_o = float(np.mean([r["lpips_omni"] for r in real_imgs]))
-    avg_a = float(np.mean([r["lpips_avif"] for r in real_imgs]))
-    avg_w = float(np.mean([r["lpips_webp"] for r in real_imgs]))
-    avg_j = float(np.mean([r["lpips_jpeg"] for r in real_imgs]))
-
-    n_bar = int(round(3.5 * FPS))
-    bar_frames = []
-    f_bt = _font(28, weight="Bold")
-    f_bv = _font(25, mono=True, weight="Bold")
-    for i in range(n_bar):
-        p = _ease_out_cubic(min(1.0, i / (FPS * 0.85)))
-        canvas = np.full((H, W, 3), BG, dtype=np.uint8)
-        im = Image.fromarray(canvas)
-        d = ImageDraw.Draw(im, "RGBA")
-        d.rectangle([(0, 0), (W, 3)], fill=(*ACCENT, 220))
-        d.text((84, 72), "VERIFIED IMAGE BENCHMARK · ALL 22 REAL-STOCK IMAGES AT IDENTICAL FILE SIZE", fill=(*ACCENT, 255), font=_font(21, mono=True, weight="Bold"))
-        d.text((84, 114), "Mean Perceptual Distortion (LPIPS ↓ · Lower = Closer to Original)", fill=(*WHITE, 255), font=_font(44, weight="Bold"))
-
-        bars_data = [
-            (".omni (Unified Neural)", avg_o, ACCENT),
-            ("AVIF (Matched KB)", avg_a, CYAN),
-            ("WebP (Matched KB)", avg_w, AMBER),
-            ("JPEG (Matched KB)", avg_j, ROSE),
-        ]
-        max_v = max(avg_j * 1.08, 0.16)
-        for bi, (lbl, val, col) in enumerate(bars_data):
-            y = 250 + bi * 145
-            d.text((84, y + 10), lbl, fill=(*WHITE, 255), font=f_bt)
-            bw_max = 920
-            bw = int(max(18, (val / max_v) * bw_max * p))
-            d.rounded_rectangle([(490, y), (490 + bw, y + 64)], radius=12, fill=(*col, 240))
-            note = f"{val:.4f}  ★ WINNER" if bi == 0 else f"{val:.4f}  ({val / max(avg_o, 1e-4):.1f}× higher error)"
-            d.text((512 + bw, y + 16), note, fill=(*col, 255), font=f_bv)
-
-        d.rounded_rectangle([(84, 868), (W - 84, 988)], radius=18, fill=(16, 18, 25, 250), outline=(*ACCENT, 130), width=1)
-        _draw_text_centered(
-            d, W // 2, 928,
-            f"Across all 34 images (incl. 12 adversarial):  .omni {np.mean([r['lpips_omni'] for r in audit['images']]):.4f}  vs  AVIF {np.mean([r['lpips_avif'] for r in audit['images']]):.4f} (4.3×)  ·  JPEG {np.mean([r['lpips_jpeg'] for r in audit['images']]):.4f} (10.0×)",
-            (*WHITE, 255),
-            _font(22, mono=True, weight="Bold"),
-        )
-        bar_frames.append(np.asarray(im.convert("RGB")))
-    add_seg(bar_frames, transition="wipe")
-
-    # 4. Audio Showdown vs Opus & MP3 (Live Original -> .omni + 100% To-Scale Real MSpecL1 Bars!)
-    r_orch = aud_map["06_music_orchestra.wav"]
-    real_aud_rows = [r for r in audit["audio"] if not r["file"].startswith("adv_")]
-    m_omni_avg = float(np.mean([r["mspec_omni"] for r in real_aud_rows]))
-    m_opus_avg = float(np.mean([r["mspec_opus_match"] for r in real_aud_rows]))
-    m_mp3_avg = float(np.mean([r["mspec_mp3_32k"] for r in real_aud_rows]))
-    aud_bars = [
-        (".omni (15.3k avg · 46× WAV)", f"{m_omni_avg:.4f}  ★ WINNER (smallest & cleanest)", m_omni_avg, ACCENT),
-        ("Opus @ matched (15.4k avg)", f"{m_opus_avg:.4f}  ({(m_opus_avg/m_omni_avg - 1)*100:.0f}% higher distortion)", m_opus_avg, CYAN),
-        ("MP3 @ 32k min (2.0× larger)", f"{m_mp3_avg:.4f}  ({(m_mp3_avg/m_omni_avg - 1)*100:.0f}% higher error @ 2× KB)", m_mp3_avg, ROSE),
-    ]
-    vf, af = _render_audio_sequential_pair(
-        Path("demo_stocks/audio/06_music_orchestra.wav"),
-        AUDIT_DIR / "audio" / "06_music_orchestra_omni.wav",
-        "AUDIO SHOWDOWN · .OMNI vs OPUS & MP3",
-        f"Symphony Orchestra · .omni {r_orch['omni_kbps']:.1f} kbps beats Opus 32k at half the size (44× vs WAV)",
-        _fmt_kb(r_orch["orig_kb"]), _fmt_kb(r_orch["omni_kb"]), f"{r_orch['ratio_vs_wav']:.0f}× vs WAV",
-        extra_badge="BEATS OPUS 32K", badge_color=ACCENT,
-        clip_sec=3.0, start_sec=1.0,
-        comparison_bars=aud_bars,
+    # 3. Audio: Original FIRST -> MP3 -> Opus -> .omni (ONE AT A TIME, continuous non-repeating 10s track!)
+    aud = results["audio"]["03_electro_beat_10s"]
+    mix.add_sfx_hit(len(frames), gain=0.32)
+    _render_continuous_audio_segment(
+        frames, mix, "Studio Audio",
+        [
+            ("Original", Path(aud["orig_path"]), aud["orig_bytes"], False),
+            ("MP3", Path(aud["baselines"]["MP3"]["decoded"]), aud["baselines"]["MP3"]["bytes"], False),
+            ("Opus", Path(aud["baselines"]["OPUS"]["decoded"]), aud["baselines"]["OPUS"]["bytes"], False),
+            (".omni", Path(aud["decoded_path"]), aud["omni_bytes"], True),
+        ],
+        total_sec=9.6,
     )
-    add_seg(vf, af, transition="wipe")
 
-    # 5. Video Showdown vs H.264 & H.265 (Real Matched ~200 KB Live Crops + Standard Size Bars!)
-    r_vid = vid_map["02_nature_action.mp4"]
-    vf_vid = _render_video_3way_showdown(
-        Path("demo_stocks/video/02_nature_action.mp4"),
-        AUDIT_DIR / "video" / "02_nature_action_omni.mp4",
-        r_vid,
-        sec=4.4,
+    # 4. Video: Original FIRST -> H.264 -> H.265 -> .omni (ONE AT A TIME, full-screen continuous 10s WITH REAL AUDIO!)
+    vid = results["video"]["03_fireworks_kamakura_10s"]
+    mix.add_sfx_hit(len(frames), gain=0.32)
+    _render_continuous_video_segment(
+        frames, mix, "Fireworks Video",
+        [
+            ("Original", Path(vid["orig_path"]), vid["orig_bytes"], False),
+            ("H.264", Path(vid["baselines"]["H264"]["path"]), vid["baselines"]["H264"]["bytes"], False),
+            ("H.265", Path(vid["baselines"]["H265"]["path"]), vid["baselines"]["H265"]["bytes"], False),
+            (".omni", Path(vid["decoded_path"]), vid["omni_bytes"], True),
+        ],
+        total_sec=9.6, sweep_wipe=False,
     )
-    add_seg(vf_vid, transition="wipe")
 
-    # 6. Grand All-Codec Scorecard + CTA
-    real_aud = [r for r in audit["audio"] if not r["file"].startswith("adv_")]
-    real_vid = [r for r in audit["video"] if not r["file"].startswith("adv_")]
-    avg_a_omni = float(np.mean([r["mspec_omni"] for r in real_aud]))
-    avg_a_opus = float(np.mean([r["mspec_opus_match"] for r in real_aud]))
-    avg_a_mp3 = float(np.mean([r["mspec_mp3_32k"] for r in real_aud]))
-    avg_v_h264 = float(np.mean([r["ratio_vs_h264"] for r in real_vid]))
-    avg_v_h265 = float(np.mean([r["ratio_vs_h265"] for r in real_vid]))
-    avg_v_ssim = float(np.mean([r["ssim"] for r in real_vid]))
+    # Bold clean closer
+    mix.add_sfx_hit(len(frames), gain=0.45)
+    for fi in range(54):
+        frames.append(_title_card(".omni", "github.com/evan1liu/omnicodec", fi / 54.0, accent_word=".omni"))
 
-    n_sc = int(round(3.8 * FPS))
-    sc_frames = []
-    for i in range(n_sc):
-        p = _ease_out_cubic(min(1.0, i / (FPS * 0.75)))
-        canvas = np.full((H, W, 3), BG, dtype=np.uint8)
-        im = Image.fromarray(canvas)
-        d = ImageDraw.Draw(im, "RGBA")
-        d.rectangle([(0, 0), (W, 3)], fill=(*ACCENT, 220))
-        _draw_text_centered(d, W // 2, 82, "57-FILE EMPIRICAL AUDIT · REAL-STOCK SUMMARY", (*ACCENT, 255), _font(22, mono=True, weight="Bold"))
-        _draw_text_centered(d, W // 2, 146, "One Format Beats Every Modality Specialist.", (*WHITE, 255), _font(54, weight="Bold"))
-
-        cols_data = [
-            (
-                "IMAGES",
-                "vs JPEG · WebP · AVIF",
-                f"{avg_a / max(avg_o, 1e-4):.1f}×",
-                "Lower LPIPS vs AVIF",
-                [
-                    f".omni  : {avg_o:.4f} LPIPS ★",
-                    f"AVIF   : {avg_a:.4f} ({avg_a/avg_o:.1f}× worse)",
-                    f"WebP   : {avg_w:.4f} ({avg_w/avg_o:.1f}× worse)",
-                    f"JPEG   : {avg_j:.4f} ({avg_j/avg_o:.1f}× worse)",
-                ],
-                ACCENT,
-            ),
-            (
-                "AUDIO",
-                "vs Opus · MP3",
-                "44–83×",
-                "Smaller Than WAV",
-                [
-                    f".omni  : {avg_a_omni:.4f} (15.3k) ★",
-                    f"Opus   : {avg_a_opus:.4f} (same kbps)",
-                    f"MP3 32k: {avg_a_mp3:.4f} (2.1× larger)",
-                    f"MP3 128: 8×–10× larger files",
-                ],
-                CYAN,
-            ),
-            (
-                "VIDEO",
-                "vs H.264 · H.265",
-                f"{avg_v_h264:.1f}×",
-                "Smaller Than H.264",
-                [
-                    f"vs H.264 CRF23: {avg_v_h264:.1f}× smaller ★",
-                    f"vs H.265 CRF28: {avg_v_h265:.1f}× smaller ★",
-                    f"Mean SSIM     : {avg_v_ssim:.4f}",
-                    f"Matches H.265 quality @ half KB",
-                ],
-                AMBER,
-            ),
-        ]
-        cw_card = 560
-        gap_c = 36
-        start_x = (W - (3 * cw_card + 2 * gap_c)) // 2
-        for ci, (ct, cs, big, big_lbl, lines, ccol) in enumerate(cols_data):
-            x1 = start_x + ci * (cw_card + gap_c)
-            y1 = int(236 + (1.0 - p) * (28 + ci * 14))
-            x2 = x1 + cw_card
-            y2 = y1 + 590
-            d.rounded_rectangle([(x1, y1), (x2, y2)], radius=24, fill=(17, 19, 27, 250), outline=(*ccol, 180), width=2)
-            d.text((x1 + 36, y1 + 32), ct, fill=(*ccol, 255), font=_font(24, mono=True, weight="Bold"))
-            d.text((x1 + 36, y1 + 66), cs, fill=(*MUTED, 255), font=_font(22, weight="Medium"))
-            d.text((x1 + 36, y1 + 126), big, fill=(*WHITE, 255), font=_font(76, weight="Bold"))
-            d.text((x1 + 36, y1 + 216), big_lbl, fill=(*ccol, 255), font=_font(24, weight="Semibold"))
-            d.line([(x1 + 36, y1 + 272), (x2 - 36, y1 + 272)], fill=(255, 255, 255, 28), width=1)
-            for li, ln in enumerate(lines):
-                d.text((x1 + 36, y1 + 300 + li * 62), ln, fill=(*WHITE, 255 if li == 0 else 210), font=_font(22, mono=True, weight="Bold" if li == 0 else "Regular"))
-
-        # Bottom CTA pill
-        link = "github.com/evan1liu/omnicodec"
-        f_lk = _font(28, mono=True, weight="Bold")
-        lw, _ = _text_size(d, link, f_lk)
-        d.rounded_rectangle([(W // 2 - lw // 2 - 36, 906), (W // 2 + lw // 2 + 36, 974)], radius=16, fill=(*ACCENT, 255))
-        _draw_text_centered(d, W // 2, 940, link, (*ACCENT_DARK, 255), f_lk)
-
-        sc_frames.append(np.asarray(im.convert("RGB")))
-    add_seg(sc_frames, transition="wipe")
-
-    all_v = [fr for seg in segments_v for fr in seg]
-    all_a = np.concatenate(segments_a, axis=0)
+    bg_music = RAW_DIR / "lfm_high_technologic_cc0.ogg"
+    audio = mix.mix_bg_music(bg_music, start_sec=80.0, gain=0.25)
     out = OUT_DIR / "03_head_to_head_vs_all_codecs.mp4"
-    _write_video_with_audio(all_v, all_a, out)
+    _encode_mp4(out, frames, audio)
     return out
+
+
+def render_all(only: str = "") -> None:
+    results = json.loads(RESULTS_JSON.read_text())
+    if only in ("", "1"):
+        render_video_1(results)
+    if only in ("", "2"):
+        render_video_2(results)
+    if only in ("", "3"):
+        render_video_3(results)
+
+
+def verify_all() -> None:
+    VERIFY_DIR.mkdir(parents=True, exist_ok=True)
+    for name in ("01_hero_omnicodec_showcase.mp4", "02_edge_cases_stress_test.mp4", "03_head_to_head_vs_all_codecs.mp4"):
+        p = OUT_DIR / name
+        if not p.exists():
+            continue
+        info = _run(["ffprobe", "-v", "error", "-show_entries", "format=duration,size", "-of", "default=noprint_wrappers=1", str(p)]).stdout.decode()
+        vol = subprocess.run(["ffmpeg", "-i", str(p), "-af", "volumedetect", "-f", "null", "-"], capture_output=True, text=True).stderr
+        peaks = [ln.strip() for ln in vol.splitlines() if "max_volume" in ln or "mean_volume" in ln]
+        _log(f"VERIFY {name}: {info.strip().replace(chr(10), ' | ')} | {' | '.join(peaks)}")
+        sheet = VERIFY_DIR / f"{p.stem}_sheet.png"
+        _run(["ffmpeg", "-y", "-v", "error", "-i", str(p), "-vf", "fps=1/3,scale=480:270,tile=4x4", "-frames:v", "1", str(sheet)])
+        _log(f"  saved contact sheet -> {sheet}")
+
+
+# --------------------------------------------------------------------------------------------
+# CLI
+# --------------------------------------------------------------------------------------------
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--stage", choices=["download", "prepare", "encode", "render", "verify", "all"], default="all")
+    ap.add_argument("--only", default="", help="render only one video: 1|2|3")
+    ap.add_argument("--force", action="store_true")
+    args = ap.parse_args()
+    if args.stage in ("download", "all"):
+        download_assets()
+    if args.stage in ("prepare", "all"):
+        prepare_assets()
+    if args.stage in ("encode", "all"):
+        encode_assets(force=args.force)
+    if args.stage in ("render", "all"):
+        from_render = globals().get("render_all")
+        if from_render is None:
+            raise SystemExit("render stage not available in this build")
+        from_render(only=args.only)
+    if args.stage in ("verify", "all"):
+        from_verify = globals().get("verify_all")
+        if from_verify is None:
+            raise SystemExit("verify stage not available in this build")
+        from_verify()
 
 
 if __name__ == "__main__":
-    audit = json.loads(Path("benchmark_results/full_audit_57.json").read_text())
-    render_video_1_hero(audit)
-    render_video_2_edge_cases(audit)
-    render_video_3_head_to_head(audit)
-    print("\n=== ALL 3 X THREAD DEMO VIDEOS RENDERED IN x_demo_videos/ ===", flush=True)
+    main()
