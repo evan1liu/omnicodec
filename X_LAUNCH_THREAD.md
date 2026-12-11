@@ -1,0 +1,61 @@
+# OmniCodec (`.omni`) — X Launch Thread Draft
+
+> **Note:** Numeric placeholders marked `[PENDING_FINAL_AUDIT]` will be filled strictly with verified post-training Option-B Stage-5 (`2,500+` file zero-shot audit + `Qwen3-VL` critic) measurements before posting.
+
+---
+
+### Tweet 1 — The Hero Drop (Attach `01_hero_omnicodec_showcase.mp4`)
+
+One file format (`.omni`).
+One generalized Dual-System neural codec per modality (Images, Audio, Video).
+Zero hardcoded category splitters. Zero hand-patched edge cases.
+
+Trained end-to-end with real human psychophysics (`ColorVideoVDP`), real human eye-tracking (`DeepGazeIIE`), 1.13M human artifact ratings (`PIPAL`), human audio JND (`CDPAM`), and `SigLIP-2` / `WavLM` foundation encoders.
+
+Open-source & live to try: https://github.com/evan1liu/omnicodec
+
+---
+
+### Tweet 2 — Zero-Shot Generalization, Not Edge-Case Whack-a-Mole (Attach `02_edge_cases_stress_test.mp4`)
+
+Traditional codecs and brittle routers break the second real media gets messy: QR codes, pixel art, optical illusions, Display P3 wide gamut, alpha transparency, night skies, technical blueprints, tiny multilingual text.
+
+Inspired by robotics VLAs (System 2 + System 1):
+- **Encode time:** Frozen `SigLIP-2 NaFlex` steers per-block spatial bit allocation + a sparse `8×` detail residual (`1 byte` when idle).
+- **Decode time:** **Zero VLM loaded** — fast, deterministic, bit-exact Rust `rANS` across CUDA, x86, and Apple Silicon.
+
+Trained strictly on open-world real media — multilingual scripts, QR codes, blueprints, pixel art, and illusions are tested **zero-shot**.
+
+---
+
+### Tweet 3 — Honest Head-to-Head at Matched Human Quality (Attach `03_head_to_head_vs_all_codecs.mp4`)
+
+No cherry-picked low-bitrate screenshots. Every comparison matches real-world perceptual quality against `JPEG`, `WebP`, `AVIF`, `MP3`, `Opus`, `H.264`, and `H.265` — reporting honest ratios **vs. the original file**:
+
+- **Images (`OmniImage-V3`):** `[PENDING_FINAL_AUDIT]`
+- **Audio (`OmniAudio-V3` 44.1 kHz Stereo):** `[PENDING_FINAL_AUDIT]`
+- **Video (`OmniVideo-N2` 27.8M from-scratch DCVC-DC):** `[PENDING_FINAL_AUDIT]`
+- **2,500+ File Zero-Shot Multi-Modal Audit + `Qwen3-VL` Worst-Crop Critic:** `[PENDING_FINAL_AUDIT]`
+
+---
+
+### Tweet 4 — How It Actually Works (Attach `04_how_omnicodec_works_3b1b.mp4`)
+
+Want to understand *how* an asymmetric Dual-System neural codec + bit-exact `rANS` entropy coder beats 30-year-old hand-crafted transforms without hallucinating pixels?
+
+Full 7-minute visual walkthrough from first principles (3Blue1Brown / Welch Labs style):
+
+---
+
+### Tweet 5 — Try It Yourself / Reproducible Code & Weights
+
+```bash
+uv sync --python 3.11
+uv run omni compress photo.heic -o photo.omni
+uv run omni decompress photo.omni -o restored.png
+uv run omni serve --port 8000
+```
+
+- GitHub (MIT): https://github.com/evan1liu/omnicodec
+- Weights & Audit Report: `v0.3.0` Release
+- Live ZeroGPU Studio: `[PENDING_LIVE_URL]`
