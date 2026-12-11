@@ -173,14 +173,21 @@ def _bootstrap_and_launch(gpu: str) -> None:
     install_script = r"""
 set -e
 cd /workspace/omni_codec
-python3 -c "import torch; print(f'torch=={torch.__version__}')" > /tmp/torch_constraints.txt
+python3 - << "PY"
+import torch, torchvision, torchaudio
+with open("/tmp/torch_constraints.txt", "w") as f:
+    for pkg, mod in [("torch", torch), ("torchvision", torchvision), ("torchaudio", torchaudio)]:
+        f.write(f"{pkg}=={mod.__version__}\n")
+print(open("/tmp/torch_constraints.txt").read())
+PY
 pip install -q -c /tmp/torch_constraints.txt \
   constriction pillow-heif lpips timm einops soundfile resampy \
   descript-audio-codec transformers datasets accelerate pyiqa cdpam \
-  fastapi uvicorn python-multipart opencv-python-headless
-pip install -q --no-deps git+https://github.com/gfxdisp/ColorVideoVDP.git
-pip install -q --no-deps deepgaze_pytorch
-python3 -c "import torch, pycvvdp, pyiqa, cdpam, constriction, transformers; print('DEPS OK on', torch.cuda.get_device_name(0), round(torch.cuda.get_device_properties(0).total_memory/1e9,1), 'GB')"
+  fastapi uvicorn python-multipart opencv-python-headless \
+  git+https://github.com/gfxdisp/ColorVideoVDP.git \
+  git+https://github.com/matthias-k/DeepGaze.git \
+  git+https://github.com/openai/CLIP.git
+python3 -c "import torch, pycvvdp, pyiqa, cdpam, deepgaze_pytorch, constriction, transformers; print('DEPS OK on', torch.cuda.get_device_name(0), round(torch.cuda.get_device_properties(0).total_memory/1e9,1), 'GB')"
 """
     subprocess.run(
         ["ssh", "-S", str(CTL), "-o", "BatchMode=yes", f"root@{SESSION}", "bash", "-s"],
