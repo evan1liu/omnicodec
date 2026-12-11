@@ -409,6 +409,22 @@ def run_image_audit() -> dict[str, Any]:
     td = Path(tempfile.mkdtemp(prefix="omni_audit2500_img_"))
     t0 = time.perf_counter()
 
+    # Optional Real Human Psychophysics Judges on CUDA (ColorVideoVDP zoomed ppd=24 + TOPIQ-FR-PIPAL)
+    cv_zoom_fn, topiq_fn, eval_dev = None, None, None
+    try:
+        import pycvvdp
+        import pyiqa
+        import torch
+
+        if torch.cuda.is_available():
+            eval_dev = torch.device("cuda")
+            disp_z = pycvvdp.vvdp_display_geometry([3840, 2160], ppd=24.0)
+            cv_zoom_fn = pycvvdp.cvvdp(display_name="standard_4k", display_geometry=disp_z, device=eval_dev)
+            topiq_fn = pyiqa.create_metric("topiq_fr-pipal", device=eval_dev)
+            print(">>> Audit enabled CUDA ColorVideoVDP (zoom ppd=24) + TOPIQ-FR-PIPAL!", flush=True)
+    except Exception:
+        pass
+
     for idx, (cat, p) in enumerate(pool):
         try:
             orig_img, _, orig_meta = load_image_with_edge_metadata(p)
@@ -454,6 +470,20 @@ def run_image_audit() -> dict[str, Any]:
                 jpeg_def_kb = round(len(jb) / 1024.0, 2)
                 webp_def_kb = round(len(wb) / 1024.0, 2)
 
+            cvvdp_jod_zoom, topiq_pipal = None, None
+            if cv_zoom_fn is not None and (cat.startswith("zeroshot_") or cat == "kodak24" or idx % 10 == 0):
+                try:
+                    import torch
+
+                    to = torch.from_numpy(np.asarray(orig_img, dtype=np.float32) / 255.0).permute(2, 0, 1).unsqueeze(0).to(eval_dev)
+                    td_t = torch.from_numpy(np.asarray(dec_img, dtype=np.float32) / 255.0).permute(2, 0, 1).unsqueeze(0).to(eval_dev)
+                    with torch.no_grad():
+                        cvvdp_jod_zoom = round(float(cv_zoom_fn.predict(td_t, to, dim_order="BCHW")[0].item()), 3)
+                        if topiq_fn is not None:
+                            topiq_pipal = round(float(topiq_fn(td_t, to).item()), 4)
+                except Exception:
+                    pass
+
             fail = (
                 (not icc_match)
                 or (not alpha_ok)
@@ -485,6 +515,8 @@ def run_image_audit() -> dict[str, Any]:
                 "delta_e_p99": round(de_p99, 2),
                 "max_rgb_bias": round(ch_bias, 3),
                 "edge_retention": round(edge_ret, 3),
+                "cvvdp_jod_zoom": cvvdp_jod_zoom,
+                "topiq_pipal": topiq_pipal,
                 "fail_flag": fail,
             }
             results.append(rec)
@@ -558,6 +590,10 @@ def run_image_audit() -> dict[str, Any]:
         "avg_ssim": round(float(np.mean([r["ssim"] for r in valid])), 4) if valid else 0.0,
         "avg_psnr": round(float(np.mean([r["psnr_db"] for r in valid])), 2) if valid else 0.0,
         "avg_bpp": round(float(np.mean([r["bpp"] for r in valid])), 4) if valid else 0.0,
+        "avg_cvvdp_jod_zoom": round(float(np.mean([r["cvvdp_jod_zoom"] for r in valid if r.get("cvvdp_jod_zoom") is not None])), 3) if any(r.get("cvvdp_jod_zoom") is not None for r in valid) else None,
+        "avg_topiq_pipal": round(float(np.mean([r["topiq_pipal"] for r in valid if r.get("topiq_pipal") is not None])), 4) if any(r.get("topiq_pipal") is not None for r in valid) else None,
+        "zeroshot_multilingual_count": sum(1 for r in valid if r["category"].startswith("zeroshot_")),
+        "zeroshot_avg_cvvdp_jod_zoom": round(float(np.mean([r["cvvdp_jod_zoom"] for r in valid if r["category"].startswith("zeroshot_") and r.get("cvvdp_jod_zoom") is not None])), 3) if any(r["category"].startswith("zeroshot_") and r.get("cvvdp_jod_zoom") is not None for r in valid) else None,
     }
     print(f">>> IMAGE AUDIT SUMMARY ({summary['total']} files): {summary}", flush=True)
     return {"summary": summary, "items": results}
