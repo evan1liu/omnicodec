@@ -188,7 +188,7 @@ with open("/tmp/torch_constraints.txt", "w") as f:
 print(open("/tmp/torch_constraints.txt").read())
 PY
 pip install -q -c /tmp/torch_constraints.txt \
-  constriction pillow-heif lpips timm einops soundfile resampy \
+  constriction pillow-heif pillow-avif-plugin lpips timm einops soundfile resampy \
   descript-audio-codec transformers datasets accelerate pyiqa cdpam \
   fastapi uvicorn python-multipart opencv-python-headless \
   git+https://github.com/gfxdisp/ColorVideoVDP.git \
