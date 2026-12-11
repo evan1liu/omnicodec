@@ -507,11 +507,11 @@ def main() -> None:
             l_stft = stft_loss_fn(w_ref, w_rec)
             l_wav = F.l1_loss(w_ref, w_rec)
 
-            # Real Human Audio JND Judge (CDPAM at 22.05 kHz, differentiable!)
+            # Real Human Audio JND Judge (CDPAM expects 22.05 kHz float32 scaled to 16-bit PCM [-32768, 32768]!)
             l_cdpam = torch.tensor(0.0, device=device)
             if cdpam_fn is not None:
-                w_ref_22 = F.avg_pool1d(w_ref, kernel_size=2, stride=2).squeeze(1)
-                w_rec_22 = F.avg_pool1d(w_rec, kernel_size=2, stride=2).squeeze(1)
+                w_ref_22 = (F.avg_pool1d(w_ref, kernel_size=2, stride=2).squeeze(1) * 32768.0).clamp(-32768.0, 32768.0)
+                w_rec_22 = (F.avg_pool1d(w_rec, kernel_size=2, stride=2).squeeze(1) * 32768.0).clamp(-32768.0, 32768.0)
                 l_cdpam = cdpam_fn.forward(w_ref_22, w_rec_22).mean()
 
             # System 2 Acoustic Foundation Semantic Loss (WavLM-Base+ @ 16 kHz, differentiable!)
