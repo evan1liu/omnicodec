@@ -92,10 +92,21 @@ def index() -> HTMLResponse:
 
 @app.get("/api/health")
 def health() -> dict[str, Any]:
+    dev = get_device()
+    gpu_name = ""
+    if str(dev).startswith("cuda"):
+        try:
+            import torch
+
+            gpu_name = torch.cuda.get_device_name(0).replace("-SXM4-80GB", "").replace(" 80GB HBM3", "").replace(" PCIe", "").strip()
+        except Exception:
+            gpu_name = "NVIDIA Graphics Card"
     return {
         "status": "ok",
         "version": __version__,
-        "device": str(get_device()),
+        "device": str(dev),
+        "gpu_name": gpu_name,
+        "gpu_state": "online",
     }
 
 
@@ -151,9 +162,9 @@ def api_models_status() -> dict[str, Any]:
             "active_summary": f"Fine-tuned neural image network + checkerboard probability coder ({tiers_ready} of 2 quality tiers synced)",
             "current_size": f"{cur['size_mb']} MB active checkpoint (~193 million weights per tier)",
             "final_size": "~387 MB per quality tier (~774 MB for both compact + high-detail tiers · 193 million weights each)",
-            "training_data": "~18,000 real images (high-res photos, app screenshots, documents, charts, art, street signs)",
+            "training_data": "50,000+ real images (32k COCO + DIV2K + Flickr2K + 12k+ real app UI, docs, charts, WikiArt & signage)",
             "current_score": " · ".join(score_parts) if score_parts else "Synced — evaluating live",
-            "eventual_target": "0.10 – 0.21 bits per pixel (25–35% smaller than base model, 10×–70× smaller than PNG, 5×–12× smaller than JPEG) · Visual difference ≤ 0.048 · Screenshot accuracy ≥ 31 decibels",
+            "eventual_target": "0.10 – 0.21 bits per pixel (20–35% smaller than base model, 10×–70× smaller than PNG, 5×–12× smaller than JPEG) · Visual difference ≤ 0.048 · Screenshot accuracy ≥ 32 decibels",
             "updated_sec_ago": cur["updated_sec_ago"],
             "is_custom": True,
         }
@@ -172,9 +183,9 @@ def api_models_status() -> dict[str, Any]:
             "active_summary": "Base neural image network + 5-stage checkerboard probability compressor + sharpest-region guard",
             "current_size": f"363 MB base + {cur['size_mb']} MB probability model (193.4 million weights)",
             "final_size": "~387 MB per quality tier (~774 MB for both compact + high-detail tiers · 193 million weights each)",
-            "training_data": "~18,000 real images (high-res photos, app screenshots, documents, charts, art, street signs)",
+            "training_data": "50,000+ real images (32k COCO + DIV2K + Flickr2K + 12k+ real app UI, docs, charts, WikiArt & signage)",
             "current_score": " · ".join(score_parts) if score_parts else "Probability model synced",
-            "eventual_target": "0.10 – 0.21 bits per pixel (25–35% smaller than base model, 10×–70× smaller than PNG, 5×–12× smaller than JPEG) · Visual difference ≤ 0.048 · Screenshot accuracy ≥ 31 decibels",
+            "eventual_target": "0.10 – 0.21 bits per pixel (20–35% smaller than base model, 10×–70× smaller than PNG, 5×–12× smaller than JPEG) · Visual difference ≤ 0.048 · Screenshot accuracy ≥ 32 decibels",
             "updated_sec_ago": cur["updated_sec_ago"],
             "is_custom": True,
         }
@@ -210,9 +221,9 @@ def api_models_status() -> dict[str, Any]:
             "active_summary": "Jointly fine-tuned studio audio network + 11-stage probability coder + true stereo separation",
             "current_size": f"{aud_v2['size_mb']} MB combined checkpoint (93.1 million total weights)",
             "final_size": "~186 MB total half-precision (76.7 million audio weights + 16.5 million probability weights)",
-            "training_data": "10,000 real 2-second clips (5.6 hours of speech, music, nature, sound effects & voice-over-music)",
+            "training_data": "Stage 1B: 10,000 clips done (6.4 kbps) → Scaling to 40,000 studio clips (MUSDB18-HQ masters + JamendoMaxCaps + speech + SFX)",
             "current_score": " · ".join(score_parts) if score_parts else "Synced — improving each training pass",
-            "eventual_target": "9 – 12 kilobits/sec mono · 15 – 19 kilobits/sec stereo (30–45% smaller than stock neural audio, 70×–110× smaller than uncompressed audio) · Sound error ≤ 0.035",
+            "eventual_target": "5.0 – 6.0 kilobits/sec mono · 11 – 15 kilobits/sec stereo (60%+ smaller than stock neural audio, 110×–140× smaller than uncompressed audio) · Clarity ≥ 12.5 decibels",
             "updated_sec_ago": aud_v2["updated_sec_ago"],
             "is_custom": True,
         }
@@ -254,7 +265,9 @@ def api_models_status() -> dict[str, Any]:
     vid_n1 = _ckpt_meta(mdir / "omni_video_n1.pt")
     if vid_n1:
         m = vid_n1["metrics"]
+        is_dcvc_big = vid_n1["size_mb"] >= 35.0
         is_scaled = vid_n1["size_mb"] >= 13.0
+        p_m = m.get("params_m", 27.0 if is_dcvc_big else (7.2 if is_scaled else 5.7))
         score_parts = []
         if "p_frame_rans_bpp" in m:
             score_parts.append(f"{m['p_frame_rans_bpp']:.3f} bits per pixel on motion frames")
@@ -263,14 +276,14 @@ def api_models_status() -> dict[str, Any]:
         if "lpips" in m:
             score_parts.append(f"Visual difference {m['lpips']:.3f}")
         vid_active = {
-            "name": "Scaled Neural Motion Video Codec" if is_scaled else "Neural Motion Video Prototype + High-Efficiency Video",
-            "status_badge": "FINAL END-TO-END" if is_scaled else "PROTOTYPE TRAINED",
-            "active_summary": "Neural motion-frame compressor + neural keyframe + studio audio + static-background & illusion guards",
-            "current_size": f"{vid_n1['size_mb']} MB motion network ({'7.2' if is_scaled else '5.7'} million weights) + image & audio models",
-            "final_size": "~14.3 MB scaled motion network (7.2 million weights) + shared image keyframe & studio audio models",
-            "training_data": "6,400 four-frame motion clips per pass × 36 passes (real videos + high-res photo/UI camera motion)",
+            "name": "From-Scratch DCVC-DC Neural Video Codec (27M)" if is_dcvc_big else ("Neural Motion Video Codec (7.2M)" if is_scaled else "Neural Motion Video Prototype"),
+            "status_badge": "FINAL END-TO-END" if is_dcvc_big else "PROTOTYPE TRAINED",
+            "active_summary": "100% from-scratch optical-flow motion + multi-scale feature warping + neural keyframe & studio audio",
+            "current_size": f"{vid_n1['size_mb']} MB motion network ({p_m} million weights) + image & audio models",
+            "final_size": "~54 MB from-scratch motion network (~27 million weights) + shared image keyframe & studio audio models",
+            "training_data": "Vimeo-90k + Open-Sora Pexels + Pexels-Videos (13,000+ real cinema sequences · 3-stage 3→4→7 frame passes)",
             "current_score": " · ".join(score_parts) if score_parts else f"Synced ({vid_n1['size_mb']} MB)",
-            "eventual_target": "Under 0.12 bits per pixel on motion frames (3×–10× smaller than standard MP4/H.264) · Pixel accuracy ≥ 33 decibels · Visual difference ≤ 0.040",
+            "eventual_target": "Under 0.10 bits per pixel on motion frames (3×–10× smaller than standard MP4/H.264) · Pixel accuracy ≥ 34 decibels · Visual difference ≤ 0.035",
             "updated_sec_ago": vid_n1["updated_sec_ago"],
             "is_custom": True,
         }
@@ -721,6 +734,8 @@ async def _build_inspection_payload(
             ref_wav, _ = load_audio_file(
                 in_path, target_sr=sr, preserve_stereo=True, max_seconds=60.0 if preview_only else None
             )
+            orig_preview_path = job_dir / "original_preview.wav"
+            save_audio_file(orig_preview_path, ref_wav, sr)
             a_metrics = compute_audio_metrics(ref_wav, est_wav, sr, omni_bytes, original_bytes)
             if full_dur_s > 0.1:
                 ch = int(cont.header.channels or 1)
@@ -732,7 +747,7 @@ async def _build_inspection_payload(
             return {
                 "preview_ready": True,
                 "decode_seconds": dec_s,
-                "original_media_url": f"/api/files/{job_id}/{in_path.name}",
+                "original_media_url": f"/api/files/{job_id}/original_preview.wav",
                 "decoded_media_url": f"/api/files/{job_id}/decoded.wav",
                 "metrics": {"omni": a_metrics},
                 "preview_capped_60s": preview_only,
@@ -804,11 +819,14 @@ async def api_decompress(file: UploadFile = File(...), scale: float = Form(1.0))
 
 
 @app.get("/api/files/{job_id}/{filename}")
-def get_session_file(job_id: str, filename: str) -> FileResponse:
+def get_session_file(job_id: str, filename: str, download: bool = False) -> FileResponse:
     # Prevent path traversal strictly
     safe_job = Path(job_id).name
     safe_name = Path(filename).name
     target = SESSION_DIR / safe_job / safe_name
     if not target.exists() or not target.is_file():
         raise HTTPException(status_code=404, detail="File not found")
-    return FileResponse(target, filename=safe_name)
+    # Never send Content-Disposition: attachment on inline audio/video/image previews (breaks Safari <audio>!)
+    if download or target.suffix.lower() in {".omni", ".svg"}:
+        return FileResponse(target, filename=safe_name)
+    return FileResponse(target)

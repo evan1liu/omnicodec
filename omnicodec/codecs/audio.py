@@ -79,7 +79,7 @@ def load_audio_file(
         pass
 
     sr_out = target_sr or 44100
-    cmd = ["ffmpeg", "-y", "-v", "error", "-i", str(p)]
+    cmd = ["ffmpeg", "-y", "-v", "error", "-threads", "0", "-i", str(p)]
     if max_seconds is not None:
         cmd += ["-t", f"{max_seconds:.3f}"]
     ch_out = 2 if preserve_stereo else 1
@@ -89,18 +89,18 @@ def load_audio_file(
         "-ar",
         str(sr_out),
         "-f",
-        "f32le",
+        "s16le",
         "-acodec",
-        "pcm_f32le",
+        "pcm_s16le",
         "pipe:1",
     ]
     proc = subprocess.run(cmd, check=True, stdout=subprocess.PIPE)
-    raw = np.frombuffer(proc.stdout, dtype=np.float32)
+    raw = np.frombuffer(proc.stdout, dtype=np.int16).astype(np.float32) * (1.0 / 32768.0)
     if ch_out == 2:
         n_frames = len(raw) // 2
-        data = raw[: n_frames * 2].reshape(n_frames, 2).copy()
+        data = raw[: n_frames * 2].reshape(n_frames, 2)
     else:
-        data = raw.copy()
+        data = raw
     return data, sr_out
 
 

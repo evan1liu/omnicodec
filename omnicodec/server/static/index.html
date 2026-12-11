@@ -36,7 +36,15 @@ nav{position:sticky;top:0;z-index:30;height:56px;display:flex;align-items:center
 .pill{display:flex;align-items:center;gap:7px;padding:5px 12px;border:1px solid var(--border);border-radius:99px;background:rgba(12,16,24,.9);color:var(--muted);font-size:11.5px}
 .pill b{width:6px;height:6px;border-radius:50%;background:var(--dim)}
 .pill.ok b{background:var(--accent);box-shadow:0 0 8px rgba(56,189,248,.85)}
+.pill.warn b{background:var(--amber);box-shadow:0 0 8px rgba(245,196,81,.75);animation:pulse 1.2s infinite}
 .pill.err b{background:var(--red)}
+.gpu-btn{padding:5px 12px;border-radius:99px;font-size:11.5px;font-weight:620;border:1px solid var(--border2);background:var(--elev);color:var(--text);transition:all .16s}
+.gpu-btn:hover{background:var(--elev2);border-color:rgba(125,211,252,.5)}
+.gpu-btn.stop{border-color:rgba(248,113,113,.35);color:#fca5a5;background:rgba(248,113,113,.08)}
+.gpu-btn.stop:hover{background:rgba(248,113,113,.18);border-color:rgba(248,113,113,.65)}
+.gpu-btn.start{background:linear-gradient(135deg,#f8fafc 0%,#dbeafe 100%);color:#06080f;border-color:rgba(186,230,253,.8)}
+.gpu-btn.start:hover{filter:brightness(1.05)}
+.gpu-btn:disabled{opacity:.55;cursor:wait}
 
 /* Global drag overlay */
 .drag-overlay{position:fixed;inset:0;z-index:50;background:rgba(6,8,15,.88);backdrop-filter:blur(10px);
@@ -239,6 +247,7 @@ audio{width:100%;height:38px}
 <nav>
   <div class="brand"><i></i>.omni<span>Studio</span></div>
   <div class="nav-actions">
+    <button class="gpu-btn hidden" id="gpuCtrlBtn" title="Manage cloud inference graphics card"></button>
     <div class="pill" id="pill"><b></b><span class="mono" id="pillTxt">connecting…</span></div>
   </div>
 </nav>
@@ -438,22 +447,66 @@ const segPick = (seg, btn) => { seg.querySelectorAll('button').forEach(b => b.cl
 const stats = (el, items) => { el.innerHTML = items.map(([k, v, g]) => `<div class="stat"><div class="k">${k}</div><div class="v${g ? ' g' : ''}">${v}</div></div>`).join(''); };
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
-/* ---------- Health ---------- */
-const humanDevice = d => {
+/* ---------- Health & Local Dev Cloud GPU Start/Stop Control ---------- */
+const humanDevice = (d, gpuName) => {
+  if (gpuName) return `${gpuName} Ready`;
   const s = String(d || 'cpu').toLowerCase();
   if (s.includes('cuda')) return 'Graphics Card Ready';
   if (s.includes('mps')) return 'Apple Graphics Ready';
   return 'Processor Ready';
 };
+let _gpuBusy = false;
+function renderGpuCtrl(j) {
+  const btn = $('gpuCtrlBtn');
+  if (!j || !j.gpu_control_available) { btn.classList.add('hidden'); return; }
+  btn.classList.remove('hidden');
+  const st = j.gpu_state || 'online';
+  if (st === 'online') {
+    btn.className = 'gpu-btn stop';
+    btn.textContent = 'Stop Cloud GPU';
+    btn.title = 'Stop inference GPU right now (0 compute units/hr while stopped — page stays open)';
+    btn.disabled = _gpuBusy;
+  } else if (st === 'starting' || st === 'stopping') {
+    btn.className = 'gpu-btn';
+    btn.textContent = st === 'starting' ? 'Starting GPU & syncing…' : 'Stopping GPU…';
+    btn.disabled = true;
+  } else {
+    btn.className = 'gpu-btn start';
+    btn.textContent = 'Start H100 / A100 GPU';
+    btn.title = 'Launch H100 (or A100) inference GPU and auto-sync all latest trained weights';
+    btn.disabled = _gpuBusy;
+  }
+}
 async function health() {
   const p = $('pill');
   try {
-    const r = await fetch('/api/health'); const j = await r.json();
-    p.className = 'pill ' + (j.status === 'ok' ? 'ok' : 'err');
-    $('pillTxt').textContent = `${humanDevice(j.device)} · v${j.version || '?'}`;
+    const r = await fetch('/api/health', { cache: 'no-store' }); const j = await r.json();
+    const st = j.gpu_state || (j.status === 'ok' ? 'online' : 'stopped');
+    if (st === 'online') {
+      p.className = 'pill ok';
+      $('pillTxt').textContent = `${humanDevice(j.device, j.gpu_name)} · v${j.version || '?'}`;
+    } else if (st === 'starting' || st === 'stopping') {
+      p.className = 'pill warn';
+      $('pillTxt').textContent = j.gpu_message || (st === 'starting' ? 'Starting H100/A100 & syncing latest weights…' : 'Stopping cloud GPU…');
+    } else {
+      p.className = 'pill err';
+      $('pillTxt').textContent = 'Cloud GPU Stopped · 0 units/hr';
+    }
+    renderGpuCtrl(j);
   } catch { p.className = 'pill err'; $('pillTxt').textContent = 'offline'; }
 }
-health(); setInterval(health, 15000);
+$('gpuCtrlBtn').addEventListener('click', async () => {
+  if (_gpuBusy) return;
+  const isStop = $('gpuCtrlBtn').classList.contains('stop');
+  _gpuBusy = true;
+  $('gpuCtrlBtn').disabled = true;
+  try {
+    await fetch(isStop ? '/api/dev/gpu/stop' : '/api/dev/gpu/start', { method: 'POST' });
+  } catch {}
+  _gpuBusy = false;
+  health();
+});
+health(); setInterval(health, 4000);
 
 /* ---------- Dev-Only Cloud Training Progress & Modality Targets Rail ---------- */
 const fmtAgo = s => s == null ? '' : s < 60 ? `${s} seconds ago` : s < 3600 ? `${Math.floor(s / 60)} min ago` : `${Math.floor(s / 3600)} hr ago`;

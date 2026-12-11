@@ -103,7 +103,7 @@ def ensure_datasets() -> tuple[list[Path], list[Path], list[Path]]:
     train_paths: list[Path] = sorted(div2k_tr_dir.glob("*.png")) if div2k_tr_dir.exists() else []
     print(f">>> DIV2K Train HR: {len(train_paths)} 2K PNGs", flush=True)
 
-    # COCO val2017 (5,000 real-world diverse everyday photos, 777 MB -> ~8s on Colab 10Gbps!)
+    # COCO val2017 (5,000 real-world diverse everyday photos) + COCO train2017 (30,000+ high-res photos!)
     coco_dir = DATA_DIR / "val2017"
     if not coco_dir.exists() or len(list(coco_dir.glob("*.jpg"))) < 4000:
         zp = DATA_DIR / "val2017.zip"
@@ -113,25 +113,75 @@ def ensure_datasets() -> tuple[list[Path], list[Path], list[Path]]:
                 zf.extractall(DATA_DIR)
             zp.unlink(missing_ok=True)
     if coco_dir.exists():
-        # Filter to images >= 384px on short side so crops never upsample mush
         coco_all = sorted(coco_dir.glob("*.jpg"))
         train_paths.extend(coco_all)
         print(f">>> Added COCO val2017: +{len(coco_all)} photos (total train pool={len(train_paths)})", flush=True)
 
-    # Stream 2,800+ REAL public Multi-Domain images across 7 diverse real-world datasets so ONE
+    # Full-scale COCO train2017 (up to 32,000 real high-res photos on A100 220GB SSD!)
+    coco_tr_dir = DATA_DIR / "train2017"
+    if torch.cuda.is_available() and (torch.cuda.get_device_properties(0).total_memory / (1024**3) >= 35):
+        if not coco_tr_dir.exists() or len(list(coco_tr_dir.glob("*.jpg"))) < 25000:
+            zp = DATA_DIR / "train2017.zip"
+            print(">>> Downloading COCO train2017.zip (18 GB, 118k real photos on 10Gbps)...", flush=True)
+            if _download_file("http://images.cocodataset.org/zips/train2017.zip", zp, timeout=1200):
+                print(">>> Extracting COCO train2017.zip...", flush=True)
+                with zipfile.ZipFile(zp) as zf:
+                    zf.extractall(DATA_DIR)
+                zp.unlink(missing_ok=True)
+        if coco_tr_dir.exists():
+            coco_tr_all = sorted(coco_tr_dir.glob("*.jpg"))
+            rng_c = random.Random(2026)
+            rng_c.shuffle(coco_tr_all)
+            chosen_tr = coco_tr_all[:32000]
+            train_paths.extend(chosen_tr)
+            print(f">>> Added COCO train2017: +{len(chosen_tr)} photos (total photo pool={len(train_paths)})", flush=True)
+
+    # Flickr2K (2,650 crisp 2K photographic images via HuggingFace!)
+    flickr_dir = DATA_DIR / "flickr2k"
+    flickr_dir.mkdir(parents=True, exist_ok=True)
+    if torch.cuda.is_available() and (torch.cuda.get_device_properties(0).total_memory / (1024**3) >= 35):
+        existing_fl = sorted(flickr_dir.glob("*.jpg"))
+        if len(existing_fl) < 2000:
+            print(">>> Streaming Flickr2K (yangtao9009/Flickr2K, target=2400 2K photos)...", flush=True)
+            try:
+                from datasets import load_dataset
+                ds_fl = load_dataset("yangtao9009/Flickr2K", split="train", streaming=True)
+                saved_fl = len(existing_fl)
+                for ex in ds_fl:
+                    im = ex.get("image")
+                    if not isinstance(im, Image.Image):
+                        continue
+                    im = im.convert("RGB")
+                    if min(im.size) < 384:
+                        continue
+                    if max(im.size) > 1600:
+                        sc = 1600.0 / float(max(im.size))
+                        im = im.resize((max(384, int(im.width * sc)), max(384, int(im.height * sc))), Image.Resampling.LANCZOS)
+                    im.save(flickr_dir / f"fl_{saved_fl:04d}.jpg", format="JPEG", quality=96)
+                    saved_fl += 1
+                    if saved_fl >= 2400:
+                        break
+            except Exception as e:
+                print(f"  [Flickr2K note] {e}", flush=True)
+            existing_fl = sorted(flickr_dir.glob("*.jpg"))
+        if existing_fl:
+            train_paths.extend(existing_fl)
+            print(f">>> Added Flickr2K: +{len(existing_fl)} 2K photos (total photo pool={len(train_paths)})", flush=True)
+
+    # Stream 12,000+ REAL public Multi-Domain images across 7 diverse real-world datasets so ONE
     # unified end-to-end neural OmniImage-v2 learns REAL photos, REAL Retina/desktop/mobile UI
     # screenshots, REAL scanned documents/PDFs/tables, REAL charts, REAL infographics/posters,
     # REAL scene-text signage, and REAL paintings/illustrations (NOT narrow synthetic drawings!).
     real_md_root = DATA_DIR / "real_multidomain"
     real_md_root.mkdir(parents=True, exist_ok=True)
     hf_specs: list[tuple[str, str, str | None, str, int]] = [
-        ("ui_wave", "agentsea/wave-ui", None, "train", 1200),
-        ("ui_screenspot", "rootsautomation/ScreenSpot", None, "test", 600),
-        ("doc_vqa", "nielsr/docvqa_1200_examples", None, "train", 900),
-        ("chart_qa", "HuggingFaceM4/ChartQA", None, "train", 900),
-        ("wikiart", "huggan/wikiart", None, "train", 1000),
-        ("textvqa", "lmms-lab/textvqa", None, "validation", 1000),
-        ("infovqa", "lmms-lab/DocVQA", "InfographicVQA", "validation", 600),
+        ("ui_wave", "agentsea/wave-ui", None, "train", 2500),
+        ("ui_screenspot", "rootsautomation/ScreenSpot", None, "test", 610),
+        ("doc_vqa", "nielsr/docvqa_1200_examples", None, "train", 1100),
+        ("chart_qa", "HuggingFaceM4/ChartQA", None, "train", 2200),
+        ("wikiart", "huggan/wikiart", None, "train", 2500),
+        ("textvqa", "lmms-lab/textvqa", None, "validation", 2500),
+        ("infovqa", "lmms-lab/DocVQA", "InfographicVQA", "validation", 1200),
     ]
     real_md_train: list[Path] = []
     real_md_val: list[Path] = []
@@ -213,12 +263,12 @@ def ensure_datasets() -> tuple[list[Path], list[Path], list[Path]]:
             im.save(edge_dir / f"edge_{idx:03d}.png")
     edge_paths = sorted(edge_dir.glob("*.png"))
 
-    # Balanced ~98% REAL Multi-Domain Corpus:
-    #   ~58% Real Photos (DIV2K 2K x3 + COCO val2017)
-    #   ~40% REAL Multi-Domain (Wave-UI + ScreenSpot + DocVQA + ChartQA + WikiArt + TextVQA + InfographicVQA x2)
-    #   ~2%  Edge-case stress crops (starfields + 9px code)
+    # Balanced ~99% REAL Multi-Domain Corpus (~55,000-65,000 weighted training items!):
+    #   ~60% Real Photos (DIV2K 2K x3 + Flickr2K + COCO val2017 + 32k COCO train2017)
+    #   ~39% REAL Multi-Domain (Wave-UI + ScreenSpot + DocVQA + ChartQA + WikiArt + TextVQA + InfographicVQA x2)
+    #   ~1%  Edge-case stress crops (starfields + 9px code)
     div2k_list = sorted(div2k_tr_dir.glob("*.png")) if div2k_tr_dir.exists() else []
-    weighted_train = (div2k_list * 3) + train_paths + (real_md_train * 2) + edge_paths
+    weighted_train = (div2k_list * 2) + train_paths + (real_md_train * 2) + edge_paths
     val_paths = kodak_paths if len(kodak_paths) >= 12 else div2k_val[:24]
     ui_val_paths = real_md_val[:24] if len(real_md_val) >= 8 else edge_paths[:12]
     print(
@@ -446,7 +496,8 @@ def train_phase2a_prior(
         prior = OmniPhotoPriorMSILLM(ctx_dim=ctx_dim, hidden=hidden).to(device)
 
     ds = RandomCropPhotoDataset(train_paths, crop_size=crop_size)
-    loader = DataLoader(ds, batch_size=batch_size, shuffle=True, num_workers=4, pin_memory=True, drop_last=True)
+    n_workers = min(10, os.cpu_count() or 4)
+    loader = DataLoader(ds, batch_size=batch_size, shuffle=True, num_workers=n_workers, pin_memory=True, drop_last=True, persistent_workers=(n_workers > 0), prefetch_factor=3 if n_workers > 0 else None)
 
     opt = torch.optim.AdamW(prior.parameters(), lr=lr, weight_decay=1e-4)
     total_steps = max(1, epochs * len(loader))
@@ -538,7 +589,7 @@ def train_phase2b_e2e(
             batch_size = min(batch_size, 6)
             crop_size = min(crop_size, 256)
         elif vram_gb >= 70:
-            batch_size = max(batch_size, 14)
+            batch_size = max(batch_size, 16)
     ckpt_ms = find_or_download_msillm(tier)
     msillm = OmniMSILLMCodec.from_checkpoint(ckpt_ms, device=device)
     msillm.encoder.to(device)
@@ -555,6 +606,16 @@ def train_phase2b_e2e(
     prior.load_state_dict({k: v.float() for k, v in ck["state_dict"].items()}, strict=True)
     for p in prior.parameters():
         p.requires_grad_(True)
+
+    out_path = Path(f"models/omni_photo_v2_{tier}.pt")
+    if out_path.exists() and out_path.stat().st_size > 10_000_000:
+        print(f">>> Resuming Phase 2B Unified OmniImage-v2 ({tier}) from {out_path}...", flush=True)
+        ck_v2 = torch.load(str(out_path), map_location="cpu", weights_only=False)
+        msillm.load_state_dict({k: v.float() for k, v in ck_v2["msillm_state_dict"].items()}, strict=False)
+        msillm.encoder.to(device); msillm.decoder.to(device)
+        msillm.hyper_analysis.to(device); msillm.hyper_synthesis_mean.to(device)
+        msillm.hyper_synthesis_scale.to(device); msillm.hyper_bottleneck.to(device)
+        prior.load_state_dict({k: v.float() for k, v in ck_v2["prior_state_dict"].items()}, strict=True)
 
     lpips_fn = lpips.LPIPS(net="alex", verbose=False).to(device).eval()
     for p in lpips_fn.parameters():
@@ -574,7 +635,8 @@ def train_phase2b_e2e(
         print(f">>> [Phase 2B BASELINE Multi-Domain UI/Text] {base_ui}", flush=True)
 
     ds = RandomCropPhotoDataset(train_paths, crop_size=crop_size)
-    loader = DataLoader(ds, batch_size=batch_size, shuffle=True, num_workers=4, pin_memory=True, drop_last=True)
+    n_workers = min(10, os.cpu_count() or 4)
+    loader = DataLoader(ds, batch_size=batch_size, shuffle=True, num_workers=n_workers, pin_memory=True, drop_last=True, persistent_workers=(n_workers > 0), prefetch_factor=3 if n_workers > 0 else None)
 
     opt_g = torch.optim.AdamW(
         [
@@ -594,7 +656,6 @@ def train_phase2b_e2e(
     total_steps = max(1, epochs * len(loader))
     sched_g = torch.optim.lr_scheduler.CosineAnnealingLR(opt_g, T_max=total_steps, eta_min=5e-6)
 
-    out_path = Path(f"models/omni_photo_v2_{tier}.pt")
     best_bpp = base_m["prior_rans_bpp"]
     best_rd = base_m["prior_rans_bpp"] + 0.45 * base_m["lpips"] + 0.45 * (base_ui["lpips"] if base_ui else 0.0)
     step_global = 0

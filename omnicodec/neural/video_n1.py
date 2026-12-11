@@ -126,58 +126,86 @@ class SubPixelUp(nn.Module):
         return self.ps(self.conv(x))
 
 
-class OmniVideoN1(nn.Module):
-    """DCVC-style Neural Contextual Video P-Frame Codec (~6.8M params) with Bit-Exact Rust rANS."""
+def _res_stack(ch: int, n: int = 1) -> nn.Module:
+    if n <= 1:
+        return ResBlock(ch)
+    return nn.Sequential(*[ResBlock(ch) for _ in range(n)])
 
-    def __init__(self, feat_ch: int = 48, mv_ch: int = 48, lat_ch: int = 96, hyper_ch: int = 64) -> None:
+
+class OmniVideoN1(nn.Module):
+    """DCVC-style Neural Contextual Video P-Frame Codec (6M–30M params) with Bit-Exact Rust rANS."""
+
+    def __init__(
+        self,
+        feat_ch: int = 48,
+        mv_ch: int = 48,
+        lat_ch: int = 96,
+        hyper_ch: int = 64,
+        base_ch: int | None = None,
+        n_res: int = 1,
+    ) -> None:
         super().__init__()
         self.feat_ch = feat_ch
         self.mv_ch = mv_ch
         self.lat_ch = lat_ch
         self.hyper_ch = hyper_ch
+        self.base_ch = base_ch
+        self.n_res = int(n_res)
+
+        # Legacy defaults keep exact strict=True compatibility with v1 checkpoints!
+        if base_ch is None:
+            fl_ch, mv_h1, mv_h2, c16_m, c16_o = 48, 48, 64, 64, 96
+            e1_c, e2_c, e3_c, ent_h = 64, 96, 128, 192
+        else:
+            b = int(base_ch)
+            fl_ch, mv_h1, mv_h2 = b, b, int(b * 1.5)
+            c16_m, c16_o = int(b * 1.5), int(b * 2)
+            e1_c, e2_c, e3_c = b, int(b * 1.5), int(b * 2)
+            ent_h = int(b * 3)
+        fused_ch = c16_o * 2
 
         # 1. Optical Flow Estimator + Motion Autoencoder (H/16 latent)
-        self.flow_est = SimpleFlowNet(ch=48)
+        self.flow_est = SimpleFlowNet(ch=fl_ch)
         self.mv_enc = nn.Sequential(
-            nn.Conv2d(2, 48, 3, stride=2, padding=1), nn.GELU(),
-            nn.Conv2d(48, 64, 3, stride=2, padding=1), nn.GELU(),
-            nn.Conv2d(64, 64, 3, stride=2, padding=1), nn.GELU(),
-            nn.Conv2d(64, mv_ch, 3, stride=2, padding=1),
+            nn.Conv2d(2, mv_h1, 3, stride=2, padding=1), nn.GELU(),
+            nn.Conv2d(mv_h1, mv_h2, 3, stride=2, padding=1), nn.GELU(),
+            nn.Conv2d(mv_h2, mv_h2, 3, stride=2, padding=1), nn.GELU(),
+            nn.Conv2d(mv_h2, mv_ch, 3, stride=2, padding=1),
         )
         self.mv_dec = nn.Sequential(
-            SubPixelUp(mv_ch, 64), nn.GELU(),
-            SubPixelUp(64, 64), nn.GELU(),
-            SubPixelUp(64, 48), nn.GELU(),
-            SubPixelUp(48, 32), nn.GELU(),
-            nn.Conv2d(32, 2, 3, padding=1),
+            SubPixelUp(mv_ch, mv_h2), nn.GELU(),
+            SubPixelUp(mv_h2, mv_h2), nn.GELU(),
+            SubPixelUp(mv_h2, mv_h1), nn.GELU(),
+            SubPixelUp(mv_h1, 32 if base_ch is None else max(48, mv_h1 // 2)), nn.GELU(),
+            nn.Conv2d(32 if base_ch is None else max(48, mv_h1 // 2), 2, 3, padding=1),
         )
         # Learnable per-channel scale for motion latent rANS (zero mean)
         self.mv_log_scale = nn.Parameter(torch.zeros(1, mv_ch, 1, 1))
 
         # 2. Temporal Context Feature Extractor & Refinement
         self.feat_init = nn.Sequential(
-            nn.Conv2d(3, feat_ch, 3, padding=1), nn.GELU(), ResBlock(feat_ch),
+            nn.Conv2d(3, feat_ch, 3, padding=1), nn.GELU(), _res_stack(feat_ch, self.n_res),
         )
         self.ctx_refine = nn.Sequential(
-            nn.Conv2d(feat_ch + 3, feat_ch, 3, padding=1), nn.GELU(), ResBlock(feat_ch),
+            nn.Conv2d(feat_ch + 3, feat_ch, 3, padding=1), nn.GELU(), _res_stack(feat_ch, self.n_res),
         )
         self.ctx_down2 = nn.Sequential(nn.Conv2d(feat_ch, feat_ch, 3, stride=2, padding=1), nn.GELU())
         self.ctx_down4 = nn.Sequential(nn.Conv2d(feat_ch, feat_ch, 3, stride=2, padding=1), nn.GELU())
         self.ctx_down16 = nn.Sequential(
-            nn.Conv2d(feat_ch, 64, 3, stride=2, padding=1), nn.GELU(),
-            nn.Conv2d(64, 96, 3, stride=2, padding=1), nn.GELU(),
+            nn.Conv2d(feat_ch, c16_m, 3, stride=2, padding=1), nn.GELU(),
+            nn.Conv2d(c16_m, c16_o, 3, stride=2, padding=1), nn.GELU(),
         )
 
         # 3. Contextual Encoder (fuses x_t + multi-scale warped context -> H/16 latent)
         self.enc_s1 = nn.Sequential(
-            nn.Conv2d(3 + feat_ch, 64, 3, stride=2, padding=1), nn.GELU(), ResBlock(64),
+            nn.Conv2d(3 + feat_ch, e1_c, 3, stride=2, padding=1), nn.GELU(), _res_stack(e1_c, self.n_res),
         )
         self.enc_s2 = nn.Sequential(
-            nn.Conv2d(64 + feat_ch, 96, 3, stride=2, padding=1), nn.GELU(), ResBlock(96),
+            nn.Conv2d(e1_c + feat_ch, e2_c, 3, stride=2, padding=1), nn.GELU(), _res_stack(e2_c, self.n_res),
         )
         self.enc_s3 = nn.Sequential(
-            nn.Conv2d(96 + feat_ch, 128, 3, stride=2, padding=1), nn.GELU(), ResBlock(128),
-            nn.Conv2d(128, lat_ch, 3, stride=2, padding=1),
+            nn.Conv2d(e2_c + feat_ch, e3_c, 3, stride=2, padding=1), nn.GELU(), _res_stack(e3_c, self.n_res),
+            nn.Conv2d(e3_c, lat_ch, 3, stride=2, padding=1),
         )
 
         # 4. Hyperprior + Temporal + 2-Pass Masked Checkerboard Entropy Model
@@ -189,35 +217,35 @@ class OmniVideoN1(nn.Module):
         self.z_log_scale = nn.Parameter(torch.zeros(1, hyper_ch, 1, 1))
         self.h_s = nn.Sequential(
             SubPixelUp(hyper_ch, hyper_ch), nn.GELU(),
-            SubPixelUp(hyper_ch, 96), nn.GELU(),
+            SubPixelUp(hyper_ch, c16_o), nn.GELU(),
         )
-        # Fuse temporal context (96) + hyperprior (96) -> anchor params
+        # Fuse temporal context (c16_o) + hyperprior (c16_o) -> anchor params
         self.ent_a = nn.Sequential(
-            nn.Conv2d(192, 192, 3, padding=1), nn.GELU(),
-            nn.Conv2d(192, lat_ch * 2, 1),
+            nn.Conv2d(fused_ch, ent_h, 3, padding=1), nn.GELU(),
+            nn.Conv2d(ent_h, lat_ch * 2, 1),
         )
         self.cb_conv = CheckerboardConv2d(lat_ch, lat_ch * 2, kernel_size=5)
         self.ent_b = nn.Sequential(
-            nn.Conv2d(192 + lat_ch * 2, 192, 1), nn.GELU(),
-            nn.Conv2d(192, lat_ch * 2, 1),
+            nn.Conv2d(fused_ch + lat_ch * 2, ent_h, 1), nn.GELU(),
+            nn.Conv2d(ent_h, lat_ch * 2, 1),
         )
 
         # 5. Contextual Decoder (fuses y_hat + multi-scale warped context -> x_hat_t, F_t)
         self.dec_s3 = nn.Sequential(
-            ResBlock(lat_ch),
-            SubPixelUp(lat_ch, 128), nn.GELU(),
-            SubPixelUp(128, 96), nn.GELU(),
+            _res_stack(lat_ch, self.n_res),
+            SubPixelUp(lat_ch, e3_c), nn.GELU(),
+            SubPixelUp(e3_c, e2_c), nn.GELU(),
         )
         self.dec_s2 = nn.Sequential(
-            nn.Conv2d(96 + feat_ch, 96, 3, padding=1), nn.GELU(), ResBlock(96),
-            SubPixelUp(96, 64), nn.GELU(),
+            nn.Conv2d(e2_c + feat_ch, e2_c, 3, padding=1), nn.GELU(), _res_stack(e2_c, self.n_res),
+            SubPixelUp(e2_c, e1_c), nn.GELU(),
         )
         self.dec_s1 = nn.Sequential(
-            nn.Conv2d(64 + feat_ch, 64, 3, padding=1), nn.GELU(), ResBlock(64),
-            SubPixelUp(64, feat_ch), nn.GELU(),
+            nn.Conv2d(e1_c + feat_ch, e1_c, 3, padding=1), nn.GELU(), _res_stack(e1_c, self.n_res),
+            SubPixelUp(e1_c, feat_ch), nn.GELU(),
         )
         self.dec_out = nn.Sequential(
-            nn.Conv2d(feat_ch * 2, feat_ch, 3, padding=1), nn.GELU(), ResBlock(feat_ch),
+            nn.Conv2d(feat_ch * 2, feat_ch, 3, padding=1), nn.GELU(), _res_stack(feat_ch, self.n_res),
         )
         self.to_rgb = nn.Conv2d(feat_ch, 3, 3, padding=1)
 
@@ -492,14 +520,19 @@ class OmniVideoN1(nn.Module):
     def save_checkpoint(self, path: str | Path, extra: dict[str, Any] | None = None) -> None:
         p = Path(path)
         p.parent.mkdir(parents=True, exist_ok=True)
+        cfg: dict[str, Any] = {
+            "feat_ch": self.feat_ch,
+            "mv_ch": self.mv_ch,
+            "lat_ch": self.lat_ch,
+            "hyper_ch": self.hyper_ch,
+        }
+        if self.base_ch is not None:
+            cfg["base_ch"] = self.base_ch
+        if self.n_res != 1:
+            cfg["n_res"] = self.n_res
         torch.save(
             {
-                "config": {
-                    "feat_ch": self.feat_ch,
-                    "mv_ch": self.mv_ch,
-                    "lat_ch": self.lat_ch,
-                    "hyper_ch": self.hyper_ch,
-                },
+                "config": cfg,
                 "state_dict": {k: v.detach().cpu().half() for k, v in self.state_dict().items()},
                 "extra": extra or {},
             },

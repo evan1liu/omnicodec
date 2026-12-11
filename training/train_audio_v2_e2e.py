@@ -74,8 +74,50 @@ def prepare_wav_corpus(max_clips: int = 10000, clip_sec: float = 2.0) -> tuple[l
 
     from datasets import load_dataset
 
-    # 1. Diverse Human Speech (LibriSpeech clean + other)
-    sp_cap = int(max_clips * 0.40)
+    # 1. Real Uncompressed Studio Master Music (MUSDB18-HQ 44.1 kHz stems & mixes!)
+    if max_clips >= 15000:
+        mus_cap = int(max_clips * 0.25)
+        try:
+            ds = load_dataset("danjacobellis/musdb18HQ", split="train", streaming=True)
+            for ex in ds:
+                au = ex.get("audio")
+                if isinstance(au, dict) and "array" in au:
+                    _add(np.asarray(au["array"], dtype=np.float32), int(au.get("sampling_rate", 44100)), mus_cap)
+                elif au is not None and hasattr(au, "get_all_samples"):
+                    sm = au.get_all_samples()
+                    arr = sm.data.cpu().numpy()
+                    if arr.ndim == 2:
+                        arr = arr.T
+                    _add(arr.astype(np.float32), int(sm.sample_rate), mus_cap)
+                if len(clips) >= mus_cap:
+                    break
+        except Exception as e:
+            print(f"  [MUSDB18-HQ note] {e}", flush=True)
+        print(f"    After MUSDB18-HQ studio masters: {len(clips)}", flush=True)
+
+        # 2. Full-Bandwidth Modern Music (JamendoMaxCaps — electronic, pop, rock, orchestral, hip-hop!)
+        jam_cap = int(max_clips * 0.55)
+        try:
+            ds = load_dataset("amaai-lab/JamendoMaxCaps", split="train", streaming=True)
+            for ex in ds:
+                au = ex.get("audio")
+                if isinstance(au, dict) and "array" in au:
+                    _add(np.asarray(au["array"], dtype=np.float32), int(au.get("sampling_rate", 44100)), jam_cap)
+                elif au is not None and hasattr(au, "get_all_samples"):
+                    sm = au.get_all_samples()
+                    arr = sm.data.cpu().numpy()
+                    if arr.ndim == 2:
+                        arr = arr.T
+                    _add(arr.astype(np.float32), int(sm.sample_rate), jam_cap)
+                if len(clips) >= jam_cap:
+                    break
+        except Exception as e:
+            print(f"  [JamendoMaxCaps note] {e}", flush=True)
+        print(f"    After JamendoMaxCaps real music: {len(clips)}", flush=True)
+
+    # 3. Diverse Human Speech (LibriSpeech clean + other)
+    sp_start = len(clips)
+    sp_cap = int(max_clips * (0.78 if max_clips >= 15000 else 0.40))
     for cfg, spl in [("clean", "train.100"), ("other", "train.500")]:
         if len(clips) >= sp_cap:
             break
@@ -87,10 +129,10 @@ def prepare_wav_corpus(max_clips: int = 10000, clip_sec: float = 2.0) -> tuple[l
                     break
         except Exception as e:
             print(f"  [LibriSpeech {cfg} note] {e}", flush=True)
-    print(f"    Speech clips cached: {len(clips)}", flush=True)
+    print(f"    After LibriSpeech clips cached: {len(clips)}", flush=True)
 
-    # 2. Nature / Ocean / Rain / Animals / Applause / Drums / SFX (ESC-50)
-    esc_cap = int(max_clips * 0.78)
+    # 4. Nature / Ocean / Rain / Animals / Applause / Drums / SFX (ESC-50)
+    esc_cap = int(max_clips * (0.88 if max_clips >= 15000 else 0.78))
     try:
         ds = load_dataset("ashraq/esc50", split="train", streaming=True)
         for ex in ds:
@@ -101,15 +143,13 @@ def prepare_wav_corpus(max_clips: int = 10000, clip_sec: float = 2.0) -> tuple[l
         print(f"  [ESC-50 note] {e}", flush=True)
     print(f"    After ESC-50 clips cached: {len(clips)}", flush=True)
 
-    # 3. Real Music (demo_stocks/audio + Wikimedia studio music tracks if cached) + Hybrid Speech-Over-Music!
-    mu_cap = int(max_clips * 0.90)
-    music_pool: list[np.ndarray] = []
+    # 5. Local Stock Music + Hybrid Speech-Over-Music Mixes!
+    mu_cap = int(max_clips * 0.91)
     for p in list(Path("demo_stocks/audio").glob("*.wav")) + list(Path("train_cache_dac44k").glob("*.ogg")) + list(Path("train_cache_dac44k").glob("*.wav")):
         if p.name.startswith("._"):
             continue
         try:
             w, sr = load_audio_file(p, target_sr=44100, preserve_stereo=False, max_seconds=90.0)
-            music_pool.append(w)
             _add(w, 44100, mu_cap)
         except Exception:
             pass
@@ -118,8 +158,8 @@ def prepare_wav_corpus(max_clips: int = 10000, clip_sec: float = 2.0) -> tuple[l
     if len(clips) > 200:
         n_hyb = min(int(max_clips * 0.08), max(0, max_clips - len(clips)))
         for _ in range(n_hyb):
-            a = clips[int(rng.integers(0, max(1, sp_cap // 2)))]
-            b = clips[int(rng.integers(max(0, len(clips) // 2), len(clips)))]
+            a = clips[int(rng.integers(sp_start, max(sp_start + 1, min(len(clips), sp_cap))))]
+            b = clips[int(rng.integers(0, max(1, sp_start if sp_start > 50 else len(clips))))]
             alpha = float(rng.uniform(0.35, 0.70))
             mix = np.clip(a * alpha + b * (1.0 - alpha), -0.92, 0.92).astype(np.float32)
             clips.append(mix)
@@ -294,6 +334,7 @@ def main() -> None:
     ap.add_argument("--grad-accum", type=int, default=2)
     ap.add_argument("--lambda-rate", type=float, default=0.50)
     ap.add_argument("--max-clips", type=int, default=1800)
+    ap.add_argument("--resume-v2", action="store_true", help="Resume from existing models/omni_audio_v2_dac44k.pt for scaled v2.5 refinement")
     args = ap.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -320,24 +361,43 @@ def main() -> None:
     for p in prior.parameters():
         p.requires_grad_(True)
 
-    base_m = eval_audio_v2_on_stocks(dac, prior, val_paths, device)
-    print(f">>> [OmniAudio-v2 BASELINE on demo_stocks] {base_m}", flush=True)
+    stock_base_m = eval_audio_v2_on_stocks(dac, prior, val_paths, device)
+    print(f">>> [OmniAudio-v2 STOCK BASELINE on demo_stocks] {stock_base_m}", flush=True)
+
+    if args.resume_v2 and OUT_CKPT.exists() and OUT_CKPT.stat().st_size > 50_000_000:
+        import shutil
+        bak = OUT_CKPT.with_name("omni_audio_v2_dac44k_stage1b_backup.pt")
+        if not bak.exists():
+            shutil.copy2(OUT_CKPT, bak)
+        ck_v2 = torch.load(str(OUT_CKPT), map_location="cpu", weights_only=False)
+        dac.load_state_dict({k: v.float() for k, v in ck_v2["dac_state_dict"].items()}, strict=True)
+        prior.load_state_dict({k: v.float() for k, v in ck_v2["prior_state_dict"].items()}, strict=True)
+        cur_m = eval_audio_v2_on_stocks(dac, prior, val_paths, device)
+        print(f">>> [OmniAudio-v2.5 RESUMED from {OUT_CKPT}] {cur_m}", flush=True)
+        base_m = stock_base_m
+        best_kbps = cur_m["real_rans_kbps"]
+        best_score = cur_m["real_rans_kbps"] - 0.35 * cur_m["si_sdr_db"]
+    else:
+        base_m = stock_base_m
+        best_kbps = base_m["real_rans_kbps"]
+        best_score = base_m["real_rans_kbps"] - 0.35 * base_m["si_sdr_db"]
 
     ds = AudioClipDataset(clips)
-    loader = DataLoader(ds, batch_size=args.batch_size, shuffle=True, num_workers=2, pin_memory=True, drop_last=True)
+    loader = DataLoader(ds, batch_size=args.batch_size, shuffle=True, num_workers=4, pin_memory=True, drop_last=True, persistent_workers=True)
     stft_loss_fn = MultiResSTFTLoss().to(device)
 
+    lr_dac = 8e-6 if args.resume_v2 else 1.2e-5
+    lr_pr = 6e-5 if args.resume_v2 else 1.0e-4
     opt = torch.optim.AdamW(
         [
-            {"params": dac.parameters(), "lr": 1.2e-5},
-            {"params": prior.parameters(), "lr": 1.0e-4},
+            {"params": dac.parameters(), "lr": lr_dac},
+            {"params": prior.parameters(), "lr": lr_pr},
         ],
         weight_decay=1e-4,
     )
     total_steps = max(1, (args.epochs * len(loader)) // max(1, args.grad_accum))
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=total_steps, eta_min=2e-6)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=total_steps, eta_min=1.5e-6)
 
-    best_kbps = base_m["real_rans_kbps"]
     t0 = time.perf_counter()
     print(f">>> Training OmniAudio-v2 E2E VBR for {args.epochs} epochs (bs={args.batch_size}x{args.grad_accum}, opt_steps={total_steps}, lambda_rate={args.lambda_rate})...", flush=True)
 
@@ -423,8 +483,13 @@ def main() -> None:
             # Strict 99%-indistinguishable audio quality gate (BOTH spectral error AND waveform SI-SDR clarity!)
             spec_ok = val_m["log_spec_l1"] <= base_m["log_spec_l1"] + 0.010
             sdr_ok = val_m["si_sdr_db"] >= base_m["si_sdr_db"] - 3.5
-            if spec_ok and sdr_ok and val_m["real_rans_kbps"] < best_kbps:
-                best_kbps = val_m["real_rans_kbps"]
+            cur_score = val_m["real_rans_kbps"] - 0.35 * val_m["si_sdr_db"]
+            improved = (val_m["real_rans_kbps"] < best_kbps) or (
+                args.resume_v2 and val_m["real_rans_kbps"] <= best_kbps + 0.15 and cur_score < best_score - 0.05
+            )
+            if spec_ok and sdr_ok and improved:
+                best_kbps = min(best_kbps, val_m["real_rans_kbps"])
+                best_score = min(best_score, cur_score)
                 OUT_CKPT.parent.mkdir(parents=True, exist_ok=True)
                 torch.save(
                     {

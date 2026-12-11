@@ -1,0 +1,407 @@
+"""Local 0-CU Dev Controller & Transparent Reverse Proxy for OmniCodec Studio (`127.0.0.1:8000`).
+
+Keeps `http://127.0.0.1:8000` ALWAYS online on your Mac (0 compute units/hr!) while controlling
+a dedicated Colab NVIDIA H100 (or A100 fallback) inference VM (`omni-studio`) tunneled on `:8001`:
+  - `POST /api/dev/gpu/stop`  -> Immediately stops `omni-studio` (0 CU/hr!) while Studio + Live Training Rail stay up.
+  - `POST /api/dev/gpu/start` -> Spins up `omni-studio` on H100 (or A100 fallback), opens persistent SSH keepalive
+                                 tunnel on `:8001`, uploads lightweight code + ALL newest local `models/omni_*.pt`,
+                                 downloads base checkpoints at 10 Gbps, starts uvicorn, and syncs live!
+  - All `/api/compress*`, `/api/inspect*`, `/api/job*`, `/api/decompress*`, `/api/files*`, `/api/internal/*`
+    requests stream transparently to the cloud H100/A100 GPU with zero buffering overhead.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import signal
+import subprocess
+import tarfile
+import tempfile
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+import httpx
+import uvicorn
+from fastapi import FastAPI, Request, Response
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+
+from omnicodec import __version__
+from omnicodec.server.app import STATIC_DIR, api_models_status
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+TUNNEL_PORT = 8001
+UPSTREAM = f"http://127.0.0.1:{TUNNEL_PORT}"
+SSH_KEY = Path.home() / ".ssh" / "badger_oracle"
+SSH_PUB = Path.home() / ".ssh" / "badger_oracle.pub"
+STUDIO_CTL = "/tmp/omni_studio_ctl"
+SESSION_NAME = "omni-studio"
+
+app = FastAPI(title="OmniCodec Local Dev GPU Controller")
+
+_STATE_LOCK = threading.Lock()
+_GPU_STATE: dict[str, Any] = {
+    "state": "stopped",  # online | starting | stopping | stopped
+    "message": "Cloud GPU Stopped · 0 units/hr",
+    "gpu_name": "",
+    "error": None,
+}
+_TUNNEL_PROC: subprocess.Popen | None = None
+_TUNNEL_STOP_EVENT = threading.Event()
+_HTTP_CLIENT: httpx.AsyncClient | None = None
+
+
+def _set_state(state: str, message: str, gpu_name: str | None = None, error: str | None = None) -> None:
+    with _STATE_LOCK:
+        _GPU_STATE["state"] = state
+        _GPU_STATE["message"] = message
+        if gpu_name is not None:
+            _GPU_STATE["gpu_name"] = gpu_name
+        _GPU_STATE["error"] = error
+
+
+def _probe_upstream_sync(timeout: float = 1.8) -> dict[str, Any] | None:
+    try:
+        r = httpx.get(f"{UPSTREAM}/api/health", timeout=timeout)
+        if r.status_code == 200:
+            return r.json()
+    except Exception:
+        pass
+    return None
+
+
+def _kill_tunnel() -> None:
+    global _TUNNEL_PROC
+    _TUNNEL_STOP_EVENT.set()
+    if _TUNNEL_PROC is not None:
+        try:
+            _TUNNEL_PROC.terminate()
+            _TUNNEL_PROC.wait(timeout=3)
+        except Exception:
+            try:
+                _TUNNEL_PROC.kill()
+            except Exception:
+                pass
+        _TUNNEL_PROC = None
+    # Also clean up any orphaned ControlMaster socket for omni-studio
+    try:
+        subprocess.run(["ssh", "-O", "exit", "-S", STUDIO_CTL, f"root@{SESSION_NAME}"], capture_output=True, timeout=4)
+    except Exception:
+        pass
+    Path(STUDIO_CTL).unlink(missing_ok=True)
+
+
+def _start_tunnel_loop() -> None:
+    """Persistent auto-reconnecting SSH ControlMaster + port forward :8001 -> omni-studio:8000."""
+    global _TUNNEL_PROC
+    _TUNNEL_STOP_EVENT.clear()
+
+    def _runner() -> None:
+        global _TUNNEL_PROC
+        while not _TUNNEL_STOP_EVENT.is_set():
+            Path(STUDIO_CTL).unlink(missing_ok=True)
+            cmd = [
+                "ssh", "-N", "-M", "-S", STUDIO_CTL, "-o", "ControlPersist=no",
+                "-L", f"127.0.0.1:{TUNNEL_PORT}:127.0.0.1:8000",
+                "-i", str(SSH_KEY),
+                "-o", "ExitOnForwardFailure=yes",
+                "-o", "StrictHostKeyChecking=no",
+                "-o", "UserKnownHostsFile=/dev/null",
+                "-o", "ServerAliveInterval=15",
+                "-o", "ServerAliveCountMax=3",
+                "-o", f"ProxyCommand=colab --auth adc ssh --proxy-mode -s {SESSION_NAME} -i {SSH_PUB}",
+                f"root@{SESSION_NAME}",
+            ]
+            try:
+                _TUNNEL_PROC = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                _TUNNEL_PROC.wait()
+            except Exception:
+                pass
+            if _TUNNEL_STOP_EVENT.is_set():
+                break
+            time.sleep(2.5)
+
+    threading.Thread(target=_runner, daemon=True).start()
+
+
+def _wait_ssh_ready(timeout: float = 90.0) -> bool:
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        if Path(STUDIO_CTL).exists():
+            rc = subprocess.run(
+                ["ssh", "-O", "check", "-S", STUDIO_CTL, f"root@{SESSION_NAME}"],
+                capture_output=True,
+                timeout=5,
+            ).returncode
+            if rc == 0:
+                return True
+        time.sleep(1.5)
+    return False
+
+
+def _make_code_tarball() -> Path:
+    tmp = Path(tempfile.gettempdir()) / "omnicodec_studio_code.tar.gz"
+    with tarfile.open(tmp, "w:gz") as tf:
+        for rel in ["omnicodec", "pyproject.toml"]:
+            p = REPO_ROOT / rel
+            if not p.exists():
+                continue
+            def _filt(ti: tarfile.TarInfo) -> tarfile.TarInfo | None:
+                if "__pycache__" in ti.name or ti.name.endswith(".pyc") or ".DS_Store" in ti.name:
+                    return None
+                return ti
+            tf.add(p, arcname=rel, filter=_filt)
+    return tmp
+
+
+def _start_gpu_worker() -> None:
+    try:
+        # 1. Check if already alive!
+        up = _probe_upstream_sync()
+        if up and up.get("status") == "ok":
+            _set_state("online", "Graphics Card Ready", gpu_name=up.get("gpu_name", ""))
+            return
+
+        _set_state("starting", "Requesting NVIDIA H100 GPU on Colab…")
+        # Check if session already exists
+        sess_out = subprocess.run(["colab", "--auth", "adc", "sessions"], capture_output=True, text=True, timeout=20).stdout
+        has_sess = SESSION_NAME in sess_out
+        if not has_sess:
+            # Prefer H100, fallback seamlessly to A100 High-RAM!
+            res = subprocess.run(
+                ["colab", "--auth", "adc", "start", "-s", SESSION_NAME, "--gpu", "H100"],
+                capture_output=True, text=True, timeout=120,
+            )
+            if res.returncode != 0:
+                _set_state("starting", "H100 unavailable — requesting NVIDIA A100-80GB…")
+                res2 = subprocess.run(
+                    ["colab", "--auth", "adc", "start", "-s", SESSION_NAME, "--gpu", "A100", "--high-mem"],
+                    capture_output=True, text=True, timeout=120,
+                )
+                if res2.returncode != 0:
+                    _set_state("stopped", "Failed to start H100/A100 GPU", error=(res2.stderr or res2.stdout)[-300:])
+                    return
+
+        _set_state("starting", "Opening persistent SSH tunnel to Cloud GPU…")
+        _kill_tunnel()
+        _start_tunnel_loop()
+        if not _wait_ssh_ready(timeout=90.0):
+            _set_state("stopped", "SSH tunnel timed out", error="Could not establish SSH tunnel to omni-studio")
+            return
+
+        # Check GPU name immediately
+        g_out = subprocess.run(
+            ["ssh", "-S", STUDIO_CTL, f"root@{SESSION_NAME}", "nvidia-smi --query-gpu=name --format=csv,noheader"],
+            capture_output=True, text=True, timeout=15,
+        ).stdout.strip()
+        gpu_clean = g_out.replace("-SXM4-80GB", "").replace(" 80GB HBM3", "").replace(" PCIe", "").strip() or "NVIDIA GPU"
+
+        _set_state("starting", f"{gpu_clean} online — syncing code & dependencies…", gpu_name=gpu_clean)
+        tar_p = _make_code_tarball()
+        subprocess.run(
+            ["ssh", "-S", STUDIO_CTL, f"root@{SESSION_NAME}", "mkdir -p /content/omnicodec/models"],
+            check=True, timeout=20,
+        )
+        subprocess.run(
+            ["scp", "-q", "-o", f"ControlPath={STUDIO_CTL}", str(tar_p), f"root@{SESSION_NAME}:/content/omnicodec_code.tar.gz"],
+            check=True, timeout=60,
+        )
+
+        # Extract code & install any missing runtime packages cleanly on Colab 10Gbps network
+        setup_cmd = (
+            "cd /content/omnicodec && tar -xzf /content/omnicodec_code.tar.gz -C /content/omnicodec && "
+            "python3 -c 'import constriction, fastapi, uvicorn, pillow_heif, lpips, transformers, soundfile, av' 2>/dev/null || "
+            "pip install -q constriction fastapi uvicorn python-multipart pillow-heif lpips transformers soundfile av opencv-python-headless qrcode"
+        )
+        subprocess.run(["ssh", "-S", STUDIO_CTL, f"root@{SESSION_NAME}", setup_cmd], check=True, timeout=240)
+
+        # Sync ALL newest local trained omni_*.pt + .metrics.json + training_status.json straight onto Cloud GPU!
+        _set_state("starting", f"Syncing newest trained weights to {gpu_clean}…", gpu_name=gpu_clean)
+        local_models = REPO_ROOT / "models"
+        to_sync = sorted(
+            [p for p in local_models.glob("omni_*") if p.is_file() and (p.name.endswith(".pt") or p.name.endswith(".metrics.json"))]
+        )
+        ts_p = local_models / "training_status.json"
+        if ts_p.exists():
+            to_sync.append(ts_p)
+        if to_sync:
+            subprocess.run(
+                ["scp", "-q", "-o", f"ControlPath={STUDIO_CTL}"] + [str(p) for p in to_sync] + [f"root@{SESSION_NAME}:/content/omnicodec/models/"],
+                check=True, timeout=240,
+            )
+
+        # Start uvicorn cleanly & wait for /api/health (prewarms MS-ILLM & DAC at 10Gbps in background!)
+        _set_state("starting", f"Booting Studio server on {gpu_clean}…", gpu_name=gpu_clean)
+        launch_cmd = (
+            "pkill -9 -f 'uvicorn omnicodec.server.app' || true; sleep 0.6; "
+            "cd /content/omnicodec && PYTHONPATH=/content/omnicodec "
+            "setsid uvicorn omnicodec.server.app:app --host 127.0.0.1 --port 8000 > /tmp/omni_studio_server.log 2>&1 < /dev/null &"
+        )
+        subprocess.run(["ssh", "-S", STUDIO_CTL, f"root@{SESSION_NAME}", launch_cmd], check=True, timeout=20)
+
+        t0 = time.time()
+        while time.time() - t0 < 60.0:
+            up = _probe_upstream_sync(timeout=2.0)
+            if up and up.get("status") == "ok":
+                _set_state("online", f"{gpu_clean} Ready", gpu_name=up.get("gpu_name") or gpu_clean)
+                return
+            time.sleep(1.5)
+        _set_state("stopped", "Studio server did not respond in time", error="Timed out waiting for uvicorn on omni-studio")
+    except Exception as exc:
+        _set_state("stopped", f"Start failed: {exc}", error=str(exc))
+
+
+def _stop_gpu_worker() -> None:
+    try:
+        _set_state("stopping", "Stopping Cloud GPU…")
+        _kill_tunnel()
+        subprocess.run(["colab", "--auth", "adc", "stop", "-s", SESSION_NAME], capture_output=True, text=True, timeout=45)
+    finally:
+        _set_state("stopped", "Cloud GPU Stopped · 0 units/hr", gpu_name="")
+
+
+@app.on_event("startup")
+async def _startup() -> None:
+    global _HTTP_CLIENT
+    _HTTP_CLIENT = httpx.AsyncClient(base_url=UPSTREAM, timeout=None)
+    # Check if omni-studio is already up or needs auto-attach on boot
+    def _init_check() -> None:
+        up = _probe_upstream_sync(timeout=1.5)
+        if up and up.get("status") == "ok":
+            _set_state("online", "Graphics Card Ready", gpu_name=up.get("gpu_name", ""))
+        else:
+            sess_out = subprocess.run(["colab", "--auth", "adc", "sessions"], capture_output=True, text=True, timeout=15).stdout
+            if SESSION_NAME in sess_out:
+                _start_gpu_worker()
+            else:
+                _set_state("stopped", "Cloud GPU Stopped · 0 units/hr", gpu_name="")
+    threading.Thread(target=_init_check, daemon=True).start()
+
+
+@app.on_event("shutdown")
+async def _shutdown() -> None:
+    if _HTTP_CLIENT is not None:
+        await _HTTP_CLIENT.aclose()
+
+
+@app.get("/", response_class=HTMLResponse)
+def index() -> HTMLResponse:
+    return HTMLResponse(
+        (STATIC_DIR / "index.html").read_text(encoding="utf-8"),
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"},
+    )
+
+
+@app.get("/api/health")
+async def health() -> JSONResponse:
+    with _STATE_LOCK:
+        cur = dict(_GPU_STATE)
+    if cur["state"] in ("starting", "stopping"):
+        return JSONResponse({
+            "status": cur["state"],
+            "version": __version__,
+            "device": "cuda",
+            "gpu_name": cur["gpu_name"],
+            "gpu_state": cur["state"],
+            "gpu_message": cur["message"],
+            "gpu_control_available": True,
+        })
+    # Live probe upstream
+    try:
+        assert _HTTP_CLIENT is not None
+        r = await _HTTP_CLIENT.get("/api/health", timeout=2.0)
+        if r.status_code == 200:
+            j = r.json()
+            j["gpu_state"] = "online"
+            j["gpu_control_available"] = True
+            _set_state("online", "Graphics Card Ready", gpu_name=j.get("gpu_name", ""))
+            return JSONResponse(j)
+    except Exception:
+        pass
+    _set_state("stopped", "Cloud GPU Stopped · 0 units/hr", gpu_name="")
+    return JSONResponse({
+        "status": "stopped",
+        "version": __version__,
+        "device": "stopped",
+        "gpu_name": "",
+        "gpu_state": "stopped",
+        "gpu_message": "Cloud GPU Stopped · 0 units/hr",
+        "gpu_control_available": True,
+    })
+
+
+@app.get("/api/models_status")
+async def models_status() -> dict[str, Any]:
+    # Always serve fresh local models/ + models/training_status.json (works even when Cloud GPU is stopped!)
+    return api_models_status()
+
+
+@app.post("/api/dev/gpu/start")
+def dev_gpu_start() -> JSONResponse:
+    with _STATE_LOCK:
+        if _GPU_STATE["state"] in ("starting", "online"):
+            return JSONResponse({"ok": True, "state": _GPU_STATE["state"]})
+    threading.Thread(target=_start_gpu_worker, daemon=True).start()
+    return JSONResponse({"ok": True, "state": "starting"})
+
+
+@app.post("/api/dev/gpu/stop")
+def dev_gpu_stop() -> JSONResponse:
+    with _STATE_LOCK:
+        if _GPU_STATE["state"] in ("stopping", "stopped"):
+            return JSONResponse({"ok": True, "state": _GPU_STATE["state"]})
+    threading.Thread(target=_stop_gpu_worker, daemon=True).start()
+    return JSONResponse({"ok": True, "state": "stopping"})
+
+
+@app.api_route("/api/{path:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD"])
+async def proxy_api(path: str, request: Request) -> Response:
+    assert _HTTP_CLIENT is not None
+    # If stopped, return a clear plain-English message instructing the user to click Start H100 / A100 GPU!
+    with _STATE_LOCK:
+        st = _GPU_STATE["state"]
+    if st != "online":
+        return JSONResponse(
+            status_code=503,
+            content={"detail": "Cloud GPU is currently stopped (saving compute units). Click 'Start H100 / A100 GPU' in the top bar to launch it!"},
+        )
+    url = f"/api/{path}"
+    if request.url.query:
+        url = f"{url}?{request.url.query}"
+    headers = {k: v for k, v in request.headers.items() if k.lower() not in {"host", "content-length"}}
+
+    async def _req_body():
+        async for chunk in request.stream():
+            yield chunk
+
+    try:
+        req = _HTTP_CLIENT.build_request(request.method, url, headers=headers, content=_req_body())
+        resp = await _HTTP_CLIENT.send(req, stream=True)
+    except Exception as exc:
+        return JSONResponse(status_code=502, content={"detail": f"Cloud GPU connection interrupted: {exc}"})
+
+    resp_headers = {
+        k: v for k, v in resp.headers.items()
+        if k.lower() not in {"content-encoding", "transfer-encoding", "connection"}
+    }
+
+    async def _stream_resp():
+        try:
+            async for chunk in resp.aiter_bytes(chunk_size=131072):
+                yield chunk
+        finally:
+            await resp.aclose()
+
+    return StreamingResponse(_stream_resp(), status_code=resp.status_code, headers=resp_headers)
+
+
+def main() -> None:
+    os.chdir(REPO_ROOT)
+    uvicorn.run(app, host="127.0.0.1", port=8000, log_level="warning")
+
+
+if __name__ == "__main__":
+    main()

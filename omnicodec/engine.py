@@ -223,7 +223,11 @@ def compress_file(
             container.header.extra["router_features"] = decision.features
 
     elif media_type == "audio":
+        from omnicodec.codecs.audio import _emit_audio_progress
+
+        _emit_audio_progress(5.0, "Decoding audio stream to 44.1 kHz…")
         wav, sr = load_audio_file(in_p, target_sr=44100, preserve_stereo=True)
+        _emit_audio_progress(10.0, "Analyzing stereo & silence spans…")
         container, decision = encode_audio_array(
             wav,
             sr,
