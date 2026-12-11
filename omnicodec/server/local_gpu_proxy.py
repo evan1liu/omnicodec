@@ -186,8 +186,8 @@ def _start_on_active_a100_host() -> bool:
     )
     setup_cmd = (
         "cd /content/omnicodec && tar -xzf /content/omnicodec_studio_code.tar.gz -C /content/omnicodec && "
-        "python3 -c 'import fastapi, uvicorn, pillow_heif, constriction, lpips, transformers, soundfile, av' 2>/dev/null || "
-        "pip install -q fastapi uvicorn python-multipart pillow-heif constriction lpips transformers soundfile av opencv-python-headless qrcode"
+        "python3 -c 'import fastapi, uvicorn, pillow_heif, constriction, lpips, transformers, soundfile, av, resvg_py, vtracer, zstandard, brotli' 2>/dev/null || "
+        "pip install -q fastapi uvicorn python-multipart pillow-heif constriction lpips transformers soundfile av opencv-python-headless qrcode resvg-py vtracer zstandard brotli"
     )
     subprocess.run(["ssh", "-S", TRAIN_CTL, f"root@{TRAIN_SESSION}", setup_cmd], check=True, timeout=180)
     subprocess.run(["ssh", "-S", TRAIN_CTL, f"root@{TRAIN_SESSION}", "pkill -9 -f '[u]vicorn omnicodec.server.app' || true"], capture_output=True, timeout=10)
@@ -284,8 +284,8 @@ def _start_gpu_worker() -> None:
         # Extract code & install any missing runtime packages cleanly on Colab 10Gbps network
         setup_cmd = (
             "cd /content/omnicodec && tar -xzf /content/omnicodec_code.tar.gz -C /content/omnicodec && "
-            "python3 -c 'import constriction, fastapi, uvicorn, pillow_heif, lpips, transformers, soundfile, av' 2>/dev/null || "
-            "pip install -q constriction fastapi uvicorn python-multipart pillow-heif lpips transformers soundfile av opencv-python-headless qrcode"
+            "python3 -c 'import constriction, fastapi, uvicorn, pillow_heif, lpips, transformers, soundfile, av, resvg_py, vtracer, zstandard, brotli' 2>/dev/null || "
+            "pip install -q constriction fastapi uvicorn python-multipart pillow-heif lpips transformers soundfile av opencv-python-headless qrcode resvg-py vtracer zstandard brotli"
         )
         subprocess.run(["ssh", "-S", STUDIO_CTL, f"root@{SESSION_NAME}", setup_cmd], check=True, timeout=240)
 
