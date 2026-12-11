@@ -471,6 +471,133 @@ async def api_compress(
     return JSONResponse(full_payload)
 
 
+_ASYNC_JOBS: dict[str, dict[str, Any]] = {}
+
+
+@app.post("/api/compress_async")
+async def api_compress_async(
+    file: UploadFile = File(...),
+    quality: int = Form(50),
+    target_kb: float | None = Form(None),
+    route: str = Form("auto"),
+    engine: str = Form("auto"),
+    prompt: str = Form(""),
+) -> JSONResponse:
+    """Non-blocking Stage 1 compression: returns job_id immediately after upload so multi-hour files never hit HTTP timeouts!"""
+    import threading
+    from omnicodec.codecs.audio import set_audio_progress_callback
+
+    if not file.filename:
+        raise HTTPException(status_code=400, detail="Missing filename")
+
+    job_id = uuid.uuid4().hex[:12]
+    job_dir = SESSION_DIR / job_id
+    job_dir.mkdir(parents=True, exist_ok=True)
+
+    ext = Path(file.filename).suffix.lower() or ".bin"
+    in_path = job_dir / f"input{ext}"
+    omni_path = job_dir / f"{Path(file.filename).stem}.omni"
+
+    total_written = 0
+    with in_path.open("wb") as out_f:
+        while chunk := await file.read(1024 * 1024):
+            out_f.write(chunk)
+            total_written += len(chunk)
+
+    if total_written == 0:
+        raise HTTPException(status_code=400, detail="File is empty (0 bytes).")
+
+    try:
+        with Image.open(in_path) as _probe_im:
+            if not getattr(_probe_im, "is_animated", False):
+                pw, ph = _probe_im.size
+                if min(pw, ph) < 64:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Image is too small ({pw}×{ph} pixels). Minimum size for .omni compression is 64×64 pixels.",
+                    )
+    except HTTPException:
+        raise
+    except Exception:
+        pass
+
+    route_override = None if route.lower() in {"", "auto"} else route
+    filename_saved = file.filename
+    _ASYNC_JOBS[job_id] = {
+        "status": "running",
+        "pct": 3.0,
+        "message": "Loading file for neural compression…",
+        "started_at": time.time(),
+        "result": None,
+        "error": None,
+    }
+
+    def _worker() -> None:
+        def _cb(pct: float, msg: str) -> None:
+            j = _ASYNC_JOBS.get(job_id)
+            if j is not None:
+                j["pct"] = max(0.0, min(99.0, float(pct)))
+                j["message"] = msg
+
+        set_audio_progress_callback(_cb)
+        try:
+            comp = compress_file(
+                input_path=in_path,
+                output_path=omni_path,
+                quality=quality,
+                target_kb=target_kb if (target_kb and target_kb > 0) else None,
+                route_override=route_override,
+                photo_engine=engine,
+                prompt=prompt,
+            )
+            payload: dict[str, Any] = {
+                "job_id": job_id,
+                "filename": filename_saved,
+                "omni_filename": omni_path.name,
+                "download_url": f"/api/files/{job_id}/{urllib.parse.quote(omni_path.name, safe='')}",
+                "media_type": comp.media_type,
+                "route": comp.route.name,
+                "router_reason": comp.router_reason,
+                "original_bytes": comp.original_bytes,
+                "omni_bytes": comp.omni_bytes,
+                "compression_ratio": comp.compression_ratio,
+                "encode_seconds": comp.encode_seconds,
+                "layer_breakdown": comp.layer_breakdown,
+                "extra": comp.extra,
+                "preview_ready": False,
+            }
+            (job_dir / "meta.json").write_text(
+                json.dumps({"in_name": in_path.name, "omni_name": omni_path.name, "payload": payload}),
+                encoding="utf-8",
+            )
+            _ASYNC_JOBS[job_id].update({"status": "done", "pct": 100.0, "message": "Done", "result": payload})
+        except Exception as exc:
+            _ASYNC_JOBS[job_id].update({"status": "error", "error": str(exc)})
+        finally:
+            set_audio_progress_callback(None)
+
+    threading.Thread(target=_worker, daemon=True).start()
+    return JSONResponse({"job_id": job_id, "status": "running"})
+
+
+@app.get("/api/job/{job_id}")
+def api_job_status(job_id: str) -> JSONResponse:
+    safe_job = Path(job_id).name
+    st = _ASYNC_JOBS.get(safe_job)
+    if st is None:
+        raise HTTPException(status_code=404, detail="Compression job not found or server restarted")
+    elapsed = round(max(0.0, time.time() - float(st.get("started_at", time.time()))), 1)
+    return JSONResponse({
+        "job_id": safe_job,
+        "status": st["status"],
+        "pct": st["pct"],
+        "message": st["message"],
+        "elapsed_seconds": elapsed,
+        "result": st["result"],
+        "error": st["error"],
+    })
+
+
 @app.post("/api/inspect/{job_id}")
 async def api_inspect_job(job_id: str) -> JSONResponse:
     """Stage 2 (Optional): Decode an already-compressed .omni job and build A/B comparison & baselines."""
