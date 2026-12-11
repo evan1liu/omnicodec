@@ -252,9 +252,11 @@ def _encode_av1_stream(
     if vf:
         filters.append(vf)
     if fps_out is not None:
-        filters.append(f"fps={fps_out:.2f}")
+        filters.append(f"fps={fps_out:.3f}")
     if filters:
         cmd += ["-vf", ",".join(filters)]
+    if fps_out is None:
+        cmd += ["-fps_mode", "passthrough"]
     cmd += [
         "-c:v",
         "libsvtav1",
@@ -507,7 +509,8 @@ def encode_video_file(
                     target_fps = fps if (chaos["high_fps"] or q >= 40) else min(fps, 24.0 if is_talking else 20.0)
 
                     vf = f"crop={bw}:{bh}:{bx1}:{by1},scale={sw}:{sh}:flags=lanczos"
-                    fg_stream = _encode_av1_stream(p, tmp / "fg.ivf", vf=vf, crf=crf, preset=av1_preset, fps_out=target_fps)
+                    fps_arg = target_fps if target_fps < fps - 0.5 else None
+                    fg_stream = _encode_av1_stream(p, tmp / "fg.ivf", vf=vf, crf=crf, preset=av1_preset, fps_out=fps_arg)
                     audio_omni = _extract_and_compress_audio(p, quality=q, force_speech=is_talking)
 
                     header = OmniHeader(
@@ -547,7 +550,8 @@ def encode_video_file(
                 crf = int(round(np.interp(q, [1, 50, 100], [40, 30, 20])))
                 target_fps = fps if chaos["high_fps"] else min(fps, 24.0 if q < 70 else min(fps, 30.0))
                 vf = "scale=trunc(iw/2)*2:trunc(ih/2)*2"
-                stream = _encode_av1_stream(p, tmp / "screen.ivf", vf=vf, crf=crf, preset=av1_preset, fps_out=target_fps)
+                fps_arg = target_fps if target_fps < fps - 0.5 else None
+                stream = _encode_av1_stream(p, tmp / "screen.ivf", vf=vf, crf=crf, preset=av1_preset, fps_out=fps_arg)
                 audio_omni = _extract_and_compress_audio(p, quality=q, force_speech=False)
 
                 header = OmniHeader(
@@ -588,7 +592,8 @@ def encode_video_file(
                 target_fps = fps if (protect_chaos or chaos["high_fps"] or q >= 45) else min(fps, 24.0)
 
                 vf = f"scale={sw}:{sh}:flags=lanczos"
-                stream = _encode_av1_stream(p, tmp / "base.ivf", vf=vf, crf=crf, preset=av1_preset, fps_out=target_fps)
+                fps_arg = target_fps if target_fps < fps - 0.5 else None
+                stream = _encode_av1_stream(p, tmp / "base.ivf", vf=vf, crf=crf, preset=av1_preset, fps_out=fps_arg)
                 audio_omni = _extract_and_compress_audio(p, quality=q, force_speech=False)
 
                 guard_tag = " [illusion/confetti guard]" if protect_chaos else ""
