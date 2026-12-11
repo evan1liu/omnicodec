@@ -399,7 +399,7 @@ def main() -> None:
                 model.load_state_dict({k: v.float() for k, v in ck["state_dict"].items()}, strict=True)
                 ex = ck.get("extra", {})
                 if "p_frame_rans_bpp" in ex and "lpips" in ex:
-                    best_score = float(ex["p_frame_rans_bpp"]) + float(ex["lpips"]) * 2.0
+                    best_score = float(ex["p_frame_rans_bpp"]) + float(ex["lpips"]) * 2.5 - 0.015 * float(ex.get("psnr_db", 0.0))
                 print(f">>> Resumed DCVC-DC OmniVideo-v2 cleanly from {OUT_CKPT} (best_score={best_score:.4f})", flush=True)
         except Exception as exc:
             print(f">>> Starting scaled OmniVideo-v2 fresh ({exc})", flush=True)
@@ -549,7 +549,7 @@ def main() -> None:
             val_m["val_psnr_db"] = val_m["psnr_db"]
             val_m["val_ssim"] = val_m["ssim"]
             print(f"    >>> REAL Rust rANS VAL: {val_m}", flush=True)
-            rd_score = val_m["p_frame_rans_bpp"] + val_m["lpips"] * 2.0
+            rd_score = val_m["p_frame_rans_bpp"] + val_m["lpips"] * 2.5 - 0.015 * val_m["psnr_db"]
             if rd_score < best_score:
                 best_score = rd_score
                 model.save_checkpoint(OUT_CKPT, extra={"epoch": ep, "params_m": round(n_params / 1e6, 2), **val_m})

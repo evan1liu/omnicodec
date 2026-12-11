@@ -6,8 +6,8 @@ vision-language model to catch human-obvious artifacts that global PSNR misses:
   - blurred CAD / thin UI hairlines / broken QR grids / crushed faces
   - color shifts, halos, banding, texture mush, or hallucinated glyphs
 
-Used in Stage 5 (`2,500+` Multi-Modal Audit) and Round-2 Hard-Example Mining
-to feed real failure images straight back into Option-B training!
+Used strictly for Stage 5 (`2,500+` Zero-Shot Multi-Modal Audit) and visual verification
+to independently judge whether 1:1 zoomed crops pass 99% human-indistinguishability!
 """
 
 from __future__ import annotations
@@ -43,9 +43,8 @@ class Qwen3VLPerceptualCritic:
         self.processor = AutoProcessor.from_pretrained(model_id)
         self.model = AutoModelForImageTextToText.from_pretrained(
             model_id,
-            torch_dtype=dtype,
-            device_map="auto" if device.startswith("cuda") else None,
-        ).eval()
+            dtype=dtype,
+        ).to(self.device).eval()
 
     @torch.inference_mode()
     def judge_strip(self, strip_path: Path) -> dict[str, Any]:
