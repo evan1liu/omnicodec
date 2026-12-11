@@ -190,7 +190,7 @@ def _start_on_active_a100_host() -> bool:
     """Attach Studio inference directly onto our active A100-80GB `omni-train` VM (~2.8 GB of 65 GB free VRAM, 0 extra CU/hr!)."""
     if not _train_ctl_alive():
         return False
-    _set_state("starting", "Attaching Studio directly to NVIDIA A100-80GB (0 extra units/hr)…", gpu_name="NVIDIA A100")
+    _set_state("starting", "Attaching Studio directly to active Cloud GPU (0 extra units/hr)…", gpu_name="NVIDIA Blackwell G4 / H100")
     tar_p = _make_code_tarball()
     subprocess.run(
         ["scp", "-q", "-o", f"ControlPath={TRAIN_CTL}", str(tar_p), f"root@{TRAIN_SESSION}:/content/omnicodec_studio_code.tar.gz"],
@@ -480,7 +480,7 @@ def dev_gpu_start() -> JSONResponse:
         _CONSEC_CONN_FAILS = 0
         if _GPU_STATE["state"] in ("starting", "online"):
             return JSONResponse({"ok": True, "state": _GPU_STATE["state"]})
-    _set_state("starting", "Requesting NVIDIA H100 (or A100) GPU on Colab…")
+    _set_state("starting", "Requesting NVIDIA H100 / Blackwell G4 GPU on Colab…")
     threading.Thread(target=_start_gpu_worker, daemon=True).start()
     return JSONResponse({"ok": True, "state": "starting"})
 
@@ -506,7 +506,7 @@ async def proxy_api(path: str, request: Request) -> Response:
     if user_stopped or st == "stopping":
         return JSONResponse(
             status_code=503,
-            content={"detail": "Cloud GPU is currently stopped (saving compute units). Click 'Start H100 / A100 GPU' in the top bar to launch it!"},
+            content={"detail": "Cloud GPU is currently stopped (saving compute units). Click 'Start H100 / G4 GPU' in the top bar to launch it!"},
         )
     url = f"/api/{path}"
     if request.url.query:

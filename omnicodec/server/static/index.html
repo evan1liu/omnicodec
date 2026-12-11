@@ -482,8 +482,8 @@ function renderGpuCtrl(j) {
     btn.disabled = true;
   } else {
     btn.className = 'gpu-btn start';
-    btn.textContent = 'Start H100 / A100 GPU';
-    btn.title = 'Launch H100 (or A100) inference GPU and auto-sync all latest trained weights';
+    btn.textContent = 'Start H100 / G4 GPU';
+    btn.title = 'Launch H100 or Blackwell G4 inference GPU and auto-sync all latest trained weights';
     btn.disabled = _gpuBusy;
   }
 }
@@ -497,7 +497,7 @@ async function health() {
       $('pillTxt').textContent = `${humanDevice(j.device, j.gpu_name)} · v${j.version || '?'}`;
     } else if (st === 'starting' || st === 'stopping') {
       p.className = 'pill warn';
-      $('pillTxt').textContent = j.gpu_message || (st === 'starting' ? 'Starting H100/A100 & syncing latest weights…' : 'Stopping cloud GPU…');
+      $('pillTxt').textContent = j.gpu_message || (st === 'starting' ? 'Starting H100 / G4 GPU & syncing latest weights…' : 'Stopping cloud GPU…');
     } else {
       p.className = 'pill err';
       $('pillTxt').textContent = 'Cloud GPU Stopped · 0 units/hr';

@@ -237,13 +237,13 @@ def api_models_status() -> dict[str, Any]:
             score_parts.append(f"{m['prior_rans_bpp']:.3f} bits per pixel")
         img_active = {
             "name": "Neural Image Base + Trained Probability Model",
-            "status_badge": img_badge,
-            "active_summary": "Base neural image network + 5-stage checkerboard probability compressor + sharpest-region & Display P3 color guard",
+            "status_badge": f"TRAINING V3 · {_stage_prog('2C') or 'RUNNING'}" if img_v3_running else "BASE · V3 QUEUED",
+            "active_summary": "Base neural image network + 5-stage checkerboard probability compressor while Option-B Dual-System V3 trains",
             "current_size": f"363 MB base + {cur['size_mb']} MB probability model (193.4 million weights)",
-            "final_size": "~387 MB per quality tier (~774 MB for both compact + high-detail tiers · 193 million weights each)",
-            "training_data": "50,000+ real images (37k COCO + DIV2K + 12k+ real app UI, docs, charts, WikiArt & signage)",
+            "final_size": "~410 MB System-1 weights (+185 MB encoder-only SigLIP-2 guide; zero VLM on decode)",
+            "training_data": "81,000+ pure open-world real images (DIV2K + COCO + 80 random FineVision web/UI/docs/charts/art sources; zero language/edge patches)",
             "current_score": " · ".join(score_parts) if score_parts else "Probability model synced",
-            "eventual_target": "0.10 – 0.21 bits per pixel (20–35% smaller than base model, 10×–70× smaller than PNG, 5×–12× smaller than JPEG) · Color error ΔE ≤ 1.5 · Visual difference ≤ 0.018 · Screenshot accuracy ≥ 32 decibels",
+            "eventual_target": "0.10 – 0.22 adaptive bits/px · Zoomed human JOD ≥ 9.0/10 across all everyday & fine-detail images",
             "updated_sec_ago": cur["updated_sec_ago"],
             "is_custom": True,
         }
@@ -352,7 +352,7 @@ def api_models_status() -> dict[str, Any]:
             "active_summary": "Unified video container + studio neural audio (auto-switches to pure 27.8M from-scratch DCVC-DC neural video once Stage 3 passes quality gate)",
             "current_size": "System encoder + shared neural image & audio models",
             "final_size": "~54 MB from-scratch motion network (~27 million weights) + shared image keyframe & studio audio models",
-            "training_data": "Vimeo-90k + Open-Sora Pexels + Pexels-Videos (13,000+ real cinema sequences · 36 passes)",
+            "training_data": "Vimeo-90k + Open-Sora Pexels + Pexels-Videos (13,000+ real cinema sequences · 40 passes)",
             "current_score": "Baseline: ~4×–5× smaller than standard MP4 (waiting for Stage 3 27M motion weights)",
             "eventual_target": "Under 0.10 bits per pixel on motion frames (3×–10× smaller than standard MP4/H.264) · Pixel accuracy ≥ 34 decibels · Visual difference ≤ 0.035",
             "updated_sec_ago": None,
