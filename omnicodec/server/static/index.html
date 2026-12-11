@@ -931,6 +931,25 @@ function fitViewport() {
   applyView();
 }
 
+function _loadImgWithRetry(im, url, maxRetries = 4) {
+  return new Promise(res => {
+    let tries = 0;
+    const go = () => {
+      im.onload = () => { fitViewport(); res(true); };
+      im.onerror = () => {
+        if (++tries <= maxRetries) {
+          const sep = url.includes('?') ? '&' : '?';
+          setTimeout(() => { im.src = `${url}${sep}r=${tries}_${Date.now()}`; }, 400 * tries);
+        } else {
+          res(false);
+        }
+      };
+      im.src = url;
+    };
+    go();
+  });
+}
+
 async function renderImage(d, reason) {
   V.d = d;
   const bust = `?v=${encodeURIComponent(d.job_id || Date.now())}`;
@@ -951,16 +970,12 @@ async function renderImage(d, reason) {
   if (!hasBoxes) { V.xray = false; $('xrayBtn').classList.remove('on'); $('xkey').classList.add('hidden'); }
   $('bdDetails').open = false;
 
-  V.split = 50; setZoom(1); setCmp(V.blind ? 'orig' : V.cmp);
-  if (V.blind) newRound();
-
-  // Wait for BOTH new images to finish loading before unhiding so old image NEVER flashes!
-  await Promise.all([imgA, imgB].map(im => new Promise(res => {
-    if (im.complete && im.naturalWidth > 0) return res();
-    im.onload = res; im.onerror = res;
-    setTimeout(res, 6000);
-  })));
+  // Unhide FIRST so Safari WebKit always has real viewport geometry & decodes <img> reliably!
   $('imgStudio').classList.remove('hidden');
+  fitViewport();
+  V.split = 50; setZoom(1);
+  if (V.blind) newRound();
+  await setCmp(V.blind ? 'orig' : V.cmp);
   fitViewport();
 
   const m = d.metrics || {}, o = m.omni || {}, j = m.matched_jpeg || {}, a = m.matched_avif || {};
@@ -1015,16 +1030,18 @@ function srcFor(kind) {
   return { orig: [d.original_url, 'Original', d.original_bytes], jpeg: [d.matched_jpeg_url, 'JPEG', d.matched_jpeg_bytes],
     alt: [d.matched_avif_url, d.matched_alt_format || 'AVIF', d.matched_avif_bytes], omni: [d.decoded_url, '.omni', d.omni_bytes] }[kind];
 }
-function setCmp(c) {
+async function setCmp(c) {
   V.cmp = c; segPick($('cmpSeg'), $('cmpSeg').querySelector(`[data-c="${c}"]`));
   let L = srcFor(c), R = srcFor('omni');
   if (V.blind && V.swap) [L, R] = [R, L];
-  imgA.src = L[0]; imgB.src = R[0];
   if (V.blind) { $('tagA').textContent = 'Left Side'; $('tagB').textContent = 'Right Side'; $('tagB').style.color = 'var(--text)'; }
   else {
     $('tagA').innerHTML = `${L[1]}<span class="num">${fmtB(L[2])}</span>`;
     $('tagB').innerHTML = `${R[1]}<span class="num">${fmtB(R[2])}</span>`; $('tagB').style.color = '';
   }
+  applyView();
+  const [okA, okB] = await Promise.all([_loadImgWithRetry(imgA, L[0]), _loadImgWithRetry(imgB, R[0])]);
+  if (!okA || !okB) showErr('Preview image connection interrupted — click Preview Side-by-Side Comparison again to reload.');
   applyView();
 }
 $('cmpSeg').addEventListener('click', e => { const b = e.target.closest('button'); if (b && !V.blind) setCmp(b.dataset.c); });

@@ -12,6 +12,7 @@ a dedicated Colab NVIDIA H100 (or A100 fallback) inference VM (`omni-studio`) tu
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import shutil
@@ -497,7 +498,33 @@ async def proxy_api(path: str, request: Request) -> Response:
     url = f"/api/{path}"
     if request.url.query:
         url = f"{url}?{request.url.query}"
-    headers = {k: v for k, v in request.headers.items() if k.lower() not in {"host", "content-length"}}
+    headers = {
+        k: v for k, v in request.headers.items()
+        if k.lower() not in {"host", "content-length", "transfer-encoding", "connection"}
+    }
+
+    # CRITICAL FIX: NEVER pass an async body generator on GET/HEAD/DELETE (causes httpx to send
+    # Transfer-Encoding: chunked on GET requests, which breaks Safari <img> loads over SSH tunnels!).
+    if request.method in {"GET", "HEAD", "DELETE"}:
+        last_exc: Exception | None = None
+        for attempt in range(3):
+            try:
+                r = await _HTTP_CLIENT.request(request.method, url, headers=headers)
+                resp_headers = {
+                    k: v for k, v in r.headers.items()
+                    if k.lower() not in {"content-encoding", "transfer-encoding", "connection", "content-length"}
+                }
+                return Response(
+                    content=r.content,
+                    status_code=r.status_code,
+                    headers=resp_headers,
+                    media_type=r.headers.get("content-type"),
+                )
+            except Exception as exc:
+                last_exc = exc
+                if attempt < 2:
+                    await asyncio.sleep(0.35 * (attempt + 1))
+        return JSONResponse(status_code=502, content={"detail": f"Cloud GPU connection interrupted: {last_exc}"})
 
     async def _req_body():
         async for chunk in request.stream():

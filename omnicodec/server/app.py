@@ -675,8 +675,8 @@ async def _build_inspection_payload(
             dec_icc = dec_raw.info.get("icc_profile")
 
             def _save_previews() -> None:
-                o_kw: dict[str, Any] = {"compress_level": 1}
-                d_kw: dict[str, Any] = {"compress_level": 1}
+                o_kw: dict[str, Any] = {"compress_level": 6}
+                d_kw: dict[str, Any] = {"compress_level": 6}
                 if orig_icc:
                     o_kw["icc_profile"] = orig_icc
                 if dec_icc:
