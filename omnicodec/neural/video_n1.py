@@ -530,14 +530,16 @@ class OmniVideoN1(nn.Module):
             cfg["base_ch"] = self.base_ch
         if self.n_res != 1:
             cfg["n_res"] = self.n_res
+        tmp_p = p.with_suffix(p.suffix + ".tmp")
         torch.save(
             {
                 "config": cfg,
                 "state_dict": {k: v.detach().cpu().half() for k, v in self.state_dict().items()},
                 "extra": extra or {},
             },
-            p,
+            tmp_p,
         )
+        tmp_p.replace(p)
 
     @classmethod
     def load_checkpoint(cls, path: str | Path, device: str | torch.device = "cpu") -> "OmniVideoN1":

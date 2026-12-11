@@ -663,6 +663,7 @@ class OmniImageV3Codec(nn.Module):
         pr_sd = {k: v.detach().cpu().half() for k, v in self.photo_prior.state_dict().items()}
         imp_sd = {k: v.detach().cpu().half() for k, v in self.importance.state_dict().items()}
         r8_sd = {k: v.detach().cpu().half() for k, v in self.res8.state_dict().items()}
+        tmp_p = p.with_suffix(p.suffix + ".tmp")
         torch.save(
             {
                 "version": 3,
@@ -676,8 +677,9 @@ class OmniImageV3Codec(nn.Module):
                 "res8_state_dict": r8_sd,
                 "extra": extra or {},
             },
-            p,
+            tmp_p,
         )
+        tmp_p.replace(p)
 
     @classmethod
     def from_checkpoint(

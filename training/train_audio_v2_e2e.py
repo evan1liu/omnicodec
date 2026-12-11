@@ -569,6 +569,7 @@ def main() -> None:
                 best_kbps = min(best_kbps, val_m["real_rans_kbps"])
                 best_score = min(best_score, cur_score)
                 OUT_CKPT.parent.mkdir(parents=True, exist_ok=True)
+                tmp_p = OUT_CKPT.with_suffix(OUT_CKPT.suffix + ".tmp")
                 torch.save(
                     {
                         "dac_state_dict": {k: v.detach().cpu().half() for k, v in dac.state_dict().items()},
@@ -578,8 +579,9 @@ def main() -> None:
                         "metrics": val_m,
                         "baseline": base_m,
                     },
-                    OUT_CKPT,
+                    tmp_p,
                 )
+                tmp_p.replace(OUT_CKPT)
                 OUT_CKPT.with_suffix(".metrics.json").write_text(json.dumps({"epoch": ep, **val_m, "baseline": base_m}, indent=2))
                 print(f"    *** SAVED NEW BEST OmniAudio-v2 {OUT_CKPT} ({best_kbps:.2f} kbps, MSpecL1={val_m['log_spec_l1']:.4f}, SI-SDR={val_m['si_sdr_db']:.2f} dB) ***", flush=True)
 

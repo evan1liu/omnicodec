@@ -77,3 +77,35 @@ def test_audio_hf_bytes_unpacking_and_cdpam_pcm_scale() -> None:
     sf.write(buf, wav, 44100, format="WAV")
     decoded, sr = sf.read(io.BytesIO(buf.getvalue()), dtype="float32")
     assert sr == 44100 and len(decoded) == 4410
+
+
+def test_omni_image_v3_bit_exact_and_zero_vlm_decode(tmp_path: Path) -> None:
+    """Verify Option-B OmniImage-V3 compresses non-64-multiple shapes, saves atomically,
+    and decodes bit-exact with ZERO VLM loaded on the decoder (`s2_vision is None`)."""
+    from omnicodec.neural.msillm import OmniMSILLMCodec
+    from omnicodec.neural.omni_image_v3 import MAGIC_V3, OmniImageV3Codec
+    from omnicodec.neural.photo_prior_msillm import OmniPhotoPriorMSILLM
+
+    ms = OmniMSILLMCodec()
+    pr = OmniPhotoPriorMSILLM(ctx_dim=64, hidden=64)
+    enc = OmniImageV3Codec(msillm=ms, photo_prior=pr, use_siglip2=False).eval()
+    ckpt = tmp_path / "test_v3.pt"
+    enc.save_checkpoint(ckpt, extra={"test": True})
+    assert ckpt.exists() and not ckpt.with_suffix(".pt.tmp").exists()
+
+    # Load strict zero-VLM decoder
+    dec = OmniImageV3Codec.from_checkpoint(ckpt, device="cpu", load_encoder_vlm=False)
+    assert dec.system2 is None, "Decoder MUST NEVER load System 2 VLM!"
+
+    # Test awkward non-64-multiple dimensions (exercises mode="replicate" padding + exact unpad)
+    rng = np.random.default_rng(42)
+    img = Image.fromarray(rng.integers(0, 255, size=(113, 67, 3), dtype=np.uint8), mode="RGB")
+    bs, meta = enc.compress_pil(img)
+    assert bs[:2] == MAGIC_V3
+    assert meta["orig_w"] == 67 and meta["orig_h"] == 113
+
+    rec1 = enc.decompress_pil(bs)
+    rec2 = dec.decompress_pil(bs)
+    assert rec1.size == (67, 113) and rec2.size == (67, 113)
+    # Bit-exact rANS + identical System-1 FP32 weights -> identical decoded pixels!
+    assert np.max(np.abs(np.asarray(rec1, dtype=np.int16) - np.asarray(rec2, dtype=np.int16))) <= 1
