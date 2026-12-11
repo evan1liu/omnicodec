@@ -39,20 +39,20 @@ def _get_sessions() -> str:
         return ""
 
 
-def _find_target_session(sess_txt: str) -> str | None:
+def _find_target_session(sess_txt: str, session: str = SESSION) -> str | None:
     for line in sess_txt.splitlines():
-        if f"[{SESSION}]" in line:
+        if f"[{session}]" in line:
             m = re.search(r"Hardware:\s*([A-Za-z0-9_]+)", line)
             if m and m.group(1) in TARGETS:
                 return m.group(1)
     return None
 
 
-def _cleanup_non_target_session() -> None:
+def _cleanup_non_target_session(session: str = SESSION) -> None:
     txt = _get_sessions()
-    if f"[{SESSION}]" in txt and _find_target_session(txt) is None:
-        print(f"[{time.strftime('%H:%M:%S')}] Guard: stopping non-H100/G4 stray '{SESSION}' session...", flush=True)
-        subprocess.run(["colab", "--auth", "adc", "stop", "-s", SESSION], capture_output=True, text=True, timeout=30)
+    if f"[{session}]" in txt and _find_target_session(txt, session) is None:
+        print(f"[{time.strftime('%H:%M:%S')}] Guard: stopping non-H100/G4 stray '{session}' session...", flush=True)
+        subprocess.run(["colab", "--auth", "adc", "stop", "-s", session], capture_output=True, text=True, timeout=30)
 
 
 def _post_waiting_status(attempt: int, last_msg: str) -> None:
@@ -100,13 +100,13 @@ def _post_waiting_status(attempt: int, last_msg: str) -> None:
         pass
 
 
-def _try_acquire(gpu: str, timeout_s: int = 75) -> tuple[bool, str]:
+def _try_acquire(gpu: str, timeout_s: int = 75, session: str = SESSION) -> tuple[bool, str]:
     env = dict(os.environ)
     env["COLAB_CLI_ASSIGN_RETRIES"] = "0"
     env["COLAB_CLI_REQUEST_TIMEOUT"] = str(max(45, timeout_s - 10))
     try:
         res = subprocess.run(
-            ["colab", "--auth", "adc", "start", "-s", SESSION, "--gpu", gpu],
+            ["colab", "--auth", "adc", "start", "-s", session, "--gpu", gpu],
             capture_output=True,
             text=True,
             timeout=timeout_s,
@@ -114,28 +114,28 @@ def _try_acquire(gpu: str, timeout_s: int = 75) -> tuple[bool, str]:
         )
         out = (res.stdout + "\n" + res.stderr).strip()
         if res.returncode == 0:
-            found = _find_target_session(_get_sessions())
+            found = _find_target_session(_get_sessions(), session)
             if found:
                 return True, f"Acquired {found}!"
-        _cleanup_non_target_session()
+        _cleanup_non_target_session(session)
         if "HTTP 503" in out or "HTTP 504" in out or "HTTP 502" in out:
             return False, f"{gpu}: HTTP 503 (temporarily out of capacity)"
         last = out.splitlines()[-1] if out.splitlines() else f"{gpu} unavailable (rc={res.returncode})"
         return False, f"{gpu}: {last[:110]}"
     except subprocess.TimeoutExpired:
-        _cleanup_non_target_session()
+        _cleanup_non_target_session(session)
         return False, f"{gpu}: timed out ({timeout_s}s)"
     except Exception as e:
-        _cleanup_non_target_session()
+        _cleanup_non_target_session(session)
         return False, f"{gpu}: {e}"
 
 
-def _wait_for_ssh_ctl(max_wait: int = 90) -> bool:
+def _wait_for_ssh_ctl(ctl: Path, session: str, max_wait: int = 90) -> bool:
     t0 = time.time()
     while time.time() - t0 < max_wait:
-        if CTL.exists():
+        if ctl.exists():
             rc = subprocess.run(
-                ["ssh", "-S", str(CTL), "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", f"root@{SESSION}", "echo ok"],
+                ["ssh", "-S", str(ctl), "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", f"root@{session}", "echo ok"],
                 capture_output=True,
                 text=True,
             ).returncode
@@ -145,15 +145,15 @@ def _wait_for_ssh_ctl(max_wait: int = 90) -> bool:
     return False
 
 
-def _bootstrap_and_launch(gpu: str) -> None:
-    print(f"\n>>> Waiting for persistent SSH ControlMaster ({CTL}) to connect to {gpu}...", flush=True)
-    if not _wait_for_ssh_ctl(max_wait=120):
+def _bootstrap_and_launch(gpu: str, session: str = SESSION, ctl: Path = CTL, runner: str = "master") -> None:
+    print(f"\n>>> Waiting for persistent SSH ControlMaster ({ctl}) to connect to {gpu} ({session})...", flush=True)
+    if not _wait_for_ssh_ctl(ctl, session, max_wait=120):
         print("!!! SSH ControlMaster did not connect within 120s — exiting so coordinator can inspect!", flush=True)
         sys.exit(2)
 
     print(">>> Streaming lightweight (<500 KB) OmniCodec code tarball to /workspace/omni_codec...", flush=True)
     subprocess.run(
-        ["ssh", "-S", str(CTL), "-o", "BatchMode=yes", f"root@{SESSION}", "mkdir -p /workspace/omni_codec/models && ln -sfn /workspace/omni_codec /content/omnicodec"],
+        ["ssh", "-S", str(ctl), "-o", "BatchMode=yes", f"root@{session}", "mkdir -p /workspace/omni_codec/models && ln -sfn /workspace/omni_codec /content/omnicodec"],
         check=True,
     )
     tar_cmd = (
@@ -162,7 +162,7 @@ def _bootstrap_and_launch(gpu: str) -> None:
         "--exclude='x_demo_videos' --exclude='demo_stocks/viral_media' --exclude='benchmark_results' "
         "--exclude='__pycache__' --exclude='._*' "
         "-czf - omnicodec training benchmarks pyproject.toml demo_stocks/images demo_stocks/audio | "
-        f"ssh -S {CTL} -o BatchMode=yes root@{SESSION} 'tar -xzf - -C /workspace/omni_codec'"
+        f"ssh -S {ctl} -o BatchMode=yes root@{session} 'tar -xzf - -C /workspace/omni_codec'"
     )
     subprocess.run(tar_cmd, shell=True, check=True)
 
@@ -172,7 +172,7 @@ def _bootstrap_and_launch(gpu: str) -> None:
         if p.exists():
             print(f">>> Uploading warm-start prior {ck} ({p.stat().st_size/1e6:.1f} MB)...", flush=True)
             subprocess.run(
-                ["scp", "-q", "-o", f"ControlPath={CTL}", str(p), f"root@{SESSION}:/workspace/omni_codec/models/{ck}"],
+                ["scp", "-q", "-o", f"ControlPath={ctl}", str(p), f"root@{session}:/workspace/omni_codec/models/{ck}"],
                 check=True,
             )
 
@@ -197,14 +197,26 @@ pip install -q -c /tmp/torch_constraints.txt \
 python3 -c "import torch, pycvvdp, pyiqa, cdpam, deepgaze_pytorch, constriction, transformers; print('DEPS OK on', torch.cuda.get_device_name(0), round(torch.cuda.get_device_properties(0).total_memory/1e9,1), 'GB')"
 """
     subprocess.run(
-        ["ssh", "-S", str(CTL), "-o", "BatchMode=yes", f"root@{SESSION}", "bash", "-s"],
+        ["ssh", "-S", str(ctl), "-o", "BatchMode=yes", f"root@{session}", "bash", "-s"],
         input=install_script,
         text=True,
         check=True,
     )
 
-    print(">>> Launching Studio API (:8000) + Master Option-B Open-World Trainer via setsid...", flush=True)
-    launch_script = r"""
+    if runner == "audio_video":
+        print(">>> Launching Parallel Audio V3 -> Video N2 Runner via setsid...", flush=True)
+        launch_script = r"""
+set -e
+cd /workspace/omni_codec
+export PYTHONPATH=/workspace/omni_codec
+export TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1
+setsid /usr/bin/python3 -u training/colab_audio_video_runner.py > /workspace/train_av.log 2>&1 < /dev/null &
+sleep 2
+ps aux | grep -E "colab_audio_video_runner" | grep -v grep
+"""
+    else:
+        print(">>> Launching Studio API (:8000) + Master Option-B Open-World Trainer via setsid...", flush=True)
+        launch_script = r"""
 set -e
 cd /workspace/omni_codec
 export PYTHONPATH=/workspace/omni_codec
@@ -216,7 +228,7 @@ sleep 2
 ps aux | grep -E "colab_master_runner|uvicorn" | grep -v grep
 """
     subprocess.run(
-        ["ssh", "-S", str(CTL), "-o", "BatchMode=yes", f"root@{SESSION}", "bash", "-s"],
+        ["ssh", "-S", str(ctl), "-o", "BatchMode=yes", f"root@{session}", "bash", "-s"],
         input=launch_script,
         text=True,
         check=True,
@@ -227,33 +239,39 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--interval", type=int, default=45, help="Seconds between availability checks")
     ap.add_argument("--timeout", type=int, default=75, help="Per-GPU start timeout seconds")
+    ap.add_argument("--session", type=str, default=SESSION, help="Colab session name")
+    ap.add_argument("--ctl", type=str, default=str(CTL), help="SSH ControlMaster socket path")
+    ap.add_argument("--runner", type=str, default="master", choices=["master", "audio_video"])
     args = ap.parse_args()
+    ctl = Path(args.ctl)
+    acq_file = Path(f"/tmp/omni_gpu_acquired_{args.session}.json")
 
-    print(f">>> Starting 0-CU/hr Colab Availability Watcher for {TARGETS} (poll every {args.interval}s)...", flush=True)
+    print(f">>> Starting 0-CU/hr Colab Availability Watcher for {TARGETS} (session={args.session}, runner={args.runner}, poll={args.interval}s)...", flush=True)
     attempt = 0
     while True:
-        existing = _find_target_session(_get_sessions())
+        existing = _find_target_session(_get_sessions(), args.session)
         if existing:
-            print(f"[{time.strftime('%H:%M:%S')}] >>> FOUND ACTIVE {existing} SESSION '{SESSION}'!", flush=True)
-            ACQUIRED_JSON.write_text(json.dumps({"gpu": existing, "session": SESSION, "acquired_at": time.time()}, indent=2))
-            _bootstrap_and_launch(existing)
-            print(f"[{time.strftime('%H:%M:%S')}] >>> BOOTSTRAP COMPLETE ON {existing}!", flush=True)
+            print(f"[{time.strftime('%H:%M:%S')}] >>> FOUND ACTIVE {existing} SESSION '{args.session}'!", flush=True)
+            acq_file.write_text(json.dumps({"gpu": existing, "session": args.session, "acquired_at": time.time()}, indent=2))
+            _bootstrap_and_launch(existing, session=args.session, ctl=ctl, runner=args.runner)
+            print(f"[{time.strftime('%H:%M:%S')}] >>> BOOTSTRAP COMPLETE ON {existing} ({args.session})!", flush=True)
             return
 
         attempt += 1
         msgs = []
         for gpu in TARGETS:
-            ok, msg = _try_acquire(gpu, timeout_s=args.timeout)
+            ok, msg = _try_acquire(gpu, timeout_s=args.timeout, session=args.session)
             msgs.append(msg)
-            print(f"[{time.strftime('%H:%M:%S')}] Check #{attempt} -> {msg}", flush=True)
+            print(f"[{time.strftime('%H:%M:%S')}] Check #{attempt} ({args.session}) -> {msg}", flush=True)
             if ok:
-                found = _find_target_session(_get_sessions()) or gpu
-                ACQUIRED_JSON.write_text(json.dumps({"gpu": found, "session": SESSION, "acquired_at": time.time()}, indent=2))
-                _bootstrap_and_launch(found)
-                print(f"[{time.strftime('%H:%M:%S')}] >>> BOOTSTRAP COMPLETE ON {found}!", flush=True)
+                found = _find_target_session(_get_sessions(), args.session) or gpu
+                acq_file.write_text(json.dumps({"gpu": found, "session": args.session, "acquired_at": time.time()}, indent=2))
+                _bootstrap_and_launch(found, session=args.session, ctl=ctl, runner=args.runner)
+                print(f"[{time.strftime('%H:%M:%S')}] >>> BOOTSTRAP COMPLETE ON {found} ({args.session})!", flush=True)
                 return
 
-        _post_waiting_status(attempt, " | ".join(msgs))
+        if args.session == SESSION:
+            _post_waiting_status(attempt, " | ".join(msgs))
         time.sleep(args.interval)
 
 
