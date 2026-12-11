@@ -113,9 +113,15 @@ def ensure_open_world_datasets() -> tuple[list[Path], list[Path], list[Path], li
                 if saved >= fv_target:
                     break
                 got_cfg = 0
+                seen_cfg = 0
                 try:
                     ds = load_dataset("HuggingFaceM4/FineVision", cfg, split="train", streaming=True)
                     for ex in ds:
+                        seen_cfg += 1
+                        if seen_cfg > per_cfg * 3 and got_cfg < 5:
+                            break
+                        if seen_cfg > per_cfg * 6:
+                            break
                         im = _extract_pil_image(ex.get("images") or ex.get("image"))
                         if im is None:
                             continue

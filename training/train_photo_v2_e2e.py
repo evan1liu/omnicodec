@@ -50,6 +50,20 @@ def _download_file(url: str, dst: Path, timeout: int = 120) -> bool:
         return True
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp = dst.with_suffix(dst.suffix + ".part")
+    # Use aria2c 16-connection download when available (10x faster on COCO/DIV2K!)
+    import shutil as _shutil
+    if _shutil.which("aria2c") and url.endswith(".zip"):
+        try:
+            rc = subprocess.run(
+                ["aria2c", "-x", "16", "-s", "16", "-k", "4M", "--allow-overwrite=true", "--summary-interval=0",
+                 "-d", str(dst.parent), "-o", tmp.name, url],
+                timeout=timeout,
+            ).returncode
+            if rc == 0 and tmp.exists() and tmp.stat().st_size > 10_000:
+                tmp.rename(dst)
+                return True
+        except Exception as e:
+            print(f"  [aria2c fallback note] {e}", flush=True)
     try:
         req = urllib.request.Request(url, headers=UA)
         with urllib.request.urlopen(req, timeout=timeout) as r, tmp.open("wb") as f:
