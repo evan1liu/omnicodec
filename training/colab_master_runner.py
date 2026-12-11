@@ -71,7 +71,7 @@ STAGES: list[tuple[str, Path, list[str], bool]] = [
         True,
     ),
     (
-        "Stage 5: Massive 1,000+ Scenario Multi-Modality Empirical Failure-Discovery Audit",
+        "Stage 5: Massive 2,500+ File Rigorous Multi-Modality Pixel/Color/Spectral/Video Audit",
         Path("benchmark_results/stress_audit_1000.json"),
         [sys.executable, "-u", "benchmarks/stress_audit_1000_colab.py"],
         False,
