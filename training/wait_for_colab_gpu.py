@@ -161,7 +161,7 @@ def _bootstrap_and_launch(gpu: str, session: str = SESSION, ctl: Path = CTL, run
         "--exclude='.git' --exclude='.venv' --exclude='models' --exclude='train_cache*' "
         "--exclude='x_demo_videos' --exclude='demo_stocks/viral_media' --exclude='benchmark_results' "
         "--exclude='__pycache__' --exclude='._*' "
-        "-czf - omnicodec training benchmarks pyproject.toml demo_stocks/images demo_stocks/audio | "
+        "-czf - omnicodec training benchmarks pyproject.toml demo_stocks/images demo_stocks/audio demo_stocks/video | "
         f"ssh -S {ctl} -o BatchMode=yes root@{session} 'tar -xzf - -C /workspace/omni_codec'"
     )
     subprocess.run(tar_cmd, shell=True, check=True)
