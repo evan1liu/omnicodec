@@ -48,7 +48,7 @@ def main() -> None:
             [
                 sys.executable, "-u", "training/train_image_v3_dual.py",
                 "--epochs", "32", "--batch-size", "6", "--grad-accum", "3",
-                "--crop-size", "640", "--lambda-rate", "0.42", "--max-steps-per-epoch", "4500",
+                "--crop-size", "640", "--lambda-rate", "2.60", "--max-steps-per-epoch", "4500",
             ],
             True,
         ),

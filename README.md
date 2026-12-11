@@ -67,7 +67,7 @@ All training, H100/G4 availability watching, and zero-shot verification scripts 
 - **Option-B 44.1 kHz Studio Audio V3 (`CDPAM` + `WavLM` + Bark STFT):** [`training/train_audio_v2_e2e.py`](training/train_audio_v2_e2e.py)
 - **Option-B From-Scratch DCVC-DC Neural Video N2 (`27.8M`, `ColorVideoVDP` Spatiotemporal):** [`training/train_video_n1.py`](training/train_video_n1.py)
 - **2,500+ File Zero-Shot Multi-Modal Audit + `Qwen3-VL` Perceptual Critic:** [`benchmarks/stress_audit_1000_colab.py`](benchmarks/stress_audit_1000_colab.py), [`benchmarks/qwen3vl_critic.py`](benchmarks/qwen3vl_critic.py)
-- **Automated Test Suite (`16/16` passing):** `uv run pytest -v`
+- **Automated Test Suite (`20/20` passing):** `uv run pytest -v`
 
 ---
 

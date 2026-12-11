@@ -406,7 +406,7 @@ def train_omni_image_v3(
     batch_size: int = 8,
     grad_accum: int = 1,
     crop_size: int = 384,
-    lambda_rate: float = 0.45,
+    lambda_rate: float = 2.80,
     lr_backbone: float = 2.5e-5,
     lr_heads: float = 1.8e-4,
     max_steps_per_epoch: int = 4500,
@@ -523,13 +523,17 @@ def train_omni_image_v3(
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=total_opt_steps, eta_min=5e-6)
     train_params = [p for g in opt.param_groups for p in g["params"]]
 
-    # Combined Human-Perception-First objective score (lower is better!)
+    # Combined Human-Perception-First + Spatially-Adaptive Efficiency score (lower is better!)
     # Strictly uses Kodak24 + Open-World val ONLY (never leaks zero-shot unseen scripts into model selection!)
     def _val_score(vk: dict[str, float], vu: dict[str, float], vm: dict[str, float]) -> float:
-        jod_avg = 0.50 * (10.0 - vk.get("cvvdp_jod_zoom", 8.0)) + 0.50 * (10.0 - vu.get("cvvdp_jod_zoom", 8.0))
+        jod_k = vk.get("cvvdp_jod_zoom", 8.0)
+        jod_u = vu.get("cvvdp_jod_zoom", 8.0)
+        jod_avg = 0.50 * (10.0 - jod_k) + 0.50 * (10.0 - jod_u)
         bpp_avg = 0.55 * vk["rans_bpp"] + 0.45 * vu["rans_bpp"]
         pipal_pen = 1.0 - 0.5 * (vk.get("topiq_pipal", 0.7) + vu.get("topiq_pipal", 0.7))
-        return 1.2 * jod_avg + 1.0 * pipal_pen + 0.55 * bpp_avg
+        # Guard against sacrificing zoomed human quality just to chase tiny bytes
+        qual_floor = max(0.0, 8.6 - jod_k) * 1.5 + max(0.0, 9.0 - jod_u) * 1.5
+        return 1.0 * jod_avg + 1.0 * pipal_pen + 2.20 * bpp_avg + qual_floor
 
     best_score = float("inf")
     step_global = 0
@@ -548,11 +552,11 @@ def train_omni_image_v3(
         codec.importance.train()
         codec.res8.train()
 
-        # Smooth temperature annealing for discrete spatial gain selection + res8 rate warmup in epoch 1
+        # Smooth temperature annealing for discrete spatial gain selection + calibrated res8 sparsity schedule
         g_temp = max(0.35, 1.0 - 0.65 * float(ep - 1) / float(max(1, epochs - 1)))
-        res8_rate_scale = 0.25 if ep == 1 else (0.60 if ep == 2 else 1.0)
+        res8_rate_scale = 0.70 if ep == 1 else (1.05 if ep == 2 else 1.25)
 
-        m_bpp, m_res8_bpp, m_act, m_cvz, m_pip, m_s2, m_wp, n_b = 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0
+        m_bpp, m_res8_bpp, m_act, m_gain, m_cvz, m_pip, m_s2, m_wp, n_b = 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0
         opt.zero_grad(set_to_none=True)
         for step_i, x in enumerate(loader):
             if step_i >= steps_per_ep:
@@ -634,23 +638,24 @@ def train_omni_image_v3(
             m_bpp += float(bpp_total.item())
             m_res8_bpp += float(bpp_res8.item())
             m_act += float(out["active_res8_frac"].item())
+            m_gain += float(out["gain_ste"].mean().item())
             m_cvz += float(l_cv_zoom.item())
             m_pip += float(l_pipal.item())
             m_s2 += float(l_s2.item())
             m_wp += float(l_worst_patch.item())
             n_b += 1
 
-            if (step_i + 1) % 500 == 0:
+            if (step_i + 1) % 250 == 0:
                 print(
                     f"  [V3 Ep {ep:02d} {step_i+1:4d}/{steps_per_ep}] "
-                    f"bpp={m_bpp/n_b:.4f} (res8={m_res8_bpp/n_b:.4f}, act={100*m_act/n_b:.1f}%) | "
+                    f"bpp={m_bpp/n_b:.4f} (res8={m_res8_bpp/n_b:.4f}, act={100*m_act/n_b:.1f}%, gain={m_gain/n_b:.2f}) | "
                     f"cvvdp_z={m_cvz/n_b:.4f} | pipal_err={m_pip/n_b:.4f} | s2={m_s2/n_b:.4f} | wp32={m_wp/n_b:.4f} | "
                     f"{time.perf_counter()-t_start:.0f}s",
                     flush=True,
                 )
 
         print(
-            f"  [V3 EPOCH {ep:02d}/{epochs}] bpp={m_bpp/max(1,n_b):.4f} (res8={m_res8_bpp/max(1,n_b):.4f}, act={100*m_act/max(1,n_b):.1f}%) | "
+            f"  [V3 EPOCH {ep:02d}/{epochs}] bpp={m_bpp/max(1,n_b):.4f} (res8={m_res8_bpp/max(1,n_b):.4f}, act={100*m_act/max(1,n_b):.1f}%, gain={m_gain/max(1,n_b):.2f}) | "
             f"cvvdp_z={m_cvz/max(1,n_b):.4f} | pipal_err={m_pip/max(1,n_b):.4f} | s2={m_s2/max(1,n_b):.4f} | "
             f"lr={sched.get_last_lr()[0]:.2e} | {time.perf_counter()-t_start:.0f}s",
             flush=True,
@@ -706,7 +711,7 @@ def main() -> None:
     ap.add_argument("--batch-size", type=int, default=8)
     ap.add_argument("--grad-accum", type=int, default=1)
     ap.add_argument("--crop-size", type=int, default=384)
-    ap.add_argument("--lambda-rate", type=float, default=0.45)
+    ap.add_argument("--lambda-rate", type=float, default=2.80)
     ap.add_argument("--max-steps-per-epoch", type=int, default=4500)
     args = ap.parse_args()
     train_omni_image_v3(

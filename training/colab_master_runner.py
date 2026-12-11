@@ -63,7 +63,7 @@ def _build_stages() -> list[tuple[str, Path, list[str], bool]]:
                 "--crop-size",
                 img_crop,
                 "--lambda-rate",
-                "0.45",
+                "2.80",
                 "--max-steps-per-epoch",
                 "4500",
             ],
