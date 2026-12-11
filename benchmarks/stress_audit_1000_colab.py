@@ -845,7 +845,7 @@ def run_video_audit(target_videos: int = 250) -> dict[str, Any]:
             pool.append(("stock_vid", p))
 
     # Pull real cinema clips cached by Stage 3 video training (.mp4 or 7-frame .npz sequences)
-    vid_cache = Path("train_cache_video")
+    vid_cache = Path("train_cache_video_v2") if Path("train_cache_video_v2").exists() else Path("train_cache_video")
     if vid_cache.exists():
         real_mp4s = sorted(vid_cache.rglob("*.mp4"))
         random.Random(2026).shuffle(real_mp4s)
