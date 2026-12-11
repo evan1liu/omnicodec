@@ -355,6 +355,46 @@ def run_image_audit() -> dict[str, Any]:
         if dst.exists():
             pool.append(("display_p3_real", dst))
 
+    # Strictly ZERO-SHOT unseen multilingual docs & receipts (NEVER in training per Rule R188!)
+    zs_dir = CACHE_DIR / "zeroshot_multilingual_120"
+    zs_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        from datasets import load_dataset
+        for tag, repo, n_lim in [
+            ("zeroshot_zh", "naver-clova-ix/synthdog-zh", 30),
+            ("zeroshot_ja", "naver-clova-ix/synthdog-ja", 30),
+            ("zeroshot_ko", "naver-clova-ix/synthdog-ko", 30),
+            ("zeroshot_receipt", "naver-clova-ix/cord-v2", 30),
+        ]:
+            tdir = zs_dir / tag
+            tdir.mkdir(parents=True, exist_ok=True)
+            ex_list = sorted(tdir.glob("*.png"))
+            if len(ex_list) < n_lim:
+                try:
+                    ds = load_dataset(repo, split="train", streaming=True)
+                    cnt = len(ex_list)
+                    for row in ds:
+                        im = row.get("image")
+                        if not isinstance(im, Image.Image):
+                            continue
+                        im = im.convert("RGB")
+                        if min(im.size) < 320:
+                            continue
+                        if max(im.size) > 1440:
+                            sc = 1440.0 / float(max(im.size))
+                            im = im.resize((max(320, int(im.width * sc)), max(320, int(im.height * sc))), Image.Resampling.LANCZOS)
+                        im.save(tdir / f"{tag}_{cnt:03d}.png", format="PNG", compress_level=1)
+                        cnt += 1
+                        if cnt >= n_lim:
+                            break
+                except Exception:
+                    pass
+                ex_list = sorted(tdir.glob("*.png"))
+            for zp in ex_list[:n_lim]:
+                pool.append((tag, zp))
+    except Exception:
+        pass
+
     pool.extend(_generate_extreme_everyday_images(CACHE_DIR / "extreme_240", n_samples=240))
     print(f">>> Total rigorous image scenarios: {len(pool)}", flush=True)
 
@@ -485,6 +525,17 @@ def run_image_audit() -> dict[str, Any]:
             canvas.paste(co, (0, y_off + 26))
             canvas.paste(cd, (tw + 6, y_off + 26))
             canvas.paste(diff, (tw * 2 + 12, y_off + 26))
+            # Also save individual 1:1 crop for Qwen3-VL Perceptual Critic & native read_file inspection!
+            indiv = Image.new("RGB", (tw * 3 + 12, th + 28), (16, 20, 28))
+            ImageDraw.Draw(indiv).text(
+                (8, 6),
+                f"#{row+1+sheet_idx*8} [{rec['category']}] {rec['file']} | LPIPS={rec['lpips']} wt128={rec['worst_tile_128_db']} dE={rec['delta_e_mean']}",
+                fill=(255, 220, 120),
+            )
+            indiv.paste(co, (0, 26))
+            indiv.paste(cd, (tw + 6, 26))
+            indiv.paste(diff, (tw * 2 + 12, 26))
+            indiv.save(WORST_DIR / f"worst_image_{row+1+sheet_idx*8:02d}_1to1_crop.png")
         canvas.save(WORST_DIR / f"worst_images_sheet_{sheet_idx+1}.png")
 
     valid = [r for r in results if "error" not in r]
@@ -553,11 +604,18 @@ def run_audio_audit(target_clips: int = 600) -> dict[str, Any]:
             pool.append(("stock_audio", p))
 
     def _unpack_hf_audio(au: Any) -> tuple[np.ndarray, int] | None:
-        if isinstance(au, dict) and "array" in au:
-            arr = np.asarray(au["array"], dtype=np.float32)
-            if arr.ndim == 2 and arr.shape[0] <= 2 and arr.shape[1] > 1024:
-                arr = arr.T
-            return arr, int(au.get("sampling_rate", 44100))
+        if isinstance(au, dict):
+            if "array" in au:
+                arr = np.asarray(au["array"], dtype=np.float32)
+                if arr.ndim == 2 and arr.shape[0] <= 2 and arr.shape[1] > 1024:
+                    arr = arr.T
+                return arr, int(au.get("sampling_rate", 44100))
+            if au.get("bytes"):
+                try:
+                    arr, sr = sf.read(io.BytesIO(au["bytes"]), dtype="float32")
+                    return np.asarray(arr, dtype=np.float32), int(sr)
+                except Exception:
+                    return None
         if au is not None and hasattr(au, "get_all_samples"):
             sm = au.get_all_samples()
             arr = sm.data.cpu().numpy()
@@ -946,6 +1004,15 @@ def main() -> None:
     out_json = OUT_DIR / "stress_audit_1000.json"
     out_json.write_text(json.dumps(report, indent=2), encoding="utf-8")
     print(f"\n>>> SAVED {report['total_scenarios']}-SCENARIO RIGOROUS MULTI-MODAL AUDIT -> {out_json} in {report['elapsed_seconds']}s!", flush=True)
+    # Run 2026 Frontier VLM Perceptual Critic (Qwen3-VL-4B-Instruct) on the Top-24 worst 1:1 crops!
+    try:
+        import sys as _sys
+        subprocess.run(
+            [_sys.executable, "-u", "benchmarks/qwen3vl_critic.py", "--dir", str(WORST_DIR), "--glob", "worst_image_*_1to1_crop.png"],
+            check=False,
+        )
+    except Exception as e:
+        print(f"  [Qwen3-VL critic note] {e}", flush=True)
 
 
 if __name__ == "__main__":
