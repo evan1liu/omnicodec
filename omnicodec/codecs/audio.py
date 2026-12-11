@@ -1182,9 +1182,11 @@ def encode_audio_array(
     and compress an audio waveform using real neural audio codecs (zero classical fallback).
     """
     duration_ms = int(round((len(waveform) / float(max(1, sample_rate))) * 1000.0))
-    # Check true stereo BEFORE creating an unnecessary 1.3 GB full-length mono array on 2-hour recordings!
+    # Default unified 44.1 kHz studio neural codec handles speech, music, SFX, and speech-over-music
+    # in ONE seamless continuous neural stream (zero brittle 6s segment cuts or crossfade drift!).
+    # Only segment in extreme low-bitrate voice mode (q <= 30) where 24 kHz Mimi speech differs from DAC.
     is_stereo = _detect_true_stereo(waveform)
-    if route_override is None and len(waveform) >= int(sample_rate * 12.0) and not is_stereo:
+    if route_override is None and quality <= 30 and len(waveform) >= int(sample_rate * 12.0) and not is_stereo:
         segs = _segment_mixed_audio(waveform, sample_rate)
         if len(segs) > 1:
             seg_metas: list[dict[str, Any]] = []
