@@ -180,6 +180,7 @@ def _bootstrap_and_launch(gpu: str, session: str = SESSION, ctl: Path = CTL, run
     install_script = r"""
 set -e
 cd /workspace/omni_codec
+command -v aria2c >/dev/null 2>&1 || (apt-get update -qq && apt-get install -y -qq aria2 >/dev/null 2>&1 || true)
 python3 - << "PY"
 import torch, torchvision, torchaudio
 with open("/tmp/torch_constraints.txt", "w") as f:
