@@ -15,6 +15,8 @@
   **Why:** Headless `colab exec` closes its Jupyter WebSocket when the script returns, and Colab immediately reclaims idle VMs (~60s -> `404/401`) even if a detached `nohup` process is running. An active SSH session keeps the VM alive reliably for multi-hour training.
 - **Keep uploads lightweight:** upload code-only tarballs (`<500 KB`, excluding `models/`), and download checkpoints/datasets directly on Colab's 10 Gbps network.
 - **Stop sessions cleanly when done** (`colab --auth adc stop --all`) and monitor `colab --auth adc usage` to stay strictly within the **75% monthly compute-unit budget (`1,869 CUs` max / hard watchdog auto-stop at `1,810 CUs`)**, maxing out training scale across Images, Audio, and Video.
+- **High-TFLOPS/CU GPU Policy (Rule `R189`):** Never settle for `A100-40GB` (`32.5 TFLOPS/CU`) or `L4` / `TPU v5e-1` when `H100-80GB` (`83.7 TFLOPS/CU`, 2.57× more compute/CU) or `G4` (`96 GB` Blackwell) are temporarily out of capacity; run `training/wait_for_colab_gpu.py` at `0 CU/hr` until `H100` or `G4` is acquired!
+- **Pure Open-World Data Policy (Rule `R188`):** Never cherry-pick language-specific (`synthdog-zh/ja/ko`, `cord-v2`) or synthetic edge-case (`edge_hard_crops`, `micro_stress`) patches into training data. Train strictly on broad open-world real corpora (`DIV2K`, `COCO`, `HuggingFaceM4/FineVision`, broad real web/audio/video) and keep specific scripts/edge cases strictly as held-out ZERO-SHOT evaluations!
 
 ## 2. Core Quality, Speed & Engineering Invariants
 - **99% Human-Indistinguishable Law:** Quality first, maximum compression strictly inside the 99% human-indistinguishable envelope. Never sacrifice visible/audible quality just to beat a crushed low-bitrate baseline.

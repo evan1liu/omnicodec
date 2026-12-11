@@ -228,53 +228,15 @@ def ensure_datasets() -> tuple[list[Path], list[Path], list[Path]]:
     except Exception as e:
         print(f"  [real multi-domain streaming note] {e}", flush=True)
 
-    # Small (~5%) synthetic hard edge-case slice ONLY for rare mathematical stress patterns
-    # (1px astrophotography starfields & 9px non-Retina dark IDE text)
-    edge_dir = DATA_DIR / "edge_hard_crops"
-    edge_dir.mkdir(parents=True, exist_ok=True)
-    if len(list(edge_dir.glob("*.png"))) < 120:
-        from PIL import ImageFont
-
-        def _f(sz: int) -> Any:
-            for c in ["/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf", "/System/Library/Fonts/Helvetica.ttc"]:
-                if Path(c).exists():
-                    try:
-                        return ImageFont.truetype(c, sz)
-                    except Exception:
-                        pass
-            return ImageFont.load_default()
-
-        rng = np.random.default_rng(2026)
-        for idx in range(120):
-            if idx % 2 == 0:  # Astrophotography starfield
-                arr = np.zeros((512, 512, 3), dtype=np.float32) + np.array([6, 8, 20], dtype=np.float32)
-                for _ in range(280):
-                    sx, sy = int(rng.integers(2, 510)), int(rng.integers(2, 510))
-                    br = float(rng.uniform(160, 255))
-                    arr[sy, sx] = [br, br * 0.96, br * 0.92]
-                im = Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8))
-            else:  # 9px-12px non-Retina IDE code text
-                im = Image.new("RGB", (512, 512), (24, 26, 33))
-                dr = ImageDraw.Draw(im)
-                fn = _f(int(rng.choice([9, 10, 12])))
-                cols = [(220, 226, 240), (120, 210, 140), (110, 175, 255), (245, 190, 95)]
-                for r in range(28):
-                    dr.text((10, 12 + r * 17), f"def fn_{r:02d}(x, y): return x*{r+1} + 0x{idx:03x} # ok", fill=cols[r % 4], font=fn)
-            im.save(edge_dir / f"edge_{idx:03d}.png")
-    edge_paths = sorted(edge_dir.glob("*.png"))
-
-    # Balanced ~99% REAL Multi-Domain Corpus (~55,000-65,000 weighted training items!):
-    #   ~60% Real Photos (DIV2K 2K x3 + Flickr2K + COCO val2017 + 32k COCO train2017)
-    #   ~39% REAL Multi-Domain (Wave-UI + ScreenSpot + DocVQA + ChartQA + WikiArt + TextVQA + InfographicVQA x2)
-    #   ~1%  Edge-case stress crops (starfields + 9px code)
+    # 100% REAL Open-World Corpus (ZERO synthetic edge-case training patches per Rule R188!):
     div2k_list = sorted(div2k_tr_dir.glob("*.png")) if div2k_tr_dir.exists() else []
-    weighted_train = (div2k_list * 2) + train_paths + (real_md_train * 2) + edge_paths
+    weighted_train = (div2k_list * 2) + train_paths + (real_md_train * 2)
     val_paths = kodak_paths if len(kodak_paths) >= 12 else div2k_val[:24]
-    ui_val_paths = real_md_val[:24] if len(real_md_val) >= 8 else edge_paths[:12]
+    ui_val_paths = real_md_val[:24] if len(real_md_val) >= 8 else div2k_val[:12]
     print(
-        f">>> FINAL UNIFIED MULTI-DOMAIN CORPUS: {len(div2k_list)} DIV2K + {len(train_paths)-len(div2k_list)} COCO "
-        f"+ {len(real_md_train)} REAL UI/Docs/Charts/Art/Signage + {len(edge_paths)} Edge | "
-        f"Held-out val: {len(val_paths)} Kodak24 + {len(ui_val_paths)} REAL Multi-Domain!",
+        f">>> FINAL OPEN-WORLD REAL CORPUS: {len(div2k_list)} DIV2K + {len(train_paths)-len(div2k_list)} COCO "
+        f"+ {len(real_md_train)} REAL Open-World Web/UI/Docs/Charts/Art (0 synthetic patches) | "
+        f"Held-out val: {len(val_paths)} Kodak24 + {len(ui_val_paths)} REAL Open-World!",
         flush=True,
     )
     return weighted_train, val_paths, ui_val_paths

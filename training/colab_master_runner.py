@@ -27,56 +27,84 @@ from pathlib import Path
 BUDGET_FILE = Path(".cu_budget.json")
 MAX_SAFE_CU_SPENT = 1810.0  # Strictly under 75% (1,869 CU) monthly ceiling!
 
-STAGES: list[tuple[str, Path, list[str], bool]] = [
-    (
-        "Stage 2C: OmniImage-V3 Option B Dual-System (SigLIP-2 + Spatial Gain + Sparse 8x + ColorVideoVDP/DeepGaze/PIPAL, 20 ep)",
-        Path("models/omni_image_v3_dual.pt"),
-        [
-            sys.executable,
-            "-u",
-            "training/train_image_v3_dual.py",
-            "--epochs",
-            "20",
-            "--batch-size",
-            "8",
-            "--crop-size",
-            "384",
-            "--lambda-rate",
-            "0.45",
-            "--max-steps-per-epoch",
-            "4500",
-        ],
-        True,
-    ),
-    (
-        "Stage 3: OmniVideo-N2 Option B (27M DCVC-DC + ColorVideoVDP Spatiotemporal + SigLIP-2, 40 ep)",
-        Path("models/omni_video_n1.pt"),
-        [sys.executable, "-u", "training/train_video_n1.py", "--epochs", "40", "--epoch-size", "14000"],
-        True,
-    ),
-    (
-        "Stage 1C: OmniAudio-V3 Option B (40k studio clips + CDPAM Human JND + WavLM + Bark STFT, 18 ep)",
-        Path("models/omni_audio_v3_done.marker"),
-        [
-            sys.executable,
-            "-u",
-            "training/train_audio_v2_e2e.py",
-            "--epochs",
-            "18",
-            "--max-clips",
-            "40000",
-            "--lambda-rate",
-            "0.22",
-        ],
-        True,
-    ),
-    (
-        "Stage 5: Massive 2,500+ File Rigorous Multi-Modality Audit",
-        Path("benchmark_results/stress_audit_1000.json"),
-        [sys.executable, "-u", "benchmarks/stress_audit_1000_colab.py"],
-        False,
-    ),
-]
+def _detect_vram_gb() -> float:
+    try:
+        import torch
+        if torch.cuda.is_available():
+            return torch.cuda.get_device_properties(0).total_memory / (1024**3)
+    except Exception:
+        pass
+    return 40.0
+
+
+def _build_stages() -> list[tuple[str, Path, list[str], bool]]:
+    vram_gb = _detect_vram_gb()
+    # H100-80GB / G4-96GB high-scale config: 512x512 crisp crops + effective batch 16!
+    img_crop = "512" if vram_gb >= 72.0 else "384"
+    img_bs = "8"
+    img_ga = "2" if vram_gb >= 72.0 else "1"
+    img_ep = "24" if vram_gb >= 72.0 else "20"
+    aud_bs = "8" if vram_gb >= 72.0 else "4"
+    aud_ga = "1" if vram_gb >= 72.0 else "2"
+    return [
+        (
+            f"Stage 2C: OmniImage-V3 Option B Open-World (SigLIP-2 + Sparse 8x + ColorVideoVDP/DeepGaze/PIPAL, crop={img_crop}, {img_ep} ep)",
+            Path("models/omni_image_v3_dual.pt"),
+            [
+                sys.executable,
+                "-u",
+                "training/train_image_v3_dual.py",
+                "--epochs",
+                img_ep,
+                "--batch-size",
+                img_bs,
+                "--grad-accum",
+                img_ga,
+                "--crop-size",
+                img_crop,
+                "--lambda-rate",
+                "0.45",
+                "--max-steps-per-epoch",
+                "4500",
+            ],
+            True,
+        ),
+        (
+            "Stage 1C: OmniAudio-V3 Option B (40k studio clips + CDPAM Human JND + WavLM + Bark STFT, 18 ep)",
+            Path("models/omni_audio_v3_done.marker"),
+            [
+                sys.executable,
+                "-u",
+                "training/train_audio_v2_e2e.py",
+                "--epochs",
+                "18",
+                "--max-clips",
+                "40000",
+                "--lambda-rate",
+                "0.22",
+                "--batch-size",
+                aud_bs,
+                "--grad-accum",
+                aud_ga,
+            ],
+            True,
+        ),
+        (
+            "Stage 3: OmniVideo-N2 Option B (27M DCVC-DC + ColorVideoVDP Spatiotemporal + SigLIP-2, 40 ep)",
+            Path("models/omni_video_n1.pt"),
+            [sys.executable, "-u", "training/train_video_n1.py", "--epochs", "40", "--epoch-size", "14000"],
+            True,
+        ),
+        (
+            "Stage 5: Massive 2,500+ File Rigorous Multi-Modality Zero-Shot Audit",
+            Path("benchmark_results/stress_audit_1000.json"),
+            [sys.executable, "-u", "benchmarks/stress_audit_1000_colab.py"],
+            False,
+        ),
+    ]
+
+
+STAGES: list[tuple[str, Path, list[str], bool]] = _build_stages()
 
 
 def _spent_cus() -> float:

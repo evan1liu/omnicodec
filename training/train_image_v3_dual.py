@@ -70,152 +70,100 @@ def check_cu_budget_ok() -> bool:
     return True
 
 
-def _build_universal_micro_stress_crops(out_dir: Path, count: int = 360) -> list[Path]:
-    """Generate ~3% universal high-frequency mathematical stress patterns (CAD lines, QR/barcode grids,
-    pixel grids, multi-frequency moire gratings, and sub-pixel starfields) so the Sparse 8x Residual
-    experiences EVERY mathematical frequency regime end-to-end without any hardcoded edge guards!
-    """
-    out_dir.mkdir(parents=True, exist_ok=True)
-    existing = sorted(out_dir.glob("ustress_*.png"))
-    if len(existing) >= count:
-        return existing
-
-    rng = np.random.default_rng(202604)
-    fonts: list[Path] = []
-    for cand in [
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
-        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-        "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
-        "/System/Library/Fonts/Helvetica.ttc",
-    ]:
-        if Path(cand).exists():
-            fonts.append(Path(cand))
-
-    def _font(sz: int) -> Any:
-        if fonts:
-            try:
-                return ImageFont.truetype(str(fonts[int(rng.integers(0, len(fonts)))]), sz)
-            except Exception:
-                pass
-        return ImageFont.load_default()
-
-    for idx in range(len(existing), count):
-        kind = idx % 5
-        H, W = 512, 512
-        if kind == 0:
-            # CAD / architectural floorplan thin lines + dimensions + numbers
-            bg = tuple(int(v) for v in rng.integers(235, 256, size=3))
-            im = Image.new("RGB", (W, H), bg)
-            dr = ImageDraw.Draw(im)
-            # Fine grid background
-            step = int(rng.choice([16, 20, 24, 32]))
-            gc = tuple(max(0, c - 28) for c in bg)
-            for x in range(0, W, step):
-                dr.line([(x, 0), (x, H)], fill=gc, width=1)
-            for y in range(0, H, step):
-                dr.line([(0, y), (W, y)], fill=gc, width=1)
-            # Crisp walls & dimension callouts
-            for _ in range(18):
-                x0, y0 = int(rng.integers(16, W - 80)), int(rng.integers(16, H - 80))
-                x1, y1 = min(W - 8, x0 + int(rng.integers(40, 220))), min(H - 8, y0 + int(rng.integers(40, 220)))
-                col = tuple(int(v) for v in rng.choice([0, 20, 40, 180, 210], size=3))
-                dr.rectangle([x0, y0, x1, y1], outline=col, width=int(rng.choice([1, 2, 3])))
-                dr.text((x0 + 6, y0 + 4), f"{x1-x0}x{y1-y0}mm #{idx}", fill=(20, 20, 25), font=_font(int(rng.choice([11, 13, 15]))))
-        elif kind == 1:
-            # Binary / QR-like high-contrast discrete module grids (various module sizes & rotations!)
-            mod = int(rng.choice([4, 6, 8, 10, 12]))
-            gh, gw = H // mod + 2, W // mod + 2
-            grid = rng.integers(0, 2, size=(gh, gw), dtype=np.uint8) * 255
-            # Add classic 7x7 finder-like concentric squares
-            for fy, fx in [(2, 2), (2, gw - 10), (gh - 10, 2)]:
-                if fy + 7 < gh and fx + 7 < gw:
-                    grid[fy : fy + 7, fx : fx + 7] = 0
-                    grid[fy + 1 : fy + 6, fx + 1 : fx + 6] = 255
-                    grid[fy + 2 : fy + 5, fx + 2 : fx + 5] = 0
-            arr = np.repeat(np.repeat(grid, mod, axis=0), mod, axis=1)[:H, :W]
-            im = Image.fromarray(np.stack([arr, arr, arr], axis=-1), mode="RGB")
-            if rng.random() < 0.35:
-                im = im.rotate(float(rng.uniform(-12, 12)), resample=Image.Resampling.BILINEAR, fillcolor=(245, 245, 245))
-        elif kind == 2:
-            # Discrete palette pixel art sprites / tiled game graphics
-            cell = int(rng.choice([4, 6, 8, 12]))
-            n_col = int(rng.integers(6, 24))
-            pal = rng.integers(0, 256, size=(n_col, 3), dtype=np.uint8)
-            gh, gw = H // cell + 1, W // cell + 1
-            idx_map = rng.integers(0, n_col, size=(gh, gw))
-            # Add structured sprite blocks so it has both edges & flat patches
-            for _ in range(25):
-                y0, x0 = int(rng.integers(0, max(1, gh - 8))), int(rng.integers(0, max(1, gw - 8)))
-                bh, bw = int(rng.integers(3, 14)), int(rng.integers(3, 14))
-                idx_map[y0 : min(gh, y0 + bh), x0 : min(gw, x0 + bw)] = int(rng.integers(0, n_col))
-            arr = pal[idx_map]
-            arr = np.repeat(np.repeat(arr, cell, axis=0), cell, axis=1)[:H, :W]
-            im = Image.fromarray(arr, mode="RGB")
-        elif kind == 3:
-            # High-frequency optical illusions, sinusoidal gratings, concentric rings & moire patterns
-            yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
-            cx, cy = float(rng.uniform(128, 384)), float(rng.uniform(128, 384))
-            freq = float(rng.uniform(0.35, 1.35))
-            if idx % 2 == 0:
-                r = np.sqrt((xx - cx) ** 2 + (yy - cy) ** 2)
-                pat = 0.5 + 0.5 * np.sin(r * freq)
-            else:
-                ang = float(rng.uniform(0, math.pi))
-                u = xx * math.cos(ang) + yy * math.sin(ang)
-                pat = 0.5 + 0.5 * np.sin(u * freq) * np.cos((xx * math.sin(ang) - yy * math.cos(ang)) * (freq * 0.5))
-            c1 = rng.uniform(0, 60, size=3)
-            c2 = rng.uniform(190, 255, size=3)
-            arr = c1[None, None, :] * (1.0 - pat[:, :, None]) + c2[None, None, :] * pat[:, :, None]
-            im = Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8), mode="RGB")
-        else:
-            # Deep-sky starfields + subtle nebulae + dense dark/light micro-text
-            arr = np.zeros((H, W, 3), dtype=np.float32)
-            base_c = rng.uniform(4, 24, size=3)
-            arr += base_c[None, None, :]
-            for _ in range(int(rng.integers(180, 500))):
-                sx, sy = int(rng.integers(1, W - 2)), int(rng.integers(1, H - 2))
-                br = float(rng.uniform(140, 255))
-                tint = rng.uniform(0.85, 1.0, size=3)
-                arr[sy, sx] = np.clip(br * tint, 0, 255)
-            im = Image.fromarray(arr.astype(np.uint8), mode="RGB")
-        im.save(out_dir / f"ustress_{idx:04d}.png", format="PNG", compress_level=1)
-
-    return sorted(out_dir.glob("ustress_*.png"))
+def _extract_pil_image(obj: Any) -> Image.Image | None:
+    if isinstance(obj, Image.Image):
+        return obj
+    if isinstance(obj, list) and obj:
+        return _extract_pil_image(obj[0])
+    if isinstance(obj, dict) and obj.get("bytes"):
+        import io as _io
+        try:
+            return Image.open(_io.BytesIO(obj["bytes"]))
+        except Exception:
+            return None
+    return None
 
 
-def ensure_universal_datasets() -> tuple[list[Path], list[Path], list[Path], list[Path]]:
-    """Combine our 50k+ real photo/UI/doc/chart/art corpus with REAL multilingual CJK/JA/KO/Receipt
-    datasets from HuggingFace + universal micro-frequency stress patterns!
+def ensure_open_world_datasets() -> tuple[list[Path], list[Path], list[Path], list[Path]]:
+    """Pure Open-World Real Training Corpus (Rule R188 — ZERO cherry-picked language/edge patches!):
+      - Training: DIV2K + COCO + broad open-world HuggingFaceM4/FineVision (sampled evenly across
+        80+ natural web/science/doc/diagram/UI/chart/art/photo configs) + existing real web domains.
+      - Strictly HELD-OUT ZERO-SHOT Eval ONLY (`zeroshot_val`): unseen multilingual CJK/JA/KO/receipts
+        (NEVER included in training or checkpoint selection — proves true Bitter-Lesson generalization!).
     """
     base_train, kodak_val, ui_val = ensure_datasets()
 
-    ml_root = DATA_DIR / "real_multilingual_docs"
-    ml_root.mkdir(parents=True, exist_ok=True)
-    ml_specs = [
-        ("zh_docs", "naver-clova-ix/synthdog-zh", "train", 2400),
-        ("ja_docs", "naver-clova-ix/synthdog-ja", "train", 1400),
-        ("ko_docs", "naver-clova-ix/synthdog-ko", "train", 1400),
-        ("cord_receipts", "naver-clova-ix/cord-v2", "train", 800),
+    # Stream broad open-world real visual distribution from HuggingFaceM4/FineVision (185+ natural sources!)
+    fv_dir = DATA_DIR / "open_world_finevision"
+    fv_dir.mkdir(parents=True, exist_ok=True)
+    fv_target = 10000
+    fv_existing = sorted(fv_dir.glob("*.png"))
+    if len(fv_existing) < int(fv_target * 0.80):
+        print(f">>> Streaming broad open-world real images from HuggingFaceM4/FineVision (target={fv_target})...", flush=True)
+        try:
+            from datasets import get_dataset_config_names, load_dataset
+
+            cfgs = list(get_dataset_config_names("HuggingFaceM4/FineVision"))
+            rng_cfg = random.Random(2026)
+            rng_cfg.shuffle(cfgs)
+            chosen_cfgs = cfgs[:80]
+            per_cfg = max(80, fv_target // max(1, len(chosen_cfgs)))
+            saved = len(fv_existing)
+            for cfg in chosen_cfgs:
+                if saved >= fv_target:
+                    break
+                got_cfg = 0
+                try:
+                    ds = load_dataset("HuggingFaceM4/FineVision", cfg, split="train", streaming=True)
+                    for ex in ds:
+                        im = _extract_pil_image(ex.get("images") or ex.get("image"))
+                        if im is None:
+                            continue
+                        im = im.convert("RGB")
+                        if min(im.size) < 320:
+                            continue
+                        if max(im.size) > 1600:
+                            sc = 1600.0 / float(max(im.size))
+                            im = im.resize(
+                                (max(320, int(im.width * sc)), max(320, int(im.height * sc))),
+                                Image.Resampling.LANCZOS,
+                            )
+                        im.save(fv_dir / f"fv_{saved:05d}.png", format="PNG", compress_level=1)
+                        saved += 1
+                        got_cfg += 1
+                        if got_cfg >= per_cfg or saved >= fv_target:
+                            break
+                except Exception:
+                    continue
+        except Exception as e:
+            print(f"  [FineVision stream note] {e}", flush=True)
+        fv_existing = sorted(fv_dir.glob("*.png"))
+    print(f"    open_world_fv : {len(fv_existing)} real open-world FineVision images cached", flush=True)
+
+    # Strictly HELD-OUT ZERO-SHOT Evaluation Suite ONLY (NEVER added to full_train!)
+    zs_root = DATA_DIR / "zeroshot_eval_only"
+    zs_root.mkdir(parents=True, exist_ok=True)
+    zs_specs = [
+        ("zh_zs", "naver-clova-ix/synthdog-zh", "train", 4),
+        ("ja_zs", "naver-clova-ix/synthdog-ja", "train", 4),
+        ("ko_zs", "naver-clova-ix/synthdog-ko", "train", 4),
+        ("receipt_zs", "naver-clova-ix/cord-v2", "train", 4),
     ]
-    ml_train: list[Path] = []
-    ml_val: list[Path] = []
+    zeroshot_val: list[Path] = []
     try:
         from datasets import load_dataset
 
-        for tag, repo, split, target_n in ml_specs:
-            sdir = ml_root / tag
+        for tag, repo, split, target_n in zs_specs:
+            sdir = zs_root / tag
             sdir.mkdir(parents=True, exist_ok=True)
             existing = sorted(sdir.glob("*.png"))
-            if len(existing) < int(target_n * 0.85):
-                print(f">>> Streaming real multilingual dataset {tag} ({repo}, target={target_n})...", flush=True)
+            if len(existing) < target_n:
                 try:
                     ds = load_dataset(repo, split=split, streaming=True)
                     saved = len(existing)
                     for ex in ds:
-                        im = ex.get("image")
-                        if not isinstance(im, Image.Image):
+                        im = _extract_pil_image(ex.get("image"))
+                        if im is None:
                             continue
                         im = im.convert("RGB")
                         if min(im.size) < 320:
@@ -226,32 +174,25 @@ def ensure_universal_datasets() -> tuple[list[Path], list[Path], list[Path], lis
                                 (max(320, int(im.width * sc)), max(320, int(im.height * sc))),
                                 Image.Resampling.LANCZOS,
                             )
-                        im.save(sdir / f"{tag}_{saved:04d}.png", format="PNG", compress_level=1)
+                        im.save(sdir / f"{tag}_{saved:02d}.png", format="PNG", compress_level=1)
                         saved += 1
                         if saved >= target_n:
                             break
-                except Exception as e:
-                    print(f"  [{tag} note] {e}", flush=True)
+                except Exception:
+                    pass
                 existing = sorted(sdir.glob("*.png"))
-            if len(existing) > 8:
-                ml_train.extend(existing[:-4])
-                ml_val.extend(existing[-4:])
-            else:
-                ml_train.extend(existing)
-            print(f"    {tag:14s}: {len(existing)} real multilingual images cached", flush=True)
-    except Exception as e:
-        print(f"  [multilingual stream note] {e}", flush=True)
+            zeroshot_val.extend(existing[:target_n])
+    except Exception:
+        pass
 
-    ustress_paths = _build_universal_micro_stress_crops(DATA_DIR / "universal_micro_stress", count=360)
-    # Mix cleanly: ~60k base real photos/UI/docs/art + 2x real multilingual CJK/JA/KO/receipts + 4x micro-stress
-    full_train = list(base_train) + (ml_train * 2) + (ustress_paths * 4)
+    full_train = list(base_train) + (fv_existing * 2)
     print(
-        f">>> UNIVERSAL V3 CORPUS READY: {len(full_train)} weighted samples "
-        f"(+{len(ml_train)} real CJK/JA/KO/receipts, +{len(ustress_paths)} universal micro-stress) | "
-        f"Val suites: {len(kodak_val)} Kodak24, {len(ui_val)} UI/Docs, {len(ml_val)} Multilingual!",
+        f">>> PURE OPEN-WORLD V3 CORPUS READY: {len(full_train)} real samples "
+        f"(+{len(fv_existing)} FineVision open-world; ZERO language/synthetic patches!) | "
+        f"Val: {len(kodak_val)} Kodak24, {len(ui_val)} Open-World | Zero-Shot Eval ONLY: {len(zeroshot_val)} unseen!",
         flush=True,
     )
-    return full_train, kodak_val, ui_val, ml_val
+    return full_train, kodak_val, ui_val, zeroshot_val
 
 
 class SigLIP2GazeTeacher(nn.Module):
@@ -457,6 +398,7 @@ def evaluate_v3_real_rans(
 def train_omni_image_v3(
     epochs: int = 20,
     batch_size: int = 8,
+    grad_accum: int = 1,
     crop_size: int = 384,
     lambda_rate: float = 0.45,
     lr_backbone: float = 2.5e-5,
@@ -472,7 +414,7 @@ def train_omni_image_v3(
         torch.backends.cudnn.allow_tf32 = True
         vram_gb = torch.cuda.get_device_properties(device).total_memory / (1024**3)
         print(f">>> GPU: {torch.cuda.get_device_name(0)} ({vram_gb:.1f} GB VRAM)", flush=True)
-        if vram_gb >= 75:
+        if vram_gb >= 75 and crop_size <= 384:
             batch_size = max(batch_size, 12)
         elif vram_gb < 28:
             batch_size = min(batch_size, 4)
@@ -518,8 +460,8 @@ def train_omni_image_v3(
     n_s1 = sum(p.numel() for p in list(codec.msillm.parameters()) + list(codec.photo_prior.parameters()) + list(codec.importance.parameters()) + list(codec.res8.parameters())) / 1e6
     print(f">>> OmniImage-V3 System 1 trainable params: {n_s1:.1f}M (+ frozen System 2 SigLIP-2 NaFlex 92.9M encoder-only!)", flush=True)
 
-    # 2. Universal real multi-domain + multilingual + micro-stress dataset
-    train_paths, kodak_val, ui_val, ml_val = ensure_universal_datasets()
+    # 2. Pure Open-World real corpus (ZERO cherry-picked language/synthetic patches!) + strictly held-out zero-shot eval
+    train_paths, kodak_val, ui_val, ml_val = ensure_open_world_datasets()
     ds = RandomCropPhotoDataset(train_paths, crop_size=crop_size)
     n_workers = min(10, os.cpu_count() or 4)
     loader = DataLoader(
@@ -570,18 +512,16 @@ def train_omni_image_v3(
         weight_decay=1e-4,
     )
     steps_per_ep = min(len(loader), max_steps_per_epoch)
-    total_steps = max(1, epochs * steps_per_ep)
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=total_steps, eta_min=5e-6)
+    ga = max(1, int(grad_accum))
+    total_opt_steps = max(1, epochs * math.ceil(steps_per_ep / float(ga)))
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=total_opt_steps, eta_min=5e-6)
     train_params = [p for g in opt.param_groups for p in g["params"]]
 
     # Combined Human-Perception-First objective score (lower is better!)
+    # Strictly uses Kodak24 + Open-World val ONLY (never leaks zero-shot unseen scripts into model selection!)
     def _val_score(vk: dict[str, float], vu: dict[str, float], vm: dict[str, float]) -> float:
-        jod_avg = (
-            0.40 * (10.0 - vk.get("cvvdp_jod_zoom", 8.0))
-            + 0.30 * (10.0 - vu.get("cvvdp_jod_zoom", 8.0))
-            + 0.30 * (10.0 - (vm.get("cvvdp_jod_zoom", vu.get("cvvdp_jod_zoom", 8.0))))
-        )
-        bpp_avg = 0.50 * vk["rans_bpp"] + 0.25 * vu["rans_bpp"] + 0.25 * (vm.get("rans_bpp", vu["rans_bpp"]))
+        jod_avg = 0.50 * (10.0 - vk.get("cvvdp_jod_zoom", 8.0)) + 0.50 * (10.0 - vu.get("cvvdp_jod_zoom", 8.0))
+        bpp_avg = 0.55 * vk["rans_bpp"] + 0.45 * vu["rans_bpp"]
         pipal_pen = 1.0 - 0.5 * (vk.get("topiq_pipal", 0.7) + vu.get("topiq_pipal", 0.7))
         return 1.2 * jod_avg + 1.0 * pipal_pen + 0.55 * bpp_avg
 
@@ -591,7 +531,7 @@ def train_omni_image_v3(
 
     print(
         f"\n>>> Starting OmniImage-V3 Option B Training: {epochs} epochs x {steps_per_ep} steps "
-        f"(bs={batch_size}, crop={crop_size}, lambda_rate={lambda_rate})...",
+        f"(bs={batch_size}x{ga}={batch_size*ga}, crop={crop_size}, lambda_rate={lambda_rate})...",
         flush=True,
     )
     for ep in range(1, epochs + 1):
@@ -607,6 +547,7 @@ def train_omni_image_v3(
         res8_rate_scale = 0.25 if ep == 1 else (0.60 if ep == 2 else 1.0)
 
         m_bpp, m_res8_bpp, m_act, m_cvz, m_pip, m_s2, m_wp, n_b = 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0
+        opt.zero_grad(set_to_none=True)
         for step_i, x in enumerate(loader):
             if step_i >= steps_per_ep:
                 break
@@ -617,7 +558,6 @@ def train_omni_image_v3(
             step_global += 1
             pix = float(crop_size * crop_size)
 
-            opt.zero_grad(set_to_none=True)
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(device.type == "cuda")):
                 out = codec.forward_train(x, gumbel_temp=g_temp, enable_res8=True)
                 x_hat = out["x_hat"]
@@ -678,10 +618,12 @@ def train_omni_image_v3(
                 opt.zero_grad(set_to_none=True)
                 continue
 
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(train_params, 1.0)
-            opt.step()
-            sched.step()
+            (loss / float(ga)).backward()
+            if (step_i + 1) % ga == 0 or (step_i + 1) == steps_per_ep:
+                torch.nn.utils.clip_grad_norm_(train_params, 1.0)
+                opt.step()
+                opt.zero_grad(set_to_none=True)
+                sched.step()
 
             m_bpp += float(bpp_total.item())
             m_res8_bpp += float(bpp_res8.item())
@@ -726,7 +668,7 @@ def train_omni_image_v3(
         )
         if vm:
             print(
-                f"    >>> CJK/REC REAL rANS: bpp={vm['rans_bpp']:.4f} | PSNR={vm['psnr_db']:.2f}dB (w64={vm['worst64_psnr_db']:.1f}) | "
+                f"    >>> ZERO-SHOT UNSEEN REAL rANS: bpp={vm['rans_bpp']:.4f} | PSNR={vm['psnr_db']:.2f}dB (w64={vm['worst64_psnr_db']:.1f}) | "
                 f"JOD(std/zoom)={vm['cvvdp_jod_std']:.2f}/{vm['cvvdp_jod_zoom']:.2f} | PIPAL={vm['topiq_pipal']:.3f} | "
                 f"res8={vm['res8_active_pct']:.1f}% | gain={vm['mean_gain']:.2f}",
                 flush=True,
@@ -756,6 +698,7 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--epochs", type=int, default=20)
     ap.add_argument("--batch-size", type=int, default=8)
+    ap.add_argument("--grad-accum", type=int, default=1)
     ap.add_argument("--crop-size", type=int, default=384)
     ap.add_argument("--lambda-rate", type=float, default=0.45)
     ap.add_argument("--max-steps-per-epoch", type=int, default=4500)
@@ -763,6 +706,7 @@ def main() -> None:
     train_omni_image_v3(
         epochs=args.epochs,
         batch_size=args.batch_size,
+        grad_accum=args.grad_accum,
         crop_size=args.crop_size,
         lambda_rate=args.lambda_rate,
         max_steps_per_epoch=args.max_steps_per_epoch,

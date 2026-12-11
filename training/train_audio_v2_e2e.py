@@ -75,8 +75,17 @@ def prepare_wav_corpus(max_clips: int = 10000, clip_sec: float = 2.0) -> tuple[l
     from datasets import load_dataset
 
     def _unpack_hf_audio(au: Any) -> tuple[np.ndarray, int] | None:
-        if isinstance(au, dict) and "array" in au:
-            return np.asarray(au["array"], dtype=np.float32), int(au.get("sampling_rate", 44100))
+        if isinstance(au, dict):
+            if "array" in au:
+                return np.asarray(au["array"], dtype=np.float32), int(au.get("sampling_rate", 44100))
+            if au.get("bytes"):
+                import io as _io
+                import soundfile as _sf
+                try:
+                    arr, sr = _sf.read(_io.BytesIO(au["bytes"]), dtype="float32")
+                    return np.asarray(arr, dtype=np.float32), int(sr)
+                except Exception:
+                    return None
         if au is not None and hasattr(au, "get_all_samples"):
             sm = au.get_all_samples()
             arr = sm.data.cpu().numpy()
