@@ -190,8 +190,9 @@ def _start_on_active_a100_host() -> bool:
         "pip install -q fastapi uvicorn python-multipart pillow-heif constriction lpips transformers soundfile av opencv-python-headless qrcode"
     )
     subprocess.run(["ssh", "-S", TRAIN_CTL, f"root@{TRAIN_SESSION}", setup_cmd], check=True, timeout=180)
+    subprocess.run(["ssh", "-S", TRAIN_CTL, f"root@{TRAIN_SESSION}", "pkill -9 -f '[u]vicorn omnicodec.server.app' || true"], capture_output=True, timeout=10)
+    time.sleep(0.5)
     launch_cmd = (
-        "pkill -9 -f 'uvicorn omnicodec.server.app' || true; sleep 0.5; "
         "cd /content/omnicodec && PYTHONPATH=/content/omnicodec "
         "setsid uvicorn omnicodec.server.app:app --host 127.0.0.1 --port 8000 > /tmp/omni_studio_server.log 2>&1 < /dev/null &"
     )
@@ -305,8 +306,9 @@ def _start_gpu_worker() -> None:
 
         # Start uvicorn cleanly & wait for /api/health (prewarms MS-ILLM & DAC at 10Gbps in background!)
         _set_state("starting", f"Booting Studio server on {gpu_clean}…", gpu_name=gpu_clean)
+        subprocess.run(["ssh", "-S", STUDIO_CTL, f"root@{SESSION_NAME}", "pkill -9 -f '[u]vicorn omnicodec.server.app' || true"], capture_output=True, timeout=10)
+        time.sleep(0.5)
         launch_cmd = (
-            "pkill -9 -f 'uvicorn omnicodec.server.app' || true; sleep 0.6; "
             "cd /content/omnicodec && PYTHONPATH=/content/omnicodec "
             "setsid uvicorn omnicodec.server.app:app --host 127.0.0.1 --port 8000 > /tmp/omni_studio_server.log 2>&1 < /dev/null &"
         )
