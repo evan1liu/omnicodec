@@ -423,6 +423,8 @@ def main() -> None:
     try:
         import cdpam
         cdpam_fn = cdpam.CDPAM(dev=str(device))
+        for p in cdpam_fn.model.parameters():
+            p.requires_grad_(False)
         print(">>> Enabled Real Human Audio JND Loss (CDPAM)!", flush=True)
     except Exception as e:
         print(f"  [CDPAM note] {e}", flush=True)
