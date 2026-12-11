@@ -107,6 +107,15 @@ def _start_tunnel_loop() -> None:
         global _TUNNEL_PROC
         while not _TUNNEL_STOP_EVENT.is_set():
             Path(STUDIO_CTL).unlink(missing_ok=True)
+            # Never auto-spawn a stray CPU VM if Colab reclaimed the GPU session while offline
+            try:
+                sess = subprocess.run(["colab", "--auth", "adc", "sessions"], capture_output=True, text=True, timeout=15).stdout
+                if not any(f"[{SESSION_NAME}]" in ln and ("A100" in ln or "H100" in ln) for ln in sess.splitlines()):
+                    _set_state("stopped", "Cloud GPU Stopped · 0 units/hr")
+                    break
+            except Exception:
+                time.sleep(5.0)
+                continue
             cmd = [
                 "ssh", "-N", "-M", "-S", STUDIO_CTL, "-o", "ControlPersist=no",
                 "-L", f"127.0.0.1:{TUNNEL_PORT}:127.0.0.1:8000",
@@ -238,26 +247,29 @@ def _start_gpu_worker() -> None:
         sess_out = subprocess.run(["colab", "--auth", "adc", "sessions"], capture_output=True, text=True, timeout=20).stdout
         has_sess = SESSION_NAME in sess_out
         if not has_sess:
-            # Prefer H100 (fast 25s probe so busy H100 pools never stall UI!), fallback seamlessly to A100-80GB!
             got_gpu = False
-            try:
-                res = subprocess.run(
-                    ["colab", "--auth", "adc", "start", "-s", SESSION_NAME, "--gpu", "H100"],
-                    capture_output=True, text=True, timeout=25,
-                )
-                got_gpu = (res.returncode == 0)
-            except subprocess.TimeoutExpired:
-                subprocess.run(["colab", "--auth", "adc", "stop", "-s", SESSION_NAME], capture_output=True, timeout=15)
-                got_gpu = False
+            last_err = ""
+            for label, flags, t_lim in [
+                ("NVIDIA H100", ["--gpu", "H100"], 25),
+                ("NVIDIA A100", ["--gpu", "A100"], 45),
+                ("NVIDIA A100-80GB", ["--gpu", "A100", "--high-mem"], 60),
+            ]:
+                _set_state("starting", f"Launching {label} on Colab…")
+                try:
+                    res = subprocess.run(
+                        ["colab", "--auth", "adc", "start", "-s", SESSION_NAME] + flags,
+                        capture_output=True, text=True, timeout=t_lim,
+                    )
+                    if res.returncode == 0:
+                        got_gpu = True
+                        break
+                    last_err = (res.stderr or res.stdout)[-300:]
+                except subprocess.TimeoutExpired:
+                    subprocess.run(["colab", "--auth", "adc", "stop", "-s", SESSION_NAME], capture_output=True, timeout=15)
+                    last_err = f"{label} timed out after {t_lim}s"
             if not got_gpu:
-                _set_state("starting", "H100 pool busy — launching NVIDIA A100-80GB…")
-                res2 = subprocess.run(
-                    ["colab", "--auth", "adc", "start", "-s", SESSION_NAME, "--gpu", "A100", "--high-mem"],
-                    capture_output=True, text=True, timeout=60,
-                )
-                if res2.returncode != 0:
-                    _set_state("stopped", "Failed to start H100/A100 GPU", error=(res2.stderr or res2.stdout)[-300:])
-                    return
+                _set_state("stopped", "Failed to start H100/A100 GPU", error=last_err)
+                return
 
         _set_state("starting", "Opening persistent SSH tunnel to Cloud GPU…")
         _kill_tunnel()
@@ -271,7 +283,7 @@ def _start_gpu_worker() -> None:
             ["ssh", "-S", STUDIO_CTL, f"root@{SESSION_NAME}", "nvidia-smi --query-gpu=name --format=csv,noheader"],
             capture_output=True, text=True, timeout=15,
         ).stdout.strip()
-        gpu_clean = g_out.replace("-SXM4-80GB", "").replace(" 80GB HBM3", "").replace(" PCIe", "").strip() or "NVIDIA GPU"
+        gpu_clean = g_out.replace("-SXM4-80GB", "").replace("-SXM4-40GB", "").replace(" 80GB HBM3", "").replace(" PCIe", "").strip() or "NVIDIA GPU"
 
         _set_state("starting", f"{gpu_clean} online — syncing code & dependencies…", gpu_name=gpu_clean)
         tar_p = _make_code_tarball()
