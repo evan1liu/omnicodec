@@ -407,6 +407,15 @@ def main() -> None:
     for p in lpips_fn.parameters():
         p.requires_grad_(False)
 
+    # Real Human Spatiotemporal Video Psychophysics (ColorVideoVDP, SIGGRAPH 2024 — catches blur & flicker!)
+    import pycvvdp
+    from omnicodec.neural.omni_image_v3 import System2SigLIP2Vision
+    from training.train_image_v3_dual import _worst_patch_minimax_loss, check_cu_budget_ok
+
+    cv_vid = pycvvdp.cvvdp(display_name="standard_4k", device=device)
+    s2_vis = System2SigLIP2Vision()
+    print(">>> Enabled Option-B Human Spatiotemporal ColorVideoVDP + SigLIP-2 + Worst-Patch Video Loss!", flush=True)
+
     opt = torch.optim.AdamW(model.parameters(), lr=1.4e-4, weight_decay=1e-4)
     n_params = sum(p.numel() for p in model.parameters())
     n_workers = min(8, os.cpu_count() or 4)
@@ -441,6 +450,8 @@ def main() -> None:
     loader: DataLoader | None = None
 
     for ep in range(1, args.epochs + 1):
+        if not check_cu_budget_ok():
+            break
         # Determine curriculum stage
         if ep <= max(6, args.epochs // 4):
             target_sl, bs_ep = 3, args.batch_size
@@ -463,10 +474,12 @@ def main() -> None:
             print(f"\n>>> [Curriculum Phase] seq_len={cur_seq_len} ({cur_seq_len-1} chained P-frames BPTT, bs={bs_ep}, batches/ep={len(loader)})", flush=True)
 
         model.train()
-        ep_bpp, ep_mse, ep_lp, n_b, skipped = 0.0, 0.0, 0.0, 0, 0
+        ep_bpp, ep_mse, ep_lp, ep_cv, n_b, skipped = 0.0, 0.0, 0.0, 0.0, 0, 0
         lam_r = args.lambda_rate * min(1.0, ep / 3.0)
 
-        for seq in loader:
+        for bi, seq in enumerate(loader):
+            if bi % 250 == 0 and not check_cu_budget_ok():
+                return
             seq = seq.to(device, non_blocking=True)  # (B, T, 3, H, W)
             _set_lr(step_global)
             opt.zero_grad(set_to_none=True)
@@ -475,23 +488,40 @@ def main() -> None:
             tot_loss = torch.tensor(0.0, device=device)
             b_bpp, b_mse, b_lp = 0.0, 0.0, 0.0
             n_p = seq.shape[1] - 1
+            rec_frames = [seq[:, 0]]
 
             # Pure FP32+TF32 prevents BF16 recursive optical-flow BPTT explosion!
             for t in range(1, seq.shape[1]):
                 cur_rgb = seq[:, t]
+                prev_gt = seq[:, t - 1]
                 x_hat, f_out, bpp, _ = model.forward_p_frame_train(cur_rgb, ref_rgb, ref_feat)
-                l_charb = torch.mean(torch.sqrt((cur_rgb.float() - x_hat.float()) ** 2 + 1e-6))
-                l_lp = lpips_fn(cur_rgb * 2.0 - 1.0, x_hat * 2.0 - 1.0).mean()
+                x_hat_c = x_hat.clamp(0.0, 1.0)
+                rec_frames.append(x_hat_c)
+                l_charb = torch.mean(torch.sqrt((cur_rgb.float() - x_hat_c.float()) ** 2 + 1e-6))
+                l_wp = _worst_patch_minimax_loss(cur_rgb, x_hat_c, patch=32, top_frac=0.05)
+                l_temp = F.l1_loss(x_hat_c - ref_rgb, cur_rgb - prev_gt)
+                l_lp = lpips_fn(cur_rgb * 2.0 - 1.0, x_hat_c * 2.0 - 1.0).mean()
                 w_t = 1.0 + 0.12 * (t - 1)
-                tot_loss = tot_loss + w_t * (lam_r * bpp + 10.5 * l_charb + 0.45 * l_lp)
-                ref_rgb = x_hat.clamp(0.0, 1.0)
+                tot_loss = tot_loss + w_t * (lam_r * bpp + 8.5 * l_charb + 4.0 * l_wp + 3.0 * l_temp + 0.35 * l_lp)
+                ref_rgb = x_hat_c
                 ref_feat = f_out.clamp(-12.0, 12.0)
                 b_bpp += float(bpp.item())
                 b_mse += float(l_charb.item())
                 b_lp += float(l_lp.item())
             tot_loss = tot_loss / float(n_p)
 
-            if not torch.isfinite(tot_loss) or float(tot_loss.item()) > 20.0:
+            # Spatiotemporal Human Psychophysics (ColorVideoVDP across all frames -> catches flicker & motion blur!)
+            ref_vid = seq.permute(0, 2, 1, 3, 4).float()  # (B, C, T, H, W)
+            rec_vid = torch.stack(rec_frames, dim=2).float()  # (B, C, T, H, W)
+            l_cvvdp = cv_vid.loss(rec_vid, ref_vid, dim_order="BCFHW", frames_per_second=30.0).mean()
+
+            # Generalized VLM Semantic Anchor on final chained P-frame (prevents multi-frame text/structure drift!)
+            s2_gt = s2_vis.extract_grid(seq[:, -1], allow_grad=False)
+            s2_rc = s2_vis.extract_grid(rec_frames[-1], allow_grad=True)
+            l_s2 = (1.0 - F.cosine_similarity(s2_gt.float(), s2_rc.float(), dim=1)).mean()
+            tot_loss = tot_loss + 1.50 * l_cvvdp + 0.65 * l_s2
+
+            if not torch.isfinite(tot_loss) or float(tot_loss.item()) > 30.0:
                 opt.zero_grad(set_to_none=True)
                 skipped += 1
                 continue
@@ -504,16 +534,19 @@ def main() -> None:
             ep_bpp += b_bpp / float(n_p)
             ep_mse += b_mse / float(n_p)
             ep_lp += b_lp / float(n_p)
+            ep_cv += float(l_cvvdp.item())
             n_b += 1
 
         print(
-            f"  [Video-v2] Ep {ep:02d}/{args.epochs} (T={cur_seq_len}) | p_bpp={ep_bpp/max(1,n_b):.4f} | "
-            f"charb={ep_mse/max(1,n_b):.4f} | lpips={ep_lp/max(1,n_b):.4f} | skip={skipped} | "
+            f"  [Video-OptB] Ep {ep:02d}/{args.epochs} (T={cur_seq_len}) | p_bpp={ep_bpp/max(1,n_b):.4f} | "
+            f"cvvdp={ep_cv/max(1,n_b):.4f} | charb={ep_mse/max(1,n_b):.4f} | lpips={ep_lp/max(1,n_b):.4f} | skip={skipped} | "
             f"lr={opt.param_groups[0]['lr']:.2e} | {time.perf_counter()-t0:.0f}s",
             flush=True,
         )
         if ep % 2 == 0 or ep == args.epochs:
             val_m = evaluate_real_rans_video(model, real_vids, device)
+            val_m["val_psnr_db"] = val_m["psnr_db"]
+            val_m["val_ssim"] = val_m["ssim"]
             print(f"    >>> REAL Rust rANS VAL: {val_m}", flush=True)
             rd_score = val_m["p_frame_rans_bpp"] + val_m["lpips"] * 2.0
             if rd_score < best_score:
@@ -523,7 +556,7 @@ def main() -> None:
                     json.dumps({"epoch": ep, "params_m": round(n_params / 1e6, 2), **val_m}, indent=2)
                 )
                 print(
-                    f"    *** SAVED NEW BEST DCVC-DC OmniVideo-v2 {OUT_CKPT} "
+                    f"    *** SAVED NEW BEST Option-B OmniVideo-N2 {OUT_CKPT} "
                     f"(bpp={val_m['p_frame_rans_bpp']}, PSNR={val_m['psnr_db']}dB, SSIM={val_m['ssim']}, LPIPS={val_m['lpips']}) ***",
                     flush=True,
                 )

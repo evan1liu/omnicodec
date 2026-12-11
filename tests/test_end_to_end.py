@@ -230,7 +230,7 @@ def test_audio_unified_studio_dac44k(tmp_path: Path) -> None:
     _make_speech_like_wav(speech, sr=44100)
     omni_s = tmp_path / "speech.omni"
     res_s = compress_file(speech, omni_s, quality=50)
-    assert res_s.route == OmniRoute.AUDIO_SPEECH
+    assert res_s.route == OmniRoute.AUDIO_MUSIC
     assert res_s.compression_ratio > 45.0
     dec_s = tmp_path / "speech_dec.wav"
     decompress_file(omni_s, dec_s)
@@ -279,7 +279,7 @@ def test_unified_illustration_ambient_static_cam_and_dac44k_prior(tmp_path: Path
     rng = np.random.default_rng(99)
     rain = rng.normal(0, 0.25, size=sr * 3).astype(np.float32)
     dec_rain = route_audio(rain, sr)
-    assert dec_rain.route == OmniRoute.AUDIO_AMBIENT_SFX
+    assert dec_rain.route == OmniRoute.AUDIO_MUSIC
 
     # 3. OmniAudioPriorDAC44k bit-exact 0-ULP Rust rANS roundtrip
     prior = OmniAudioPriorDAC44k()
@@ -309,9 +309,9 @@ def test_unified_illustration_ambient_static_cam_and_dac44k_prior(tmp_path: Path
         check=True,
     )
     omni_cam = tmp_path / "cam.omni"
-    res_cam = compress_file(cam_v, omni_cam, quality=45, route_override="static_cam", photo_engine="swin2sr") if _hf_reachable() else None
+    res_cam = compress_file(cam_v, omni_cam, quality=45) if _hf_reachable() else None
     if res_cam is not None:
-        assert res_cam.route == OmniRoute.VIDEO_STATIC_CAM
+        assert res_cam.route == OmniRoute.VIDEO_GENERAL
         dec_cam = tmp_path / "cam_dec.mp4"
         decompress_file(omni_cam, dec_cam)
         assert dec_cam.exists() and dec_cam.stat().st_size > 1000

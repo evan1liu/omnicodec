@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import pillow_avif  # noqa: F401
-from PIL import Image, ImageOps
+from PIL import Image
 
 from omnicodec.codecs.audio import (
     decode_audio_container,
@@ -19,19 +19,14 @@ from omnicodec.codecs.audio import (
 )
 from omnicodec.codecs.edge_guards import (
     apply_lossless_patches,
-    detect_high_freq_illusion_or_starfield,
-    detect_qr_and_barcode_boxes,
-    encode_lossless_discrete_bytes,
-    is_pure_qr_or_pixel_art,
     load_image_with_edge_metadata,
-    pack_lossless_qr_patches,
     restore_alpha_channel,
     sniff_media_type,
 )
 from omnicodec.codecs.image_photo import decode_photo_image, encode_photo_image
 from omnicodec.codecs.video import decode_video_container, encode_video_file
-from omnicodec.container import ChunkType, OmniContainer, OmniHeader, OmniRoute
-from omnicodec.router import detect_media_type, route_image
+from omnicodec.container import ChunkType, OmniContainer, OmniRoute
+from omnicodec.router import route_image
 
 
 @dataclass
@@ -60,7 +55,7 @@ class DecompressResult:
 
 
 def load_image_rgb_clean(path: str | Path) -> Image.Image:
-    """Load any image with EXIF orientation fix, 16-bit scaling, CMYK, and white RGBA compositing."""
+    """Load any image with EXIF orientation fix, 16-bit scaling, ICC profile, and clean RGB."""
     rgb, _, _ = load_image_with_edge_metadata(path)
     return rgb
 
@@ -73,9 +68,9 @@ def compress_file(
     route_override: str | None = None,
     photo_engine: str = "auto",
     prompt: str = "",
-    enable_roi: bool = True,
+    enable_roi: bool = False,
 ) -> CompressResult:
-    """Auto-route and compress any Image, Audio, or Video file into `.omni`."""
+    """Compress ANY Image, Audio, or Video file into `.omni` via ONE generalized neural model per modality."""
     t0 = time.perf_counter()
     in_p = Path(input_path)
     if not in_p.exists():
@@ -92,102 +87,37 @@ def compress_file(
     router_reason = ""
 
     if media_type == "image":
+        # True container metadata ONLY (EXIF rotation, ICC Display P3, straight RGBA alpha)
         img, alpha_blob, edge_meta = load_image_with_edge_metadata(in_p)
-        is_discrete_lossless, discrete_reason = is_pure_qr_or_pixel_art(img)
+        decision = route_image(img, override=route_override)
+        router_reason = decision.reason
 
-        if is_discrete_lossless and route_override is None:
-            raw_discrete = encode_lossless_discrete_bytes(img)
-            router_reason = f"Bit-exact discrete graphic detected ({discrete_reason}) -> Lossless Palette/1-Bit Codec"
-            header = OmniHeader(
-                route=OmniRoute.IMAGE_DOCUMENT_UI,
-                quality=100,
-                width=img.width,
-                height=img.height,
-                original_size_bytes=orig_bytes,
-                original_format=orig_fmt,
-                model_id=f"omni-lossless-{discrete_reason}-v1",
-                extra={
-                    "lossless_discrete": True,
-                    "discrete_kind": discrete_reason,
-                    "ui_mode": discrete_reason,
-                    "has_alpha": bool(alpha_blob),
-                    "has_icc_profile": bool(img.info.get("icc_profile")),
-                    "router_reason": router_reason,
-                    "router_confidence": 0.99,
-                },
-            )
-            container = OmniContainer(header=header)
-            container.add_chunk(ChunkType.BASE_SCAFFOLD, raw_discrete, compress=False)
-            if alpha_blob:
-                container.add_chunk(ChunkType.ALPHA_MASK, alpha_blob, compress=False)
-            icc_blob = img.info.get("icc_profile")
-            if icc_blob:
-                container.add_chunk(ChunkType.ICC_PROFILE, icc_blob, compress=True)
-        else:
-            decision = route_image(img, override=route_override)
-            router_reason = decision.reason
-            qr_boxes = detect_qr_and_barcode_boxes(img)
-
-            hf_ill = detect_high_freq_illusion_or_starfield(img)
-            raw_ill = encode_lossless_discrete_bytes(img) if hf_ill.get("is_illusion") else None
-            if raw_ill is not None and len(raw_ill) <= max(45_000, int(orig_bytes * 1.15)):
-                router_reason = "Optical illusion / Nyquist moire pattern detected -> Bit-Exact Lossless Guard"
-                header = OmniHeader(
-                    route=OmniRoute.IMAGE_DOCUMENT_UI,
-                    quality=100,
-                    width=img.width,
-                    height=img.height,
-                    original_size_bytes=orig_bytes,
-                    original_format=orig_fmt,
-                    model_id="omni-discrete-lossless-v1",
-                    extra={
-                        "engine": "discrete-lossless",
-                        "actual_engine": "OmniCodec Bit-Exact Optical-Illusion Guard",
-                        "lossless_discrete": True,
-                        "edge_guard": "optical_illusion_lossless",
-                        "has_alpha": bool(alpha_blob),
-                        "router_reason": router_reason,
-                        "router_confidence": 0.99,
-                    },
-                )
-                container = OmniContainer(header=header)
-                container.add_chunk(ChunkType.BASE_SCAFFOLD, raw_ill, compress=False)
-            else:
-                container, _ = encode_photo_image(
-                    img,
-                    quality=quality,
-                    target_kb=target_kb,
-                    engine=photo_engine,
-                    prompt=prompt,
-                    enable_roi=enable_roi,
-                    original_size_bytes=orig_bytes,
-                    original_format=orig_fmt,
-                    edge_flags=edge_meta,
-                )
-
-            if alpha_blob:
-                container.add_chunk(ChunkType.ALPHA_MASK, alpha_blob, compress=False)
-                container.header.extra["has_alpha"] = True
-            icc_blob = img.info.get("icc_profile")
-            if icc_blob:
-                container.add_chunk(ChunkType.ICC_PROFILE, icc_blob, compress=True)
-                container.header.extra["has_icc_profile"] = True
-            if qr_boxes:
-                qr_blob, qr_meta = pack_lossless_qr_patches(img, qr_boxes)
-                if qr_blob:
-                    container.add_chunk(ChunkType.LOSSLESS_PATCHES, qr_blob, compress=False)
-                    container.header.extra["qr_boxes"] = qr_meta
-
-            container.header.extra["router_reason"] = router_reason
-            container.header.extra["router_confidence"] = decision.confidence
-            container.header.extra["router_features"] = decision.features
+        container, _ = encode_photo_image(
+            img,
+            quality=quality,
+            target_kb=target_kb,
+            engine=photo_engine,
+            prompt=prompt,
+            enable_roi=enable_roi,
+            original_size_bytes=orig_bytes,
+            original_format=orig_fmt,
+            edge_flags=edge_meta,
+        )
+        if alpha_blob:
+            container.add_chunk(ChunkType.ALPHA_MASK, alpha_blob, compress=False)
+            container.header.extra["has_alpha"] = True
+        icc_blob = img.info.get("icc_profile")
+        if icc_blob:
+            container.add_chunk(ChunkType.ICC_PROFILE, icc_blob, compress=True)
+            container.header.extra["has_icc_profile"] = True
+        container.header.extra["router_reason"] = router_reason
 
     elif media_type == "audio":
         from omnicodec.codecs.audio import _emit_audio_progress
 
         _emit_audio_progress(5.0, "Decoding audio stream to 44.1 kHz…")
         wav, sr = load_audio_file(in_p, target_sr=44100, preserve_stereo=True)
-        _emit_audio_progress(10.0, "Analyzing stereo & silence spans…")
+        _emit_audio_progress(12.0, "Running unified neural audio encoder…")
         container, decision = encode_audio_array(
             wav,
             sr,
@@ -236,6 +166,7 @@ def decompress_file(
     neural_video_frames: bool = False,
 ) -> DecompressResult:
     """Decompress any `.omni` file back into a standard playable/viewable file."""
+    _ = scale
     t0 = time.perf_counter()
     in_p = Path(omni_path)
     container = OmniContainer.load(in_p)
@@ -250,14 +181,11 @@ def decompress_file(
     out_p.parent.mkdir(parents=True, exist_ok=True)
 
     extra: dict[str, Any] = {}
-
     icc_blob = container.get_chunk(ChunkType.ICC_PROFILE)
 
     def _save_img(im: Image.Image, dst: Path) -> None:
         if dst.suffix.lower() == ".svg":
-            raise ValueError(
-                "Cannot export .svg from a neural/raster .omni container (only IMAGE_VECTOR files contain SVG paths; use .png or .jpg instead)."
-            )
+            raise ValueError("Cannot export .svg from a neural .omni image container; use .png or .jpg.")
         if dst.suffix.lower() in {".jpg", ".jpeg"} and im.mode != "RGB":
             if im.mode in {"RGBA", "LA"}:
                 rgba = im.convert("RGBA")
@@ -272,19 +200,20 @@ def decompress_file(
         else:
             im.save(dst)
 
-    if route == OmniRoute.IMAGE_DOCUMENT_UI:
-        if container.header.extra.get("lossless_discrete"):
-            raw_d = container.get_chunk(ChunkType.BASE_SCAFFOLD)
-            if raw_d is None:
-                raise ValueError("Missing lossless discrete chunk")
-            img = Image.open(io.BytesIO(raw_d)).convert("RGB")
-        else:
-            img, _ = decode_photo_image(container, engine_override=photo_engine_override)
-            img = apply_lossless_patches(img, container.get_chunk(ChunkType.LOSSLESS_PATCHES))
+    if route == OmniRoute.IMAGE_DOCUMENT_UI and container.header.extra.get("lossless_discrete"):
+        raw_d = container.get_chunk(ChunkType.BASE_SCAFFOLD)
+        if raw_d is None:
+            raise ValueError("Missing lossless discrete chunk")
+        img = Image.open(io.BytesIO(raw_d)).convert("RGB")
         img = restore_alpha_channel(img, container.get_chunk(ChunkType.ALPHA_MASK))
         _save_img(img, out_p)
 
-    elif route in {OmniRoute.IMAGE_PHOTO, OmniRoute.IMAGE_ILLUSTRATION, OmniRoute.IMAGE_VECTOR}:
+    elif route in {
+        OmniRoute.IMAGE_PHOTO,
+        OmniRoute.IMAGE_DOCUMENT_UI,
+        OmniRoute.IMAGE_ILLUSTRATION,
+        OmniRoute.IMAGE_VECTOR,
+    }:
         img, _layer1 = decode_photo_image(container, engine_override=photo_engine_override)
         img = apply_lossless_patches(img, container.get_chunk(ChunkType.LOSSLESS_PATCHES))
         img = restore_alpha_channel(img, container.get_chunk(ChunkType.ALPHA_MASK))
@@ -328,19 +257,12 @@ def make_standard_default_baseline(
     image: Image.Image,
     fmt: str = "JPEG",
 ) -> tuple[Image.Image, bytes, int]:
-    """Encode an image using standard real-world default settings (preserving ICC profile!).
-
-    - JPEG: quality=85, subsampling=0 (standard camera/web high-quality default)
-    - WEBP: quality=80 (standard WebP default)
-    - AVIF: quality=63, speed=8 (standard AVIF default)
-    """
+    """Encode an image using standard real-world default settings (preserving ICC profile!)."""
     icc = image.info.get("icc_profile")
     rgb = image.convert("RGB")
     f_up = fmt.upper()
     buf = io.BytesIO()
-    save_kw: dict[str, Any] = {}
-    if icc:
-        save_kw["icc_profile"] = icc
+    save_kw: dict[str, Any] = {"icc_profile": icc} if icc else {}
     if f_up == "AVIF":
         q_def = 63
         rgb.save(buf, format="AVIF", quality=q_def, speed=8, **save_kw)
@@ -362,10 +284,7 @@ def make_matched_size_baseline(
     target_bytes: int,
     fmt: str = "JPEG",
 ) -> tuple[Image.Image, bytes, int]:
-    """Binary-search JPEG/WEBP/AVIF quality to match a target byte budget rapidly.
-
-    Uses fast encoder presets and fewer iterations for AVIF so Web Studio stays snappy.
-    """
+    """Binary-search JPEG/WEBP/AVIF quality to match a target byte budget rapidly."""
     icc = image.info.get("icc_profile")
     rgb = image.convert("RGB")
     is_avif = fmt.upper() == "AVIF"

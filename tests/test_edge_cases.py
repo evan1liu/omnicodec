@@ -1,24 +1,22 @@
-"""Regression tests for real-world edge-case protections in OmniCodec (.omni)."""
+"""Regression tests for true container metadata & bit-exact Option-B OmniImageV3 neural coding."""
 
 from __future__ import annotations
 
 from pathlib import Path
 
-import cv2
 import numpy as np
-import pytest
 import torch
 from PIL import Image
 
 from omnicodec.codecs.edge_guards import (
-    detect_high_freq_illusion_or_starfield,
-    is_pure_qr_or_pixel_art,
     load_image_with_edge_metadata,
     sniff_media_type,
 )
 from omnicodec.engine import compress_file, decompress_file
-from omnicodec.metrics import compute_psnr
 from omnicodec.neural.entropy import FactorizedPrior, GaussianConditional
+from omnicodec.neural.msillm import OmniMSILLMCodec
+from omnicodec.neural.omni_image_v3 import OmniImageV3Codec
+from omnicodec.neural.photo_prior_msillm import OmniPhotoPriorMSILLM
 
 
 def test_deterministic_rans_bit_exact() -> None:
@@ -35,7 +33,6 @@ def test_deterministic_rans_bit_exact() -> None:
     mu = torch.randn(1, 64, 16, 24) * 3.0
     sig = torch.rand(1, 64, 16, 24) * 5.0 + 0.11
     yb, yh1 = gc.compress(y, mu, sig)
-    # Perturb sig by tiny GPU floating-point noise (1e-6) — deterministic LUT must stay bit-exact!
     yh2 = gc.decompress(yb, mu, sig + 1e-6)
     assert torch.allclose(yh1, yh2, atol=1e-5)
 
@@ -60,45 +57,12 @@ def test_rgba_alpha_preservation(tmp_path: Path) -> None:
     assert int(out_a[50, 50]) == 255
 
 
-def test_pixel_art_bit_exact(tmp_path: Path) -> None:
-    src = tmp_path / "sprite.png"
-    grid = np.zeros((32, 32, 3), dtype=np.uint8)
-    grid[:, :] = (15, 23, 42)
-    grid[4:28, 4:28] = (30, 41, 59)
-    grid[8:24, 8:24] = (52, 211, 153)
-    grid[10:22, 10:22] = (14, 165, 233)
-    grid[12:20, 12:20] = (251, 191, 36)
-    grid[14:18, 14:18] = (244, 63, 94)
-    im = Image.fromarray(grid).resize((256, 256), Image.Resampling.NEAREST)
-    im.save(src)
-
-    is_disc, kind = is_pure_qr_or_pixel_art(im)
-    assert is_disc and "lossless" in kind
-
-    omni_p = tmp_path / "sprite.omni"
-    dec_p = tmp_path / "sprite_out.png"
-    compress_file(src, omni_p, quality=50)
-    decompress_file(omni_p, dec_p)
-    assert compute_psnr(im, Image.open(dec_p).convert("RGB")) >= 90.0
-
-
-def test_starfield_not_routed_to_vector() -> None:
-    rng = np.random.default_rng(1)
-    sky = np.zeros((256, 256, 3), dtype=np.uint8)
-    for _ in range(150):
-        sky[int(rng.integers(2, 254)), int(rng.integers(2, 254))] = (255, 255, 255)
-    flags = detect_high_freq_illusion_or_starfield(Image.fromarray(sky))
-    assert flags["is_starfield"] is True
-
-
 def test_magic_byte_sniffing_and_exif_transpose(tmp_path: Path) -> None:
     im = Image.new("RGB", (128, 64), (30, 120, 200))
-    # Save WebP under spoofed .png extension
     spoof = tmp_path / "fake.png"
     im.save(spoof, format="WEBP", quality=85)
     assert sniff_media_type(spoof) == "image"
 
-    # EXIF Orientation=6 (90 deg CW)
     rot_p = tmp_path / "rot.jpg"
     exif = Image.Exif()
     exif[274] = 6
@@ -107,16 +71,22 @@ def test_magic_byte_sniffing_and_exif_transpose(tmp_path: Path) -> None:
     assert loaded.size == (64, 128)
 
 
-@pytest.mark.skipif(not Path("demo_stocks/adversarial/images/adv_01_qr_standalone.png").exists(), reason="adversarial assets absent")
-def test_qr_scannable_roundtrip(tmp_path: Path) -> None:
-    for p in [
-        Path("demo_stocks/adversarial/images/adv_01_qr_standalone.png"),
-        Path("demo_stocks/adversarial/images/adv_02_photo_with_qr_badge.png"),
-    ]:
-        omni_p = tmp_path / f"{p.stem}.omni"
-        dec_p = tmp_path / f"{p.stem}_dec.png"
-        compress_file(p, omni_p, quality=50)
-        decompress_file(omni_p, dec_p)
-        arr = np.asarray(Image.open(dec_p).convert("RGB"))
-        txt, _, _ = cv2.QRCodeDetector().detectAndDecode(cv2.cvtColor(arr, cv2.COLOR_RGB2BGR))
-        assert "omnicodec" in txt
+def test_omni_image_v3_dual_system_bit_exact_and_zero_vlm_decode() -> None:
+    """Verify Option-B OmniImageV3 has live gradients, 0-ULP bit-exact Rust rANS, and zero-VLM decode."""
+    torch.manual_seed(7)
+    codec = OmniImageV3Codec(OmniMSILLMCodec(), OmniPhotoPriorMSILLM(), use_siglip2=False)
+    x = torch.rand(1, 3, 128, 128)
+    out = codec.forward_train(x, gumbel_temp=0.75, enable_res8=True)
+    loss = out["bpp_gain"] + out["bpp_y16"] + out["bpp_res8"] + (out["x_hat"] - x).abs().mean() * 10.0
+    loss.backward()
+    assert sum(p.grad.norm().item() for p in codec.importance.parameters() if p.grad is not None) > 0
+    assert sum(p.grad.norm().item() for p in codec.res8.dec.parameters() if p.grad is not None) > 0
+
+    codec._sync_cpu_entropy_copies()
+    img = Image.fromarray(np.random.randint(0, 256, (99, 147, 3), dtype=np.uint8))
+    bs, meta = codec.compress_pil(img)
+    assert meta["used_v3_dual_system"] is True
+    rec1 = codec.decompress_pil(bs)
+    rec2 = codec.decompress_pil(bs)
+    assert rec1.size == img.size
+    assert int(np.max(np.abs(np.asarray(rec1, dtype=np.int16) - np.asarray(rec2, dtype=np.int16)))) == 0

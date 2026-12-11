@@ -1,11 +1,18 @@
-"""Master Colab A100-80GB Pipeline (Full 50%-Budget Research-Grade Scale + Auto CU Cap!).
+"""Master Colab Pipeline — Option B Dual-System VLM + Human-Judge Training (75% Monthly CU Budget!).
 
-Runs ALL OmniCodec v2/v2.5 scaled stages sequentially, saving checkpoints & .metrics.json after EVERY
-improving pass so local & Studio hot-sync live!
+Trains ALL 3 modalities cleanly under Evan's Bitter-Lesson Option B architecture:
+  1. Stage 2C: OmniImage-V3 Dual-System (System 2 SigLIP-2 NaFlex encoder + System 1 Spatially-Adaptive
+     MS-ILLM + Sparse 8x Residual, ZERO VLM on decode) trained with ColorVideoVDP (std + 2.5x zoom),
+     DeepGazeIIE human eye-tracking, TOPIQ-FR-PIPAL (1.13M human ratings), SigLIP-2 semantic patch loss,
+     and Top-5% worst-32px-patch minimax on 65k+ universal real images (photos + UI + docs + CJK/JA/KO)!
+  2. Stage 3: OmniVideo-N2 Option B (27M DCVC-DC trained from scratch with ColorVideoVDP spatiotemporal
+     JOD/flicker + SigLIP-2 + Top-5% worst-patch minimax across 3f->4f->7f BPTT curriculum).
+  3. Stage 1C: OmniAudio-V3 Option B (44.1 kHz studio DAC + Prior trained on 40k clips with CDPAM human
+     audio JND + WavLM-Base+ + Bark psychoacoustic STFT + Top-10% transient minimax).
+  4. Stage 5: Massive 2,500+ File Rigorous Multi-Modality Audit.
 
-Hard Safety Cap: reads `.cu_budget.json` (updated live by the host sync daemon from `colab usage`)
-and stops heavy training cleanly if cumulative spend ever approaches 1,190 CUs (~48% of monthly quota,
-strictly under the user's 50% / 1,246 CU ceiling) before running the final 1,000+ Audit!
+Hard Safety Cap: reads `.cu_budget.json` (updated live by host sync daemon from `colab usage`)
+and stops heavy training cleanly at 1,810 CUs (strictly under the 75% / 1,869 CU ceiling) before Audit!
 """
 
 from __future__ import annotations
@@ -18,60 +25,53 @@ import time
 from pathlib import Path
 
 BUDGET_FILE = Path(".cu_budget.json")
-MAX_SAFE_CU_SPENT = 1190.0  # Strictly under 50% (1,246 CU) monthly ceiling!
+MAX_SAFE_CU_SPENT = 1810.0  # Strictly under 75% (1,869 CU) monthly ceiling!
 
 STAGES: list[tuple[str, Path, list[str], bool]] = [
-    # (name, marker, cmd, is_heavy_training)
     (
-        "Stage 1A: OmniAudioPrior-DAC44k (16.5M 11-stage bi-directional rANS prior)",
-        Path("models/omni_audio_prior_dac44k.pt"),
-        [sys.executable, "-u", "training/train_audio_prior_dac44k.py"],
+        "Stage 2C: OmniImage-V3 Option B Dual-System (SigLIP-2 + Spatial Gain + Sparse 8x + ColorVideoVDP/DeepGaze/PIPAL, 20 ep)",
+        Path("models/omni_image_v3_dual.pt"),
+        [
+            sys.executable,
+            "-u",
+            "training/train_image_v3_dual.py",
+            "--epochs",
+            "20",
+            "--batch-size",
+            "8",
+            "--crop-size",
+            "384",
+            "--lambda-rate",
+            "0.45",
+            "--max-steps-per-epoch",
+            "4500",
+        ],
         True,
     ),
     (
-        "Stage 1B: Scaled OmniAudio-v2 (Joint E2E VBR 44.1 kHz Studio DAC + Prior, 10k clips, 14 ep)",
-        Path("models/omni_audio_v2_dac44k.pt"),
-        [sys.executable, "-u", "training/train_audio_v2_e2e.py", "--epochs", "14", "--max-clips", "10000", "--lambda-rate", "0.50"],
-        True,
-    ),
-    (
-        "Stage 2A-14: Scaled OmniPhotoPrior-MSILLM 0.14bpp (11.9M 5-slice checkerboard, 14 ep)",
-        Path("models/omni_photo_prior_msillm_0.14bpp.pt"),
-        [sys.executable, "-u", "training/train_photo_v2_e2e.py", "--stage", "prior", "--tier", "0.14bpp", "--epochs-prior", "14"],
-        True,
-    ),
-    (
-        "Stage 2A-30: Scaled OmniPhotoPrior-MSILLM 0.30bpp (11.9M 5-slice checkerboard, 12 ep)",
-        Path("models/omni_photo_prior_msillm_0.3bpp.pt"),
-        [sys.executable, "-u", "training/train_photo_v2_e2e.py", "--stage", "prior", "--tier", "0.3bpp", "--epochs-prior", "12"],
-        True,
-    ),
-    (
-        "Stage 2B-14: Full-Scale Unified OmniImage-v2 0.14bpp (50k+ real photos+UI/docs/art, resuming ep 9-18)",
-        Path("models/omni_photo_v2_0.14bpp.pt"),
-        [sys.executable, "-u", "training/train_photo_v2_e2e.py", "--stage", "e2e", "--tier", "0.14bpp", "--epochs-e2e", "10", "--lambda-rate", "0.65"],
-        True,
-    ),
-    (
-        "Stage 2B-30: Full-Scale Unified OmniImage-v2 0.30bpp (50k+ real photos+UI/docs/art, 14 ep)",
-        Path("models/omni_photo_v2_0.3bpp.pt"),
-        [sys.executable, "-u", "training/train_photo_v2_e2e.py", "--stage", "e2e", "--tier", "0.3bpp", "--epochs-e2e", "14", "--lambda-rate", "0.42"],
-        True,
-    ),
-    (
-        "Stage 3: Full-Scale From-Scratch DCVC-DC OmniVideo-v2 (27M params, Vimeo-90k + Open-Sora Pexels, 36 ep)",
+        "Stage 3: OmniVideo-N2 Option B (27M DCVC-DC + ColorVideoVDP Spatiotemporal + SigLIP-2, 40 ep)",
         Path("models/omni_video_n1.pt"),
-        [sys.executable, "-u", "training/train_video_n1.py", "--epochs", "36", "--epoch-size", "14000"],
+        [sys.executable, "-u", "training/train_video_n1.py", "--epochs", "40", "--epoch-size", "14000"],
         True,
     ),
     (
-        "Stage 1C: Full-Scale OmniAudio-v2.5 (40k studio clips incl. MUSDB18-HQ + JamendoMaxCaps, strict -0.6dB gate, 14 ep)",
-        Path("models/omni_audio_v2_5_done.marker"),
-        [sys.executable, "-u", "training/train_audio_v2_e2e.py", "--epochs", "14", "--max-clips", "40000", "--lambda-rate", "0.22"],
+        "Stage 1C: OmniAudio-V3 Option B (40k studio clips + CDPAM Human JND + WavLM + Bark STFT, 18 ep)",
+        Path("models/omni_audio_v3_done.marker"),
+        [
+            sys.executable,
+            "-u",
+            "training/train_audio_v2_e2e.py",
+            "--epochs",
+            "18",
+            "--max-clips",
+            "40000",
+            "--lambda-rate",
+            "0.22",
+        ],
         True,
     ),
     (
-        "Stage 5: Massive 2,500+ File Rigorous Multi-Modality Pixel/Color/Spectral/Video Audit",
+        "Stage 5: Massive 2,500+ File Rigorous Multi-Modality Audit",
         Path("benchmark_results/stress_audit_1000.json"),
         [sys.executable, "-u", "benchmarks/stress_audit_1000_colab.py"],
         False,
@@ -93,6 +93,7 @@ def main() -> None:
     t_all = time.perf_counter()
     env = dict(os.environ)
     env["PYTHONPATH"] = str(Path.cwd()) + (":" + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+    env["TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD"] = "1"
     for name, marker, cmd, is_heavy in STAGES:
         done_flag = marker.with_suffix(marker.suffix + ".stage_done")
         if done_flag.exists():
@@ -101,12 +102,15 @@ def main() -> None:
         spent = _spent_cus()
         if is_heavy and spent >= MAX_SAFE_CU_SPENT:
             print(
-                f"\n>>> [BUDGET GUARD] Cumulative spend {spent:.1f} CUs >= {MAX_SAFE_CU_SPENT:.0f} CUs (50% safety cap) "
+                f"\n>>> [BUDGET GUARD] Cumulative spend {spent:.1f} CUs >= {MAX_SAFE_CU_SPENT:.0f} CUs (75% safety cap) "
                 f"— skipping heavy stage '{name}' and jumping straight to Audit!",
                 flush=True,
             )
             continue
-        print(f"\n{'='*76}\n>>> [START] {name} (spent={spent:.1f}/{MAX_SAFE_CU_SPENT:.0f} CUs)\n>>> CMD: {' '.join(cmd)}\n{'='*76}", flush=True)
+        print(
+            f"\n{'='*76}\n>>> [START] {name} (spent={spent:.1f}/{MAX_SAFE_CU_SPENT:.0f} CUs)\n>>> CMD: {' '.join(cmd)}\n{'='*76}",
+            flush=True,
+        )
         t0 = time.perf_counter()
         rc = subprocess.run(cmd, env=env).returncode
         dt = time.perf_counter() - t0

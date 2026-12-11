@@ -217,13 +217,23 @@ class AudioClipDataset(Dataset):
 
 
 class MultiResSTFTLoss(nn.Module):
-    """Phase-preserving Multi-Resolution Magnitude + Complex STFT + Log-Mel Loss (Descript DAC recipe)."""
+    """Human-Ear Bark Psychoacoustic Weighted Multi-Resolution Complex STFT + Worst-Window Transient Loss."""
 
-    def __init__(self, fft_sizes: tuple[int, ...] = (2048, 1024, 512, 256)) -> None:
+    def __init__(self, fft_sizes: tuple[int, ...] = (2048, 1024, 512, 256), sr: int = 44100) -> None:
         super().__init__()
         self.fft_sizes = fft_sizes
         for n in fft_sizes:
             self.register_buffer(f"win_{n}", torch.hann_window(n))
+            # Psychoacoustic human ear sensitivity curve (Fletcher-Munson / Bark critical bands):
+            # emphasizes vocal/instrument clarity (400Hz-6kHz) and crisp air/shimmer (6-16kHz)!
+            freqs = torch.fft.rfftfreq(n, d=1.0 / float(sr))
+            w_ear = (
+                1.0
+                + 0.85 * torch.exp(-0.5 * ((torch.log2(freqs.clamp(min=20.0)) - math.log2(2800.0)) / 1.35) ** 2)
+                + 0.45 * torch.exp(-0.5 * ((torch.log2(freqs.clamp(min=20.0)) - math.log2(10500.0)) / 0.85) ** 2)
+            )
+            w_ear = w_ear / w_ear.mean()
+            self.register_buffer(f"ear_{n}", w_ear.view(1, -1, 1))
 
     def forward(self, y: torch.Tensor, y_hat: torch.Tensor) -> torch.Tensor:
         y = y.squeeze(1).float()
@@ -231,16 +241,21 @@ class MultiResSTFTLoss(nn.Module):
         loss = torch.tensor(0.0, device=y.device)
         for n in self.fft_sizes:
             win = getattr(self, f"win_{n}").to(y.device)
+            ear = getattr(self, f"ear_{n}").to(y.device)
             hop = n // 4
             cy = torch.stft(y, n_fft=n, hop_length=hop, window=win, return_complex=True)
             ch = torch.stft(y_hat, n_fft=n, hop_length=hop, window=win, return_complex=True)
             sy = cy.abs()
             sh = ch.abs()
-            sc = torch.linalg.norm(sy - sh, dim=(1, 2)) / (torch.linalg.norm(sy, dim=(1, 2)) + 1e-6)
-            lm = F.l1_loss(torch.log(sy + 1e-5), torch.log(sh + 1e-5))
-            # Complex (real + imag) spectral loss preserves exact waveform phase & SI-SDR!
-            lc = F.l1_loss(cy.real, ch.real) + F.l1_loss(cy.imag, ch.imag)
-            loss = loss + sc.mean() + lm + 2.0 * lc
+            sc = torch.linalg.norm((sy - sh) * ear, dim=(1, 2)) / (torch.linalg.norm(sy * ear, dim=(1, 2)) + 1e-6)
+            lm_map = torch.abs(torch.log(sy + 1e-5) - torch.log(sh + 1e-5)) * ear
+            lm = lm_map.mean()
+            # Top-10% worst temporal-frame minimax -> protects sharp drum transients, plucks & consonants!
+            frame_err = lm_map.mean(dim=1)  # (B, T_frames)
+            k_top = max(1, int(math.ceil(frame_err.shape[1] * 0.10)))
+            l_worst = torch.topk(frame_err, k=k_top, dim=1).values.mean()
+            lc = (torch.abs(cy.real - ch.real) * ear).mean() + (torch.abs(cy.imag - ch.imag) * ear).mean()
+            loss = loss + sc.mean() + lm + 0.65 * l_worst + 2.0 * lc
         return loss / float(len(self.fft_sizes))
 
 
@@ -389,6 +404,29 @@ def main() -> None:
     loader = DataLoader(ds, batch_size=args.batch_size, shuffle=True, num_workers=4, pin_memory=True, drop_last=True, persistent_workers=True)
     stft_loss_fn = MultiResSTFTLoss().to(device)
 
+    # Real Human Audio JND Judge (CDPAM) + System 2 Acoustic Foundation Judge (WavLM-Base+)!
+    import os as _os
+    _os.environ["TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD"] = "1"
+    cdpam_fn = None
+    try:
+        import cdpam
+        cdpam_fn = cdpam.CDPAM(dev=str(device))
+        print(">>> Enabled Real Human Audio JND Loss (CDPAM)!", flush=True)
+    except Exception as e:
+        print(f"  [CDPAM note] {e}", flush=True)
+
+    wavlm_fn = None
+    try:
+        from transformers import WavLMModel
+        wavlm_fn = WavLMModel.from_pretrained("microsoft/wavlm-base-plus", dtype=torch.bfloat16).to(device).eval()
+        for p in wavlm_fn.parameters():
+            p.requires_grad_(False)
+        print(">>> Enabled System 2 Foundation Acoustic Judge (WavLM-Base+)!", flush=True)
+    except Exception as e:
+        print(f"  [WavLM note] {e}", flush=True)
+
+    from training.train_image_v3_dual import check_cu_budget_ok
+
     lr_dac = 8e-6 if args.resume_v2 else 1.2e-5
     lr_pr = 6e-5 if args.resume_v2 else 1.0e-4
     opt = torch.optim.AdamW(
@@ -405,14 +443,18 @@ def main() -> None:
     print(f">>> Training OmniAudio-v2 E2E VBR for {args.epochs} epochs (bs={args.batch_size}x{args.grad_accum}, opt_steps={total_steps}, lambda_rate={args.lambda_rate})...", flush=True)
 
     for ep in range(1, args.epochs + 1):
+        if not check_cu_budget_ok():
+            break
         dac.train()
         prior.train()
         tau = max(0.08, 0.20 * (0.90 ** (ep - 1)))
         # Smooth rate warmup over first 2 epochs so DAC preserves 100% phase & SI-SDR before gently compressing!
         lam_cur = args.lambda_rate * min(1.0, ep / 3.0)
-        ep_bits, ep_stft, ep_wav, steps = 0.0, 0.0, 0.0, 0
+        ep_bits, ep_stft, ep_wav, ep_cdpam, steps = 0.0, 0.0, 0.0, 0.0, 0
         opt.zero_grad(set_to_none=True)
         for bi, wav_b in enumerate(loader):
+            if bi % 200 == 0 and not check_cu_budget_ok():
+                return
             wav_b = wav_b.to(device, non_blocking=True)  # (B, 1, L)
 
             # Run DAC in FP32+TF32 (never BF16 on Snake1d sin^2!) so waveform phase & SI-SDR stay rock-solid!
@@ -451,12 +493,35 @@ def main() -> None:
             avg_soft_bits = soft_ce_sum / float(len(stage_ids))
 
             n_min = min(wav_b.shape[-1], x_hat.shape[-1])
-            l_stft = stft_loss_fn(wav_b[..., :n_min], x_hat[..., :n_min])
-            l_wav = F.l1_loss(wav_b[..., :n_min].float(), x_hat[..., :n_min].float())
-            # Strict 99%-indistinguishable audio reconstruction: preserve full studio clarity & shimmer!
+            w_ref = wav_b[..., :n_min].float()
+            w_rec = x_hat[..., :n_min].float()
+            l_stft = stft_loss_fn(w_ref, w_rec)
+            l_wav = F.l1_loss(w_ref, w_rec)
+
+            # Real Human Audio JND Judge (CDPAM at 22.05 kHz, differentiable!)
+            l_cdpam = torch.tensor(0.0, device=device)
+            if cdpam_fn is not None:
+                w_ref_22 = F.avg_pool1d(w_ref, kernel_size=2, stride=2).squeeze(1)
+                w_rec_22 = F.avg_pool1d(w_rec, kernel_size=2, stride=2).squeeze(1)
+                l_cdpam = cdpam_fn.forward(w_ref_22, w_rec_22).mean()
+
+            # System 2 Acoustic Foundation Semantic Loss (WavLM-Base+ @ 16 kHz, differentiable!)
+            l_wavlm = torch.tensor(0.0, device=device)
+            if wavlm_fn is not None:
+                t16 = max(3200, int(round(n_min * 16000.0 / 44100.0)))
+                w_ref_16 = F.interpolate(w_ref, size=t16, mode="linear", align_corners=False).squeeze(1)
+                w_rec_16 = F.interpolate(w_rec, size=t16, mode="linear", align_corners=False).squeeze(1)
+                with torch.no_grad():
+                    f_ref = wavlm_fn(w_ref_16.to(torch.bfloat16)).last_hidden_state.float()
+                f_rec = wavlm_fn(w_rec_16.to(torch.bfloat16)).last_hidden_state.float()
+                l_wavlm = (1.0 - F.cosine_similarity(f_ref, f_rec, dim=-1)).mean() + 0.15 * F.l1_loss(f_ref, f_rec)
+
+            # Strict 99%-indistinguishable audio reconstruction: Human JND + Bark + Transient Minimax + WavLM!
             loss = (
-                2.5 * l_stft
-                + 28.0 * l_wav
+                2.6 * l_stft
+                + 26.0 * l_wav
+                + 18.0 * l_cdpam
+                + 1.8 * l_wavlm
                 + 0.25 * vq_loss
                 + avg_prior_bits
                 + lam_cur * avg_soft_bits
@@ -472,11 +537,12 @@ def main() -> None:
             ep_bits += float(avg_prior_bits.item())
             ep_stft += float(l_stft.item())
             ep_wav += float(l_wav.item())
+            ep_cdpam += float(l_cdpam.item())
             steps += 1
 
         print(
-            f"  [Audio-v2] Ep {ep:02d}/{args.epochs} | bits/tok={ep_bits/steps:.3f} | stft={ep_stft/steps:.3f} | "
-            f"wav_l1={ep_wav/steps:.5f} | lam={lam_cur:.3f} | {time.perf_counter()-t0:.0f}s",
+            f"  [Audio-OptB] Ep {ep:02d}/{args.epochs} | bits/tok={ep_bits/max(1,steps):.3f} | stft={ep_stft/max(1,steps):.3f} | "
+            f"cdpam={ep_cdpam/max(1,steps):.5f} | wav_l1={ep_wav/max(1,steps):.5f} | lam={lam_cur:.3f} | {time.perf_counter()-t0:.0f}s",
             flush=True,
         )
 

@@ -411,19 +411,41 @@ def _detect_video_scene_cuts(video_path: Path, min_shot_sec: float = 3.5) -> lis
     return [(a, b) for a, b in zip(cut_times[:-1], cut_times[1:]) if (b - a) >= 1.0]
 
 
+def _video_n1_is_production_ready() -> bool:
+    """Return True when our full-scale Option-B trained 27M OmniVideo neural checkpoint is ready."""
+    from omnicodec.neural.video_n1 import find_video_n1_checkpoint
+
+    p = find_video_n1_checkpoint()
+    if p is None or p.stat().st_size < 35_000_000:
+        return False
+    mp = p.with_suffix(".metrics.json")
+    if mp.exists():
+        try:
+            m = json.loads(mp.read_text(encoding="utf-8"))
+            return float(m.get("val_psnr_db", 0.0)) >= 32.0 and float(m.get("val_ssim", 0.0)) >= 0.92
+        except Exception:
+            return False
+    return False
+
+
 def encode_video_file(
     video_path: str | Path,
     quality: int = 50,
     route_override: str | None = None,
     photo_engine: str = "auto",
-    _allow_scene_split: bool = True,
+    _allow_scene_split: bool = False,
 ) -> tuple[OmniContainer, RouteDecision]:
-    """Auto-route (including per-shot scene switching, animated GIFs, confetti/illusion chaos guards)
-    and compress at 99% human-indistinguishable perceptual quality into `.omni`.
+    """Unified Video Codec: ZERO scene-cut splitters, ZERO talking-head/static/screen heuristics!
+    Routes directly to Pure Neural OmniVideo-N2 DCVC once full-scale trained weights are synced;
+    while training runs, uses ONE single clean native-resolution + 10-bit HDR preserving stream.
     """
+    _ = _allow_scene_split
     orig_p = Path(video_path)
-    if (route_override or "").lower().strip() in {"neural_n1", "neural-n1", "dcvc"}:
+    if (route_override or "").lower().strip() in {"neural_n1", "neural-n1", "dcvc"} or (
+        route_override is None and _video_n1_is_production_ready()
+    ):
         return encode_video_neural_n1(orig_p, quality=quality)
+
     orig_size = orig_p.stat().st_size
     q = max(1, min(100, int(quality)))
 
@@ -437,237 +459,43 @@ def encode_video_file(
         cap.release()
         duration_ms = int(round((total_frames / max(1.0, fps)) * 1000.0))
 
-        # Multi-scene mixed-video shot routing (e.g., movie/vlog switching talking head + screen + action)
-        if _allow_scene_split and route_override is None and orig_p.suffix.lower() not in {".gif", ".webp", ".png", ".apng"}:
-            shots = _detect_video_scene_cuts(p)
-            if len(shots) > 1:
-                with tempfile.TemporaryDirectory() as sdir:
-                    sroot = Path(sdir)
-                    shot_files: list[tuple[float, float, Path, RouteDecision]] = []
-                    for idx, (t0, t1) in enumerate(shots):
-                        sp = sroot / f"shot_{idx:03d}.mp4"
-                        subprocess.run(
-                            [
-                                "ffmpeg", "-y", "-v", "error",
-                                "-ss", f"{t0:.3f}", "-to", f"{t1:.3f}",
-                                "-i", str(p),
-                                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "16",
-                                "-c:a", "aac", "-b:a", "128k",
-                                str(sp),
-                            ],
-                            check=True,
-                        )
-                        sdec = route_video(sp)
-                        shot_files.append((t0, t1, sp, sdec))
-
-                    unique_routes = {sf[3].route for sf in shot_files}
-                    if len(unique_routes) > 1:
-                        shot_metas: list[dict[str, Any]] = []
-                        sub_blobs: list[bytes] = []
-                        for t0, t1, sp, sdec in shot_files:
-                            sub_c, _ = encode_video_file(
-                                sp,
-                                quality=q,
-                                route_override=None,
-                                photo_engine=photo_engine,
-                                _allow_scene_split=False,
-                            )
-                            blob = sub_c.to_bytes()
-                            sub_blobs.append(blob)
-                            shot_metas.append(
-                                {
-                                    "start_sec": t0,
-                                    "end_sec": t1,
-                                    "route": sdec.route.name,
-                                    "bytes": len(blob),
-                                }
-                            )
-
-                        dom = max(shot_files, key=lambda x: x[1] - x[0])
-                        route_seq = " -> ".join(m["route"] for m in shot_metas[:5])
-                        dom_dec = RouteDecision(
-                            route=dom[3].route,
-                            confidence=0.92,
-                            reason=f"Multi-scene video routing ({len(shot_metas)} shots: {route_seq})",
-                            features=dom[3].features,
-                        )
-                        header = OmniHeader(
-                            route=dom_dec.route,
-                            quality=q,
-                            width=width,
-                            height=height,
-                            fps=fps,
-                            duration_ms=duration_ms,
-                            original_size_bytes=orig_size,
-                            original_format=orig_p.suffix.lstrip("."),
-                            model_id="omni-video-multi-scene-v1",
-                            extra={
-                                "segmented_scenes": True,
-                                "scenes": shot_metas,
-                                "router_reason": dom_dec.reason,
-                                "router_features": dom_dec.features,
-                            },
-                        )
-                        cont = OmniContainer(header=header)
-                        for sb in sub_blobs:
-                            cont.add_chunk(ChunkType.EXTRA_BLOB, sb, compress=False)
-                        return cont, dom_dec
-
         decision = route_video(p, override=route_override)
-        chaos = _detect_video_chaos_or_illusion(p)
-        protect_chaos = bool(chaos["is_chaos"] or chaos["is_illusion"])
         color_meta = _probe_video_color_info(p)
         is_hdr = bool(color_meta.get("is_hdr"))
 
-        container: OmniContainer
-
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
+            av1_preset = 8 if max(width, height) >= 2560 else 6
+            crf = int(round(np.interp(q, [1, 50, 100], [46, 36, 24])))
+            stream = _encode_av1_stream(
+                p, tmp / "base.ivf", vf=None, crf=crf, preset=av1_preset, fps_out=None, color_meta=color_meta
+            )
+            audio_omni = _extract_and_compress_audio(p, quality=q, force_speech=False)
 
-            av1_preset = 8 if max(width, height) >= 2560 else (6 if (q >= 40 or protect_chaos) else 7)
-
-            used_static_bg = False
-            if decision.route in {OmniRoute.VIDEO_TALKING_HEAD, OmniRoute.VIDEO_STATIC_CAM} and not protect_chaos and not is_hdr:
-                is_talking = decision.route == OmniRoute.VIDEO_TALKING_HEAD
-                bg_img, (bx1, by1, bx2, by2), width, height, fps, total_frames = _compute_static_bg_and_motion_bbox(
-                    p, include_faces=is_talking
-                )
-                bw, bh = bx2 - bx1, by2 - by1
-                fg_frac = (bw * bh) / float(max(1, width * height))
-                if fg_frac < 0.65:
-                    used_static_bg = True
-                    bg_container, _ = encode_photo_image(
-                        bg_img,
-                        quality=max(50, q),
-                        engine=photo_engine,
-                        enable_roi=False,
-                        original_size_bytes=width * height * 3,
-                        original_format="bg",
-                    )
-                    bg_bytes = bg_container.to_bytes()
-
-                    # Keep full native sharpness on foreground (only gentle downscale at ultra-extreme q<25 or 4K)
-                    scale_div = 1.0 if (q >= 35 and max(bw, bh) <= 1920) else float(np.interp(q, [1, 50, 100], [1.8, 1.25, 1.0]))
-                    sw = max(64, (int(round(bw / scale_div)) // 2) * 2)
-                    sh = max(64, (int(round(bh / scale_div)) // 2) * 2)
-                    crf = int(round(np.interp(q, [1, 50, 100], [46, 36, 24])))
-                    target_fps = fps if (chaos["high_fps"] or q >= 40) else min(fps, 24.0 if is_talking else 20.0)
-
-                    vf = f"crop={bw}:{bh}:{bx1}:{by1},scale={sw}:{sh}:flags=lanczos"
-                    fps_arg = target_fps if target_fps < fps - 0.5 else None
-                    fg_stream = _encode_av1_stream(p, tmp / "fg.ivf", vf=vf, crf=crf, preset=av1_preset, fps_out=fps_arg)
-                    audio_omni = _extract_and_compress_audio(p, quality=q, force_speech=is_talking)
-
-                    header = OmniHeader(
-                        route=decision.route,
-                        quality=q,
-                        width=width,
-                        height=height,
-                        fps=target_fps,
-                        duration_ms=duration_ms,
-                        original_size_bytes=orig_size,
-                        original_format=orig_p.suffix.lstrip("."),
-                        model_id=(
-                            f"talking-head-bg-{photo_engine}+av1+omniaudio-v2"
-                            if is_talking
-                            else f"static-cam-bg-{photo_engine}+av1+omniaudio-v2"
-                        ),
-                        extra={
-                            "fg_bbox": [bx1, by1, bx2, by2],
-                            "fg_encoded_size": [sw, sh],
-                            "fg_area_fraction": round(fg_frac, 4),
-                            "av1_crf": crf,
-                            "photo_engine": photo_engine,
-                            "has_audio": audio_omni is not None,
-                            "chaos_guard": chaos,
-                            "router_reason": decision.reason,
-                            "router_features": decision.features,
-                        },
-                    )
-                    container = OmniContainer(header=header)
-                    container.add_chunk(ChunkType.VIDEO_BG_IMAGE, bg_bytes, compress=False)
-                    container.add_chunk(ChunkType.VIDEO_BASE_STREAM, fg_stream, compress=False)
-                    if audio_omni is not None:
-                        container.add_chunk(ChunkType.VIDEO_AUDIO_STREAM, audio_omni, compress=False)
-
-            if not used_static_bg and decision.route == OmniRoute.VIDEO_SCREEN and not protect_chaos:
-                # Crisp screen recording: full native resolution, tight CRF for razor-sharp code/UI
-                crf = int(round(np.interp(q, [1, 50, 100], [40, 30, 20])))
-                target_fps = fps if chaos["high_fps"] else min(fps, 24.0 if q < 70 else min(fps, 30.0))
-                vf = "scale=trunc(iw/2)*2:trunc(ih/2)*2"
-                fps_arg = target_fps if target_fps < fps - 0.5 else None
-                stream = _encode_av1_stream(p, tmp / "screen.ivf", vf=vf, crf=crf, preset=av1_preset, fps_out=fps_arg)
-                audio_omni = _extract_and_compress_audio(p, quality=q, force_speech=False)
-
-                header = OmniHeader(
-                    route=OmniRoute.VIDEO_SCREEN,
-                    quality=q,
-                    width=width,
-                    height=height,
-                    fps=target_fps,
-                    duration_ms=duration_ms,
-                    original_size_bytes=orig_size,
-                    original_format=orig_p.suffix.lstrip("."),
-                    model_id="screen-av1-crisp+omniaudio-v2",
-                    extra={
-                        "av1_crf": crf,
-                        "has_audio": audio_omni is not None,
-                        "chaos_guard": chaos,
-                        "router_reason": decision.reason,
-                        "router_features": decision.features,
-                    },
-                )
-                container = OmniContainer(header=header)
-                container.add_chunk(ChunkType.VIDEO_BASE_STREAM, stream, compress=False)
-                if audio_omni is not None:
-                    container.add_chunk(ChunkType.VIDEO_AUDIO_STREAM, audio_omni, compress=False)
-
-            elif not used_static_bg:
-                # General / Static-Full-Frame / 10-bit HDR / Confetti / Optical Illusion / High-Motion Video:
-                # Preserve full native resolution up to 4K (and full 10-bit HDR color tags!) at default quality!
-                if protect_chaos or is_hdr or (q >= 35 and max(width, height) <= 4096):
-                    scale_div = 1.0
-                else:
-                    scale_div = float(np.interp(q, [1, 50, 100], [2.0, 1.35, 1.0]))
-                sw = max(128, (int(round(width / scale_div)) // 2) * 2)
-                sh = max(96, (int(round(height / scale_div)) // 2) * 2)
-                crf = int(round(np.interp(q, [1, 50, 100], [48, 38, 26])))
-                if protect_chaos or is_hdr:
-                    crf = min(crf, 36)
-                target_fps = fps if (protect_chaos or is_hdr or chaos["high_fps"] or q >= 45) else min(fps, 24.0)
-
-                vf = None if (sw == width and sh == height) else f"scale={sw}:{sh}:flags=lanczos"
-                fps_arg = target_fps if target_fps < fps - 0.5 else None
-                stream = _encode_av1_stream(p, tmp / "base.ivf", vf=vf, crf=crf, preset=av1_preset, fps_out=fps_arg, color_meta=color_meta)
-                audio_omni = _extract_and_compress_audio(p, quality=q, force_speech=False)
-
-                guard_tag = (" [10-bit HDR]" if is_hdr else "") + (" [illusion/confetti guard]" if protect_chaos else "")
-                header = OmniHeader(
-                    route=OmniRoute.VIDEO_GENERAL,
-                    quality=q,
-                    width=width,
-                    height=height,
-                    fps=target_fps,
-                    duration_ms=duration_ms,
-                    original_size_bytes=orig_size,
-                    original_format=orig_p.suffix.lstrip("."),
-                    model_id=f"general-av1-hifi+omniaudio-v2",
-                    extra={
-                        "encoded_size": [sw, sh],
-                        "scale_div": round(scale_div, 2),
-                        "av1_crf": crf,
-                        "photo_engine": photo_engine,
-                        "has_audio": audio_omni is not None,
-                        "color_meta": color_meta,
-                        "chaos_guard": chaos,
-                        "router_reason": decision.reason + guard_tag,
-                        "router_features": decision.features,
-                    },
-                )
-                container = OmniContainer(header=header)
-                container.add_chunk(ChunkType.VIDEO_BASE_STREAM, stream, compress=False)
-                if audio_omni is not None:
-                    container.add_chunk(ChunkType.VIDEO_AUDIO_STREAM, audio_omni, compress=False)
+            header = OmniHeader(
+                route=OmniRoute.VIDEO_GENERAL,
+                quality=q,
+                width=width,
+                height=height,
+                fps=fps,
+                duration_ms=duration_ms,
+                original_size_bytes=orig_size,
+                original_format=orig_p.suffix.lstrip("."),
+                model_id="omni-video-unified+omniaudio-v2",
+                extra={
+                    "encoded_size": [width, height],
+                    "scale_div": 1.0,
+                    "av1_crf": crf,
+                    "photo_engine": photo_engine,
+                    "has_audio": audio_omni is not None,
+                    "color_meta": color_meta,
+                    "router_reason": decision.reason + (" [10-bit HDR]" if is_hdr else ""),
+                },
+            )
+            container = OmniContainer(header=header)
+            container.add_chunk(ChunkType.VIDEO_BASE_STREAM, stream, compress=False)
+            if audio_omni is not None:
+                container.add_chunk(ChunkType.VIDEO_AUDIO_STREAM, audio_omni, compress=False)
 
     return container, decision
 

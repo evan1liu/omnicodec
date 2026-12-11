@@ -863,17 +863,17 @@ def _encode_dac_44khz(
     quality: int,
     ambient_mode: bool = False,
 ) -> tuple[bytes, dict[str, Any]]:
-    """Encode Music or Ambient/Animal/SFX via Descript DAC 44.1 kHz with True Stereo M/S,
-    Clipping Guard, Silence Gating, and Pure-Tone/Transient Protection.
+    """Unified 44.1 kHz Studio Neural Audio Codec (Descript DAC + OmniAudioPrior Rust rANS).
+
+    Zero hand-coded tonal, silence-gate, or speech-vs-music short-fixes; keeps only mathematical
+    [-1, 1] headroom normalization and container stereo channel count preservation.
     """
+    _ = ambient_mode
     model, device = _load_dac_44khz()
     target_sr = int(getattr(model.config, "sampling_rate", 44100))
     wav_rs = _resample_np(waveform, sr, target_sr)
     orig_samples = len(wav_rs)
     is_stereo = _detect_true_stereo(wav_rs)
-
-    mono_ref = _to_mono(wav_rs)
-    is_tonal, is_transient = _detect_tonal_or_transient_edge(mono_ref, target_sr)
 
     peak = float(np.max(np.abs(wav_rs))) if len(wav_rs) > 0 else 0.0
     if peak < 1.5e-4:
@@ -888,85 +888,58 @@ def _encode_dac_44khz(
 
     peak_scale = 0.85 / peak if peak > 0.90 else 1.0
     wav_norm = (wav_rs * peak_scale).astype(np.float32)
-    sil_spans = _extract_silence_spans(mono_ref, target_sr)
 
     max_cb = int(getattr(model.config, "n_codebooks", 18))
     q = max(1, min(100, int(quality)))
-    if max_cb >= 18:
-        # Strict 99% human-indistinguishable 44.1 kHz studio floor: ALWAYS use FULL 18 codebooks
-        # at default/standard quality so bells, brass, cymbals, & room air stay 100% transparent!
-        num_q = 14 if q <= 25 else 18
-    else:
-        num_q = 6 if q <= 25 else 9
-
-    # Automatic boost for pure DTMF/sine tones, chiptunes, or sharp percussion transients
-    edge_boost = ""
-    if is_tonal:
-        num_q = min(max_cb, num_q + 2)
-        edge_boost = "pure_tonal_guard"
-    elif is_transient:
-        num_q = min(max_cb, num_q + 1)
-        edge_boost = "transient_guard"
+    num_q = (14 if q <= 25 else 18) if max_cb >= 18 else (6 if q <= 25 else 9)
 
     codec_tag = "dac_44khz_16k" if max_cb >= 18 else "dac_44khz"
     prior_info = _get_dac44k_prior() if max_cb >= 18 else None
-    # Use neural rANS prior on clips <= 4 min (keeps 2-hour uploads ultra-fast while shrinking typical clips 30-45%!)
     use_prior_ok = (prior_info is not None) and (orig_samples <= target_sr * 240)
 
     if is_stereo:
-        _emit_audio_progress(10.0, "Preparing stereo Mid/Side channels…")
-        mid = 0.5 * (wav_norm[:, 0] + wav_norm[:, 1])
-        side = 0.5 * (wav_norm[:, 0] - wav_norm[:, 1])
-        # Strict 99%-indistinguishable stereo width: NEVER starve Side channel to 8 codebooks!
-        # Allocate 16-18 codebooks for stereo shimmer, brass, bells & orchestral room imaging.
-        mid_rms = float(np.sqrt(np.mean(mid[: min(len(mid), target_sr * 10)] ** 2))) + 1e-8
-        side_rms = float(np.sqrt(np.mean(side[: min(len(side), target_sr * 10)] ** 2)))
-        side_q = max_cb if (side_rms / mid_rms >= 0.18 and max_cb >= 18) else max(12, min(max_cb, num_q - 2))
-        # Independently peak-normalize quiet stereo Side channel so reverb/width never hits DAC's noise floor!
-        side_peak = float(np.max(np.abs(side))) if len(side) > 0 else 0.0
-        side_gain = min(8.0, 0.85 / side_peak) if side_peak > 1e-4 else 1.0
-        side_in = (side * side_gain).astype(np.float32)
-        mid_codes = _dac_encode_channel(
-            model, device, mid, num_q=num_q, target_sr=target_sr,
-            progress_span=(12.0, 56.0), channel_label="main stereo channel",
+        _emit_audio_progress(10.0, "Encoding 44.1 kHz stereo channels…")
+        ch_l = wav_norm[:, 0]
+        ch_r = wav_norm[:, 1]
+        l_codes = _dac_encode_channel(
+            model, device, ch_l, num_q=num_q, target_sr=target_sr,
+            progress_span=(12.0, 54.0), channel_label="left stereo channel",
         )
-        side_codes = _dac_encode_channel(
-            model, device, side_in, num_q=side_q, target_sr=target_sr,
-            progress_span=(56.0, 90.0), channel_label="stereo width channel",
+        r_codes = _dac_encode_channel(
+            model, device, ch_r, num_q=num_q, target_sr=target_sr,
+            progress_span=(54.0, 90.0), channel_label="right stereo channel",
         )
         _emit_audio_progress(92.0, "Packing compressed audio bitstream…")
-        mid_raw = _pack_kbit_tokens(mid_codes, bits=10)
-        side_raw = _pack_kbit_tokens(side_codes, bits=10)
+        l_raw = _pack_kbit_tokens(l_codes, bits=10)
+        r_raw = _pack_kbit_tokens(r_codes, bits=10)
         ent_coder = "bitpack_zstd"
-        mid_bytes, side_bytes = mid_raw, side_raw
+        l_bytes, r_bytes = l_raw, r_raw
         if use_prior_ok and prior_info is not None:
             _emit_audio_progress(94.0, "Running neural probability compression…")
             prior_m, p_tag = prior_info
-            mr = _compress_dac_codes_chunked(prior_m, mid_codes)
-            sr_b = _compress_dac_codes_chunked(prior_m, side_codes)
-            if len(mr) + len(sr_b) < len(mid_raw) + len(side_raw):
-                mid_bytes, side_bytes = mr, sr_b
+            lr_b = _compress_dac_codes_chunked(prior_m, l_codes)
+            rr_b = _compress_dac_codes_chunked(prior_m, r_codes)
+            if len(lr_b) + len(rr_b) < len(l_raw) + len(r_raw):
+                l_bytes, r_bytes = lr_b, rr_b
                 ent_coder = f"{p_tag}_rans"
-        packed = mid_bytes + side_bytes
+        packed = l_bytes + r_bytes
         _emit_audio_progress(99.0, "Finalizing .omni container…")
         meta: dict[str, Any] = {
             "codec": codec_tag,
-            "mode": "ambient_sfx_stereo" if ambient_mode else "music_hifi_stereo",
+            "mode": "unified_neural_stereo",
             "stereo": True,
+            "stereo_layout": "lr",
             "entropy_coder": ent_coder,
             "num_quantizers": int(num_q),
-            "side_quantizers": int(side_q),
-            "side_gain": float(side_gain),
-            "token_shape": [int(mid_codes.shape[0]), int(mid_codes.shape[1])],
-            "side_token_shape": [int(side_codes.shape[0]), int(side_codes.shape[1])],
-            "mid_bytes": len(mid_bytes),
+            "side_quantizers": int(num_q),
+            "token_shape": [int(l_codes.shape[0]), int(l_codes.shape[1])],
+            "side_token_shape": [int(r_codes.shape[0]), int(r_codes.shape[1])],
+            "mid_bytes": len(l_bytes),
             "token_bits": 10,
             "target_sr": target_sr,
             "num_samples": int(orig_samples),
             "channels": 2,
             "peak_scale": float(peak_scale),
-            "silence_spans": sil_spans,
-            "edge_guard": edge_boost,
         }
         return packed, meta
 
@@ -988,7 +961,7 @@ def _encode_dac_44khz(
     _emit_audio_progress(99.0, "Finalizing .omni container…")
     meta = {
         "codec": codec_tag,
-        "mode": "ambient_sfx" if ambient_mode else "music_hifi",
+        "mode": "unified_neural_mono",
         "stereo": False,
         "entropy_coder": ent_coder,
         "num_quantizers": int(num_q),
@@ -998,8 +971,6 @@ def _encode_dac_44khz(
         "num_samples": int(orig_samples),
         "channels": 1,
         "peak_scale": float(peak_scale),
-        "silence_spans": sil_spans,
-        "edge_guard": edge_boost,
     }
     return packed, meta
 
@@ -1044,13 +1015,16 @@ def _decode_dac_44khz(blob: bytes, meta: dict[str, Any], max_seconds: float | No
             if max_t is not None:
                 mid_codes = mid_codes[:, :max_t]
                 side_codes = side_codes[:, :max_t]
-        mid = _dac_decode_channel(model, device, mid_codes, orig_samples)
-        side = _dac_decode_channel(model, device, side_codes, orig_samples)
-        side_gain = float(meta.get("side_gain", 1.0))
-        if side_gain > 0 and abs(side_gain - 1.0) > 1e-4:
-            side = side / side_gain
-        n = min(len(mid), len(side))
-        out = np.stack([mid[:n] + side[:n], mid[:n] - side[:n]], axis=1).astype(np.float32)
+        ch0 = _dac_decode_channel(model, device, mid_codes, orig_samples)
+        ch1 = _dac_decode_channel(model, device, side_codes, orig_samples)
+        n = min(len(ch0), len(ch1))
+        if meta.get("stereo_layout") == "lr":
+            out = np.stack([ch0[:n], ch1[:n]], axis=1).astype(np.float32)
+        else:
+            side_gain = float(meta.get("side_gain", 1.0))
+            if side_gain > 0 and abs(side_gain - 1.0) > 1e-4:
+                ch1 = ch1 / side_gain
+            out = np.stack([ch0[:n] + ch1[:n], ch0[:n] - ch1[:n]], axis=1).astype(np.float32)
     else:
         if is_rans and prior_m is not None:
             codes = _decompress_dac_codes_chunked(prior_m, blob, max_t=max_t)
@@ -1075,34 +1049,8 @@ def _encode_single_audio_segment(
     quality: int,
     route: OmniRoute,
 ) -> tuple[bytes, dict[str, Any], bool, str]:
-    # Protect pure tonal signals (DTMF/alarms/chiptunes) & true stereo speech (binaural/ASMR/L-R podcasts)
-    mono = _to_mono(waveform)
-    is_tonal, _ = _detect_tonal_or_transient_edge(mono, sample_rate)
-    if route == OmniRoute.AUDIO_SPEECH and not is_tonal and not _detect_true_stereo(waveform):
-        # Ultra-low-bitrate extreme speech mode (q <= 30): Mimi + OmniAudioPrior rANS (0.42-1.8 kbps)
-        if quality <= 30:
-            if _mimi_available():
-                token_blob, meta, compress_chunk = _encode_mimi(waveform, sample_rate, quality=quality)
-                model_id = (
-                    f"{MIMI_MODEL_ID}+omni-audio-prior-rans"
-                    if meta.get("entropy_coder") == "omni_audio_prior_rans"
-                    else MIMI_MODEL_ID
-                )
-                return token_blob, meta, compress_chunk, model_id
-            token_blob, meta = _encode_dac_24khz_speech(waveform, sample_rate, quality=quality)
-            return token_blob, meta, True, f"{DAC_24KHZ_MODEL_ID} (neural speech)"
-        # Default 99% human-indistinguishable studio voice: full 44.1 kHz DAC (preserves 12-22 kHz air/sibilance!)
-        token_blob, meta = _encode_dac_44khz(waveform, sample_rate, quality=quality, ambient_mode=False)
-        is_rans = str(meta.get("entropy_coder", "")).endswith("_rans")
-        tag = f"{DAC_44KHZ_MODEL_ID}+OmniAudioPrior-rANS (studio speech)" if is_rans else f"{DAC_44KHZ_MODEL_ID} (studio speech)"
-        return token_blob, meta, not is_rans, tag
-
-    if route == OmniRoute.AUDIO_AMBIENT_SFX and not is_tonal:
-        token_blob, meta = _encode_dac_44khz(waveform, sample_rate, quality=quality, ambient_mode=True)
-        is_rans = str(meta.get("entropy_coder", "")).endswith("_rans")
-        tag = f"{DAC_44KHZ_MODEL_ID}+OmniAudioPrior-rANS (ambient/sfx)" if is_rans else f"{DAC_44KHZ_MODEL_ID} (ambient/sfx)"
-        return token_blob, meta, not is_rans, tag
-
+    """ONE unified continuous 44.1 kHz neural audio stream (zero speech/tonal/silence short-fixes)."""
+    _ = route
     token_blob, meta = _encode_dac_44khz(waveform, sample_rate, quality=quality, ambient_mode=False)
     is_rans = str(meta.get("entropy_coder", "")).endswith("_rans")
     tag = f"{DAC_44KHZ_MODEL_ID}+OmniAudioPrior-rANS" if is_rans else DAC_44KHZ_MODEL_ID
@@ -1178,71 +1126,8 @@ def encode_audio_array(
     original_size_bytes: int = 0,
     original_format: str = "",
 ) -> tuple[OmniContainer, RouteDecision]:
-    """Auto-route (including per-segment mixed dialogue+music+ambience switching!)
-    and compress an audio waveform using real neural audio codecs (zero classical fallback).
-    """
+    """Encode ANY audio through ONE unified continuous 44.1 kHz neural stream (zero segmentation or category splitters)."""
     duration_ms = int(round((len(waveform) / float(max(1, sample_rate))) * 1000.0))
-    # Default unified 44.1 kHz studio neural codec handles speech, music, SFX, and speech-over-music
-    # in ONE seamless continuous neural stream (zero brittle 6s segment cuts or crossfade drift!).
-    # Only segment in extreme low-bitrate voice mode (q <= 30) where 24 kHz Mimi speech differs from DAC.
-    is_stereo = _detect_true_stereo(waveform)
-    if route_override is None and quality <= 30 and len(waveform) >= int(sample_rate * 12.0) and not is_stereo:
-        segs = _segment_mixed_audio(waveform, sample_rate)
-        if len(segs) > 1:
-            seg_metas: list[dict[str, Any]] = []
-            chunks_to_add: list[tuple[bytes, bool]] = []
-            max_sr = 24000
-            max_ch = 1
-            routes_used: list[str] = []
-            ov_in = max(16, int(round(sample_rate * 0.015)))
-            for idx, (a, b, seg_dec) in enumerate(segs):
-                # Overlap tail by 15ms so decode crossfade stays 100% sample-aligned (zero time drift!)
-                b_ext = min(len(waveform), b + ov_in) if idx < len(segs) - 1 else b
-                blob, smeta, comp_flag, _ = _encode_single_audio_segment(
-                    waveform[a:b_ext], sample_rate, quality=quality, route=seg_dec.route
-                )
-                smeta["route"] = seg_dec.route.name
-                smeta["start_sec"] = round(a / float(sample_rate), 2)
-                smeta["end_sec"] = round(b / float(sample_rate), 2)
-                smeta["overlap_ms"] = 15.0 if idx < len(segs) - 1 else 0.0
-                seg_metas.append(smeta)
-                chunks_to_add.append((blob, comp_flag))
-                max_sr = max(max_sr, int(smeta.get("target_sr", 24000)))
-                max_ch = max(max_ch, int(smeta.get("channels", 1)))
-                routes_used.append(seg_dec.route.name)
-
-            dom_seg = max(segs, key=lambda x: x[1] - x[0])
-            dom_dec = RouteDecision(
-                route=dom_seg[2].route,
-                confidence=0.92,
-                reason=(
-                    f"Mixed-audio scene switching ({len(segs)} segments: "
-                    f"{' -> '.join(routes_used[:5])}{'...' if len(routes_used) > 5 else ''})"
-                ),
-                features=dom_seg[2].features,
-            )
-            header = OmniHeader(
-                route=dom_dec.route,
-                quality=max(1, min(100, int(quality))),
-                sample_rate=max_sr,
-                channels=max_ch,
-                duration_ms=duration_ms,
-                original_size_bytes=original_size_bytes,
-                original_format=original_format,
-                model_id="omni-audio-segmented (mimi+prior / dac44k)",
-                extra={
-                    "segmented": True,
-                    "segments": seg_metas,
-                    "router_reason": dom_dec.reason,
-                    "router_confidence": dom_dec.confidence,
-                    "router_features": dom_dec.features,
-                },
-            )
-            container = OmniContainer(header=header)
-            for blob, comp_flag in chunks_to_add:
-                container.add_chunk(ChunkType.AUDIO_TOKENS, blob, compress=comp_flag)
-            return container, dom_dec
-
     decision = route_audio(waveform, sample_rate, override=route_override)
     token_blob, meta, compress_chunk, model_id = _encode_single_audio_segment(
         waveform, sample_rate, quality=quality, route=decision.route
@@ -1260,8 +1145,6 @@ def encode_audio_array(
         extra={
             **meta,
             "router_reason": decision.reason,
-            "router_confidence": decision.confidence,
-            "router_features": decision.features,
         },
     )
     container = OmniContainer(header=header)

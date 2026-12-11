@@ -174,18 +174,38 @@ def api_models_status() -> dict[str, Any]:
     def _stage_prog(sid: str) -> str:
         return str(stage_by_id.get(sid, {}).get("progress") or "")
 
-    # 1. IMAGE modality (Base -> Probability Model -> Scaling Up 50k+ End-to-End -> Final)
+    # 1. IMAGE modality (Option B Dual-System V3 -> Base neural fallback)
+    img_v3 = _ckpt_meta(mdir / "omni_image_v3_dual.pt")
     img_v2_14 = _ckpt_meta(mdir / "omni_photo_v2_0.14bpp.pt")
     img_v2_30 = _ckpt_meta(mdir / "omni_photo_v2_0.3bpp.pt")
     img_p14 = _ckpt_meta(mdir / "omni_photo_prior_msillm_0.14bpp.pt")
     img_p30 = _ckpt_meta(mdir / "omni_photo_prior_msillm_0.3bpp.pt")
-    img_both_done = _stage_done("2B14") and _stage_done("2B30")
-    img_badge = "FINAL END-TO-END" if img_both_done else (
-        f"SCALING UP · {_stage_prog('2B14') or _stage_prog('2B30') or 'IN PROGRESS'}"
-        if (img_v2_14 or img_v2_30 or stage_by_id.get("2B14", {}).get("status") == "running" or stage_by_id.get("2B30", {}).get("status") == "running")
-        else "PROBABILITY TRAINED · SCALING QUEUED"
-    )
-    if img_v2_14 or img_v2_30:
+    img_v3_done = _stage_done("2C")
+    img_v3_running = stage_by_id.get("2C", {}).get("status") == "running"
+    if img_v3:
+        m = img_v3["metrics"]
+        k24 = m.get("kodak24") or {}
+        u24 = m.get("ui_docs") or {}
+        score_parts = []
+        if "rans_bpp" in k24:
+            score_parts.append(f"Photos {k24['rans_bpp']:.3f} bits/px")
+        if "cvvdp_jod_zoom" in k24:
+            score_parts.append(f"Zoom quality {k24['cvvdp_jod_zoom']:.2f}/10")
+        if "rans_bpp" in u24:
+            score_parts.append(f"UI/Docs {u24['rans_bpp']:.3f} bits/px")
+        img_active = {
+            "name": "Dual-System Neural Image Model (V3)",
+            "status_badge": "FINAL DUAL-SYSTEM" if img_v3_done else f"TRAINING V3 · {_stage_prog('2C') or 'RUNNING'}",
+            "active_summary": "Encoder uses SigLIP-2 open-world vision to steer per-patch detail + sparse 8x fine-detail residual; fast zero-VLM decoder restores bit-exact pixels",
+            "current_size": f"{img_v3['size_mb']} MB System-1 weights (+185 MB encoder-only vision guide)",
+            "final_size": "~410 MB System-1 decoder + encoder weights (zero VLM required on decode)",
+            "training_data": "65,000+ universal real images (photos + UI + docs + charts + art + Chinese/Japanese/Korean pages & receipts) guided by ColorVideoVDP, DeepGaze eye-tracking & 1.13M human PIPAL ratings",
+            "current_score": " · ".join(score_parts) if score_parts else "Synced — improving each pass",
+            "eventual_target": "0.10 – 0.22 adaptive bits/px · Zoomed human JOD ≥ 9.0/10 across photos, tiny multilingual text, blueprints & graphics (zero hardcoded edge rules)",
+            "updated_sec_ago": img_v3["updated_sec_ago"],
+            "is_custom": True,
+        }
+    elif img_v2_14 or img_v2_30:
         cur = img_v2_14 or img_v2_30
         assert cur is not None
         m = cur["metrics"]
@@ -194,18 +214,15 @@ def api_models_status() -> dict[str, Any]:
             score_parts.append(f"{m['prior_rans_bpp']:.3f} bits per pixel")
         if "lpips" in m:
             score_parts.append(f"Visual difference {m['lpips']:.3f}")
-        if "ui_psnr_db" in m:
-            score_parts.append(f"Screenshot accuracy {m['ui_psnr_db']:.1f} decibels")
-        tiers_ready = int(bool(img_v2_14)) + int(bool(img_v2_30))
         img_active = {
-            "name": "Unified End-to-End Neural Image Model",
-            "status_badge": img_badge,
-            "active_summary": f"Fine-tuned neural image network + checkerboard probability coder ({tiers_ready} of 2 quality tiers synced · full 50k+ training {'done' if img_both_done else 'in progress'})",
-            "current_size": f"{cur['size_mb']} MB active checkpoint (~193 million weights per tier)",
-            "final_size": "~387 MB per quality tier (~774 MB for both compact + high-detail tiers · 193 million weights each)",
-            "training_data": "50,000+ real images (37k COCO + DIV2K + 12k+ real app UI, docs, charts, WikiArt & signage)",
-            "current_score": " · ".join(score_parts) if score_parts else "Synced — evaluating live",
-            "eventual_target": "0.10 – 0.21 bits per pixel (20–35% smaller than base model, 10×–70× smaller than PNG, 5×–12× smaller than JPEG) · Color error ΔE ≤ 1.5 · Visual difference ≤ 0.018 · Screenshot accuracy ≥ 32 decibels",
+            "name": "Unified Neural Image Model (V3 Dual-System Training)",
+            "status_badge": f"TRAINING V3 · {_stage_prog('2C') or 'STARTING'}" if img_v3_running else "V2 BASE · V3 QUEUED",
+            "active_summary": "Active v2 neural image weights running while Option-B Dual-System V3 (SigLIP-2 + Sparse 8x + Human Judges) trains on GPU",
+            "current_size": f"{cur['size_mb']} MB active checkpoint (~193 million weights)",
+            "final_size": "~410 MB System-1 weights (+185 MB encoder-only SigLIP-2 guide; zero VLM on decode)",
+            "training_data": "65,000+ universal real images (photos + UI + docs + CJK/JA/KO) + ColorVideoVDP + DeepGaze + PIPAL",
+            "current_score": " · ".join(score_parts) if score_parts else "Synced — V3 training live",
+            "eventual_target": "0.10 – 0.22 adaptive bits/px · Zoomed human JOD ≥ 9.0/10 across all everyday & fine-detail images",
             "updated_sec_ago": cur["updated_sec_ago"],
             "is_custom": True,
         }
