@@ -61,6 +61,7 @@ def _set_state(state: str, message: str, gpu_name: str | None = None, error: str
         if gpu_name is not None:
             _GPU_STATE["gpu_name"] = gpu_name
         _GPU_STATE["error"] = error
+    print(f"[gpu_proxy {time.strftime('%H:%M:%S')}] state={state} gpu={gpu_name or _GPU_STATE['gpu_name']} msg={message}" + (f" err={error}" if error else ""), flush=True)
 
 
 def _probe_upstream_sync(timeout: float = 1.8) -> dict[str, Any] | None:
@@ -157,6 +158,63 @@ def _make_code_tarball() -> Path:
     return tmp
 
 
+TRAIN_CTL = "/tmp/omni_train_ctl"
+TRAIN_SESSION = "omni-train"
+
+
+def _train_ctl_alive() -> bool:
+    if not Path(TRAIN_CTL).exists():
+        return False
+    try:
+        return subprocess.run(
+            ["ssh", "-O", "check", "-S", TRAIN_CTL, f"root@{TRAIN_SESSION}"],
+            capture_output=True, timeout=4,
+        ).returncode == 0
+    except Exception:
+        return False
+
+
+def _start_on_active_a100_host() -> bool:
+    """Attach Studio inference directly onto our active A100-80GB `omni-train` VM (~2.8 GB of 65 GB free VRAM, 0 extra CU/hr!)."""
+    if not _train_ctl_alive():
+        return False
+    _set_state("starting", "Attaching Studio directly to NVIDIA A100-80GB (0 extra units/hr)…", gpu_name="NVIDIA A100")
+    tar_p = _make_code_tarball()
+    subprocess.run(
+        ["scp", "-q", "-o", f"ControlPath={TRAIN_CTL}", str(tar_p), f"root@{TRAIN_SESSION}:/content/omnicodec_studio_code.tar.gz"],
+        check=True, timeout=30,
+    )
+    setup_cmd = (
+        "cd /content/omnicodec && tar -xzf /content/omnicodec_studio_code.tar.gz -C /content/omnicodec && "
+        "python3 -c 'import fastapi, uvicorn, pillow_heif, constriction, lpips, transformers, soundfile, av' 2>/dev/null || "
+        "pip install -q fastapi uvicorn python-multipart pillow-heif constriction lpips transformers soundfile av opencv-python-headless qrcode"
+    )
+    subprocess.run(["ssh", "-S", TRAIN_CTL, f"root@{TRAIN_SESSION}", setup_cmd], check=True, timeout=180)
+    launch_cmd = (
+        "pkill -9 -f 'uvicorn omnicodec.server.app' || true; sleep 0.5; "
+        "cd /content/omnicodec && PYTHONPATH=/content/omnicodec "
+        "setsid uvicorn omnicodec.server.app:app --host 127.0.0.1 --port 8000 > /tmp/omni_studio_server.log 2>&1 < /dev/null &"
+    )
+    subprocess.run(["ssh", "-S", TRAIN_CTL, f"root@{TRAIN_SESSION}", launch_cmd], check=True, timeout=20)
+    # Add dynamic local port forward :8001 -> omni-train:8000 over existing ControlMaster!
+    subprocess.run(
+        ["ssh", "-O", "cancel", "-L", f"127.0.0.1:{TUNNEL_PORT}:127.0.0.1:8000", "-S", TRAIN_CTL, f"root@{TRAIN_SESSION}"],
+        capture_output=True, timeout=5,
+    )
+    subprocess.run(
+        ["ssh", "-O", "forward", "-L", f"127.0.0.1:{TUNNEL_PORT}:127.0.0.1:8000", "-S", TRAIN_CTL, f"root@{TRAIN_SESSION}"],
+        check=True, timeout=10,
+    )
+    t0 = time.time()
+    while time.time() - t0 < 45.0:
+        up = _probe_upstream_sync(timeout=2.0)
+        if up and up.get("status") == "ok":
+            _set_state("online", "NVIDIA A100 Ready", gpu_name=up.get("gpu_name") or "NVIDIA A100")
+            return True
+        time.sleep(1.2)
+    return False
+
+
 def _start_gpu_worker() -> None:
     try:
         # 1. Check if already alive!
@@ -165,21 +223,33 @@ def _start_gpu_worker() -> None:
             _set_state("online", "Graphics Card Ready", gpu_name=up.get("gpu_name", ""))
             return
 
+        # 2. If our active A100-80GB training VM is running (Colab limits 1 A100/H100 VM per account!),
+        #    serve Studio directly on its 65 GB free A100-80GB VRAM at 0 extra CU/hr + 0-lag live weights!
+        if _train_ctl_alive():
+            if _start_on_active_a100_host():
+                return
+
         _set_state("starting", "Requesting NVIDIA H100 GPU on Colab…")
         # Check if session already exists
         sess_out = subprocess.run(["colab", "--auth", "adc", "sessions"], capture_output=True, text=True, timeout=20).stdout
         has_sess = SESSION_NAME in sess_out
         if not has_sess:
-            # Prefer H100, fallback seamlessly to A100 High-RAM!
-            res = subprocess.run(
-                ["colab", "--auth", "adc", "start", "-s", SESSION_NAME, "--gpu", "H100"],
-                capture_output=True, text=True, timeout=120,
-            )
-            if res.returncode != 0:
-                _set_state("starting", "H100 unavailable — requesting NVIDIA A100-80GB…")
+            # Prefer H100 (fast 25s probe so busy H100 pools never stall UI!), fallback seamlessly to A100-80GB!
+            got_gpu = False
+            try:
+                res = subprocess.run(
+                    ["colab", "--auth", "adc", "start", "-s", SESSION_NAME, "--gpu", "H100"],
+                    capture_output=True, text=True, timeout=25,
+                )
+                got_gpu = (res.returncode == 0)
+            except subprocess.TimeoutExpired:
+                subprocess.run(["colab", "--auth", "adc", "stop", "-s", SESSION_NAME], capture_output=True, timeout=15)
+                got_gpu = False
+            if not got_gpu:
+                _set_state("starting", "H100 pool busy — launching NVIDIA A100-80GB…")
                 res2 = subprocess.run(
                     ["colab", "--auth", "adc", "start", "-s", SESSION_NAME, "--gpu", "A100", "--high-mem"],
-                    capture_output=True, text=True, timeout=120,
+                    capture_output=True, text=True, timeout=60,
                 )
                 if res2.returncode != 0:
                     _set_state("stopped", "Failed to start H100/A100 GPU", error=(res2.stderr or res2.stdout)[-300:])
@@ -256,11 +326,20 @@ def _start_gpu_worker() -> None:
 
 def _stop_gpu_worker() -> None:
     try:
-        _set_state("stopping", "Stopping Cloud GPU…")
+        _set_state("stopping", "Stopping Studio Cloud GPU…")
         _kill_tunnel()
-        subprocess.run(["colab", "--auth", "adc", "stop", "-s", SESSION_NAME], capture_output=True, text=True, timeout=45)
+        if _train_ctl_alive():
+            subprocess.run(
+                ["ssh", "-S", TRAIN_CTL, f"root@{TRAIN_SESSION}", "pkill -9 -f 'uvicorn omnicodec.server.app' || true"],
+                capture_output=True, timeout=10,
+            )
+            subprocess.run(
+                ["ssh", "-O", "cancel", "-L", f"127.0.0.1:{TUNNEL_PORT}:127.0.0.1:8000", "-S", TRAIN_CTL, f"root@{TRAIN_SESSION}"],
+                capture_output=True, timeout=5,
+            )
+        subprocess.run(["colab", "--auth", "adc", "stop", "-s", SESSION_NAME], capture_output=True, text=True, timeout=30)
     finally:
-        _set_state("stopped", "Cloud GPU Stopped · 0 units/hr", gpu_name="")
+        _set_state("stopped", "Cloud GPU Stopped · 0 extra units/hr", gpu_name="")
 
 
 @app.on_event("startup")
@@ -321,14 +400,17 @@ async def health() -> JSONResponse:
             return JSONResponse(j)
     except Exception:
         pass
-    _set_state("stopped", "Cloud GPU Stopped · 0 units/hr", gpu_name="")
+    with _STATE_LOCK:
+        err = _GPU_STATE.get("error")
+        msg = _GPU_STATE.get("message") or "Cloud GPU Stopped · 0 units/hr"
     return JSONResponse({
         "status": "stopped",
         "version": __version__,
         "device": "stopped",
         "gpu_name": "",
         "gpu_state": "stopped",
-        "gpu_message": "Cloud GPU Stopped · 0 units/hr",
+        "gpu_message": msg,
+        "gpu_error": err,
         "gpu_control_available": True,
     })
 
@@ -344,6 +426,7 @@ def dev_gpu_start() -> JSONResponse:
     with _STATE_LOCK:
         if _GPU_STATE["state"] in ("starting", "online"):
             return JSONResponse({"ok": True, "state": _GPU_STATE["state"]})
+    _set_state("starting", "Requesting NVIDIA H100 (or A100) GPU on Colab…")
     threading.Thread(target=_start_gpu_worker, daemon=True).start()
     return JSONResponse({"ok": True, "state": "starting"})
 
