@@ -87,12 +87,12 @@ def inspect_image(src: Path, out_dir: Path, tag: str) -> dict:
     # Apples-to-apples standard real-world defaults: JPEG q85 & AVIF q63
     jpeg_kb, avif_kb = None, None
     try:
-        j_b, _, _ = make_standard_default_baseline(orig, "JPEG", quality=85)
+        _, j_b, _ = make_standard_default_baseline(orig, fmt="JPEG")
         jpeg_kb = round(len(j_b) / 1024.0, 1)
     except Exception:
         pass
     try:
-        a_b, _, _ = make_standard_default_baseline(orig, "AVIF", quality=63)
+        _, a_b, _ = make_standard_default_baseline(orig, fmt="AVIF")
         avif_kb = round(len(a_b) / 1024.0, 1)
     except Exception:
         pass
