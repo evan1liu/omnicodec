@@ -188,20 +188,20 @@ def api_models_status() -> dict[str, Any]:
         u24 = m.get("ui_docs") or {}
         score_parts = []
         if "rans_bpp" in k24:
-            score_parts.append(f"Photos {k24['rans_bpp']:.3f} bits/px")
+            score_parts.append(f"Photos {k24['rans_bpp']:.3f} bits per pixel")
         if "cvvdp_jod_zoom" in k24:
-            score_parts.append(f"Zoom quality {k24['cvvdp_jod_zoom']:.2f}/10")
+            score_parts.append(f"Zoomed human-eye quality {k24['cvvdp_jod_zoom']:.2f}/10")
         if "rans_bpp" in u24:
-            score_parts.append(f"UI/Docs {u24['rans_bpp']:.3f} bits/px")
+            score_parts.append(f"Screenshots & Docs {u24['rans_bpp']:.3f} bits per pixel")
         img_active = {
-            "name": "Dual-System Neural Image Model (V3)",
+            "name": "Dual-System Neural Image Model (Version 3)",
             "status_badge": "FINAL DUAL-SYSTEM" if img_v3_done else f"TRAINING V3 · {_stage_prog('2C') or 'RUNNING'}",
-            "active_summary": "Encoder uses SigLIP-2 open-world vision to steer per-patch detail + sparse 8x fine-detail residual; fast zero-VLM decoder restores bit-exact pixels",
-            "current_size": f"{img_v3['size_mb']} MB System-1 weights (+185 MB encoder-only vision guide)",
-            "final_size": "~410 MB System-1 decoder + encoder weights (zero VLM required on decode)",
-            "training_data": "70,000+ pure open-world real images (DIV2K + COCO + 80+ random FineVision web/science/diagram/UI/art sources; zero language/edge patches) guided by ColorVideoVDP, DeepGaze eye-tracking & 1.13M human PIPAL ratings",
+            "active_summary": "Encoder uses an open-world vision guide to steer detail per region + a sparse fine-detail layer; fast standalone decoder restores exact pixels with zero vision model needed",
+            "current_size": f"{img_v3['size_mb']} MB standalone codec weights (+185 MB encoder-only vision guide)",
+            "final_size": "~410 MB standalone codec weights (zero vision-language model needed on restore)",
+            "training_data": "81,000+ pure open-world real images (photos, web pages, diagrams, charts & art; zero language or edge-case patches) guided by human vision psychophysics, human eye-tracking & 1.13 million human artifact ratings",
             "current_score": " · ".join(score_parts) if score_parts else "Synced — improving each pass",
-            "eventual_target": "0.10 – 0.22 adaptive bits/px · Zoomed human JOD ≥ 9.0/10 across photos, tiny multilingual text, blueprints & graphics (zero hardcoded edge rules)",
+            "eventual_target": "0.10 – 0.22 adaptive bits per pixel · Zoomed human-eye quality ≥ 9.0 / 10 across photos, tiny text, blueprints & graphics (zero hand-coded edge rules)",
             "updated_sec_ago": img_v3["updated_sec_ago"],
             "is_custom": True,
         }
@@ -215,14 +215,14 @@ def api_models_status() -> dict[str, Any]:
         if "lpips" in m:
             score_parts.append(f"Visual difference {m['lpips']:.3f}")
         img_active = {
-            "name": "Unified Neural Image Model (V3 Dual-System Training)",
+            "name": "Unified Neural Image Model (Version 3 Dual-System Training)",
             "status_badge": f"TRAINING V3 · {_stage_prog('2C') or 'STARTING'}" if img_v3_running else "V2 BASE · V3 QUEUED",
-            "active_summary": "Active v2 neural image weights running while Option-B Dual-System V3 (SigLIP-2 + Sparse 8x + Human Judges) trains on GPU",
+            "active_summary": "Active neural image weights running while the new Dual-System model (Open-World Vision Guide + Sparse Detail Layer + Human-Eye Judges) trains on cloud graphics card",
             "current_size": f"{cur['size_mb']} MB active checkpoint (~193 million weights)",
-            "final_size": "~410 MB System-1 weights (+185 MB encoder-only SigLIP-2 guide; zero VLM on decode)",
-            "training_data": "70,000+ pure open-world real images (DIV2K + COCO + 80+ FineVision sources; unseen scripts/edge cases zero-shot eval only) + ColorVideoVDP + DeepGaze + PIPAL",
-            "current_score": " · ".join(score_parts) if score_parts else "Synced — V3 training live",
-            "eventual_target": "0.10 – 0.22 adaptive bits/px · Zoomed human JOD ≥ 9.0/10 across all everyday & fine-detail images",
+            "final_size": "~410 MB standalone codec weights (+185 MB encoder-only vision guide; zero vision model needed on restore)",
+            "training_data": "81,000+ pure open-world real images (unseen scripts & edge cases held out strictly for zero-shot testing) guided by human vision psychophysics, eye-tracking & 1.13 million human ratings",
+            "current_score": " · ".join(score_parts) if score_parts else "Synced — Version 3 training live",
+            "eventual_target": "0.10 – 0.22 adaptive bits per pixel · Zoomed human-eye quality ≥ 9.0 / 10 across all everyday & fine-detail images",
             "updated_sec_ago": cur["updated_sec_ago"],
             "is_custom": True,
         }
