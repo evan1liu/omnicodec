@@ -1,8 +1,8 @@
 ---
 title: OmniCodec Studio (.omni)
-emoji: ⚡
-colorFrom: green
-colorTo: gray
+emoji: ✨
+colorFrom: blue
+colorTo: indigo
 sdk: gradio
 sdk_version: 5.20.0
 app_file: app.py
@@ -10,14 +10,10 @@ pinned: false
 license: mit
 ---
 
-# OmniCodec (`.omni`) — Auto-Routing Neural Media Codec
+# OmniCodec (`.omni`) — Unified Neural Media Codec
 
-Drop any **Photo, Portrait, Screenshot, Anime/Illustration, Logo, Audio clip, or Video** to compress with OmniCodec’s Mixture-of-Experts neural architecture:
+One unified end-to-end neural codec per modality (Image, Audio, and Video), paired with bit-exact cross-platform probability coding (`rANS`) and mathematical safeguards for lossless transparency, Display P3 color profiles, scannable QR codes, pixel art, and optical illusions.
 
-- **Natural Photos (`OmniCodec-N2`):** Pure end-to-end latent-space 1-step diffusion (`OneDC + DiffO`) + bit-exact Rust `rANS`
-- **Retina Screenshots / UI (`OmniMRC-JB2`):** 3-layer background + vector lines + 2-bit antialiased JBIG2 glyph dictionary (**45×–100×**)
-- **Logos / Icons (`IMAGE_VECTOR`):** Scalable SVG bezier curves + Zstd (**100×–1000×**)
-- **Anime / Digital Art (`IMAGE_ILLUSTRATION`):** Edge-preserving 4:4:4 chroma codec
-- **Human Speech (`AUDIO_SPEECH`):** Kyutai Mimi 12.5 Hz + **`OmniAudioPrior`** (causal Transformer future-predictor + bit-exact Rust rANS)
-- **Music & Animal/Nature SFX (`AUDIO_MUSIC` / `AUDIO_AMBIENT_SFX`):** Descript Audio Codec (`DAC 44.1 kHz`) + automatic mixed-track scene switching
-- **Video (`VIDEO_TALKING_HEAD` / `VIDEO_SCREEN` / `VIDEO_STATIC_CAM` / `VIDEO_GENERAL`):** Static-BG neural lock, crisp VFR screen coding, and shot-aware compression
+- **Images:** Unified end-to-end neural image codec + 5-slice checkerboard probability model + hardest-region quality gating and bit-exact ICC color preservation
+- **Audio:** Full-band 44.1 kHz stereo neural audio codec + 11-stage bi-directional probability model with zero-ULP cross-platform decoding
+- **Video:** From-scratch neural motion-compensation video codec with neural keyframes, BT.709 color preservation, and unified studio audio

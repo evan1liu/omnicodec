@@ -36,13 +36,13 @@ def compress(
     output: Optional[Path] = typer.Option(None, "-o", "--output", help="Output .omni file path."),
     quality: int = typer.Option(50, "-q", "--quality", min=1, max=100, help="Quality knob (1=extreme, 50=balanced, 90=archival)."),
     target_kb: Optional[float] = typer.Option(None, "--target-kb", help="Optional target file size in KB (for photos)."),
-    route: Optional[str] = typer.Option(None, "--route", help="Override auto-router: vector|ui|photo|speech|music|talking_head|screen|general."),
-    engine: str = typer.Option("auto", "--engine", help="Photo engine: auto | neural-n1 (pure neural student) | neural-n1-diff (pure neural 1-step diffusion) | swin2sr | sd-turbo | hybrid."),
-    prompt: str = typer.Option("", "--prompt", help="Optional semantic hint for diffusion decoding."),
-    no_roi: bool = typer.Option(False, "--no-roi", help="Disable Layer 2 protected ROI patches (extreme mode)."),
+    route: Optional[str] = typer.Option(None, "--route", help="Optional modality route override."),
+    engine: str = typer.Option("auto", "--engine", help="Photo engine (default: auto unified neural codec)."),
+    prompt: str = typer.Option("", "--prompt", help="Optional metadata hint."),
+    no_roi: bool = typer.Option(False, "--no-roi", help="Disable protected region guards."),
 ) -> None:
-    """Auto-route and compress an image, audio, or video into `.omni`."""
-    with console.status(f"[bold cyan]Routing & compressing {input_path.name}...[/bold cyan]"):
+    """Compress an image, audio, or video into `.omni` using the unified neural codec."""
+    with console.status(f"[bold cyan]Compressing {input_path.name}...[/bold cyan]"):
         res = compress_file(
             input_path=input_path,
             output_path=output,
@@ -60,8 +60,8 @@ def compress(
     table.add_row("Input", f"{res.input_path.name} ({_fmt_bytes(res.original_bytes)})")
     table.add_row("Output", f"{res.output_path.name} ({_fmt_bytes(res.omni_bytes)})")
     table.add_row("Size Reduction", f"[bold green]{res.compression_ratio:.1f}x smaller[/bold green]")
-    table.add_row("Auto-Router", f"[yellow]{res.route.name}[/yellow]")
-    table.add_row("Why", res.router_reason)
+    table.add_row("Codec Mode", f"[yellow]{res.route.name}[/yellow]")
+    table.add_row("Details", res.router_reason)
     table.add_row("Encode Time", f"{res.encode_seconds:.2f}s")
 
     layers = " | ".join(f"{k}: {_fmt_bytes(v)}" for k, v in res.layer_breakdown.items())
@@ -81,7 +81,7 @@ def decompress(
     output: Optional[Path] = typer.Option(None, "-o", "--output", help="Output decoded file (.png, .svg, .wav, .mp4)."),
     scale: float = typer.Option(1.0, "--scale", help="Output scale factor for vector .omni files (e.g., 2.0 or 4.0)."),
     engine: Optional[str] = typer.Option(None, "--engine", help="Override photo restoration engine on decode."),
-    neural_video: bool = typer.Option(False, "--neural-video", help="Run per-frame Swin2SR neural restoration on video decode."),
+    neural_video: bool = typer.Option(False, "--neural-video", help="Enable neural post-restoration on video decode."),
 ) -> None:
     """Decompress a `.omni` file back into a standard image, audio, or video."""
     with console.status(f"[bold cyan]Decoding {omni_path.name}...[/bold cyan]"):

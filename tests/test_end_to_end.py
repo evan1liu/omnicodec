@@ -205,49 +205,48 @@ def test_icc_display_p3_color_profile_preservation(tmp_path: Path) -> None:
     assert dec_im.info.get("icc_profile") == icc_sample
 
 
-@pytest.mark.skipif(not _hf_reachable(), reason="Requires HuggingFace Hub access for Swin2SR weights (no fake fallback)")
-def test_image_photo_foveated_swin2sr(tmp_path: Path) -> None:
+@pytest.mark.skipif(not _hf_reachable(), reason="Requires HuggingFace Hub access for unified neural image weights")
+def test_image_photo_unified_neural(tmp_path: Path) -> None:
     photo = tmp_path / "scene.jpg"
     _make_synthetic_photo(photo)
     omni = tmp_path / "scene.omni"
-    res = compress_file(photo, omni, quality=45, photo_engine="swin2sr")
+    res = compress_file(photo, omni, quality=50)
     assert res.route == OmniRoute.IMAGE_PHOTO
-    assert res.compression_ratio > 3.0
+    assert res.compression_ratio > 2.0
 
     dec = tmp_path / "scene_dec.png"
     decompress_file(omni, dec)
     psnr = compute_psnr(Image.open(photo), Image.open(dec))
     ssim = compute_ssim(Image.open(photo), Image.open(dec))
-    assert psnr > 24.0
-    assert ssim > 0.75
+    assert psnr > 26.0
+    assert ssim > 0.70
     info = inspect_file(omni)
     assert info["route"] == "IMAGE_PHOTO"
-    assert len(info["extra"].get("roi_boxes", [])) >= 1
 
 
-@pytest.mark.skipif(not _hf_reachable(), reason="Requires HuggingFace Hub access for Mimi & EnCodec weights (no fake fallback)")
-def test_audio_speech_mimi_and_music_encodec(tmp_path: Path) -> None:
+@pytest.mark.skipif(not _hf_reachable(), reason="Requires HuggingFace Hub access for unified 44.1 kHz neural audio weights")
+def test_audio_unified_studio_dac44k(tmp_path: Path) -> None:
     speech = tmp_path / "speech.wav"
-    _make_speech_like_wav(speech)
+    _make_speech_like_wav(speech, sr=44100)
     omni_s = tmp_path / "speech.omni"
     res_s = compress_file(speech, omni_s, quality=50)
     assert res_s.route == OmniRoute.AUDIO_SPEECH
-    assert res_s.compression_ratio > 50.0
+    assert res_s.compression_ratio > 45.0
     dec_s = tmp_path / "speech_dec.wav"
     decompress_file(omni_s, dec_s)
     wav_out, sr = sf.read(str(dec_s))
-    assert sr == 24000 and len(wav_out) > 24000
+    assert sr == 44100 and len(wav_out) > 44100
 
     music = tmp_path / "music.wav"
-    _make_music_like_wav(music)
+    _make_music_like_wav(music, sr=44100)
     omni_m = tmp_path / "music.omni"
     res_m = compress_file(music, omni_m, quality=50)
     assert res_m.route == OmniRoute.AUDIO_MUSIC
-    assert res_m.compression_ratio > 20.0
+    assert res_m.compression_ratio > 25.0
     dec_m = tmp_path / "music_dec.wav"
     decompress_file(omni_m, dec_m)
     wav_m, sr_m = sf.read(str(dec_m))
-    assert sr_m in {32000, 44100} and len(wav_m) > 32000
+    assert sr_m == 44100 and len(wav_m) > 44100
 
 
 def test_unified_illustration_ambient_static_cam_and_dac44k_prior(tmp_path: Path) -> None:

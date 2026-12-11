@@ -93,7 +93,7 @@ main{min-width:0;display:flex;flex-direction:column;gap:18px}
 .m-tag.custom{background:var(--accent-d);color:var(--cyan);border:1px solid rgba(56,189,248,.32)}
 .m-tag.scaling{background:rgba(245,196,81,.12);color:var(--amber);border:1px solid rgba(245,196,81,.32)}
 .m-name{font-size:12.5px;font-weight:620;color:var(--text);line-height:1.3}
-.m-det{font-size:11px;color:var(--muted);line-height:1.35}
+.m-det{font-size:11px;color:var(--muted);line-height:1.35;text-wrap:balance}
 .m-specs{display:flex;flex-direction:column;gap:4px;border-top:1px solid var(--border);padding-top:6px;margin-top:2px}
 .m-row{display:grid;grid-template-columns:92px minmax(0,1fr);gap:6px;font-size:11px;line-height:1.38}
 .m-row .mk{color:var(--dim);font-weight:600}
@@ -106,9 +106,9 @@ main{min-width:0;display:flex;flex-direction:column;gap:18px}
 /* Hero Layout — Inspiring Apple Keynote × Prism Light minimal dropbox */
 .landing{display:flex;flex-direction:column;align-items:center;gap:30px;padding-top:34px}
 .landing-head{text-align:center;max-width:620px}
-.landing-head h1{font-size:38px;font-weight:720;letter-spacing:-.04em;line-height:1.12;color:var(--text)}
+.landing-head h1{font-size:38px;font-weight:720;letter-spacing:-.04em;line-height:1.12;color:var(--text);text-wrap:balance}
 .landing-head h1 span{background:var(--grad);-webkit-background-clip:text;background-clip:text;color:transparent}
-.landing-head p{color:var(--muted);font-size:15px;margin-top:12px}
+.landing-head p{color:var(--muted);font-size:15px;margin-top:12px;text-wrap:balance}
 .hero-drop{width:100%;max-width:680px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;
   padding:60px 26px;border:1.5px dashed rgba(148,163,184,.28);border-radius:20px;
   background:radial-gradient(ellipse 75% 60% at 50% 0%,rgba(56,189,248,.09),rgba(129,140,248,.04) 55%,transparent 78%),var(--surface);
@@ -319,7 +319,6 @@ audio{width:100%;height:38px}
   <div id="stage1Card" class="hidden" style="display:flex;flex-direction:column;gap:14px">
     <div class="stats" id="stage1Stats"></div>
     <div class="card">
-      <div class="reason" id="stage1Reason" style="border:0"></div>
       <div class="dl">
         <a class="btn accent" id="stage1Dl" download>Download .omni</a>
         <button class="btn" id="stage2InspectBtn">Preview Side-by-Side Comparison</button>
@@ -369,7 +368,6 @@ audio{width:100%;height:38px}
     <div class="stats" id="imgStats"></div>
     <div class="card" style="overflow:hidden">
       <table><thead><tr><th>Measurement</th><th class="o">.omni</th><th id="jpegTh">JPEG · default</th><th id="altTh">AVIF · default</th></tr></thead><tbody id="mt"></tbody></table>
-      <div class="reason hidden" id="imgReason"></div>
       <div class="dl"><a class="btn accent" id="dlOmni" download>Download .omni</a><a class="btn hidden" id="dlSvg" download>Download Scalable Vector</a></div>
     </div>
   </div>
@@ -404,7 +402,7 @@ audio{width:100%;height:38px}
       </div>
     </div>
     <div class="stats" id="vidStats"></div>
-    <div class="card"><div class="reason hidden" id="vidReason" style="border:0"></div><div class="dl" style="border:0"><a class="btn accent" id="dlOmniV" download>Download .omni</a></div></div>
+    <div class="card"><div class="dl" style="border:0"><a class="btn accent" id="dlOmniV" download>Download .omni</a></div></div>
   </div>
 
   <!-- Auto-Decompress .omni View -->
@@ -779,7 +777,6 @@ function renderStage1Encoded(d) {
     ['Compression Time', fx(d.encode_seconds, 2) + ' seconds', 1],
   ];
   stats($('stage1Stats'), rows);
-  $('stage1Reason').classList.add('hidden');
   $('stage1Dl').href = d.download_url;
   $('stage1Dl').download = d.omni_filename;
 }
@@ -903,14 +900,9 @@ async function runDecompress(f, scale = 1) {
 
 async function renderCompressed(d) {
   hideAllViews();
-  const reason = `<b>Route:</b> ${esc(d.route)} — ${esc(d.router_reason || '')}` +
-    (d.extra?.actual_engine ? ` · <b>Engine:</b> ${esc(d.extra.actual_engine)}` : '') +
-    (d.extra?.ui_mode ? ` · <b>UI mode:</b> ${esc(d.extra.ui_mode)}` : '') +
-    (d.extra?.has_alpha ? ' · <b>Alpha:</b> Preserved' : '') +
-    (d.extra?.qr_boxes?.length ? ` · <b>QR Lossless Guard:</b> ${d.extra.qr_boxes.length}` : '');
-  if (d.media_type === 'image') await renderImage(d, reason);
-  else if (d.media_type === 'audio') renderAudio(d, reason);
-  else renderVideo(d, reason);
+  if (d.media_type === 'image') await renderImage(d);
+  else if (d.media_type === 'audio') renderAudio(d);
+  else renderVideo(d);
 }
 
 /* =====================================================
@@ -950,7 +942,7 @@ function _loadImgWithRetry(im, url, maxRetries = 4) {
   });
 }
 
-async function renderImage(d, reason) {
+async function renderImage(d) {
   V.d = d;
   const bust = `?v=${encodeURIComponent(d.job_id || Date.now())}`;
   d.original_url = d.original_url.split('?')[0] + bust;
@@ -995,7 +987,6 @@ async function renderImage(d, reason) {
     const best = nums.length ? (dir === 'hi' ? Math.max(...nums) : Math.min(...nums)) : null;
     return `<tr><td>${lab}</td>${vals.map(v => `<td class="${v === best && nums.length > 1 ? 'best' : ''}">${f(v)}</td>`).join('')}</tr>`;
   }).join('') + `<tr><td>Quality Setting</td><td>Automatic (99% match)</td><td>${d.matched_jpeg_q != null ? 'Standard Default (' + d.matched_jpeg_q + '/100)' : '—'}</td><td>${d.matched_avif_q != null ? 'Standard Default (' + d.matched_avif_q + '/100)' : '—'}</td></tr>`;
-  $('imgReason').innerHTML = reason;
   $('dlOmni').href = d.download_url; $('dlOmni').setAttribute('download', d.omni_filename || 'file.omni');
   $('dlSvg').classList.toggle('hidden', !d.svg_download_url);
   if (d.svg_download_url) $('dlSvg').href = d.svg_download_url;
@@ -1378,12 +1369,11 @@ function drawWave() {
    VIDEO STUDIO
    ===================================================== */
 const vidA = $('vidA'), vidB = $('vidB'); let vLoop = 0, seeking = false;
-function renderVideo(d, reason) {
+function renderVideo(d) {
   $('vidStudio').classList.remove('hidden');
   vidA.src = d.original_media_url; vidB.src = d.decoded_media_url;
   stats($('vidStats'), [['Original Size', fmtB(d.original_bytes)], ['.omni Size', fmtB(d.omni_bytes), 1],
     ['Size Reduction', fx(d.compression_ratio, 1) + '×', 1], ['Compression Time', fx(d.encode_seconds) + ' seconds'], ['Restore Time', fx(d.decode_seconds) + ' seconds']]);
-  $('vidReason').innerHTML = reason;
   $('dlOmniV').href = d.download_url; $('dlOmniV').setAttribute('download', d.omni_filename || 'file.omni');
 }
 function vTick() {
