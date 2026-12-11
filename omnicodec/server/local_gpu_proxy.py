@@ -110,7 +110,7 @@ def _start_tunnel_loop() -> None:
             # Never auto-spawn a stray CPU VM if Colab reclaimed the GPU session while offline
             try:
                 sess = subprocess.run(["colab", "--auth", "adc", "sessions"], capture_output=True, text=True, timeout=15).stdout
-                if not any(f"[{SESSION_NAME}]" in ln and ("A100" in ln or "H100" in ln) for ln in sess.splitlines()):
+                if not any(f"[{SESSION_NAME}]" in ln and any(g in ln for g in ("A100", "H100", "G4")) for ln in sess.splitlines()):
                     _set_state("stopped", "Cloud GPU Stopped · 0 units/hr")
                     break
             except Exception:
@@ -222,7 +222,8 @@ def _start_on_active_a100_host() -> bool:
     while time.time() - t0 < 45.0:
         up = _probe_upstream_sync(timeout=2.0)
         if up and up.get("status") == "ok":
-            _set_state("online", "NVIDIA A100 Ready", gpu_name=up.get("gpu_name") or "NVIDIA A100")
+            gname = up.get("gpu_name") or "Cloud GPU"
+            _set_state("online", f"{gname} Ready", gpu_name=gname)
             return True
         time.sleep(1.2)
     return False
@@ -250,9 +251,9 @@ def _start_gpu_worker() -> None:
             got_gpu = False
             last_err = ""
             for label, flags, t_lim in [
-                ("NVIDIA H100", ["--gpu", "H100"], 25),
+                ("NVIDIA H100", ["--gpu", "H100"], 30),
+                ("NVIDIA G4 Blackwell", ["--gpu", "G4"], 30),
                 ("NVIDIA A100", ["--gpu", "A100"], 45),
-                ("NVIDIA A100-80GB", ["--gpu", "A100", "--high-mem"], 60),
             ]:
                 _set_state("starting", f"Launching {label} on Colab…")
                 try:
