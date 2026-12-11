@@ -497,18 +497,17 @@ def _decompress_dac_codes_chunked(prior: OmniAudioPriorDAC44k, blob: bytes, max_
     return full[:, :max_t] if (max_t is not None and full.shape[1] > max_t) else full
 
 
-@lru_cache(maxsize=1)
-def _load_dac_44khz() -> tuple[Any, torch.device]:
-    """Load OmniAudio-v2 fine-tuned DAC 44.1 kHz (if trained) or official Descript DAC 44.1 kHz 18-cb on GPU/MPS."""
+@lru_cache(maxsize=2)
+def _load_dac_44khz_cached(v2_path: str, mtime_ns: int) -> tuple[Any, torch.device]:
+    _ = mtime_ns
     device = get_device()
     if device.type == "cuda":
         torch.backends.cudnn.benchmark = True
     try:
         pth = _find_or_download_dac_pth("44khz_16kbps")
         model = _load_dac_from_official_pth(pth)
-        v2 = _find_audio_v2_checkpoint()
-        if v2 is not None:
-            raw_v2 = torch.load(str(v2), map_location="cpu", weights_only=False)
+        if v2_path:
+            raw_v2 = torch.load(v2_path, map_location="cpu", weights_only=False)
             if "dac_state_dict" in raw_v2:
                 model.load_state_dict({k: v.float() for k, v in raw_v2["dac_state_dict"].items()}, strict=True)
         model = model.to(device).eval()
@@ -516,6 +515,14 @@ def _load_dac_44khz() -> tuple[Any, torch.device]:
         pth = _find_or_download_dac_pth("44khz")
         model = _load_dac_from_official_pth(pth).to(device).eval()
     return model, device
+
+
+def _load_dac_44khz() -> tuple[Any, torch.device]:
+    """Load OmniAudio-v2/V3 fine-tuned DAC 44.1 kHz with live mtime hot-reload (exact lockstep with prior)."""
+    v2 = _find_audio_v2_checkpoint()
+    if v2 is not None:
+        return _load_dac_44khz_cached(str(v2), v2.stat().st_mtime_ns)
+    return _load_dac_44khz_cached("", 0)
 
 
 def _cuda_dac_batch_size(device: torch.device, is_decode: bool = False) -> int:
