@@ -191,7 +191,7 @@ def _generate_extreme_everyday_images(out_dir: Path, n_samples: int = 240) -> li
             yy = np.linspace(0, 1, h, dtype=np.float32)[:, None]
             xx = np.linspace(0, 1, w, dtype=np.float32)[None, :]
             r = np.clip(245 - 190 * yy + 18 * np.sin(xx * 3.14), 0, 255)
-            g = np.clip(165 - 135 * yy + 22 * (1 - yy), 0, 255)
+            g = np.broadcast_to(np.clip(165 - 135 * yy + 22 * (1 - yy), 0, 255), (h, w))
             b = np.clip(95 + 145 * yy - 20 * xx, 0, 255)
             im = Image.fromarray(np.stack([r, g, b], axis=-1).astype(np.uint8))
             im.save(p, format="JPEG", quality=94, icc_profile=icc_p3)
