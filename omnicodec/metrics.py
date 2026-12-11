@@ -199,3 +199,37 @@ def compute_audio_metrics(
         "ratio_vs_original": round(original_bytes / max(1, compressed_bytes), 2),
         "ratio_vs_wav": round(raw_wav_bytes / max(1, compressed_bytes), 2),
     }
+
+
+def compute_worst_subtile_psnr(original: Image.Image, decoded: Image.Image, tile: int = 128) -> float:
+    """Compute the worst (minimum) local tile PSNR across an image (catches localized text/edge blur)."""
+    aa = np.asarray(original.convert("RGB"), dtype=np.float32)
+    bb = np.asarray(decoded.convert("RGB"), dtype=np.float32)
+    if aa.shape != bb.shape:
+        bb = np.asarray(decoded.convert("RGB").resize(original.size, Image.Resampling.LANCZOS), dtype=np.float32)
+    sq = (aa - bb) ** 2
+    h, w = aa.shape[:2]
+    worst = 99.0
+    for y in range(0, h, tile):
+        for x in range(0, w, tile):
+            y2, x2 = min(h, y + tile), min(w, x + tile)
+            mse = float(np.mean(sq[y:y2, x:x2]))
+            psnr = 99.0 if mse < 1e-6 else float(10.0 * math.log10((255.0**2) / mse))
+            if psnr < worst:
+                worst = psnr
+    return worst
+
+
+def compute_color_delta_e_stats(original: Image.Image, decoded: Image.Image) -> tuple[float, float, float]:
+    """Compute true float32 CIELAB Delta-E (mean, p99) and max per-channel RGB bias."""
+    import cv2
+
+    aa = np.asarray(original.convert("RGB"), dtype=np.float32)
+    bb = np.asarray(decoded.convert("RGB"), dtype=np.float32)
+    if aa.shape != bb.shape:
+        bb = np.asarray(decoded.convert("RGB").resize(original.size, Image.Resampling.LANCZOS), dtype=np.float32)
+    ch_bias = float(np.max(np.abs(np.mean(aa, axis=(0, 1)) - np.mean(bb, axis=(0, 1)))))
+    la = cv2.cvtColor(aa / 255.0, cv2.COLOR_RGB2Lab)
+    lb = cv2.cvtColor(bb / 255.0, cv2.COLOR_RGB2Lab)
+    de = np.sqrt(np.sum((la - lb) ** 2, axis=-1))
+    return float(np.mean(de)), float(np.percentile(de, 99)), ch_bias

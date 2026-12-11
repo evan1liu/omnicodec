@@ -80,14 +80,20 @@ def detect_qr_and_barcode_boxes(pil_img: Image.Image) -> list[tuple[int, int, in
     except Exception:
         pass
     return boxes
-from omnicodec.codecs.image_photo import _color_delta_e_stats, _worst_subtile_psnr
 from omnicodec.engine import (
     compress_file,
     decompress_file,
     load_image_rgb_clean,
     make_standard_default_baseline,
 )
-from omnicodec.metrics import compute_audio_metrics, compute_lpips, compute_psnr, compute_ssim
+from omnicodec.metrics import (
+    compute_audio_metrics,
+    compute_color_delta_e_stats as _color_delta_e_stats,
+    compute_lpips,
+    compute_psnr,
+    compute_ssim,
+    compute_worst_subtile_psnr as _worst_subtile_psnr,
+)
 
 OUT_DIR = Path("benchmark_results")
 WORST_DIR = OUT_DIR / "worst_cases"

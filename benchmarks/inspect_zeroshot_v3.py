@@ -19,9 +19,14 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw
 
-from omnicodec.codecs.image_photo import _color_delta_e_stats, _worst_subtile_psnr
 from omnicodec.engine import compress_file, decompress_file, load_image_rgb_clean
-from omnicodec.metrics import compute_lpips, compute_psnr, compute_ssim
+from omnicodec.metrics import (
+    compute_color_delta_e_stats as _color_delta_e_stats,
+    compute_lpips,
+    compute_psnr,
+    compute_ssim,
+    compute_worst_subtile_psnr as _worst_subtile_psnr,
+)
 
 
 def _worst_crop_box(a: Image.Image, b: Image.Image, tile: int = 320) -> tuple[int, int, int, int, float]:

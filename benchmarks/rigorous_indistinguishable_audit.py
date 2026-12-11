@@ -67,9 +67,15 @@ def detect_qr_and_barcode_boxes(pil_img: Image.Image) -> list[tuple[int, int, in
     except Exception:
         pass
     return boxes
-from omnicodec.codecs.image_photo import _color_delta_e_stats, _worst_subtile_psnr
 from omnicodec.engine import compress_file, decompress_file
-from omnicodec.metrics import compute_audio_metrics, compute_lpips, compute_psnr, compute_ssim
+from omnicodec.metrics import (
+    compute_audio_metrics,
+    compute_color_delta_e_stats as _color_delta_e_stats,
+    compute_lpips,
+    compute_psnr,
+    compute_ssim,
+    compute_worst_subtile_psnr as _worst_subtile_psnr,
+)
 
 
 def _edge_retention_ratio(orig: Image.Image, dec: Image.Image) -> float:
