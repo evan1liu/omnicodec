@@ -219,18 +219,36 @@ def main() -> None:
         if scaled_vid
         else OmniVideoN1(feat_ch=48, mv_ch=48, lat_ch=96, hyper_ch=64).to(device)
     )
+    best_score = 999.0
+    if OUT_CKPT.exists() and OUT_CKPT.stat().st_size > 1_000_000:
+        try:
+            ck = torch.load(str(OUT_CKPT), map_location="cpu", weights_only=False)
+            cfg = ck.get("config", {})
+            if cfg.get("feat_ch") == model.feat_ch and cfg.get("lat_ch") == model.lat_ch:
+                model.load_state_dict({k: v.float() for k, v in ck["state_dict"].items()}, strict=True)
+                ex = ck.get("extra", {})
+                if "p_frame_rans_bpp" in ex and "lpips" in ex:
+                    best_score = float(ex["p_frame_rans_bpp"]) + float(ex["lpips"]) * 2.0
+                print(f">>> Resumed OmniVideo-N1 cleanly from {OUT_CKPT} (best_score={best_score:.4f})", flush=True)
+        except Exception as exc:
+            print(f">>> Starting OmniVideo-N1 fresh (could not resume: {exc})", flush=True)
     lpips_fn = lpips.LPIPS(net="alex", verbose=False).to(device).eval()
     for p in lpips_fn.parameters():
         p.requires_grad_(False)
 
-    opt = torch.optim.AdamW(model.parameters(), lr=2.5e-4, weight_decay=1e-4)
+    opt = torch.optim.AdamW(model.parameters(), lr=1.2e-4, weight_decay=1e-4)
     total_steps = args.epochs * len(loader)
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=total_steps, eta_min=1e-5)
+    warmup = min(400, max(1, total_steps // 10))
+    def _lr_lambda(step: int) -> float:
+        if step < warmup:
+            return float(step + 1) / float(warmup)
+        prog = float(step - warmup) / float(max(1, total_steps - warmup))
+        return 0.08 + 0.92 * 0.5 * (1.0 + math.cos(math.pi * min(1.0, prog)))
+    sched = torch.optim.lr_scheduler.LambdaLR(opt, _lr_lambda)
 
     n_params = sum(p.numel() for p in model.parameters())
-    print(f">>> Training OmniVideo-N1 ({n_params/1e6:.2f}M params) with 4-frame BPTT for {args.epochs} epochs ({total_steps} steps)...", flush=True)
+    print(f">>> Training OmniVideo-N1 ({n_params/1e6:.2f}M params, FP32+TF32 stable) with 4-frame BPTT for {args.epochs} epochs ({total_steps} steps)...", flush=True)
 
-    best_score = 999.0
     t0 = time.perf_counter()
     for ep in range(1, args.epochs + 1):
         model.train()
@@ -245,23 +263,28 @@ def main() -> None:
             tot_loss = torch.tensor(0.0, device=device)
             b_bpp, b_mse, b_lp = 0.0, 0.0, 0.0
 
-            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(device.type == "cuda")):
-                for t in range(1, seq.shape[1]):
-                    cur_rgb = seq[:, t]
-                    x_hat, f_out, bpp, _ = model.forward_p_frame_train(cur_rgb, ref_rgb, ref_feat)
-                    l_charb = torch.mean(torch.sqrt((cur_rgb.float() - x_hat.float()) ** 2 + 1e-6))
-                    l_lp = lpips_fn(cur_rgb * 2.0 - 1.0, x_hat * 2.0 - 1.0).mean()
-                    # Weight later frames slightly higher so 32-frame GOPs never drift!
-                    w_t = 1.0 + 0.15 * (t - 1)
-                    tot_loss = tot_loss + w_t * (lam_r * bpp + 10.0 * l_charb + 0.45 * l_lp)
-                    ref_rgb, ref_feat = x_hat, f_out
-                    b_bpp += float(bpp.item())
-                    b_mse += float(l_charb.item())
-                    b_lp += float(l_lp.item())
-                tot_loss = tot_loss / float(seq.shape[1] - 1)
+            # Pure FP32+TF32 on A100 prevents BF16 recursive optical-flow BPTT explosion!
+            for t in range(1, seq.shape[1]):
+                cur_rgb = seq[:, t]
+                x_hat, f_out, bpp, _ = model.forward_p_frame_train(cur_rgb, ref_rgb, ref_feat)
+                l_charb = torch.mean(torch.sqrt((cur_rgb.float() - x_hat.float()) ** 2 + 1e-6))
+                l_lp = lpips_fn(cur_rgb * 2.0 - 1.0, x_hat * 2.0 - 1.0).mean()
+                # Weight later frames slightly higher so 32-frame GOPs never drift!
+                w_t = 1.0 + 0.15 * (t - 1)
+                tot_loss = tot_loss + w_t * (lam_r * bpp + 10.0 * l_charb + 0.45 * l_lp)
+                ref_rgb = x_hat.clamp(0.0, 1.0)
+                ref_feat = f_out.clamp(-12.0, 12.0)
+                b_bpp += float(bpp.item())
+                b_mse += float(l_charb.item())
+                b_lp += float(l_lp.item())
+            tot_loss = tot_loss / float(seq.shape[1] - 1)
+
+            if not torch.isfinite(tot_loss) or float(tot_loss.item()) > 20.0:
+                opt.zero_grad(set_to_none=True)
+                continue
 
             tot_loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 0.5)
             opt.step()
             sched.step()
 
