@@ -19,7 +19,12 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw
 
-from omnicodec.engine import compress_file, decompress_file, load_image_rgb_clean
+from omnicodec.engine import (
+    compress_file,
+    decompress_file,
+    load_image_rgb_clean,
+    make_standard_default_baseline,
+)
 from omnicodec.metrics import (
     compute_color_delta_e_stats as _color_delta_e_stats,
     compute_lpips,
@@ -63,6 +68,20 @@ def inspect_image(src: Path, out_dir: Path, tag: str) -> dict:
     lpips = compute_lpips(orig, recon)
     wt128 = _worst_subtile_psnr(orig, recon, tile=128)
     de_mean, de_p99, ch_bias = _color_delta_e_stats(orig, recon)
+    bpp = (comp.omni_bytes * 8.0) / float(orig.width * orig.height)
+
+    # Apples-to-apples standard real-world defaults: JPEG q85 & AVIF q63
+    jpeg_kb, avif_kb = None, None
+    try:
+        j_b, _, _ = make_standard_default_baseline(orig, "JPEG", quality=85)
+        jpeg_kb = round(len(j_b) / 1024.0, 1)
+    except Exception:
+        pass
+    try:
+        a_b, _, _ = make_standard_default_baseline(orig, "AVIF", quality=63)
+        avif_kb = round(len(a_b) / 1024.0, 1)
+    except Exception:
+        pass
 
     x0, y0, x1, y1, wp320 = _worst_crop_box(orig, recon, tile=320)
     co, cd = orig.crop((x0, y0, x1, y1)), recon.crop((x0, y0, x1, y1))
@@ -76,16 +95,38 @@ def inspect_image(src: Path, out_dir: Path, tag: str) -> dict:
     strip.paste(diff, (cw * 2 + 8, 34))
     dr = ImageDraw.Draw(strip)
     dr.text((8, 9), f"{tag} ORIG 1:1 ({x0},{y0})", fill=(248, 250, 252))
-    dr.text((cw + 12, 9), f".OMNI V3 ({comp.omni_bytes/1024:.1f}KB, {comp.compression_ratio:.1f}x, w320={wp320:.1f}dB)", fill=(56, 189, 248))
-    dr.text((cw * 2 + 16, 9), "5x AMPLIFIED DIFF (black=exact)", fill=(245, 196, 81))
+    dr.text((cw + 12, 9), f".OMNI V3 ({comp.omni_bytes/1024:.1f}KB, {bpp:.3f}bpp, w320={wp320:.1f}dB)", fill=(56, 189, 248))
+    dr.text((cw * 2 + 16, 9), f"5x DIFF | JPEG85={jpeg_kb}KB AVIF63={avif_kb}KB", fill=(245, 196, 81))
     strip_p = out_dir / f"{tag}_1to1_zoom.png"
     strip.save(strip_p)
+
+    # Also save 2x pixel-nearest zoom of the worst 160x160 patch (for crisp tiny-glyph legibility check!)
+    zx0, zy0, zx1, zy1, wp160 = _worst_crop_box(orig, recon, tile=160)
+    zo = orig.crop((zx0, zy0, zx1, zy1)).resize(((zx1 - zx0) * 2, (zy1 - zy0) * 2), Image.Resampling.NEAREST)
+    zd = recon.crop((zx0, zy0, zx1, zy1)).resize(((zx1 - zx0) * 2, (zy1 - zy0) * 2), Image.Resampling.NEAREST)
+    zdiff = Image.fromarray(
+        np.clip(np.abs(np.asarray(zd, dtype=np.float32) - np.asarray(zo, dtype=np.float32)) * 5.0, 0, 255).astype(np.uint8)
+    )
+    zw, zh = zo.size
+    zstrip = Image.new("RGB", (zw * 3 + 8, zh + 34), (16, 20, 28))
+    zstrip.paste(zo, (0, 34))
+    zstrip.paste(zd, (zw + 4, 34))
+    zstrip.paste(zdiff, (zw * 2 + 8, 34))
+    zdr = ImageDraw.Draw(zstrip)
+    zdr.text((8, 9), f"{tag} ORIG 2x PIXEL ZOOM ({zx0},{zy0})", fill=(248, 250, 252))
+    zdr.text((zw + 12, 9), f".OMNI V3 2x ZOOM (w160={wp160:.1f}dB, LPIPS={lpips:.4f})", fill=(56, 189, 248))
+    zdr.text((zw * 2 + 16, 9), "5x AMPLIFIED DIFF (black=exact)", fill=(245, 196, 81))
+    zstrip_p = out_dir / f"{tag}_2x_glyph_zoom.png"
+    zstrip.save(zstrip_p)
 
     return {
         "tag": tag,
         "file": str(src),
         "orig_kb": round(comp.original_bytes / 1024.0, 1),
         "omni_kb": round(comp.omni_bytes / 1024.0, 1),
+        "jpeg85_kb": jpeg_kb,
+        "avif63_kb": avif_kb,
+        "bpp": round(bpp, 4),
         "ratio_vs_orig": round(comp.compression_ratio, 2),
         "psnr_db": round(psnr, 2),
         "worst128_db": round(wt128, 2),
@@ -96,6 +137,7 @@ def inspect_image(src: Path, out_dir: Path, tag: str) -> dict:
         "enc_s": round(comp.encode_seconds, 2),
         "dec_s": round(dec.decode_seconds, 2),
         "strip": str(strip_p),
+        "zoom2x_strip": str(zstrip_p),
     }
 
 
