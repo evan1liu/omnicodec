@@ -39,7 +39,6 @@ from omnicodec.router import RouteDecision, route_audio
 MIMI_MODEL_ID = "kyutai/mimi"
 DAC_44KHZ_MODEL_ID = "descript/dac_44khz"
 DAC_24KHZ_MODEL_ID = "descript/dac_24khz"
-ENCODEC_MUSIC_MODEL_ID = "facebook/encodec_32khz"
 
 DAC_44KHZ_GITHUB_URL = "https://github.com/descriptinc/descript-audio-codec/releases/download/1.0.0/weights_44khz_16kbps.pth"
 DAC_44KHZ_8KBPS_GITHUB_URL = "https://github.com/descriptinc/descript-audio-codec/releases/download/0.0.1/weights.pth"
@@ -557,17 +556,6 @@ def _load_dac_24khz() -> tuple[Any, torch.device]:
         return model, device
 
 
-@lru_cache(maxsize=1)
-def _load_encodec_music() -> tuple[Any, Any, torch.device]:
-    from transformers import AutoProcessor, EncodecModel
-
-    device = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
-    processor = AutoProcessor.from_pretrained(ENCODEC_MUSIC_MODEL_ID)
-    model = EncodecModel.from_pretrained(ENCODEC_MUSIC_MODEL_ID).to(device)
-    model.eval()
-    return processor, model, device
-
-
 def _preprocess_mono_with_guards(mono: np.ndarray, sr: int) -> tuple[np.ndarray, float, list[list[int]], bool]:
     """Apply clipping headroom guard + exact silence span detection."""
     peak = float(np.max(np.abs(mono))) if len(mono) > 0 else 0.0
@@ -1081,72 +1069,6 @@ def _decode_dac_44khz(blob: bytes, meta: dict[str, Any], max_seconds: float | No
     return out.astype(np.float32), target_sr
 
 
-@torch.no_grad()
-def _encode_encodec_music(waveform: np.ndarray, sr: int, quality: int) -> tuple[bytes, dict[str, Any]]:
-    processor, model, device = _load_encodec_music()
-    target_sr = int(model.config.sampling_rate)
-    wav = _resample_np(_to_mono(waveform), sr, target_sr)
-    orig_samples = len(wav)
-
-    q = max(1, min(100, int(quality)))
-    supported = list(getattr(model.config, "target_bandwidths", [2.2, 4.4, 8.8]))
-    bw = supported[0] if q <= 30 else (supported[min(1, len(supported) - 1)] if q <= 70 else supported[-1])
-
-    chunk_len = target_sr * 20
-    all_codes: list[np.ndarray] = []
-    scales: list[float] = []
-    for start in range(0, orig_samples, chunk_len):
-        seg = wav[start : start + chunk_len]
-        if len(seg) < 1024:
-            seg = np.pad(seg, (0, 1024 - len(seg)))
-        inputs = processor(raw_audio=seg, sampling_rate=target_sr, return_tensors="pt")
-        inp = inputs["input_values"].to(device)
-        enc = model.encode(inp, inputs.get("padding_mask", None), bandwidth=bw)
-        codes = enc.audio_codes[0, 0].cpu().numpy()
-        all_codes.append(codes)
-        scales.append(float(enc.audio_scales[0].item()) if (enc.audio_scales and enc.audio_scales[0] is not None) else 1.0)
-
-    codes_cat = np.concatenate(all_codes, axis=1)
-    packed = _pack_kbit_tokens(codes_cat, bits=10)
-    return packed, {
-        "codec": "encodec_32khz",
-        "bandwidth_kbps": float(bw),
-        "token_shape": [int(codes_cat.shape[0]), int(codes_cat.shape[1])],
-        "chunk_frame_lengths": [int(c.shape[1]) for c in all_codes],
-        "scales": scales,
-        "token_bits": 10,
-        "target_sr": target_sr,
-        "num_samples": int(orig_samples),
-    }
-
-
-@torch.no_grad()
-def _decode_encodec_music(blob: bytes, meta: dict[str, Any]) -> tuple[np.ndarray, int]:
-    _, model, device = _load_encodec_music()
-    shape = tuple(meta["token_shape"])
-    bits = int(meta.get("token_bits", 10))
-    target_sr = int(meta.get("target_sr", 32000))
-    orig_samples = int(meta.get("num_samples", 0))
-    chunk_lens = meta.get("chunk_frame_lengths", [shape[1]])
-    scales = meta.get("scales", [1.0] * len(chunk_lens))
-
-    codes = _unpack_kbit_tokens(blob, shape=shape, bits=bits)
-    pieces: list[np.ndarray] = []
-    offset = 0
-    for clen, sc in zip(chunk_lens, scales):
-        seg = codes[:, offset : offset + clen]
-        offset += clen
-        c_tensor = torch.from_numpy(seg).long().unsqueeze(0).unsqueeze(0).to(device)
-        s_tensor = [torch.tensor([[sc]], device=device, dtype=torch.float32)]
-        dec = model.decode(c_tensor, s_tensor)
-        pieces.append(dec.audio_values[0, 0].float().cpu().numpy())
-
-    out = np.concatenate(pieces, axis=0) if pieces else np.zeros(0, dtype=np.float32)
-    if orig_samples > 0:
-        out = out[:orig_samples]
-    return out.astype(np.float32), target_sr
-
-
 def _encode_single_audio_segment(
     waveform: np.ndarray,
     sample_rate: int,
@@ -1199,8 +1121,6 @@ def _decode_single_audio_segment(
         return _decode_dac_24khz_speech(blob, meta)
     if codec in {"dac_44khz", "dac_44khz_16k"}:
         return _decode_dac_44khz(blob, meta, max_seconds=max_seconds)
-    if codec == "encodec_32khz":
-        return _decode_encodec_music(blob, meta)
     raise ValueError(f"Unknown audio codec in container: {codec!r}")
 
 

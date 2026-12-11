@@ -634,12 +634,7 @@ def decode_video_container(
     output_mp4_path: str | Path,
     neural_upscale_frames: bool = False,
 ) -> Path:
-    """Decode a video .omni container back into a standard playable .mp4 file.
-
-    Set `neural_upscale_frames=True` to run per-frame Swin2SR neural restoration
-    (slower on CPU/M3, best quality on CUDA GPU); default uses fast real-time
-    neural BG + edge-enhanced foreground compositing.
-    """
+    """Decode a video .omni container back into a standard playable .mp4 file."""
     out_path = Path(output_mp4_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     header = container.header
