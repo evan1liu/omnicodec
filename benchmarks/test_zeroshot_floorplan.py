@@ -1,0 +1,119 @@
+"""Zero-Shot Visual Inspection Harness for Option-B OmniImage-V3.
+
+Tests a trained `models/omni_image_v3_dual.pt` checkpoint strictly ZERO-SHOT on:
+  - Any user-specified image(s) (e.g. Traditional Chinese architectural floorplan)
+  - Real public stock images (`demo_stocks/images/`)
+Exports `[Original 1:1 | .omni V3 1:1 | 5x Amplified Diff]` worst-region zoom crops
+into `/tmp/omni_v3_zeroshot_inspect/` (strictly outside git & `demo_stocks/`!) so
+we can inspect actual reconstructed strokes natively with `read_file`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import time
+from pathlib import Path
+
+import numpy as np
+from PIL import Image, ImageDraw
+
+from omnicodec.codecs.image_photo import _color_delta_e_stats, _worst_subtile_psnr
+from omnicodec.engine import compress_file, decompress_file, load_image_rgb_clean
+from omnicodec.metrics import compute_lpips, compute_psnr, compute_ssim
+
+
+def _worst_crop_box(a: Image.Image, b: Image.Image, tile: int = 320) -> tuple[int, int, int, int, float]:
+    aa = np.asarray(a.convert("RGB"), dtype=np.float32)
+    bb = np.asarray(b.convert("RGB"), dtype=np.float32)
+    sq = (aa - bb) ** 2
+    h, w = aa.shape[:2]
+    tw, th = min(tile, w), min(tile, h)
+    worst_psnr = 99.0
+    best = (0, 0, tw, th)
+    for y in range(0, max(1, h - th + 1), max(32, th // 2)):
+        for x in range(0, max(1, w - tw + 1), max(32, tw // 2)):
+            mse = float(np.mean(sq[y : y + th, x : x + tw]))
+            p = 99.0 if mse < 1e-6 else float(10.0 * math.log10((255.0**2) / mse))
+            if p < worst_psnr:
+                worst_psnr = p
+                best = (x, y, x + tw, y + th)
+    return (*best, worst_psnr)
+
+
+def inspect_image(src: Path, out_dir: Path, tag: str) -> dict:
+    omni_p = out_dir / f"{tag}.omni"
+    dec_p = out_dir / f"{tag}_decoded.png"
+    comp = compress_file(src, omni_p, quality=50)
+    dec = decompress_file(omni_p, dec_p)
+
+    orig = load_image_rgb_clean(src)
+    recon = Image.open(dec_p).convert("RGB")
+    if recon.size != orig.size:
+        recon = recon.resize(orig.size, Image.Resampling.LANCZOS)
+
+    psnr = compute_psnr(orig, recon)
+    ssim = compute_ssim(orig, recon)
+    lpips = compute_lpips(orig, recon)
+    wt128 = _worst_subtile_psnr(orig, recon, tile=128)
+    de_mean, de_p99, ch_bias = _color_delta_e_stats(orig, recon)
+
+    x0, y0, x1, y1, wp320 = _worst_crop_box(orig, recon, tile=320)
+    co, cd = orig.crop((x0, y0, x1, y1)), recon.crop((x0, y0, x1, y1))
+    diff = Image.fromarray(
+        np.clip(np.abs(np.asarray(cd, dtype=np.float32) - np.asarray(co, dtype=np.float32)) * 5.0, 0, 255).astype(np.uint8)
+    )
+    cw, ch = co.size
+    strip = Image.new("RGB", (cw * 3 + 8, ch + 34), (16, 20, 28))
+    strip.paste(co, (0, 34))
+    strip.paste(cd, (cw + 4, 34))
+    strip.paste(diff, (cw * 2 + 8, 34))
+    dr = ImageDraw.Draw(strip)
+    dr.text((8, 9), f"{tag} ORIG 1:1 ({x0},{y0})", fill=(248, 250, 252))
+    dr.text((cw + 12, 9), f".OMNI V3 ({comp.omni_bytes/1024:.1f}KB, {comp.compression_ratio:.1f}x, w320={wp320:.1f}dB)", fill=(56, 189, 248))
+    dr.text((cw * 2 + 16, 9), "5x AMPLIFIED DIFF (black=exact)", fill=(245, 196, 81))
+    strip_p = out_dir / f"{tag}_1to1_zoom.png"
+    strip.save(strip_p)
+
+    return {
+        "tag": tag,
+        "file": str(src),
+        "orig_kb": round(comp.original_bytes / 1024.0, 1),
+        "omni_kb": round(comp.omni_bytes / 1024.0, 1),
+        "ratio_vs_orig": round(comp.compression_ratio, 2),
+        "psnr_db": round(psnr, 2),
+        "worst128_db": round(wt128, 2),
+        "ssim": round(ssim, 4),
+        "lpips": round(lpips, 4),
+        "delta_e": round(de_mean, 3),
+        "rgb_bias": round(ch_bias, 3),
+        "enc_s": round(comp.encode_seconds, 2),
+        "dec_s": round(dec.decode_seconds, 2),
+        "strip": str(strip_p),
+    }
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("images", nargs="+", type=Path)
+    ap.add_argument("--out", type=Path, default=Path("/tmp/omni_v3_zeroshot_inspect"))
+    args = ap.parse_args()
+    args.out.mkdir(parents=True, exist_ok=True)
+    rows = []
+    for idx, p in enumerate(args.images):
+        if not p.exists():
+            continue
+        r = inspect_image(p, args.out, f"{idx:02d}_{p.stem}")
+        rows.append(r)
+        print(
+            f"[{r['tag']}] {r['orig_kb']}KB -> {r['omni_kb']}KB ({r['ratio_vs_orig']}x) | "
+            f"PSNR={r['psnr_db']}dB (w128={r['worst128_db']}) SSIM={r['ssim']} LPIPS={r['lpips']} dE={r['delta_e']} | "
+            f"enc={r['enc_s']}s dec={r['dec_s']}s -> {r['strip']}",
+            flush=True,
+        )
+    (args.out / "summary.json").write_text(json.dumps(rows, indent=2), encoding="utf-8")
+
+
+if __name__ == "__main__":
+    main()
