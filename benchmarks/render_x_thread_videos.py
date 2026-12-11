@@ -292,6 +292,15 @@ def encode(force: bool = False) -> dict[str, Any]:
     res = _load_results()
     cwd = os.getcwd()
     sys.path.insert(0, str(REPO))
+    if force:
+        snap_m = SNAPSHOT / "models"
+        snap_m.parent.mkdir(parents=True, exist_ok=True)
+        if snap_m.is_symlink() or snap_m.exists():
+            if snap_m.is_symlink():
+                snap_m.unlink()
+            else:
+                shutil.rmtree(snap_m)
+        snap_m.symlink_to(REPO / "models")
     os.chdir(SNAPSHOT)  # omnicodec resolves models/ relative to CWD -> the frozen newest checkpoints
     try:
         from omnicodec.engine import compress_file, decompress_file

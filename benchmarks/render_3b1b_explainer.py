@@ -193,7 +193,11 @@ def neural_photo():
     out.update({"w": W, "h": H, "png_bytes": orig_p.stat().st_size, "omni_bytes": omni_p.stat().st_size,
                 "raw_bytes": W * H * 3, "source_jpeg_bytes": _src(PHOTO_KEY).stat().st_size,
                 "route": str(getattr(r, "route", "")), "extra": extra})
-    assert extra.get("msillm_tier") in ("0.14bpp", "0.3bpp"), f"engine did not take the neural path: {extra}"
+    assert (
+        extra.get("msillm_tier") in ("0.14bpp", "0.3bpp")
+        or str(extra.get("pure_neural_v3", "")).lower() == "true"
+        or extra.get("engine") == "omni-image-v3"
+    ), f"engine did not take the neural path: {extra}"
     nbytes = out["omni_bytes"]
     out["ratio_vs_png"] = out["png_bytes"] / nbytes
     out["ratio_vs_raw"] = out["raw_bytes"] / nbytes
