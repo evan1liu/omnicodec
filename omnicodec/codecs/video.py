@@ -173,44 +173,6 @@ def _extract_and_compress_audio(video_path: Path, quality: int, force_speech: bo
         return audio_container.to_bytes()
 
 
-def _detect_video_chaos_or_illusion(video_path: Path) -> dict[str, Any]:
-    """Detect high-entropy confetti/snowstorms, optical illusions/flicker, or 60fps high-motion video."""
-    cap = cv2.VideoCapture(str(video_path))
-    fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
-    total = max(1, int(cap.get(cv2.CAP_PROP_FRAME_COUNT)))
-    idxs = np.linspace(0, total - 1, min(16, total), dtype=int)
-    grays: list[np.ndarray] = []
-    for i in idxs:
-        cap.set(cv2.CAP_PROP_POS_FRAMES, int(i))
-        ok, bgr = cap.read()
-        if ok and bgr is not None:
-            small = cv2.resize(bgr, (320, 180), interpolation=cv2.INTER_AREA)
-            grays.append(cv2.cvtColor(small, cv2.COLOR_BGR2GRAY).astype(np.float32))
-    cap.release()
-    if len(grays) < 2:
-        return {"is_chaos": False, "is_illusion": False, "high_fps": fps >= 48.0}
-
-    # Spatial high-frequency energy (optical illusions, checkerboards, moiré, confetti particles)
-    laps = [float(np.mean(np.abs(cv2.Laplacian(g, cv2.CV_32F)))) for g in grays]
-    hf_mean = float(np.mean(laps))
-    # Temporal chaos (percentage of pixels changing >20 gray levels frame-to-frame)
-    tdiffs = [float(np.mean(np.abs(b - a) > 20.0)) for a, b in zip(grays[:-1], grays[1:])]
-    temporal_chaos = float(np.mean(tdiffs))
-    # Alternating pixel sign (checkerboard/stripe illusions)
-    dx = np.sign(np.diff(grays[len(grays) // 2], axis=1))
-    alt = float(np.mean((dx[:, 1:] * dx[:, :-1]) < 0))
-
-    is_illusion = hf_mean > 32.0 and alt > 0.32
-    is_chaos = (temporal_chaos > 0.18 and hf_mean > 16.0) or temporal_chaos > 0.35
-    return {
-        "is_chaos": is_chaos,
-        "is_illusion": is_illusion,
-        "high_fps": fps >= 48.0,
-        "hf_energy": round(hf_mean, 2),
-        "temporal_chaos": round(temporal_chaos, 3),
-    }
-
-
 def _normalize_animated_or_hdr_video(video_path: Path, tmp_dir: Path) -> Path:
     """Normalize animated GIF/WebP or 10-bit HDR video cleanly into an upright 8-bit SDR MP4."""
     ext = video_path.suffix.lower()

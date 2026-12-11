@@ -61,7 +61,25 @@ import soundfile as sf
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 from omnicodec.codecs.audio import load_audio_file, save_audio_file
-from omnicodec.codecs.edge_guards import detect_qr_and_barcode_boxes, load_image_with_edge_metadata
+from omnicodec.codecs.edge_guards import load_image_with_edge_metadata
+
+
+def detect_qr_and_barcode_boxes(pil_img: Image.Image) -> list[tuple[int, int, int, int]]:
+    """Evaluation-only QR scannability check (not used during compression)."""
+    arr = np.asarray(pil_img.convert("RGB"))
+    bgr = cv2.cvtColor(arr, cv2.COLOR_RGB2BGR)
+    det = cv2.QRCodeDetector()
+    boxes: list[tuple[int, int, int, int]] = []
+    try:
+        ok, decoded, pts, _ = det.detectAndDecodeMulti(bgr)
+        if ok and pts is not None:
+            for txt, poly in zip(decoded, pts):
+                if txt:
+                    xs, ys = poly[:, 0], poly[:, 1]
+                    boxes.append((int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())))
+    except Exception:
+        pass
+    return boxes
 from omnicodec.codecs.image_photo import _color_delta_e_stats, _worst_subtile_psnr
 from omnicodec.engine import (
     compress_file,

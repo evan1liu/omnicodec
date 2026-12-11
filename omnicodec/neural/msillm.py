@@ -144,10 +144,10 @@ class CompressAIFactorizedPriorRANS(nn.Module):
         self.channels = channels
         dims = (1,) + filters + (1,)
         for i in range(len(dims) - 1):
-            self.register_parameter(f"_matrix{i}", nn.Parameter(torch.empty(channels, dims[i + 1], dims[i])))
-            self.register_parameter(f"_bias{i}", nn.Parameter(torch.empty(channels, dims[i + 1], 1)))
+            self.register_parameter(f"_matrix{i}", nn.Parameter(torch.zeros(channels, dims[i + 1], dims[i])))
+            self.register_parameter(f"_bias{i}", nn.Parameter(torch.zeros(channels, dims[i + 1], 1)))
             if i < len(dims) - 2:
-                self.register_parameter(f"_factor{i}", nn.Parameter(torch.empty(channels, dims[i + 1], 1)))
+                self.register_parameter(f"_factor{i}", nn.Parameter(torch.zeros(channels, dims[i + 1], 1)))
         self.num_layers = len(dims) - 1
         self.quantiles = nn.Parameter(torch.zeros(channels, 1, 3))
         self.register_buffer("target", torch.zeros(3))
