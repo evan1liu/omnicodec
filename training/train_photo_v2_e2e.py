@@ -300,7 +300,8 @@ def factorized_prior_bits_diff(hyper_bottleneck: Any, z: torch.Tensor) -> torch.
         z_noisy = z + torch.empty_like(z).uniform_(-0.5, 0.5)
     else:
         z_noisy = z
-    # Shape: (B, C, H, W) -> (C, 1, B*H*W)
+    # Shape: (B, C, H, W) -> (C, 1, B*H*W) — compute CDF in FP32 so BF16 doesn't quantize tail probs
+    z_noisy = z_noisy.float()
     b, c, h, w = z_noisy.shape
     x = z_noisy.permute(1, 0, 2, 3).contiguous().view(c, 1, -1)
 
@@ -358,7 +359,9 @@ def evaluate_real_rans_val(
         with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(msillm.device_obj.type == "cuda")):
             y = msillm.encoder(x_pad).float()
         y_cpu = y.detach().cpu()
-        z = msillm.hyper_analysis.cpu()(y_cpu)
+        # Keep hyper_analysis on its training device (NEVER call .cpu() in-place during training!)
+        ha_dev = next(msillm.hyper_analysis.parameters()).device
+        z = msillm.hyper_analysis(y.float().to(ha_dev)).detach().cpu()
         z_bytes, z_hat = msillm.hyper_bottleneck.compress(z)
         m0, s0 = msillm._run_hyper_synth_fp64(z_hat)
         r_hat = torch.round(y_cpu.double() - m0).clamp(-MAX_LATENT_SYM, MAX_LATENT_SYM)
@@ -593,6 +596,7 @@ def train_phase2b_e2e(
 
     out_path = Path(f"models/omni_photo_v2_{tier}.pt")
     best_bpp = base_m["prior_rans_bpp"]
+    best_rd = base_m["prior_rans_bpp"] + 0.45 * base_m["lpips"] + 0.45 * (base_ui["lpips"] if base_ui else 0.0)
     step_global = 0
     t_start = time.perf_counter()
 
@@ -628,7 +632,7 @@ def train_phase2b_e2e(
                 r_ste = r + (torch.round(r).clamp(-MAX_LATENT_SYM, MAX_LATENT_SYM) - r).detach()
 
                 mu_all, sc_all = prior.forward_params(r_ste, m0, s0)
-                bits_y = OmniPhotoPriorMSILLM.discretized_gaussian_bits(r_noise, mu_all, sc_all).sum() / float(x.shape[0])
+                bits_y = OmniPhotoPriorMSILLM.discretized_gaussian_bits(r_noise.float(), mu_all.float(), sc_all.float()).sum() / float(x.shape[0])
                 bits_z = factorized_prior_bits_diff(msillm.hyper_bottleneck, z_centered)
                 bpp = (bits_y + bits_z) / pix_per_img
 
@@ -697,14 +701,19 @@ def train_phase2b_e2e(
                 flush=True,
             )
 
-        # Strict Dual-Domain 99%-indistinguishable quality gate (Photos AND Screenshots/Text/Weather)!
-        photo_ok = (val_m["lpips"] <= max(0.048, base_m["lpips"] + 0.006)) and (val_m["ssim"] >= max(0.885, base_m["ssim"] - 0.015))
+        # Strict Dual-Domain 99%-indistinguishable quality gate (relative to baseline Photos AND UI/Text!)
+        photo_ok = (val_m["lpips"] <= base_m["lpips"] + 0.006) and (val_m["ssim"] >= base_m["ssim"] - 0.015)
         ui_ok = True
         if val_ui and base_ui:
-            ui_ok = (val_ui["lpips"] <= max(0.032, base_ui["lpips"] + 0.006)) and (val_ui["psnr_db"] >= max(30.0, base_ui["psnr_db"] - 1.0))
+            ui_ok = (val_ui["lpips"] <= base_ui["lpips"] + 0.005) and (val_ui["psnr_db"] >= base_ui["psnr_db"] - 1.0)
         quality_ok = photo_ok and ui_ok
-        if quality_ok and val_m["prior_rans_bpp"] < best_bpp:
-            best_bpp = val_m["prior_rans_bpp"]
+        cur_rd = val_m["prior_rans_bpp"] + 0.45 * val_m["lpips"] + 0.45 * (val_ui["lpips"] if val_ui else 0.0)
+        improved = (val_m["prior_rans_bpp"] < best_bpp) or (
+            val_m["prior_rans_bpp"] <= base_m["prior_rans_bpp"] * 1.01 and cur_rd < best_rd - 1e-4
+        )
+        if quality_ok and improved:
+            best_bpp = min(best_bpp, val_m["prior_rans_bpp"])
+            best_rd = min(best_rd, cur_rd)
             # Save compact FP16 full OmniPhoto-v2 bundle (encoder+decoder+hyper+prior)
             ms_sd = {k: v.detach().cpu().half() for k, v in msillm.state_dict().items()
                      if not k.startswith("_mean_cpu64") and not k.startswith("_scale_cpu64")}
