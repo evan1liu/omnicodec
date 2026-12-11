@@ -70,6 +70,20 @@ def inspect_image(src: Path, out_dir: Path, tag: str) -> dict:
     de_mean, de_p99, ch_bias = _color_delta_e_stats(orig, recon)
     bpp = (comp.omni_bytes * 8.0) / float(orig.width * orig.height)
 
+    # Evaluation-only zero-shot QR scannability check (never used inside codec!)
+    qr_status = None
+    try:
+        import cv2
+        det = cv2.QRCodeDetector()
+        ok_o, dec_o, _, _ = det.detectAndDecodeMulti(cv2.cvtColor(np.asarray(orig), cv2.COLOR_RGB2BGR))
+        orig_qrs = [t for t in (dec_o if ok_o and dec_o is not None else []) if t]
+        if orig_qrs:
+            ok_d, dec_d, _, _ = det.detectAndDecodeMulti(cv2.cvtColor(np.asarray(recon), cv2.COLOR_RGB2BGR))
+            dec_qrs = [t for t in (dec_d if ok_d and dec_d is not None else []) if t]
+            qr_status = f"PASS ({len(dec_qrs)}/{len(orig_qrs)} scanned)" if dec_qrs == orig_qrs else f"FAIL (orig={orig_qrs}, dec={dec_qrs})"
+    except Exception:
+        pass
+
     # Apples-to-apples standard real-world defaults: JPEG q85 & AVIF q63
     jpeg_kb, avif_kb = None, None
     try:
@@ -134,6 +148,7 @@ def inspect_image(src: Path, out_dir: Path, tag: str) -> dict:
         "lpips": round(lpips, 4),
         "delta_e": round(de_mean, 3),
         "rgb_bias": round(ch_bias, 3),
+        "qr_zeroshot": qr_status,
         "enc_s": round(comp.encode_seconds, 2),
         "dec_s": round(dec.decode_seconds, 2),
         "strip": str(strip_p),
