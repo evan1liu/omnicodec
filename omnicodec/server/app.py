@@ -656,6 +656,13 @@ async def _build_inspection_payload(
             has_alpha = bool(payload.get("extra", {}).get("has_alpha", False))
             orig_img = load_image_rgb_clean(in_path)
             dec_img = dec_raw.convert("RGB")
+            if has_alpha and orig_raw.mode in {"RGBA", "LA", "P"}:
+                bg_o = Image.new("RGB", orig_raw.size, (255, 255, 255))
+                o_rgba = orig_raw.convert("RGBA")
+                bg_o.paste(o_rgba, mask=o_rgba.split()[3])
+                if orig_img.info.get("icc_profile"):
+                    bg_o.info["icc_profile"] = orig_img.info["icc_profile"]
+                orig_img = bg_o
             if has_alpha and dec_raw.mode == "RGBA":
                 bg = Image.new("RGB", dec_raw.size, (255, 255, 255))
                 bg.paste(dec_raw, mask=dec_raw.split()[3])

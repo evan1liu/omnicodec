@@ -356,6 +356,13 @@ def run_image_audit() -> dict[str, Any]:
             dec = decompress_file(omni_p, dec_p)
             dec_raw = Image.open(dec_p)
             dec_img = dec_raw.convert("RGB")
+            if orig_meta.get("has_alpha"):
+                orig_rgba = Image.open(p).convert("RGBA")
+                bg_o = Image.new("RGB", orig_rgba.size, (255, 255, 255))
+                bg_o.paste(orig_rgba, mask=orig_rgba.split()[3])
+                if orig_img.info.get("icc_profile"):
+                    bg_o.info["icc_profile"] = orig_img.info["icc_profile"]
+                orig_img = bg_o
             if orig_meta.get("has_alpha") and dec_raw.mode == "RGBA":
                 bg = Image.new("RGB", dec_raw.size, (255, 255, 255))
                 bg.paste(dec_raw, mask=dec_raw.split()[3])

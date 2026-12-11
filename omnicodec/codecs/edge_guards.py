@@ -117,10 +117,27 @@ def load_image_with_edge_metadata(path: str | Path) -> tuple[Image.Image, bytes 
             alpha_ch.convert("RGB").save(buf_wp, format="WEBP", lossless=True, quality=100, method=4)
             cand_wp = buf_wp.getvalue()
             alpha_blob = cand_wp if len(cand_wp) < len(cand_png) else cand_png
-        # Composite cleanly onto neutral white for RGB codec pass
-        bg = Image.new("RGB", rgba.size, (255, 255, 255))
-        bg.paste(rgba, mask=alpha_ch)
-        rgb = bg
+        if has_real_alpha:
+            # Preserve STRAIGHT (un-premultiplied) RGB on all pixels with alpha > 0 so restoring
+            # the alpha mask on decode NEVER double-blends semi-transparent glass/shadows onto white!
+            # Fill only fully transparent (alpha == 0) pixels with nearest opaque color (zero halo!).
+            rgba_np = np.asarray(rgba, dtype=np.uint8)
+            rgb_np = rgba_np[:, :, :3].copy()
+            zero_mask = a_np == 0
+            if np.any(zero_mask) and not np.all(zero_mask):
+                _, labels = cv2.distanceTransformWithLabels(
+                    zero_mask.astype(np.uint8), cv2.DIST_L2, 3, labelType=cv2.DIST_LABEL_PIXEL
+                )
+                opaque_coords = np.argwhere(~zero_mask)
+                # labels are 1-indexed into opaque pixels in row-major order
+                idx = np.clip(labels[zero_mask] - 1, 0, len(opaque_coords) - 1)
+                nearest_yx = opaque_coords[idx]
+                rgb_np[zero_mask] = rgb_np[nearest_yx[:, 0], nearest_yx[:, 1]]
+            rgb = Image.fromarray(rgb_np, mode="RGB")
+        else:
+            bg = Image.new("RGB", rgba.size, (255, 255, 255))
+            bg.paste(rgba, mask=alpha_ch)
+            rgb = bg
     else:
         rgb = im.convert("RGB")
 

@@ -47,9 +47,9 @@ STAGES: list[tuple[str, Path, list[str], bool]] = [
         True,
     ),
     (
-        "Stage 2B-14: Full-Scale Unified OmniImage-v2 0.14bpp (50k+ real photos+UI/docs/art, 18 ep)",
+        "Stage 2B-14: Full-Scale Unified OmniImage-v2 0.14bpp (50k+ real photos+UI/docs/art, resuming ep 9-18)",
         Path("models/omni_photo_v2_0.14bpp.pt"),
-        [sys.executable, "-u", "training/train_photo_v2_e2e.py", "--stage", "e2e", "--tier", "0.14bpp", "--epochs-e2e", "18", "--lambda-rate", "0.65"],
+        [sys.executable, "-u", "training/train_photo_v2_e2e.py", "--stage", "e2e", "--tier", "0.14bpp", "--epochs-e2e", "10", "--lambda-rate", "0.65"],
         True,
     ),
     (
