@@ -1,14 +1,22 @@
 # OmniCodec (`.omni`)
 
-> **One file format. One unified end-to-end neural codec per modality. Human-indistinguishable compression across Images, Audio, and Video.**
+> **One file format. One generalized Dual-System neural codec per modality. Human-indistinguishable compression across Images, Audio, and Video.**
 
-Traditional codecs (`JPEG`, `PNG`, `MP3`, `H.264`) rely on fixed hand-crafted transforms, while brittle category routers break on hybrid real-world media (like frosted-glass UI over natural clouds, or speech over music).
+Traditional codecs (`JPEG`, `PNG`, `MP3`, `H.264`) rely on fixed hand-crafted transforms, while brittle category routers and hand-coded edge-case patches break on real-world hybrid media (frosted-glass UI over clouds, dense multilingual typography over architectural CAD, speech over orchestral music).
 
-**OmniCodec (`.omni`)** pairs **one unified end-to-end neural codec per modality** with **bit-exact cross-platform probability coding (`rANS`)** and deterministic mathematical safeguards:
+Following the **Bitter Lesson** and modern robotics VLA (**Dual-System**) architectures, **OmniCodec (`.omni`)** uses **ZERO category splitters and ZERO hand-coded edge-case short-fixes** — just **one generalized neural codec per modality**, trained on **broad open-world real media** with **real human-labeled perceptual models and 2026 frontier VLMs**:
 
-1. **Images (`OmniImage-v2`):** One unified end-to-end neural image codec (jointly trained across photos, real app UI, documents, charts, and artwork) + **5-slice checkerboard probability model** (`11.9M` weights) + **hardest-region worst-tile quality gating**, **bit-exact ICC color profile preservation** (Display P3 / AdobeRGB), straight-alpha RGBA preservation, and deterministic mathematical guards for scannable QR codes, pixel art, optical illusions, and ultra-dense tiny UI text.
-2. **Audio (`OmniAudio-v2.5`):** Full-band **44.1 kHz stereo** neural audio codec (Descript DAC backbone jointly fine-tuned end-to-end for variable-bitrate coding) + **11-stage bi-directional hierarchical probability model** (`16.5M` weights) with **zero-ULP `int64` fixed-point `rANS`** (identical decoding across CUDA, x86, and Apple Silicon), true Mid/Side stereo preservation, and silence gating.
-3. **Video (`OmniVideo-v2`):** **From-scratch DCVC-DC neural motion-compensation video codec** (optical-flow motion estimation + multi-scale feature-domain warping + conditional `rANS` residuals + multi-frame BPTT), paired with neural keyframes, strict BT.709 color preservation, and unified 44.1 kHz studio audio.
+1. **Images (`OmniImage-V3` Dual-System):**
+   - **System 2 (Encoder-Only, NEVER loaded on decode):** Frozen pretrained **`SigLIP-2 NaFlex`** (`92.9M` params) produces dense open-world `16×16` semantic features across all languages, objects, diagrams, and scenes zero-shot.
+   - **System 1 (Fast Zero-VLM Decoder):** Spatially-adaptive neural `MS-ILLM` backbone + 5-slice checkerboard probability coder (`11.9M` weights) + **`SpatialImportanceController`** (`gain_idx ∈ {0..7}` per `16×16` block) + **`Sparse8xDetailResidual`** (fires only where `8×` sub-pixel precision is needed; 1-byte zero-skip when idle), all coded bit-exact with Rust `rANS`.
+   - **Human-Perception Training Judges:** `ColorVideoVDP` (SIGGRAPH 2024 psychophysics at both normal `ppd=60` and 2.5× zoomed-in `ppd=24`), distilled `DeepGazeIIE` real human eye-tracking fixations, `TOPIQ-FR-PIPAL` (1.13M human ratings of neural artifacts), `SigLIP-2` semantic patch minimax, and `Qwen3-VL` worst-crop critic.
+   - **Container Metadata Preserved Bit-Exact:** Display P3 / AdobeRGB ICC profiles, straight-alpha RGBA, EXIF orientation.
+2. **Audio (`OmniAudio-V3`):**
+   - Full-band **44.1 kHz stereo** neural audio codec (Descript DAC backbone jointly fine-tuned end-to-end for variable-bitrate coding) + **11-stage bi-directional hierarchical Transformer prior** (`16.5M` weights) with **zero-ULP `int64` fixed-point Rust `rANS`** (identical decoding across CUDA, x86, and Apple Silicon).
+   - **Human-Perception Training Judges:** `CDPAM` (real human audio JND), `WavLM-Base+` acoustic semantics, Bark/Fletcher-Munson human-ear weighted Multi-Resolution STFT, and Top-10% worst-window transient minimax.
+3. **Video (`OmniVideo-N2`):**
+   - **From-scratch 27.8M DCVC-DC neural motion-compensation video codec** (optical-flow motion estimation + multi-scale feature-domain warping + conditional `rANS` residuals + multi-frame BPTT), paired with neural keyframes, BT.709/BT.2020 color preservation, and unified 44.1 kHz studio audio.
+   - **Human-Perception Training Judges:** `ColorVideoVDP` spatiotemporal video JOD (catches both spatial blur and temporal flicker at 30 fps) + `SigLIP-2` semantic anchor + Top-5% worst-patch minimax.
 
 Supports common formats out of the box: `.jpg`, `.jpeg`, `.png`, `.webp`, `.avif`, `.heic`, `.heif`, `.gif`, `.bmp`, `.tiff`, `.wav`, `.mp3`, `.m4a`, `.aac`, `.flac`, `.ogg`, `.opus`, `.mp4`, `.mov`, `.mkv`, `.webm`, `.avi`, `.m4v`.
 
@@ -16,11 +24,11 @@ Supports common formats out of the box: `.jpg`, `.jpeg`, `.png`, `.webp`, `.avif
 
 ## Core Architecture
 
-| Modality | Neural Model | Probability Coder | Key Safeguards |
-| :--- | :--- | :--- | :--- |
-| **Image** | Unified E2E MS-ILLM backbone (`0.14 bpp` & `0.30 bpp` tiers, ~387 MB/tier) | 5-slice checkerboard Gaussian prior (`11.9M` weights) + bit-exact `rANS` | Bit-exact ICC profiles (Display P3), straight-alpha RGBA, worst-tile PSNR & CIELAB ΔE gating, lossless QR/pixel-art/moiré/dense-UI guards |
-| **Audio** | Unified E2E 44.1 kHz Studio DAC (`76.7M` weights) | 11-stage bi-directional Transformer prior (`16.5M` weights) + `int64` fixed-point `rANS` | Strict SI-SDR clarity guard (`≤ 0.6 dB` drop), true Mid/Side stereo, zero-ULP cross-platform decode |
-| **Video** | From-scratch DCVC-DC neural motion codec (`27.8M` weights) + neural keyframes | Conditional hyperprior + bit-exact `rANS` | Direct BT.709 raw-RGB decode pipeline, scene-cut/chaos guards, unified 44.1 kHz audio track |
+| Modality | System 2 (Encode-Only / Judge) | System 1 Neural Codec (Zero-VLM Decode) | Probability Coder | Container Metadata |
+| :--- | :--- | :--- | :--- | :--- |
+| **Image** | Frozen `SigLIP-2 NaFlex` (`92.9M`) + `ColorVideoVDP` / `DeepGazeIIE` / `TOPIQ-FR-PIPAL` / `Qwen3-VL` | `OmniImage-V3` (`206.9M`): Spatially-Adaptive MS-ILLM + `SpatialImportanceController` + `Sparse8xDetailResidual` | 5-slice checkerboard Gaussian prior + zero-skipping bit-exact Rust `rANS` | Bit-exact ICC (Display P3 / AdobeRGB), straight RGBA alpha, EXIF |
+| **Audio** | `WavLM-Base+` + `CDPAM` Human JND + Bark STFT | `OmniAudio-V3`: Unified E2E 44.1 kHz Stereo Neural DAC (`76.7M`) | 11-stage bi-directional Transformer prior (`16.5M`) + `int64` fixed-point `rANS` | Native stereo / sample rate preservation |
+| **Video** | `ColorVideoVDP` Spatiotemporal (`BCFHW`) + `SigLIP-2` | `OmniVideo-N2`: From-scratch DCVC-DC neural motion codec (`27.8M`) + neural keyframes | Conditional hyperprior + bit-exact Rust `rANS` | BT.709 / 10-bit BT.2020 HDR color tags + unified 44.1 kHz audio |
 
 ---
 
@@ -49,16 +57,17 @@ uv run omni serve --port 8000
 
 ---
 
-## Reproducible Training & Verification
+## Reproducible Training & Zero-Shot Verification
 
-All training and verification scripts live in `training/` and `benchmarks/`:
+All training, H100/G4 availability watching, and zero-shot verification scripts live in `training/` and `benchmarks/`:
 
+- **Automated 0-CU/hr `H100` / `G4` Availability Watcher:** [`training/wait_for_colab_gpu.py`](training/wait_for_colab_gpu.py)
 - **Master Multi-Stage Pipeline:** [`training/colab_master_runner.py`](training/colab_master_runner.py)
-- **Unified Image E2E + 5-Slice Checkerboard Prior:** [`training/train_photo_v2_e2e.py`](training/train_photo_v2_e2e.py)
-- **Audio 11-Stage Prior & Joint E2E 44.1 kHz Studio DAC:** [`training/train_audio_prior_dac44k.py`](training/train_audio_prior_dac44k.py), [`training/train_audio_v2_e2e.py`](training/train_audio_v2_e2e.py)
-- **From-Scratch DCVC-DC Neural Video (`27.8M` params):** [`training/train_video_n1.py`](training/train_video_n1.py)
-- **Rigorous 2,500+ File Multi-Modal Audit (ICC, CIELAB ΔE, 4-Band Audio, Frame-by-Frame Video):** [`benchmarks/stress_audit_1000_colab.py`](benchmarks/stress_audit_1000_colab.py), [`benchmarks/rigorous_indistinguishable_audit.py`](benchmarks/rigorous_indistinguishable_audit.py)
-- **Automated Test Suite (`18/18` passing):** `uv run pytest -v`
+- **Option-B Dual-System Open-World Image V3 (`SigLIP-2` + `Sparse8x` + `ColorVideoVDP`/`DeepGazeIIE`/`TOPIQ-FR-PIPAL`):** [`training/train_image_v3_dual.py`](training/train_image_v3_dual.py)
+- **Option-B 44.1 kHz Studio Audio V3 (`CDPAM` + `WavLM` + Bark STFT):** [`training/train_audio_v2_e2e.py`](training/train_audio_v2_e2e.py)
+- **Option-B From-Scratch DCVC-DC Neural Video N2 (`27.8M`, `ColorVideoVDP` Spatiotemporal):** [`training/train_video_n1.py`](training/train_video_n1.py)
+- **2,500+ File Zero-Shot Multi-Modal Audit + `Qwen3-VL` Perceptual Critic:** [`benchmarks/stress_audit_1000_colab.py`](benchmarks/stress_audit_1000_colab.py), [`benchmarks/qwen3vl_critic.py`](benchmarks/qwen3vl_critic.py)
+- **Automated Test Suite (`16/16` passing):** `uv run pytest -v`
 
 ---
 
@@ -77,5 +86,5 @@ All training and verification scripts live in `training/` and `benchmarks/`:
 ## Honest Trade-Offs (Transparency First)
 
 - **Shared Codec Weights:** Like `libjpeg` or `dav1d`, neural codecs amortize model weights once per installation; reported file sizes are exact `.omni` wire/storage payload sizes.
-- **Honest Baselines:** Studio comparisons benchmark `.omni` against standard real-world defaults (`JPEG q85`, `WebP q80`, `AVIF q63`) and report compression ratios primarily **vs. the original input file** alongside raw uncompressed context.
-- **Perceptual Fidelity:** OmniCodec targets 99% human visual and auditory indistinguishability while preserving bit-exact color profiles (`ICC`), transparency (`RGBA`), and exact scannable structures (`QR`, pixel art).
+- **Zero-VLM Decode:** The frozen `SigLIP-2 NaFlex` encoder runs **only at encode time** to guide spatial bit allocation — decoding `.omni` images requires zero VLM weights and zero extra decode latency.
+- **Honest Baselines & Zero-Shot Integrity:** Benchmarks compare `.omni` against standard real-world defaults (`JPEG q85`, `WebP q80`, `AVIF q63`), report ratios primarily **vs. the original input file**, and hold multilingual scripts (CJK/JA/KO/receipts), QR codes, pixel art, starfields, and optical illusions strictly out of training as **zero-shot generalization tests**.
