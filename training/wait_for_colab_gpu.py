@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -99,13 +100,17 @@ def _post_waiting_status(attempt: int, last_msg: str) -> None:
         pass
 
 
-def _try_acquire(gpu: str, timeout_s: int = 50) -> tuple[bool, str]:
+def _try_acquire(gpu: str, timeout_s: int = 75) -> tuple[bool, str]:
+    env = dict(os.environ)
+    env["COLAB_CLI_ASSIGN_RETRIES"] = "0"
+    env["COLAB_CLI_REQUEST_TIMEOUT"] = str(max(45, timeout_s - 10))
     try:
         res = subprocess.run(
             ["colab", "--auth", "adc", "start", "-s", SESSION, "--gpu", gpu],
             capture_output=True,
             text=True,
             timeout=timeout_s,
+            env=env,
         )
         out = (res.stdout + "\n" + res.stderr).strip()
         if res.returncode == 0:
@@ -113,11 +118,13 @@ def _try_acquire(gpu: str, timeout_s: int = 50) -> tuple[bool, str]:
             if found:
                 return True, f"Acquired {found}!"
         _cleanup_non_target_session()
+        if "HTTP 503" in out or "HTTP 504" in out or "HTTP 502" in out:
+            return False, f"{gpu}: HTTP 503 (temporarily out of capacity)"
         last = out.splitlines()[-1] if out.splitlines() else f"{gpu} unavailable (rc={res.returncode})"
-        return False, f"{gpu}: {last}"
+        return False, f"{gpu}: {last[:110]}"
     except subprocess.TimeoutExpired:
         _cleanup_non_target_session()
-        return False, f"{gpu}: timed out ({timeout_s}s — out of capacity)"
+        return False, f"{gpu}: timed out ({timeout_s}s)"
     except Exception as e:
         _cleanup_non_target_session()
         return False, f"{gpu}: {e}"
@@ -218,8 +225,8 @@ ps aux | grep -E "colab_master_runner|uvicorn" | grep -v grep
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--interval", type=int, default=90, help="Seconds between availability checks")
-    ap.add_argument("--timeout", type=int, default=50, help="Per-GPU start timeout seconds")
+    ap.add_argument("--interval", type=int, default=45, help="Seconds between availability checks")
+    ap.add_argument("--timeout", type=int, default=75, help="Per-GPU start timeout seconds")
     args = ap.parse_args()
 
     print(f">>> Starting 0-CU/hr Colab Availability Watcher for {TARGETS} (poll every {args.interval}s)...", flush=True)
