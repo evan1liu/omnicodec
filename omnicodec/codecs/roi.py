@@ -156,47 +156,9 @@ def detect_face_boxes(image: Image.Image, max_side: int = 1024, pad_ratio: float
     return out
 
 
-@lru_cache(maxsize=1)
-def _get_ocr_engine() -> Any:
-    from rapidocr_onnxruntime import RapidOCR
-
-    # Detection-only mode is super fast (~25-60ms)
-    return RapidOCR(use_angle_cls=False, use_cls=False, use_rec=False)
-
-
 def detect_text_boxes(image: Image.Image, max_side: int = 1024, pad_px: int = 10) -> list[tuple[int, int, int, int]]:
-    """Detect readable text regions using RapidOCR's lightweight ONNX DBNet."""
-    rgb = image.convert("RGB")
-    orig_w, orig_h = rgb.size
-    scale = min(1.0, max_side / max(orig_w, orig_h))
-    sw = max(32, int(orig_w * scale))
-    sh = max(32, int(orig_h * scale))
-    bgr = cv2.cvtColor(np.asarray(rgb.resize((sw, sh), Image.Resampling.BOX)), cv2.COLOR_RGB2BGR)
-
-    try:
-        engine = _get_ocr_engine()
-        result, _ = engine(bgr, use_det=True, use_cls=False, use_rec=False)
-    except Exception:
-        return []
-
-    if not result:
-        return []
-
-    out: list[tuple[int, int, int, int]] = []
-    inv = 1.0 / scale
-    for poly in result:
-        # rapidocr returns either polygon points directly or (poly, text, conf)
-        pts = poly[0] if (isinstance(poly, (list, tuple)) and len(poly) == 3 and isinstance(poly[1], str)) else poly
-        arr = np.asarray(pts, dtype=np.float32)
-        if arr.ndim != 2 or arr.shape[1] != 2:
-            continue
-        x1 = max(0, int(round(float(arr[:, 0].min()) * inv)) - pad_px)
-        y1 = max(0, int(round(float(arr[:, 1].min()) * inv)) - pad_px)
-        x2 = min(orig_w, int(round(float(arr[:, 0].max()) * inv)) + pad_px)
-        y2 = min(orig_h, int(round(float(arr[:, 1].max()) * inv)) + pad_px)
-        if x2 - x1 >= 12 and y2 - y1 >= 10:
-            out.append((x1, y1, x2, y2))
-    return out
+    """No-op stub (legacy RapidOCR removed — Unified Neural Image uses hardest-region closed-loop gating)."""
+    return []
 
 
 def discover_closed_loop_rois(

@@ -80,11 +80,14 @@ def load_image_with_edge_metadata(path: str | Path) -> tuple[Image.Image, bytes 
     - Flags monochrome / 16-bit diagnostic imagery so generative hallucination is never run on it
     """
     raw = Image.open(path)
+    icc_profile: bytes | None = raw.info.get("icc_profile")
     orig_mode = raw.mode
     is_16bit = orig_mode in {"I;16", "I;16B", "I;16L", "I", "F"}
     is_monochrome = orig_mode in {"1", "L", "LA", "I;16", "I;16B", "I;16L", "I", "F"}
 
     im = ImageOps.exif_transpose(raw)
+    if not icc_profile:
+        icc_profile = im.info.get("icc_profile")
 
     # Safe 16-bit -> 8-bit normalization
     if is_16bit:
@@ -128,9 +131,14 @@ def load_image_with_edge_metadata(path: str | Path) -> tuple[Image.Image, bytes 
         if chroma_spread < 6.0:
             is_monochrome = True
 
+    if icc_profile:
+        rgb.info["icc_profile"] = icc_profile
+
     meta = {
         "orig_mode": orig_mode,
         "has_alpha": has_real_alpha,
+        "has_icc_profile": bool(icc_profile),
+        "icc_profile_bytes": len(icc_profile) if icc_profile else 0,
         "is_16bit": is_16bit,
         "is_monochrome": is_monochrome,
     }
@@ -248,26 +256,32 @@ def is_pure_qr_or_pixel_art(img: Image.Image) -> tuple[bool, str]:
 
 
 def encode_lossless_discrete_bytes(img: Image.Image) -> bytes:
-    """Encode QR codes / barcodes / pixel art into ultra-tiny bit-exact 1-bit or indexed PNG."""
-    arr = np.asarray(img.convert("RGB"), dtype=np.uint8)
+    """Encode QR codes / barcodes / pixel art / ultra-dense crisp UI into smallest bit-exact PNG or lossless WebP."""
+    rgb = img.convert("RGB")
+    arr = np.asarray(rgb, dtype=np.uint8)
     flat = arr.reshape(-1, 3)
     packed = (flat[:, 0].astype(np.int32) << 16) | (flat[:, 1].astype(np.int32) << 8) | flat[:, 2].astype(np.int32)
     uniq = np.unique(packed)
-    buf = io.BytesIO()
+    buf_png = io.BytesIO()
     if len(uniq) <= 2:
         # Check if pure black & white -> 1-bit PNG (literally ~250-500 bytes for a 1000x1000 QR code!)
         gray = img.convert("L")
         g_np = np.asarray(gray, dtype=np.uint8)
         if np.all((g_np <= 8) | (g_np >= 247)):
-            Image.fromarray((g_np >= 128).astype(np.uint8) * 255, mode="L").convert("1").save(buf, format="PNG", optimize=True)
-            return buf.getvalue()
+            Image.fromarray((g_np >= 128).astype(np.uint8) * 255, mode="L").convert("1").save(buf_png, format="PNG", optimize=True)
+            return buf_png.getvalue()
     if len(uniq) <= 256:
-        img.convert("RGB").quantize(colors=len(uniq), method=Image.Quantize.FASTOCTREE, dither=Image.Dither.NONE).save(
-            buf, format="PNG", optimize=True, compress_level=9
+        rgb.quantize(colors=len(uniq), method=Image.Quantize.FASTOCTREE, dither=Image.Dither.NONE).save(
+            buf_png, format="PNG", optimize=True, compress_level=9
         )
-        return buf.getvalue()
-    img.convert("RGB").save(buf, format="PNG", optimize=True, compress_level=9)
-    return buf.getvalue()
+    else:
+        rgb.save(buf_png, format="PNG", optimize=True, compress_level=6)
+    cand_png = buf_png.getvalue()
+    # Lossless WebP is frequently 2x-4x smaller than PNG on Retina UI screenshots & dense text (100% bit-exact!)
+    buf_wp = io.BytesIO()
+    rgb.save(buf_wp, format="WEBP", lossless=True, quality=100, method=4)
+    cand_wp = buf_wp.getvalue()
+    return cand_wp if len(cand_wp) < len(cand_png) else cand_png
 
 
 def pack_lossless_qr_patches(img: Image.Image, boxes: list[dict[str, Any]]) -> tuple[bytes, list[dict[str, Any]]]:

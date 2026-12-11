@@ -49,13 +49,13 @@ STAGES: list[tuple[str, Path, list[str], bool]] = [
     (
         "Stage 2B-14: Full-Scale Unified OmniImage-v2 0.14bpp (50k+ real photos+UI/docs/art, 18 ep)",
         Path("models/omni_photo_v2_0.14bpp.pt"),
-        [sys.executable, "-u", "training/train_photo_v2_e2e.py", "--stage", "e2e", "--tier", "0.14bpp", "--epochs-e2e", "18", "--lambda-rate", "1.60"],
+        [sys.executable, "-u", "training/train_photo_v2_e2e.py", "--stage", "e2e", "--tier", "0.14bpp", "--epochs-e2e", "18", "--lambda-rate", "0.65"],
         True,
     ),
     (
         "Stage 2B-30: Full-Scale Unified OmniImage-v2 0.30bpp (50k+ real photos+UI/docs/art, 14 ep)",
         Path("models/omni_photo_v2_0.3bpp.pt"),
-        [sys.executable, "-u", "training/train_photo_v2_e2e.py", "--stage", "e2e", "--tier", "0.3bpp", "--epochs-e2e", "14", "--lambda-rate", "0.90"],
+        [sys.executable, "-u", "training/train_photo_v2_e2e.py", "--stage", "e2e", "--tier", "0.3bpp", "--epochs-e2e", "14", "--lambda-rate", "0.42"],
         True,
     ),
     (
@@ -65,16 +65,10 @@ STAGES: list[tuple[str, Path, list[str], bool]] = [
         True,
     ),
     (
-        "Stage 1C: Full-Scale OmniAudio-v2.5 (40k studio clips incl. MUSDB18-HQ + JamendoMaxCaps, 14 ep)",
+        "Stage 1C: Full-Scale OmniAudio-v2.5 (40k studio clips incl. MUSDB18-HQ + JamendoMaxCaps, strict -0.6dB gate, 14 ep)",
         Path("models/omni_audio_v2_5_done.marker"),
-        [sys.executable, "-u", "training/train_audio_v2_e2e.py", "--epochs", "14", "--max-clips", "40000", "--lambda-rate", "0.52", "--resume-v2"],
+        [sys.executable, "-u", "training/train_audio_v2_e2e.py", "--epochs", "14", "--max-clips", "40000", "--lambda-rate", "0.22"],
         True,
-    ),
-    (
-        "Stage 4: OmniRouter-Net (<2ms Image CNN + Audio Spectrogram CNN)",
-        Path("models/omni_router_net.pt"),
-        [sys.executable, "-u", "training/train_router_net.py"],
-        False,
     ),
     (
         "Stage 5: Massive 1,000+ Scenario Multi-Modality Empirical Failure-Discovery Audit",

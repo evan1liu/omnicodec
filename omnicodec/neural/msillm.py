@@ -310,7 +310,10 @@ class OmniMSILLMCodec(nn.Module):
         m.device_obj = dev
         if dev.type == "cuda":
             torch.backends.cudnn.benchmark = True
-        # Encoder, decoder, and encoder-only hyper_analysis on fast GPU/MPS (BF16 autocast on CUDA!)
+            torch.backends.cuda.matmul.allow_tf32 = True
+            torch.backends.cudnn.allow_tf32 = True
+        # Encoder, decoder, and encoder-only hyper_analysis run in full FP32 (+ TF32 Tensor Cores on A100/H100)
+        # so ChannelNorm2D & RGB output never suffer BF16 7-bit mantissa color tint drift!
         # Hyperprior synthesis & optional checkerboard prior run on deterministic CPU FP32 for 100% cross-platform bit-exactness!
         m.encoder.to(dev)
         m.decoder.to(dev)
@@ -342,10 +345,8 @@ class OmniMSILLMCodec(nn.Module):
         arr = np.asarray(img.convert("RGB"), dtype=np.float32) / 255.0
         x = torch.from_numpy(arr).permute(2, 0, 1).unsqueeze(0).to(self.device_obj)
         x_pad, oh, ow = self._pad_to_64(x)
-        use_bf16 = self.device_obj.type == "cuda"
-        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
-            y_dev = self.encoder(x_pad)
-            z_dev = self.hyper_analysis(y_dev)
+        y_dev = self.encoder(x_pad)
+        z_dev = self.hyper_analysis(y_dev)
         y = y_dev.detach().float().cpu()
         z = z_dev.detach().float().cpu()
         del x, x_pad, y_dev, z_dev
@@ -411,9 +412,7 @@ class OmniMSILLMCodec(nn.Module):
             r_hat = torch.from_numpy(syms.reshape(means64.shape).astype(np.float64))
 
         y_hat = (r_hat + means64).float().to(self.device_obj)
-        use_bf16 = self.device_obj.type == "cuda"
-        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
-            rec = self.decoder(y_hat)[:, :, :oh, :ow].clamp(0.0, 1.0)
+        rec = self.decoder(y_hat)[:, :, :oh, :ow].clamp(0.0, 1.0)
         arr = np.clip(np.round(rec[0].detach().float().cpu().permute(1, 2, 0).numpy() * 255.0), 0, 255).astype(np.uint8)
         del y_hat, rec
         if self.device_obj.type == "cuda" and (oh * ow) >= 3_000_000:

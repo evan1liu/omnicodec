@@ -1,9 +1,9 @@
-"""Stage 0 Auto-Router: Automatically classifies images, audio, and video
-into the optimal specialized OmniCodec pipeline.
+"""Unified Media Dispatch for OmniCodec (.omni).
 
-Supports loading custom neural OmniRouterNet weights (trained via
-`training/train_router.py`) when available, with a calibrated multi-feature
-signal+semantic classifier out of the box.
+Identifies media modality (Image / Audio / Video) cleanly by magic bytes / extension.
+All everyday images route to our ONE Unified End-to-End Neural Image Codec;
+all audio routes to our ONE Unified 44.1 kHz Studio Neural Audio Codec;
+all video routes to our Unified Neural Video Codec.
 """
 
 from __future__ import annotations
@@ -17,8 +17,6 @@ from typing import Any
 import cv2
 import numpy as np
 import soundfile as sf
-import torch
-import torch.nn as nn
 from PIL import Image
 
 from omnicodec.container import OmniRoute
@@ -34,25 +32,6 @@ class RouteDecision:
     confidence: float
     reason: str
     features: dict[str, Any] = field(default_factory=dict)
-
-
-class OmniRouterNet(nn.Module):
-    """Lightweight neural MLP head trained on extracted multi-domain media features."""
-
-    def __init__(self, in_features: int = 12, num_classes: int = 3) -> None:
-        super().__init__()
-        self.net = nn.Sequential(
-            nn.LayerNorm(in_features),
-            nn.Linear(in_features, 64),
-            nn.GELU(),
-            nn.Dropout(0.1),
-            nn.Linear(64, 32),
-            nn.GELU(),
-            nn.Linear(32, num_classes),
-        )
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.net(x)
 
 
 def detect_media_type(path: str | Path) -> str:
@@ -168,195 +147,29 @@ def extract_image_features(image: Image.Image) -> dict[str, float]:
     }
 
 
-_CNN_ROUTER_CACHE: dict[str, Any] = {"path": None, "mtime": 0.0, "models": None}
-
-
-def _get_cnn_router_bundle() -> tuple[Any, Any] | None:
-    """Hot-reload trained OmniRouter-Net (TinyImageRouterCNN + TinyAudioRouterCNN) if present."""
-    from omnicodec.neural.router_net import find_router_bundle, load_router_bundle
-
-    p = find_router_bundle()
-    if p is None:
-        return None
-    mt = p.stat().st_mtime
-    if _CNN_ROUTER_CACHE["path"] != str(p) or _CNN_ROUTER_CACHE["mtime"] != mt:
-        _CNN_ROUTER_CACHE["models"] = load_router_bundle(p)
-        _CNN_ROUTER_CACHE["path"] = str(p)
-        _CNN_ROUTER_CACHE["mtime"] = mt
-    return _CNN_ROUTER_CACHE["models"]
-
-
-def _try_neural_image_router(image: Image.Image, feats: dict[str, float], weights_path: Path | None = None) -> RouteDecision | None:
-    """Use custom trained TinyImageRouterCNN (`models/omni_router_net.pt`) if present.
-    Strictly preserves Unified End-to-End Neural routing: photos, hybrid UI/screenshots,
-    and high-frequency edges all map to Unified Neural `IMAGE_PHOTO`; only pure <=24-color
-    flat vectors map to `IMAGE_VECTOR`.
-    """
-    bundle = _get_cnn_router_bundle()
-    if bundle is not None:
-        try:
-            from omnicodec.neural.router_net import IMAGE_CLASSES, TinyImageRouterCNN
-
-            img_cnn, _ = bundle
-            x = TinyImageRouterCNN.preprocess_pil(image).unsqueeze(0)
-            with torch.no_grad():
-                probs = torch.softmax(img_cnn(x), dim=-1)[0].numpy()
-            idx = int(np.argmax(probs))
-            cls_name = IMAGE_CLASSES[idx]
-            conf = round(float(probs[idx]), 3)
-            if (
-                cls_name == "pure_vector_flat"
-                and conf >= 0.85
-                and feats.get("unique_colors", 999.0) <= 24
-                and feats.get("text_glyph_count", 999.0) < 15.0
-                and feats.get("smooth_noise", 9.0) < 0.8
-            ):
-                return RouteDecision(
-                    route=OmniRoute.IMAGE_VECTOR,
-                    confidence=conf,
-                    reason=f"OmniRouter-Net CNN ({cls_name}, p={conf:.2f}) -> Scalable Vector Codec",
-                    features=feats,
-                )
-            if conf >= 0.72:
-                return RouteDecision(
-                    route=OmniRoute.IMAGE_PHOTO,
-                    confidence=conf,
-                    reason=f"OmniRouter-Net CNN ({cls_name}, p={conf:.2f}) -> Unified End-to-End Neural Codec",
-                    features=feats,
-                )
-        except Exception:
-            pass
-
-    candidates = [
-        weights_path,
-        Path("models/omni_image_router.pt"),
-        Path.home() / ".cache" / "omnicodec" / "omni_image_router.pt",
-    ]
-    ckpt_path = next((p for p in candidates if p is not None and p.exists()), None)
-    if ckpt_path is None:
-        return None
-    try:
-        ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=True)
-        feat_keys = ckpt["feature_keys"]
-        model = OmniRouterNet(in_features=len(feat_keys), num_classes=3)
-        model.load_state_dict(ckpt["state_dict"])
-        model.eval()
-        x = torch.tensor([[feats[k] for k in feat_keys]], dtype=torch.float32)
-        with torch.no_grad():
-            probs = torch.softmax(model(x), dim=-1)[0].numpy()
-        idx = int(np.argmax(probs))
-        routes = [OmniRoute.IMAGE_VECTOR, OmniRoute.IMAGE_DOCUMENT_UI, OmniRoute.IMAGE_PHOTO]
-        return RouteDecision(
-            route=routes[idx],
-            confidence=round(float(probs[idx]), 3),
-            reason=f"Neural OmniRouterNet ({ckpt_path.name}) predicted {routes[idx].name}",
-            features=feats,
-        )
-    except Exception:
-        return None
-
-
 def route_image(
     image: Image.Image,
     override: str | None = None,
     use_ocr_disambiguation: bool = True,
 ) -> RouteDecision:
-    """Route an image to IMAGE_VECTOR, IMAGE_DOCUMENT_UI, or IMAGE_PHOTO."""
+    """Route ALL everyday images into our ONE Unified End-to-End Neural Image Codec."""
     feats = extract_image_features(image)
 
     if override:
-        mapping = {
-            "vector": OmniRoute.IMAGE_VECTOR,
-            "ui": OmniRoute.IMAGE_DOCUMENT_UI,
-            "document": OmniRoute.IMAGE_DOCUMENT_UI,
-            "screenshot": OmniRoute.IMAGE_DOCUMENT_UI,
-            "illustration": OmniRoute.IMAGE_ILLUSTRATION,
-            "anime": OmniRoute.IMAGE_ILLUSTRATION,
-            "art": OmniRoute.IMAGE_ILLUSTRATION,
-            "photo": OmniRoute.IMAGE_PHOTO,
-        }
         key = override.lower().strip()
-        if key not in mapping:
-            raise ValueError(f"Unknown image route override: {override!r}. Use vector|ui|illustration|photo.")
-        return RouteDecision(
-            route=mapping[key],
-            confidence=1.0,
-            reason=f"Manual override: {key}",
-            features=feats,
-        )
-
-    # Try trained neural router first if user trained/downloaded custom weights
-    neural_dec = _try_neural_image_router(image, feats)
-    if neural_dec is not None and neural_dec.confidence >= 0.70:
-        return neural_dec
-
-    flat = feats["flat_ratio"]
-    exact_zero = feats["exact_zero_ratio"]
-    nc_zero = feats.get("non_clipped_zero_ratio", exact_zero)
-    ent = feats["color_entropy"]
-    noise = feats["smooth_noise"]
-    u_ratio = feats["unique_color_ratio"]
-    u_colors = feats["unique_colors"]
-    axis_lines = feats["axis_line_ratio"]
-    text_rows = feats["text_like_rows"]
-    sharp_edge = feats["sharp_edge_ratio"]
-    sat_p90 = feats.get("saturation_p90", 0.0)
-
-    # 0. Astrophotography / dark starfield guard: dark sky with sparse bright 1-2px stars
-    # MUST NOT route to vector tracing (which erases point stars!) -> route directly to PHOTO!
-    from omnicodec.codecs.edge_guards import detect_high_freq_illusion_or_starfield
-
-    hf_guard = detect_high_freq_illusion_or_starfield(image)
-    if hf_guard["is_starfield"] or hf_guard["is_illusion"]:
-        kind = "astrophotography starfield" if hf_guard["is_starfield"] else "high-frequency optical illusion"
+        if key not in {"vector", "ui", "document", "screenshot", "illustration", "anime", "art", "photo", "auto"}:
+            raise ValueError(f"Unknown image route override: {override!r}. Use photo|auto.")
         return RouteDecision(
             route=OmniRoute.IMAGE_PHOTO,
-            confidence=0.96,
-            reason=f"Edge-protected {kind} detected -> High-Fidelity Neural Photo Codec",
-            features=feats,
-        )
-
-    # Unified End-to-End Neural Philosophy (empirically proven on 16+ real everyday files):
-    # Hard-classifying screenshots/hybrid UI/illustrations into heuristic classical codecs
-    # (vtracer SVG / OmniMRC-JB2 / AVIF-444) caused 100% of catastrophic visual defects
-    # (warped letters in Mail, vanished clouds in Apple Weather, solid boxes over text).
-    # Therefore:
-    #   1. Only ultra-pure flat geometric graphics (<=24 quantized colors, zero text, zero
-    #      gradients/clouds) auto-route to IMAGE_VECTOR for true infinite-zoom SVG export.
-    #   2. ALL photos, Retina/non-Retina screenshots, Mail, Apple Weather frosted-glass UI,
-    #      slides, charts, posters, illustrations, and logos route to our ONE Unified
-    #      End-to-End Neural Image Codec (`IMAGE_PHOTO`) with Hardest-Region Worst-Tile
-    #      Closed-Loop Quality Gating (plus lossless alpha / QR / pixel-art / moire guards).
-    glyph_cnt = float(feats.get("text_glyph_count", 0.0))
-    is_pure_vector_logo = (
-        noise < 0.8
-        and exact_zero >= 0.35
-        and u_colors <= 24
-        and ent < 2.2
-        and u_ratio < 0.015
-        and flat >= 0.78
-        and glyph_cnt < 15.0
-        and text_rows < 0.10
-        and axis_lines < 0.42
-    )
-    if is_pure_vector_logo:
-        return RouteDecision(
-            route=OmniRoute.IMAGE_VECTOR,
-            confidence=0.95,
-            reason=(
-                f"Pure flat vector graphic detected ({int(u_colors)} colors, flat={flat:.0%}, "
-                f"entropy={ent:.1f}) -> Scalable Vector Codec"
-            ),
+            confidence=1.0,
+            reason=f"Unified End-to-End Neural Image Codec (override={key})",
             features=feats,
         )
 
     return RouteDecision(
         route=OmniRoute.IMAGE_PHOTO,
-        confidence=round(float(min(0.99, 0.88 + 0.10 * (1.0 - min(flat, 0.9)))), 3),
-        reason=(
-            f"Unified End-to-End Neural Image Pipeline ({int(u_colors)} colors, flat={flat:.0%}, "
-            f"entropy={ent:.1f}, noise={noise:.1f}) -> Adaptive Closed-Loop Neural Codec"
-        ),
+        confidence=0.99,
+        reason="Unified End-to-End Neural Image Pipeline (closed-loop worst-tile + CIELAB color + lossless guards)",
         features=feats,
     )
 
@@ -487,34 +300,6 @@ def route_audio(
                 reason=f"True stereo audio detected (side/mid={rms_s/max(rms_m,1e-6):.2f}) -> 44.1 kHz Stereo Mid/Side Neural DAC",
                 features=feats,
             )
-
-    # 0.5. Trained OmniRouter-Net Audio Spectrogram CNN (<1ms!) when available
-    bundle = _get_cnn_router_bundle()
-    if bundle is not None:
-        try:
-            from omnicodec.neural.router_net import AUDIO_CLASSES, TinyAudioRouterCNN
-
-            _, aud_cnn = bundle
-            x = TinyAudioRouterCNN.preprocess_wav(waveform, sample_rate).unsqueeze(0)
-            with torch.no_grad():
-                probs = torch.softmax(aud_cnn(x), dim=-1)[0].numpy()
-            idx = int(np.argmax(probs))
-            conf = round(float(probs[idx]), 3)
-            if conf >= 0.75:
-                rmap = {
-                    "speech": OmniRoute.AUDIO_SPEECH,
-                    "music": OmniRoute.AUDIO_MUSIC,
-                    "ambient_sfx": OmniRoute.AUDIO_AMBIENT_SFX,
-                }
-                chosen = rmap[AUDIO_CLASSES[idx]]
-                return RouteDecision(
-                    route=chosen,
-                    confidence=conf,
-                    reason=f"OmniRouter-Net Audio CNN ({AUDIO_CLASSES[idx]}, p={conf:.2f}) -> 44.1 kHz Unified Neural Audio",
-                    features=feats,
-                )
-        except Exception:
-            pass
 
     # 1. Broadband noise ambience (rain, ocean waves, waterfall, wind) OR high-pitched animal/bird calls
     # (ocean surf has zero speech pauses, steady RMS & elevated flatness; birdsong has centroid > 2100 Hz!)

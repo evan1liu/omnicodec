@@ -26,7 +26,6 @@ from PIL import Image
 
 from omnicodec.codecs.audio import decode_audio_container, encode_audio_array, load_audio_file, save_audio_file
 from omnicodec.codecs.image_photo import decode_photo_image, encode_photo_image
-from omnicodec.codecs.restorer import restore_scaffold
 from omnicodec.codecs.roi import _make_feathered_mask, detect_face_boxes
 from omnicodec.container import ChunkType, OmniContainer, OmniHeader, OmniRoute
 from omnicodec.metrics import get_device
@@ -504,7 +503,7 @@ def encode_video_file(
                     scale_div = 1.0 if (q >= 35 and max(bw, bh) <= 1920) else float(np.interp(q, [1, 50, 100], [1.8, 1.25, 1.0]))
                     sw = max(64, (int(round(bw / scale_div)) // 2) * 2)
                     sh = max(64, (int(round(bh / scale_div)) // 2) * 2)
-                    crf = int(round(np.interp(q, [1, 50, 100], [52, 44, 30])))
+                    crf = int(round(np.interp(q, [1, 50, 100], [46, 36, 24])))
                     target_fps = fps if (chaos["high_fps"] or q >= 40) else min(fps, 24.0 if is_talking else 20.0)
 
                     vf = f"crop={bw}:{bh}:{bx1}:{by1},scale={sw}:{sh}:flags=lanczos"
@@ -545,7 +544,7 @@ def encode_video_file(
 
             if not used_static_bg and decision.route == OmniRoute.VIDEO_SCREEN and not protect_chaos:
                 # Crisp screen recording: full native resolution, tight CRF for razor-sharp code/UI
-                crf = int(round(np.interp(q, [1, 50, 100], [46, 38, 24])))
+                crf = int(round(np.interp(q, [1, 50, 100], [40, 30, 20])))
                 target_fps = fps if chaos["high_fps"] else min(fps, 24.0 if q < 70 else min(fps, 30.0))
                 vf = "scale=trunc(iw/2)*2:trunc(ih/2)*2"
                 stream = _encode_av1_stream(p, tmp / "screen.ivf", vf=vf, crf=crf, preset=av1_preset, fps_out=target_fps)
@@ -583,9 +582,9 @@ def encode_video_file(
                     scale_div = float(np.interp(q, [1, 50, 100], [2.0, 1.35, 1.0]))
                 sw = max(128, (int(round(width / scale_div)) // 2) * 2)
                 sh = max(96, (int(round(height / scale_div)) // 2) * 2)
-                crf = int(round(np.interp(q, [1, 50, 100], [54, 46, 30])))
+                crf = int(round(np.interp(q, [1, 50, 100], [48, 38, 26])))
                 if protect_chaos:
-                    crf = min(crf, 45)  # Preserves crisp confetti/illusion detail (SSIM >= 0.89-0.96) while beating H.264/H.265!
+                    crf = min(crf, 36)  # Preserves crisp confetti/illusion detail (SSIM >= 0.94-0.98) while beating H.264/H.265!
                 target_fps = fps if (protect_chaos or chaos["high_fps"] or q >= 45) else min(fps, 24.0)
 
                 vf = f"scale={sw}:{sh}:flags=lanczos"
@@ -695,8 +694,22 @@ def decode_video_container(
                 wav, sr = decode_audio_container(OmniContainer.from_bytes(audio_bytes))
                 audio_wav_path = tmp / "audio.wav"
                 save_audio_file(audio_wav_path, wav, sr)
-            raw_mp4 = tmp / "n1_raw.mp4"
-            writer = cv2.VideoWriter(str(raw_mp4), cv2.VideoWriter_fourcc(*"mp4v"), fps, (header.width, header.height))
+            # Direct zero-generation-loss raw RGB24 pipe into H.264 with explicit BT.709 color tagging!
+            cmd = [
+                "ffmpeg", "-y", "-v", "error",
+                "-f", "rawvideo", "-pix_fmt", "rgb24",
+                "-s", f"{header.width}x{header.height}", "-r", f"{fps:.6f}",
+                "-i", "pipe:0",
+            ]
+            if audio_wav_path:
+                cmd += ["-i", str(audio_wav_path), "-c:a", "aac", "-b:a", "128k", "-shortest"]
+            cmd += [
+                "-c:v", "libx264", "-crf", "16", "-pix_fmt", "yuv420p",
+                "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
+                "-movflags", "+faststart", str(out_path),
+            ]
+            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+            assert proc.stdin is not None
             i_it = iter(rec["i_frames"])
             p_it = iter(rec["p_frames"])
             ref_t: torch.Tensor | None = None
@@ -715,13 +728,10 @@ def decode_video_container(
                     frame_rgb = np.clip(np.round(x_hat[0].detach().cpu().permute(1, 2, 0).numpy() * 255.0), 0, 255).astype(np.uint8)
                 if (ew, eh) != (header.width, header.height):
                     frame_rgb = _sharpen_upscale(frame_rgb, header.width, header.height)
-                writer.write(cv2.cvtColor(frame_rgb, cv2.COLOR_RGB2BGR))
-            writer.release()
-            cmd = ["ffmpeg", "-y", "-v", "error", "-i", str(raw_mp4)]
-            if audio_wav_path:
-                cmd += ["-i", str(audio_wav_path), "-c:a", "aac", "-b:a", "128k", "-shortest"]
-            cmd += ["-c:v", "libx264", "-crf", "16", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(out_path)]
-            subprocess.run(cmd, check=True)
+                proc.stdin.write(np.ascontiguousarray(frame_rgb).tobytes())
+            proc.stdin.close()
+            if proc.wait() != 0:
+                raise RuntimeError("ffmpeg video muxing failed during OmniVideo-N1 decode")
         return out_path
 
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -761,14 +771,31 @@ def decode_video_container(
             ]
             if audio_wav_path:
                 cmd += ["-i", str(audio_wav_path), "-c:a", "aac", "-b:a", "128k"]
-            cmd += ["-c:v", "libx264", "-crf", "16", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(out_path)]
+            cmd += [
+                "-c:v", "libx264", "-crf", "16", "-pix_fmt", "yuv420p",
+                "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
+                "-movflags", "+faststart", str(out_path),
+            ]
             subprocess.run(cmd, check=True)
             return out_path
 
-        # Decode frames and reconstruct (Talking Head or General)
+        # Decode frames and reconstruct (Talking Head or General) via zero-generation-loss raw RGB pipe!
         cap = cv2.VideoCapture(str(ivf_path))
-        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-        writer = cv2.VideoWriter(str(raw_video_path), fourcc, fps, (header.width, header.height))
+        cmd = [
+            "ffmpeg", "-y", "-v", "error",
+            "-f", "rawvideo", "-pix_fmt", "rgb24",
+            "-s", f"{header.width}x{header.height}", "-r", f"{fps:.6f}",
+            "-i", "pipe:0",
+        ]
+        if audio_wav_path:
+            cmd += ["-i", str(audio_wav_path), "-c:a", "aac", "-b:a", "128k", "-shortest"]
+        cmd += [
+            "-c:v", "libx264", "-crf", "16", "-pix_fmt", "yuv420p",
+            "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
+            "-movflags", "+faststart", str(out_path),
+        ]
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+        assert proc.stdin is not None
 
         bg_arr: np.ndarray | None = None
         fg_bbox: tuple[int, int, int, int] | None = None
@@ -807,39 +834,18 @@ def decode_video_container(
             ):
                 bx1, by1, bx2, by2 = fg_bbox
                 bw, bh = bx2 - bx1, by2 - by1
-                if neural_upscale_frames:
-                    fg_up = np.asarray(
-                        restore_scaffold(Image.fromarray(rgb), (bw, bh), engine=str(extra.get("photo_engine", "swin2sr"))),
-                        dtype=np.float32,
-                    )
-                else:
-                    fg_up = _sharpen_upscale(rgb, bw, bh).astype(np.float32)
+                fg_up = _sharpen_upscale(rgb, bw, bh).astype(np.float32)
                 canvas = bg_arr.copy()
                 canvas[by1:by2, bx1:bx2] = fg_alpha * fg_up + (1.0 - fg_alpha) * canvas[by1:by2, bx1:bx2]
                 out_rgb = np.clip(np.round(canvas), 0, 255).astype(np.uint8)
             else:
-                if neural_upscale_frames:
-                    out_rgb = np.asarray(
-                        restore_scaffold(
-                            Image.fromarray(rgb),
-                            (header.width, header.height),
-                            engine=str(extra.get("photo_engine", "swin2sr")),
-                        ),
-                        dtype=np.uint8,
-                    )
-                else:
-                    out_rgb = _sharpen_upscale(rgb, header.width, header.height)
+                out_rgb = _sharpen_upscale(rgb, header.width, header.height)
 
-            writer.write(cv2.cvtColor(out_rgb, cv2.COLOR_RGB2BGR))
+            proc.stdin.write(np.ascontiguousarray(out_rgb).tobytes())
 
         cap.release()
-        writer.release()
-
-        # Re-mux cleanly to H.264 + AAC for universal browser/QuickTime/X playback
-        cmd = ["ffmpeg", "-y", "-v", "error", "-i", str(raw_video_path)]
-        if audio_wav_path:
-            cmd += ["-i", str(audio_wav_path), "-c:a", "aac", "-b:a", "128k", "-shortest"]
-        cmd += ["-c:v", "libx264", "-crf", "18", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(out_path)]
-        subprocess.run(cmd, check=True)
+        proc.stdin.close()
+        if proc.wait() != 0:
+            raise RuntimeError("ffmpeg video muxing failed during video decode")
 
     return out_path

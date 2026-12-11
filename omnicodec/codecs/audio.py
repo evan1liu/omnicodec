@@ -33,7 +33,6 @@ import torch
 
 from omnicodec.container import ChunkType, OmniContainer, OmniHeader, OmniRoute
 from omnicodec.metrics import get_device
-from omnicodec.neural.audio_prior import OmniAudioPrior, find_audio_prior_checkpoint
 from omnicodec.neural.audio_prior_dac import OmniAudioPriorDAC44k, find_dac44k_prior_checkpoint
 from omnicodec.router import RouteDecision, route_audio
 
@@ -422,14 +421,24 @@ def _mimi_available() -> bool:
         return False
 
 
-@lru_cache(maxsize=2)
-def _load_audio_prior(ckpt_path: str) -> OmniAudioPrior:
-    return OmniAudioPrior.load_checkpoint(ckpt_path, device="cpu")
-
-
 def _find_audio_v2_checkpoint() -> Path | None:
+    """Return joint E2E OmniAudio-v2 ONLY if its verified metrics pass our strict 99%-indistinguishable gate."""
     for cand in [Path("models/omni_audio_v2_dac44k.pt"), Path.home() / ".cache" / "omnicodec" / "omni_audio_v2_dac44k.pt"]:
         if cand.exists() and cand.stat().st_size > 20_000_000:
+            mp = cand.with_suffix(".metrics.json")
+            if mp.exists():
+                try:
+                    m = json.loads(mp.read_text(encoding="utf-8"))
+                    base = m.get("baseline") or {}
+                    base_sdr = float(base.get("si_sdr_db", 13.9))
+                    base_spec = float(base.get("log_spec_l1", 0.023))
+                    cur_sdr = float(m.get("si_sdr_db", 0.0))
+                    cur_spec = float(m.get("log_spec_l1", 9.0))
+                    # Strict 99% human-indistinguishable quality floor: max -0.6 dB SI-SDR & +0.0025 spectral drift!
+                    if cur_sdr < base_sdr - 0.6 or cur_spec > base_spec + 0.0025:
+                        continue
+                except Exception:
+                    continue
             return cand
     return None
 
@@ -623,19 +632,6 @@ def _encode_mimi(waveform: np.ndarray, sr: int, quality: int) -> tuple[bytes, di
         "silence_spans": sil_spans,
     }
 
-    prior_ckpt = find_audio_prior_checkpoint("mimi")
-    if prior_ckpt is not None:
-        prior = _load_audio_prior(str(prior_ckpt))
-        rans_blob = prior.compress_tokens(codes_cat)
-        raw_packed = _pack_kbit_tokens(codes_cat, bits=11)
-        if len(rans_blob) < len(raw_packed):
-            return rans_blob, {
-                **base_meta,
-                "entropy_coder": "omni_audio_prior_rans",
-                "raw_token_bytes": len(raw_packed),
-                "rans_token_bytes": len(rans_blob),
-            }, False
-
     packed = _pack_kbit_tokens(codes_cat, bits=11)
     return packed, {**base_meta, "entropy_coder": "bitpack_zstd"}, True
 
@@ -650,18 +646,7 @@ def _decode_mimi(blob: bytes, meta: dict[str, Any]) -> tuple[np.ndarray, int]:
     model, device = _load_mimi()
     shape = tuple(meta["token_shape"])
     bits = int(meta.get("token_bits", 11))
-
-    if meta.get("entropy_coder") == "omni_audio_prior_rans":
-        prior_ckpt = find_audio_prior_checkpoint("mimi")
-        if prior_ckpt is None:
-            raise FileNotFoundError(
-                "This .omni speech file was entropy-coded with OmniAudioPrior, "
-                "but models/omni_audio_prior_mimi.pt was not found."
-            )
-        prior = _load_audio_prior(str(prior_ckpt))
-        codes = prior.decompress_tokens(blob)
-    else:
-        codes = _unpack_kbit_tokens(blob, shape=shape, bits=bits)
+    codes = _unpack_kbit_tokens(blob, shape=shape, bits=bits)
 
     t_total = codes.shape[1]
     step = 375
@@ -920,18 +905,11 @@ def _encode_dac_44khz(
     max_cb = int(getattr(model.config, "n_codebooks", 18))
     q = max(1, min(100, int(quality)))
     if max_cb >= 18:
-        # 18-codebook 44.1 kHz studio-transparent DAC (99% human-indistinguishable!)
-        # Broadband ambient/nature (ocean waves, rain, surf, drums) requires FULL 18 codebooks
-        # (~15.5 kbps, 45x smaller than WAV) to keep smooth water/air texture with ZERO metallic swirl!
-        if ambient_mode:
-            num_q = 12 if q <= 25 else (18 if q <= 80 else 18)
-        else:
-            num_q = 12 if q <= 25 else (16 if q <= 55 else (17 if q <= 80 else 18))
+        # Strict 99% human-indistinguishable 44.1 kHz studio floor: ALWAYS use FULL 18 codebooks
+        # at default/standard quality so bells, brass, cymbals, & room air stay 100% transparent!
+        num_q = 14 if q <= 25 else 18
     else:
-        if ambient_mode:
-            num_q = 6 if q <= 25 else (9 if q <= 80 else 9)
-        else:
-            num_q = 6 if q <= 25 else (9 if q <= 80 else 9)
+        num_q = 6 if q <= 25 else 9
 
     # Automatic boost for pure DTMF/sine tones, chiptunes, or sharp percussion transients
     edge_boost = ""
@@ -951,7 +929,11 @@ def _encode_dac_44khz(
         _emit_audio_progress(10.0, "Preparing stereo Mid/Side channels…")
         mid = 0.5 * (wav_norm[:, 0] + wav_norm[:, 1])
         side = 0.5 * (wav_norm[:, 0] - wav_norm[:, 1])
-        side_q = max(4, min(max_cb // 2, num_q // 2))
+        # Strict 99%-indistinguishable stereo width: NEVER starve Side channel to 8 codebooks!
+        # Allocate 16-18 codebooks for stereo shimmer, brass, bells & orchestral room imaging.
+        mid_rms = float(np.sqrt(np.mean(mid[: min(len(mid), target_sr * 10)] ** 2))) + 1e-8
+        side_rms = float(np.sqrt(np.mean(side[: min(len(side), target_sr * 10)] ** 2)))
+        side_q = max_cb if (side_rms / mid_rms >= 0.18 and max_cb >= 18) else max(12, min(max_cb, num_q - 2))
         # Independently peak-normalize quiet stereo Side channel so reverb/width never hits DAC's noise floor!
         side_peak = float(np.max(np.abs(side))) if len(side) > 0 else 0.0
         side_gain = min(8.0, 0.85 / side_peak) if side_peak > 1e-4 else 1.0

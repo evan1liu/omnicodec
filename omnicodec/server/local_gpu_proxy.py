@@ -43,6 +43,8 @@ SESSION_NAME = "omni-studio"
 app = FastAPI(title="OmniCodec Local Dev GPU Controller")
 
 _STATE_LOCK = threading.Lock()
+_USER_STOPPED = False
+_CONSEC_CONN_FAILS = 0
 _GPU_STATE: dict[str, Any] = {
     "state": "stopped",  # online | starting | stopping | stopped
     "message": "Cloud GPU Stopped · 0 units/hr",
@@ -186,8 +188,8 @@ def _start_on_active_a100_host() -> bool:
     )
     setup_cmd = (
         "cd /content/omnicodec && tar -xzf /content/omnicodec_studio_code.tar.gz -C /content/omnicodec && "
-        "python3 -c 'import fastapi, uvicorn, pillow_heif, constriction, lpips, transformers, soundfile, av, resvg_py, vtracer, zstandard, brotli' 2>/dev/null || "
-        "pip install -q fastapi uvicorn python-multipart pillow-heif constriction lpips transformers soundfile av opencv-python-headless qrcode resvg-py vtracer zstandard brotli"
+        "python3 -c 'import fastapi, uvicorn, pillow_heif, constriction, lpips, transformers, soundfile, av, zstandard, brotli' 2>/dev/null || "
+        "pip install -q fastapi uvicorn python-multipart pillow-heif constriction lpips transformers soundfile av opencv-python-headless zstandard brotli"
     )
     subprocess.run(["ssh", "-S", TRAIN_CTL, f"root@{TRAIN_SESSION}", setup_cmd], check=True, timeout=180)
     subprocess.run(["ssh", "-S", TRAIN_CTL, f"root@{TRAIN_SESSION}", "pkill -9 -f '[u]vicorn omnicodec.server.app' || true"], capture_output=True, timeout=10)
@@ -284,8 +286,8 @@ def _start_gpu_worker() -> None:
         # Extract code & install any missing runtime packages cleanly on Colab 10Gbps network
         setup_cmd = (
             "cd /content/omnicodec && tar -xzf /content/omnicodec_code.tar.gz -C /content/omnicodec && "
-            "python3 -c 'import constriction, fastapi, uvicorn, pillow_heif, lpips, transformers, soundfile, av, resvg_py, vtracer, zstandard, brotli' 2>/dev/null || "
-            "pip install -q constriction fastapi uvicorn python-multipart pillow-heif lpips transformers soundfile av opencv-python-headless qrcode resvg-py vtracer zstandard brotli"
+            "python3 -c 'import constriction, fastapi, uvicorn, pillow_heif, lpips, transformers, soundfile, av, zstandard, brotli' 2>/dev/null || "
+            "pip install -q constriction fastapi uvicorn python-multipart pillow-heif lpips transformers soundfile av opencv-python-headless zstandard brotli"
         )
         subprocess.run(["ssh", "-S", STUDIO_CTL, f"root@{SESSION_NAME}", setup_cmd], check=True, timeout=240)
 
@@ -378,8 +380,10 @@ def index() -> HTMLResponse:
 
 @app.get("/api/health")
 async def health() -> JSONResponse:
+    global _CONSEC_CONN_FAILS
     with _STATE_LOCK:
         cur = dict(_GPU_STATE)
+        user_stopped = _USER_STOPPED
     if cur["state"] in ("starting", "stopping"):
         return JSONResponse({
             "status": cur["state"],
@@ -390,18 +394,49 @@ async def health() -> JSONResponse:
             "gpu_message": cur["message"],
             "gpu_control_available": True,
         })
-    # Live probe upstream
+    if user_stopped:
+        return JSONResponse({
+            "status": "stopped",
+            "version": __version__,
+            "device": "stopped",
+            "gpu_name": "",
+            "gpu_state": "stopped",
+            "gpu_message": "Cloud GPU Stopped · 0 extra units/hr",
+            "gpu_control_available": True,
+        })
+    # Live probe upstream — NEVER flip to 'stopped' on a busy timeout! Only after 5 hard ConnectErrors.
     try:
         assert _HTTP_CLIENT is not None
-        r = await _HTTP_CLIENT.get("/api/health", timeout=2.0)
+        r = await _HTTP_CLIENT.get("/api/health", timeout=10.0)
         if r.status_code == 200:
             j = r.json()
             j["gpu_state"] = "online"
             j["gpu_control_available"] = True
+            _CONSEC_CONN_FAILS = 0
             _set_state("online", "Graphics Card Ready", gpu_name=j.get("gpu_name", ""))
             return JSONResponse(j)
+    except httpx.TimeoutException:
+        # Upstream is busy running heavy inference (e.g. 24MP image / 2hr audio) -> still ONLINE!
+        if cur["state"] == "online":
+            return JSONResponse({
+                "status": "ok",
+                "version": __version__,
+                "device": "cuda",
+                "gpu_name": cur["gpu_name"] or "NVIDIA A100",
+                "gpu_state": "online",
+                "gpu_control_available": True,
+            })
     except Exception:
-        pass
+        _CONSEC_CONN_FAILS += 1
+        if cur["state"] == "online" and _CONSEC_CONN_FAILS < 5:
+            return JSONResponse({
+                "status": "ok",
+                "version": __version__,
+                "device": "cuda",
+                "gpu_name": cur["gpu_name"] or "NVIDIA A100",
+                "gpu_state": "online",
+                "gpu_control_available": True,
+            })
     with _STATE_LOCK:
         err = _GPU_STATE.get("error")
         msg = _GPU_STATE.get("message") or "Cloud GPU Stopped · 0 units/hr"
@@ -425,7 +460,10 @@ async def models_status() -> dict[str, Any]:
 
 @app.post("/api/dev/gpu/start")
 def dev_gpu_start() -> JSONResponse:
+    global _USER_STOPPED, _CONSEC_CONN_FAILS
     with _STATE_LOCK:
+        _USER_STOPPED = False
+        _CONSEC_CONN_FAILS = 0
         if _GPU_STATE["state"] in ("starting", "online"):
             return JSONResponse({"ok": True, "state": _GPU_STATE["state"]})
     _set_state("starting", "Requesting NVIDIA H100 (or A100) GPU on Colab…")
@@ -435,7 +473,9 @@ def dev_gpu_start() -> JSONResponse:
 
 @app.post("/api/dev/gpu/stop")
 def dev_gpu_stop() -> JSONResponse:
+    global _USER_STOPPED
     with _STATE_LOCK:
+        _USER_STOPPED = True
         if _GPU_STATE["state"] in ("stopping", "stopped"):
             return JSONResponse({"ok": True, "state": _GPU_STATE["state"]})
     threading.Thread(target=_stop_gpu_worker, daemon=True).start()
@@ -445,10 +485,11 @@ def dev_gpu_stop() -> JSONResponse:
 @app.api_route("/api/{path:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD"])
 async def proxy_api(path: str, request: Request) -> Response:
     assert _HTTP_CLIENT is not None
-    # If stopped, return a clear plain-English message instructing the user to click Start H100 / A100 GPU!
+    # ONLY block requests when explicitly stopped by user — NEVER reject image/audio loads during busy inference!
     with _STATE_LOCK:
+        user_stopped = _USER_STOPPED
         st = _GPU_STATE["state"]
-    if st != "online":
+    if user_stopped or st == "stopping":
         return JSONResponse(
             status_code=503,
             content={"detail": "Cloud GPU is currently stopped (saving compute units). Click 'Start H100 / A100 GPU' in the top bar to launch it!"},

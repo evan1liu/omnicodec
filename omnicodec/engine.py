@@ -28,10 +28,7 @@ from omnicodec.codecs.edge_guards import (
     restore_alpha_channel,
     sniff_media_type,
 )
-from omnicodec.codecs.image_illustration import decode_illustration_image, encode_illustration_image
 from omnicodec.codecs.image_photo import decode_photo_image, encode_photo_image
-from omnicodec.codecs.image_ui import decode_ui_image, encode_ui_image
-from omnicodec.codecs.image_vector import decode_vector_image, encode_vector_image
 from omnicodec.codecs.video import decode_video_container, encode_video_file
 from omnicodec.container import ChunkType, OmniContainer, OmniHeader, OmniRoute
 from omnicodec.router import detect_media_type, route_image
@@ -114,6 +111,7 @@ def compress_file(
                     "discrete_kind": discrete_reason,
                     "ui_mode": discrete_reason,
                     "has_alpha": bool(alpha_blob),
+                    "has_icc_profile": bool(img.info.get("icc_profile")),
                     "router_reason": router_reason,
                     "router_confidence": 0.99,
                 },
@@ -122,96 +120,58 @@ def compress_file(
             container.add_chunk(ChunkType.BASE_SCAFFOLD, raw_discrete, compress=False)
             if alpha_blob:
                 container.add_chunk(ChunkType.ALPHA_MASK, alpha_blob, compress=False)
+            icc_blob = img.info.get("icc_profile")
+            if icc_blob:
+                container.add_chunk(ChunkType.ICC_PROFILE, icc_blob, compress=True)
         else:
             decision = route_image(img, override=route_override)
             router_reason = decision.reason
             qr_boxes = detect_qr_and_barcode_boxes(img)
 
-            if decision.route == OmniRoute.IMAGE_VECTOR:
-                container, _ = encode_vector_image(
-                    img,
-                    quality=quality,
+            hf_ill = detect_high_freq_illusion_or_starfield(img)
+            raw_ill = encode_lossless_discrete_bytes(img) if hf_ill.get("is_illusion") else None
+            if raw_ill is not None and len(raw_ill) <= max(45_000, int(orig_bytes * 1.15)):
+                router_reason = "Optical illusion / Nyquist moire pattern detected -> Bit-Exact Lossless Guard"
+                header = OmniHeader(
+                    route=OmniRoute.IMAGE_DOCUMENT_UI,
+                    quality=100,
+                    width=img.width,
+                    height=img.height,
                     original_size_bytes=orig_bytes,
                     original_format=orig_fmt,
+                    model_id="omni-discrete-lossless-v1",
+                    extra={
+                        "engine": "discrete-lossless",
+                        "actual_engine": "OmniCodec Bit-Exact Optical-Illusion Guard",
+                        "lossless_discrete": True,
+                        "edge_guard": "optical_illusion_lossless",
+                        "has_alpha": bool(alpha_blob),
+                        "router_reason": router_reason,
+                        "router_confidence": 0.99,
+                    },
                 )
-                # Strict 4-way closed-loop vector fidelity guard: never let vtracer warp letters,
-                # erase clouds/gradients, or bloat SVG >30KB!
-                est_psnr = float(container.header.extra.get("estimated_psnr", 99.0))
-                worst_tile = float(container.header.extra.get("worst_tile_psnr", est_psnr))
-                nonflat_mae = float(container.header.extra.get("nonflat_mae", 0.0))
-                vec_bytes = len(container.to_bytes())
-                if (
-                    est_psnr < 31.0
-                    or worst_tile < 26.0
-                    or nonflat_mae > 32.0
-                    or vec_bytes > 25_000
-                    or (orig_bytes > 4096 and vec_bytes > orig_bytes * 0.85)
-                ):
-                    container, _ = encode_ui_image(
-                        img,
-                        quality=quality,
-                        original_size_bytes=orig_bytes,
-                        original_format=orig_fmt,
-                    )
-                    router_reason = (
-                        f"Vector fidelity guard triggered (PSNR={est_psnr:.1f}dB, worstTile={worst_tile:.1f}dB, "
-                        f"edgeMAE={nonflat_mae:.1f}, {vec_bytes//1024}KB) -> Crisp UI/Document Codec"
-                    )
-            elif decision.route == OmniRoute.IMAGE_DOCUMENT_UI:
-                container, _ = encode_ui_image(
-                    img,
-                    quality=quality,
-                    original_size_bytes=orig_bytes,
-                    original_format=orig_fmt,
-                )
-            elif decision.route == OmniRoute.IMAGE_ILLUSTRATION:
-                container, _ = encode_illustration_image(
-                    img,
-                    quality=quality,
-                    original_size_bytes=orig_bytes,
-                    original_format=orig_fmt,
-                )
+                container = OmniContainer(header=header)
+                container.add_chunk(ChunkType.BASE_SCAFFOLD, raw_ill, compress=False)
             else:
-                hf_ill = detect_high_freq_illusion_or_starfield(img)
-                raw_ill = encode_lossless_discrete_bytes(img) if hf_ill.get("is_illusion") else None
-                if raw_ill is not None and len(raw_ill) <= max(45_000, int(orig_bytes * 1.15)):
-                    router_reason = "Optical illusion / Nyquist moire pattern detected -> Bit-Exact Lossless Guard"
-                    header = OmniHeader(
-                        route=OmniRoute.IMAGE_DOCUMENT_UI,
-                        quality=100,
-                        width=img.width,
-                        height=img.height,
-                        original_size_bytes=orig_bytes,
-                        original_format=orig_fmt,
-                        model_id="omni-discrete-lossless-v1",
-                        extra={
-                            "engine": "discrete-lossless",
-                            "actual_engine": "OmniCodec Bit-Exact Optical-Illusion Guard",
-                            "lossless_discrete": True,
-                            "edge_guard": "optical_illusion_lossless",
-                            "has_alpha": bool(alpha_blob),
-                            "router_reason": router_reason,
-                            "router_confidence": 0.99,
-                        },
-                    )
-                    container = OmniContainer(header=header)
-                    container.add_chunk(ChunkType.BASE_SCAFFOLD, raw_ill, compress=False)
-                else:
-                    container, _ = encode_photo_image(
-                        img,
-                        quality=quality,
-                        target_kb=target_kb,
-                        engine=photo_engine,
-                        prompt=prompt,
-                        enable_roi=enable_roi,
-                        original_size_bytes=orig_bytes,
-                        original_format=orig_fmt,
-                        edge_flags=edge_meta,
-                    )
+                container, _ = encode_photo_image(
+                    img,
+                    quality=quality,
+                    target_kb=target_kb,
+                    engine=photo_engine,
+                    prompt=prompt,
+                    enable_roi=enable_roi,
+                    original_size_bytes=orig_bytes,
+                    original_format=orig_fmt,
+                    edge_flags=edge_meta,
+                )
 
             if alpha_blob:
                 container.add_chunk(ChunkType.ALPHA_MASK, alpha_blob, compress=False)
                 container.header.extra["has_alpha"] = True
+            icc_blob = img.info.get("icc_profile")
+            if icc_blob:
+                container.add_chunk(ChunkType.ICC_PROFILE, icc_blob, compress=True)
+                container.header.extra["has_icc_profile"] = True
             if qr_boxes:
                 qr_blob, qr_meta = pack_lossless_qr_patches(img, qr_boxes)
                 if qr_blob:
@@ -291,6 +251,8 @@ def decompress_file(
 
     extra: dict[str, Any] = {}
 
+    icc_blob = container.get_chunk(ChunkType.ICC_PROFILE)
+
     def _save_img(im: Image.Image, dst: Path) -> None:
         if dst.suffix.lower() == ".svg":
             raise ValueError(
@@ -304,37 +266,25 @@ def decompress_file(
                 im = bg
             else:
                 im = im.convert("RGB")
-        im.save(dst)
-
-    if route == OmniRoute.IMAGE_VECTOR:
-        img, svg_text = decode_vector_image(container, scale=scale)
-        img = apply_lossless_patches(img, container.get_chunk(ChunkType.LOSSLESS_PATCHES))
-        img = restore_alpha_channel(img, container.get_chunk(ChunkType.ALPHA_MASK))
-        if out_p.suffix.lower() == ".svg":
-            out_p.write_text(svg_text, encoding="utf-8")
+        if icc_blob:
+            im.info["icc_profile"] = icc_blob
+            im.save(dst, icc_profile=icc_blob)
         else:
-            _save_img(img, out_p)
-        extra["scalable"] = True
+            im.save(dst)
 
-    elif route == OmniRoute.IMAGE_DOCUMENT_UI:
+    if route == OmniRoute.IMAGE_DOCUMENT_UI:
         if container.header.extra.get("lossless_discrete"):
             raw_d = container.get_chunk(ChunkType.BASE_SCAFFOLD)
             if raw_d is None:
                 raise ValueError("Missing lossless discrete chunk")
             img = Image.open(io.BytesIO(raw_d)).convert("RGB")
         else:
-            img = decode_ui_image(container)
+            img, _ = decode_photo_image(container, engine_override=photo_engine_override)
             img = apply_lossless_patches(img, container.get_chunk(ChunkType.LOSSLESS_PATCHES))
         img = restore_alpha_channel(img, container.get_chunk(ChunkType.ALPHA_MASK))
         _save_img(img, out_p)
 
-    elif route == OmniRoute.IMAGE_ILLUSTRATION:
-        img = decode_illustration_image(container)
-        img = apply_lossless_patches(img, container.get_chunk(ChunkType.LOSSLESS_PATCHES))
-        img = restore_alpha_channel(img, container.get_chunk(ChunkType.ALPHA_MASK))
-        _save_img(img, out_p)
-
-    elif route == OmniRoute.IMAGE_PHOTO:
+    elif route in {OmniRoute.IMAGE_PHOTO, OmniRoute.IMAGE_ILLUSTRATION, OmniRoute.IMAGE_VECTOR}:
         img, _layer1 = decode_photo_image(container, engine_override=photo_engine_override)
         img = apply_lossless_patches(img, container.get_chunk(ChunkType.LOSSLESS_PATCHES))
         img = restore_alpha_channel(img, container.get_chunk(ChunkType.ALPHA_MASK))
@@ -374,6 +324,39 @@ def inspect_file(omni_path: str | Path) -> dict[str, Any]:
     return container.inspect_dict(total_bytes=p.stat().st_size)
 
 
+def make_standard_default_baseline(
+    image: Image.Image,
+    fmt: str = "JPEG",
+) -> tuple[Image.Image, bytes, int]:
+    """Encode an image using standard real-world default settings (preserving ICC profile!).
+
+    - JPEG: quality=85, subsampling=0 (standard camera/web high-quality default)
+    - WEBP: quality=80 (standard WebP default)
+    - AVIF: quality=63, speed=8 (standard AVIF default)
+    """
+    icc = image.info.get("icc_profile")
+    rgb = image.convert("RGB")
+    f_up = fmt.upper()
+    buf = io.BytesIO()
+    save_kw: dict[str, Any] = {}
+    if icc:
+        save_kw["icc_profile"] = icc
+    if f_up == "AVIF":
+        q_def = 63
+        rgb.save(buf, format="AVIF", quality=q_def, speed=8, **save_kw)
+    elif f_up == "WEBP":
+        q_def = 80
+        rgb.save(buf, format="WEBP", quality=q_def, method=4, **save_kw)
+    else:
+        q_def = 85
+        rgb.save(buf, format="JPEG", quality=q_def, subsampling=0, optimize=True, progressive=True, **save_kw)
+    raw = buf.getvalue()
+    decoded = Image.open(io.BytesIO(raw)).convert("RGB")
+    if icc:
+        decoded.info["icc_profile"] = icc
+    return decoded, raw, q_def
+
+
 def make_matched_size_baseline(
     image: Image.Image,
     target_bytes: int,
@@ -383,6 +366,7 @@ def make_matched_size_baseline(
 
     Uses fast encoder presets and fewer iterations for AVIF so Web Studio stays snappy.
     """
+    icc = image.info.get("icc_profile")
     rgb = image.convert("RGB")
     is_avif = fmt.upper() == "AVIF"
     lo, hi = 1, 95
@@ -390,16 +374,17 @@ def make_matched_size_baseline(
     best_bytes = b""
     best_q = 1
     best_diff = 10**12
+    save_kw: dict[str, Any] = {"icc_profile": icc} if icc else {}
 
     for _ in range(iters):
         mid = (lo + hi) // 2
         buf = io.BytesIO()
         if is_avif:
-            rgb.save(buf, format="AVIF", quality=mid, speed=10)
+            rgb.save(buf, format="AVIF", quality=mid, speed=10, **save_kw)
         elif fmt.upper() == "WEBP":
-            rgb.save(buf, format="WEBP", quality=mid, method=1)
+            rgb.save(buf, format="WEBP", quality=mid, method=1, **save_kw)
         else:
-            rgb.save(buf, format="JPEG", quality=mid, optimize=True, progressive=True)
+            rgb.save(buf, format="JPEG", quality=mid, optimize=True, progressive=True, **save_kw)
         raw = buf.getvalue()
         diff = abs(len(raw) - target_bytes)
         if diff < best_diff:
@@ -412,4 +397,6 @@ def make_matched_size_baseline(
             lo = min(hi, mid + 1)
 
     decoded = Image.open(io.BytesIO(best_bytes)).convert("RGB")
+    if icc:
+        decoded.info["icc_profile"] = icc
     return decoded, best_bytes, best_q

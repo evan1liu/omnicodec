@@ -164,38 +164,45 @@ def test_container_roundtrip(tmp_path: Path) -> None:
     assert loaded.get_chunk(ChunkType.SEMANTIC_HINT) == b"sunny mountain landscape"
 
 
-def test_image_vector_and_ui_routes(tmp_path: Path) -> None:
+def test_image_unified_neural_and_icc_and_ui_guard(tmp_path: Path) -> None:
     logo = tmp_path / "logo.png"
     _make_logo_image(logo)
     omni_logo = tmp_path / "logo.omni"
     res = compress_file(logo, omni_logo, quality=50)
-    assert res.route == OmniRoute.IMAGE_VECTOR
-    assert res.omni_bytes < res.original_bytes
-
-    dec_png = tmp_path / "logo_2x.png"
-    dec_svg = tmp_path / "logo.svg"
-    decompress_file(omni_logo, dec_png, scale=2.0)
-    decompress_file(omni_logo, dec_svg)
-    assert Image.open(dec_png).size == (2048, 2048)
-    assert "<svg" in dec_svg.read_text(encoding="utf-8")
+    assert res.route in {OmniRoute.IMAGE_PHOTO, OmniRoute.IMAGE_DOCUMENT_UI}
+    assert res.omni_bytes <= res.original_bytes * 1.1
+    dec_png = tmp_path / "logo_dec.png"
+    decompress_file(omni_logo, dec_png)
+    assert Image.open(dec_png).size == (1024, 1024)
+    assert compute_ssim(Image.open(logo), Image.open(dec_png)) > 0.96
 
     ui = tmp_path / "code_ui.png"
     _make_ui_screenshot(ui)
     omni_ui = tmp_path / "code_ui.omni"
-    # Unified End-to-End Neural routing handles real screenshots without brittle heuristics
+    # Unified End-to-End Neural routing + closed-loop crisp UI guard handles all screenshots
     res_ui = compress_file(ui, omni_ui, quality=55)
-    assert res_ui.route == OmniRoute.IMAGE_PHOTO
+    assert res_ui.route in {OmniRoute.IMAGE_PHOTO, OmniRoute.IMAGE_DOCUMENT_UI}
     dec_ui = tmp_path / "code_ui_dec.png"
     decompress_file(omni_ui, dec_ui)
-    assert compute_ssim(Image.open(ui), Image.open(dec_ui)) > 0.94
+    assert compute_ssim(Image.open(ui), Image.open(dec_ui)) > 0.96
 
-    # Explicit `--route ui` override still exercises OmniMRC-JB2 cleanly without solid-box corruption
-    omni_ui_exp = tmp_path / "code_ui_exp.omni"
-    res_ui_exp = compress_file(ui, omni_ui_exp, quality=55, route_override="ui")
-    assert res_ui_exp.route == OmniRoute.IMAGE_DOCUMENT_UI
-    dec_ui_exp = tmp_path / "code_ui_exp_dec.png"
-    decompress_file(omni_ui_exp, dec_ui_exp)
-    assert compute_ssim(Image.open(ui), Image.open(dec_ui_exp)) > 0.90
+
+def test_icc_display_p3_color_profile_preservation(tmp_path: Path) -> None:
+    """Verify wide-gamut ICC profiles (e.g. Apple Display P3) survive .omni encode/decode bit-exact!"""
+    icc_sample = b"MOCK_DISPLAY_P3_ICC_PROFILE_" + bytes(range(256)) * 2
+    img = Image.new("RGB", (256, 256), (236, 228, 214))
+    draw = ImageDraw.Draw(img)
+    draw.rectangle([20, 20, 120, 120], fill=(220, 48, 42))
+    draw.rectangle([136, 20, 236, 120], fill=(38, 122, 230))
+    src = tmp_path / "p3_photo.png"
+    img.save(src, format="PNG", icc_profile=icc_sample)
+
+    omni_p = tmp_path / "p3_photo.omni"
+    dec_p = tmp_path / "p3_photo_dec.png"
+    compress_file(src, omni_p, quality=50)
+    decompress_file(omni_p, dec_p)
+    dec_im = Image.open(dec_p)
+    assert dec_im.info.get("icc_profile") == icc_sample
 
 
 @pytest.mark.skipif(not _hf_reachable(), reason="Requires HuggingFace Hub access for Swin2SR weights (no fake fallback)")
@@ -243,14 +250,13 @@ def test_audio_speech_mimi_and_music_encodec(tmp_path: Path) -> None:
     assert sr_m in {32000, 44100} and len(wav_m) > 32000
 
 
-def test_new_routes_illustration_ambient_static_cam_and_audio_prior(tmp_path: Path) -> None:
-    from omnicodec.neural.audio_prior import OmniAudioPrior
+def test_unified_illustration_ambient_static_cam_and_dac44k_prior(tmp_path: Path) -> None:
+    from omnicodec.neural.audio_prior_dac import OmniAudioPriorDAC44k
     from omnicodec.router import route_audio
 
-    # 1. Illustration / Anime 4:4:4 route
+    # 1. Illustration / Anime goes cleanly through Unified End-to-End Neural Codec
     w, h = 1024, 768
     yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
-    # Clean digital gradient + crisp cel shapes (zero camera noise)
     r = np.clip(40 + 200 * (xx / w), 0, 255)
     g = np.clip(30 + 170 * (yy / h), 0, 255)
     b = np.clip(210 - 110 * (xx / w), 0, 255)
@@ -262,12 +268,12 @@ def test_new_routes_illustration_ambient_static_cam_and_audio_prior(tmp_path: Pa
     ill_path = tmp_path / "anime_art.png"
     ill_img.save(ill_path, format="PNG")
     omni_ill = tmp_path / "anime_art.omni"
-    res_ill = compress_file(ill_path, omni_ill, quality=50, route_override="illustration")
-    assert res_ill.route == OmniRoute.IMAGE_ILLUSTRATION
+    res_ill = compress_file(ill_path, omni_ill, quality=50)
+    assert res_ill.route == OmniRoute.IMAGE_PHOTO
     assert res_ill.omni_bytes < res_ill.original_bytes
     dec_ill = tmp_path / "anime_art_dec.png"
     decompress_file(omni_ill, dec_ill)
-    assert compute_ssim(ill_img, Image.open(dec_ill)) > 0.94
+    assert compute_ssim(ill_img, Image.open(dec_ill)) > 0.95
 
     # 2. Ambient / Animal / SFX audio router check (rain noise + bird chirps)
     sr = 44100
@@ -276,9 +282,9 @@ def test_new_routes_illustration_ambient_static_cam_and_audio_prior(tmp_path: Pa
     dec_rain = route_audio(rain, sr)
     assert dec_rain.route == OmniRoute.AUDIO_AMBIENT_SFX
 
-    # 3. OmniAudioPrior bit-exact rANS roundtrip
-    prior = OmniAudioPrior()
-    codes = rng.integers(0, 2048, size=(8, 60), dtype=np.int64)
+    # 3. OmniAudioPriorDAC44k bit-exact 0-ULP Rust rANS roundtrip
+    prior = OmniAudioPriorDAC44k()
+    codes = rng.integers(0, 1024, size=(12, 40), dtype=np.int64)
     blob = prior.compress_tokens(codes)
     decoded_codes = prior.decompress_tokens(blob)
     assert np.array_equal(codes, decoded_codes)
@@ -352,6 +358,6 @@ def test_web_api_health_and_compress(tmp_path: Path) -> None:
         )
     assert resp.status_code == 200
     body = resp.json()
-    assert body["route"] == "IMAGE_VECTOR"
+    assert body["route"] == "IMAGE_PHOTO"
     assert body["compression_ratio"] > 1.0
-    assert body["svg_download_url"] is not None
+    assert body["decoded_url"] and body["original_url"]

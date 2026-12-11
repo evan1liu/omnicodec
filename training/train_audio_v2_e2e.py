@@ -450,10 +450,10 @@ def main() -> None:
             n_min = min(wav_b.shape[-1], x_hat.shape[-1])
             l_stft = stft_loss_fn(wav_b[..., :n_min], x_hat[..., :n_min])
             l_wav = F.l1_loss(wav_b[..., :n_min].float(), x_hat[..., :n_min].float())
-            # Exact Descript-scale reconstruction + full-speed prior NLL + ramped gentle DAC entropy term (ZERO collapse!)
+            # Strict 99%-indistinguishable audio reconstruction: preserve full studio clarity & shimmer!
             loss = (
-                2.0 * l_stft
-                + 20.0 * l_wav
+                2.5 * l_stft
+                + 28.0 * l_wav
                 + 0.25 * vq_loss
                 + avg_prior_bits
                 + lam_cur * avg_soft_bits
@@ -480,9 +480,9 @@ def main() -> None:
         if ep == 1 or ep % 2 == 0 or ep == args.epochs:
             val_m = eval_audio_v2_on_stocks(dac, prior, val_paths, device)
             print(f"    >>> VAL REAL Rust rANS: {val_m} (vs baseline {base_m})", flush=True)
-            # Strict 99%-indistinguishable audio quality gate (BOTH spectral error AND waveform SI-SDR clarity!)
-            spec_ok = val_m["log_spec_l1"] <= base_m["log_spec_l1"] + 0.010
-            sdr_ok = val_m["si_sdr_db"] >= base_m["si_sdr_db"] - 3.5
+            # Strict 99%-indistinguishable audio quality gate (MAX -0.6 dB SI-SDR & +0.0025 spectral error!)
+            spec_ok = val_m["log_spec_l1"] <= base_m["log_spec_l1"] + 0.0025
+            sdr_ok = val_m["si_sdr_db"] >= base_m["si_sdr_db"] - 0.60
             cur_score = val_m["real_rans_kbps"] - 0.35 * val_m["si_sdr_db"]
             improved = (val_m["real_rans_kbps"] < best_kbps) or (
                 args.resume_v2 and val_m["real_rans_kbps"] <= best_kbps + 0.15 and cur_score < best_score - 0.05

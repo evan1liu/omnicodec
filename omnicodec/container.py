@@ -65,6 +65,7 @@ class ChunkType(IntEnum):
     EXTRA_BLOB = 10
     ALPHA_MASK = 11
     LOSSLESS_PATCHES = 12
+    ICC_PROFILE = 13
 
 
 class ChunkCompression(IntEnum):
