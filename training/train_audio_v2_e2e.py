@@ -74,21 +74,26 @@ def prepare_wav_corpus(max_clips: int = 10000, clip_sec: float = 2.0) -> tuple[l
 
     from datasets import load_dataset
 
+    def _unpack_hf_audio(au: Any) -> tuple[np.ndarray, int] | None:
+        if isinstance(au, dict) and "array" in au:
+            return np.asarray(au["array"], dtype=np.float32), int(au.get("sampling_rate", 44100))
+        if au is not None and hasattr(au, "get_all_samples"):
+            sm = au.get_all_samples()
+            arr = sm.data.cpu().numpy()
+            if arr.ndim == 2:
+                arr = arr.T
+            return arr.astype(np.float32), int(sm.sample_rate)
+        return None
+
     # 1. Real Uncompressed Studio Master Music (MUSDB18-HQ 44.1 kHz stems & mixes!)
     if max_clips >= 15000:
         mus_cap = int(max_clips * 0.25)
         try:
             ds = load_dataset("danjacobellis/musdb18HQ", split="train", streaming=True)
             for ex in ds:
-                au = ex.get("audio")
-                if isinstance(au, dict) and "array" in au:
-                    _add(np.asarray(au["array"], dtype=np.float32), int(au.get("sampling_rate", 44100)), mus_cap)
-                elif au is not None and hasattr(au, "get_all_samples"):
-                    sm = au.get_all_samples()
-                    arr = sm.data.cpu().numpy()
-                    if arr.ndim == 2:
-                        arr = arr.T
-                    _add(arr.astype(np.float32), int(sm.sample_rate), mus_cap)
+                got = _unpack_hf_audio(ex.get("audio"))
+                if got is not None:
+                    _add(got[0], got[1], mus_cap)
                 if len(clips) >= mus_cap:
                     break
         except Exception as e:
@@ -100,15 +105,9 @@ def prepare_wav_corpus(max_clips: int = 10000, clip_sec: float = 2.0) -> tuple[l
         try:
             ds = load_dataset("amaai-lab/JamendoMaxCaps", split="train", streaming=True)
             for ex in ds:
-                au = ex.get("audio")
-                if isinstance(au, dict) and "array" in au:
-                    _add(np.asarray(au["array"], dtype=np.float32), int(au.get("sampling_rate", 44100)), jam_cap)
-                elif au is not None and hasattr(au, "get_all_samples"):
-                    sm = au.get_all_samples()
-                    arr = sm.data.cpu().numpy()
-                    if arr.ndim == 2:
-                        arr = arr.T
-                    _add(arr.astype(np.float32), int(sm.sample_rate), jam_cap)
+                got = _unpack_hf_audio(ex.get("audio"))
+                if got is not None:
+                    _add(got[0], got[1], jam_cap)
                 if len(clips) >= jam_cap:
                     break
         except Exception as e:
@@ -124,7 +123,9 @@ def prepare_wav_corpus(max_clips: int = 10000, clip_sec: float = 2.0) -> tuple[l
         try:
             ds = load_dataset("openslr/librispeech_asr", cfg, split=spl, streaming=True)
             for ex in ds:
-                _add(np.asarray(ex["audio"]["array"], dtype=np.float32), int(ex["audio"]["sampling_rate"]), sp_cap)
+                got = _unpack_hf_audio(ex.get("audio"))
+                if got is not None:
+                    _add(got[0], got[1], sp_cap)
                 if len(clips) >= sp_cap:
                     break
         except Exception as e:
@@ -136,7 +137,9 @@ def prepare_wav_corpus(max_clips: int = 10000, clip_sec: float = 2.0) -> tuple[l
     try:
         ds = load_dataset("ashraq/esc50", split="train", streaming=True)
         for ex in ds:
-            _add(np.asarray(ex["audio"]["array"], dtype=np.float32), int(ex["audio"]["sampling_rate"]), esc_cap)
+            got = _unpack_hf_audio(ex.get("audio"))
+            if got is not None:
+                _add(got[0], got[1], esc_cap)
             if len(clips) >= esc_cap:
                 break
     except Exception as e:

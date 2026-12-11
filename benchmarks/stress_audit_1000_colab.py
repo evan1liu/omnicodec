@@ -534,6 +534,20 @@ def run_audio_audit(target_clips: int = 600) -> dict[str, Any]:
         if p.is_file() and not p.name.startswith("._"):
             pool.append(("stock_audio", p))
 
+    def _unpack_hf_audio(au: Any) -> tuple[np.ndarray, int] | None:
+        if isinstance(au, dict) and "array" in au:
+            arr = np.asarray(au["array"], dtype=np.float32)
+            if arr.ndim == 2 and arr.shape[0] <= 2 and arr.shape[1] > 1024:
+                arr = arr.T
+            return arr, int(au.get("sampling_rate", 44100))
+        if au is not None and hasattr(au, "get_all_samples"):
+            sm = au.get_all_samples()
+            arr = sm.data.cpu().numpy()
+            if arr.ndim == 2:
+                arr = arr.T
+            return arr.astype(np.float32), int(sm.sample_rate)
+        return None
+
     # 1. Real 44.1 kHz Stereo Studio Music (MUSDB18-HQ + JamendoMaxCaps)
     try:
         from datasets import Audio, load_dataset
@@ -542,15 +556,15 @@ def run_audio_audit(target_clips: int = 600) -> dict[str, Any]:
                 ds = load_dataset(ds_name, split="train", streaming=True).cast_column("audio", Audio(sampling_rate=44100, mono=False))
                 cnt = 0
                 for ex in ds:
-                    a = ex.get("audio") or {}
-                    arr = np.asarray(a.get("array", []), dtype=np.float32)
-                    if arr.ndim == 2 and arr.shape[0] <= 2 and arr.shape[1] > 44100:
-                        arr = arr.T
-                    if len(arr) < 44100 * 2:
+                    got = _unpack_hf_audio(ex.get("audio"))
+                    if got is None:
                         continue
-                    clip = arr[: 44100 * 4]
+                    arr, sr_a = got
+                    if len(arr) < sr_a * 2:
+                        continue
+                    clip = arr[: sr_a * 4]
                     wp = td / f"{cat}_{cnt:03d}.wav"
-                    sf.write(str(wp), np.clip(clip, -1.0, 1.0), 44100, subtype="PCM_16")
+                    sf.write(str(wp), np.clip(clip, -1.0, 1.0), sr_a, subtype="PCM_16")
                     pool.append((cat, wp))
                     cnt += 1
                     if cnt >= lim:
@@ -566,9 +580,12 @@ def run_audio_audit(target_clips: int = 600) -> dict[str, Any]:
         ds_esc = load_dataset("ashraq/esc50", split="train", streaming=True)
         cnt_e = 0
         for ex in ds_esc:
-            a = ex["audio"]
+            got = _unpack_hf_audio(ex.get("audio"))
+            if got is None:
+                continue
+            arr, sr_a = got
             wp = td / f"esc_{cnt_e:03d}_{ex.get('category', 'sfx')}.wav"
-            sf.write(str(wp), np.asarray(a["array"], dtype=np.float32), int(a["sampling_rate"]), subtype="PCM_16")
+            sf.write(str(wp), np.clip(arr, -1.0, 1.0), sr_a, subtype="PCM_16")
             pool.append((f"esc_{ex.get('category', 'sfx')}", wp))
             cnt_e += 1
             if cnt_e >= 150:
@@ -582,10 +599,13 @@ def run_audio_audit(target_clips: int = 600) -> dict[str, Any]:
         ds_sp = load_dataset("openslr/librispeech_asr", "clean", split="validation", streaming=True)
         cnt_s = 0
         for ex in ds_sp:
-            a = ex["audio"]
-            w = np.asarray(a["array"], dtype=np.float32)[: int(a["sampling_rate"]) * 5]
+            got = _unpack_hf_audio(ex.get("audio"))
+            if got is None:
+                continue
+            arr, sr_a = got
+            w = arr[: sr_a * 5]
             wp = td / f"speech_{cnt_s:03d}.wav"
-            sf.write(str(wp), w, int(a["sampling_rate"]), subtype="PCM_16")
+            sf.write(str(wp), np.clip(w, -1.0, 1.0), sr_a, subtype="PCM_16")
             pool.append(("librispeech", wp))
             cnt_s += 1
             if cnt_s >= 140:
@@ -706,13 +726,33 @@ def run_video_audit(target_videos: int = 250) -> dict[str, Any]:
         if p.is_file() and not p.name.startswith("._"):
             pool.append(("stock_vid", p))
 
-    # Pull real cinema clips cached by Stage 3 video training (if present) or build real multi-frame clips from cached real photos/UI
+    # Pull real cinema clips cached by Stage 3 video training (.mp4 or 7-frame .npz sequences)
     vid_cache = Path("train_cache_video")
     if vid_cache.exists():
         real_mp4s = sorted(vid_cache.rglob("*.mp4"))
         random.Random(2026).shuffle(real_mp4s)
         for p in real_mp4s[:150]:
             pool.append(("real_cinema_vid", p))
+        if len(pool) < 120:
+            real_npzs = sorted(list((vid_cache / "opensora_pexels").glob("*.npz")) + list((vid_cache / "pexels_videos").glob("*.npz")))
+            random.Random(2026).shuffle(real_npzs)
+            for idx_z, zp in enumerate(real_npzs[: max(0, 140 - len(pool))]):
+                try:
+                    frs = np.load(zp)["frames"]
+                    if frs.ndim == 4 and len(frs) >= 7:
+                        h, w = frs.shape[1] & ~1, frs.shape[2] & ~1
+                        vp = td / f"real_cinema_{idx_z:03d}.mp4"
+                        cmd = ["ffmpeg", "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{w}x{h}", "-r", "12", "-i", "pipe:0", "-c:v", "libx264", "-crf", "16", "-pix_fmt", "yuv420p", str(vp)]
+                        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+                        assert proc.stdin is not None
+                        for fr in frs:
+                            proc.stdin.write(np.ascontiguousarray(fr[:h, :w]).tobytes())
+                        proc.stdin.close()
+                        proc.wait()
+                        if vp.exists() and vp.stat().st_size > 1000:
+                            pool.append(("real_cinema_vid", vp))
+                except Exception:
+                    continue
 
     # Synthesize diverse high-fidelity 2-second test videos covering all remaining scenarios to reach >= 250 videos!
     n_extra = max(60, target_videos - len(pool))
