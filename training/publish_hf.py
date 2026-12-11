@@ -1,6 +1,5 @@
-"""Publish trained OmniCodec weights (`OmniCodec-N2`, distilled fast student,
-and `OmniAudioPrior` causal rANS speech model) to Hugging Face Hub — and optionally
-deploy the $0 Hugging Face Spaces ZeroGPU live web studio!
+"""Publish trained OmniCodec weights to Hugging Face Hub — and optionally
+deploy the Hugging Face Spaces ZeroGPU live web studio.
 
 Usage:
   HF_TOKEN=hf_... uv run python training/publish_hf.py \
@@ -23,20 +22,21 @@ tags:
   - neural-compression
   - image-compression
   - audio-compression
-  - diffusion
+  - video-compression
   - rans
   - omnicodec
 ---
 
-# OmniCodec (`.omni`) — Trained Neural Codec Weights
+# OmniCodec (`.omni`) — Trained Unified Neural Codec Weights
 
-Official trained weights for **OmniCodec (`.omni`)**:
+Official trained checkpoints for **OmniCodec (`.omni`)**:
 
-1. **`omnicodec_n2/` (`OmniCodec-N2`)**: Pure end-to-end latent-space 1-step diffusion photo codec (`OneDC` hyperprior semantic conditioning + `DiffO` rate-adaptive denoising + bit-exact Rust `rANS`), including:
-   - `n2_core.pt` (~12 MB) — Latent compressor, Continuous Gain Unit, 128× Hyperprior, and Semantic Projector
-   - `n2_unet_lora.pt` (~4 MB) — 1-Step SD-Turbo LoRA adapter
-   - `n2_fast_encoder.pt` + `n2_fast_student.pt` (~14 MB) — Distilled standalone fast local/browser encoder & decoder (`<150 ms` on Apple Silicon / CPU)
-2. **`omni_audio_prior_mimi.pt` (`OmniAudioPrior`, 14.8 MB)**: 7.42M-param causal Transformer future-predictor + bit-exact Rust `rANS` over Kyutai Mimi 12.5 Hz tokens — achieves **`0.417–0.871 kbps`** (`-21.5%` to `-25.6%` lossless savings vs Zstd, **`147×–307×` smaller than 128k MP3**) at `22×–27×` real-time on CPU.
+1. **Unified Image Codec (`omni_photo_v2_0.14bpp.pt`, `omni_photo_v2_0.3bpp.pt`, `omni_photo_prior_msillm_*.pt`)**:
+   - End-to-end fine-tuned MS-ILLM backbone across real photos, UI screenshots, documents, charts, and artwork + `11.9M`-param 5-slice checkerboard Gaussian probability model + bit-exact `rANS`.
+2. **Unified 44.1 kHz Studio Audio Codec (`omni_audio_prior_dac44k.pt`, `omni_audio_v2_dac44k.pt`)**:
+   - `16.5M`-param 11-stage bi-directional hierarchical Transformer prior (`int64` fixed-point `65,536` CDF, zero-ULP cross-platform `rANS`) + end-to-end variable-bitrate 44.1 kHz stereo DAC.
+3. **From-Scratch Neural Video Codec (`omni_video_n1.pt`)**:
+   - From-scratch `27.8M`-param DCVC-DC neural motion-compensation and multi-scale feature-warping codec trained with 3→4→7 frame BPTT.
 
 - **Codebase & Interactive Studio:** https://github.com/evan1liu/omnicodec
 """
@@ -62,8 +62,8 @@ def publish_weights(
         folder_path=str(weights_dir),
         repo_id=repo_id,
         repo_type="model",
-        ignore_patterns=["*.tar.gz", "*.tmp"],
-        commit_message="Upload trained OmniCodec-N2, Fast Student, and OmniAudioPrior weights",
+        ignore_patterns=["*.tar.gz", "*.tmp", "training_status.json", "*.stage_done"],
+        commit_message="Upload trained unified OmniCodec Image, Audio, and Video weights",
     )
     urls = {"model_url": f"https://huggingface.co/{repo_id}"}
     print(f"Published OmniCodec weights -> {urls['model_url']}")

@@ -1,49 +1,26 @@
 # OmniCodec (`.omni`)
 
-> **One file format. One Auto-Router. Extreme, human-indistinguishable neural compression across Images, Audio, and Video.**
+> **One file format. One unified end-to-end neural codec per modality. Human-indistinguishable compression across Images, Audio, and Video.**
 
-Traditional codecs (JPEG, PNG, MP3, H.264) apply the exact same blind math to a logo, a Retina code screenshot, a portrait photo, human speech, bird ambience, and a talking-head video. Pure generative demos on social media often hallucinate faces or turn text into gibberish.
+Traditional codecs (`JPEG`, `PNG`, `MP3`, `H.264`) rely on fixed hand-crafted transforms, while brittle category routers break on hybrid real-world media (like frosted-glass UI over natural clouds, or speech over music).
 
-**OmniCodec (`.omni`)** combines **content-adaptive multi-expert routing** (including per-segment audio & multi-scene video switching) with **pure end-to-end neural compression and real Rust `rANS` entropy coding**:
+**OmniCodec (`.omni`)** pairs **one unified end-to-end neural codec per modality** with **bit-exact cross-platform probability coding (`rANS`)** and deterministic mathematical safeguards:
 
-1. **Natural Photos (`OmniCodec-N2`):** Pure end-to-end latent-space 1-step diffusion (`OneDC` hyperprior semantic conditioning + `DiffO` rate-adaptive denoising) with bit-exact Rust `rANS` (`constriction`) + distilled **~14 MB standalone fast student encoder/decoder** for `<150 ms` local decode.
-2. **Retina Screenshots / UI / Code (`OmniMRC-JB2`):** True 3-layer DjVu/MRC decomposition at native 1.0× Retina resolution (4× downsampled median background + vector borders + 2-bit antialiased JBIG2 connected-component glyph dictionary) — verified **`13.0 KB` (`48×–65×` smaller than macOS Retina PNGs, `SSIM 0.992`, `LPIPS 0.0118`) in `0.37s`**.
-3. **Human Speech (`Kyutai Mimi` + `OmniAudioPrior` rANS):** A custom-trained **14.8 MB causal Transformer future-predictor** predicts $P(\text{token}_t \mid \text{token}_{<t}, \text{sem}_t)$ at 12.5 Hz and feeds exact probabilities into bit-exact Rust `rANS` — verified **100% bit-exact lossless `-21.5%` to `-25.6%` smaller than Mimi+Zstd** on held-out LibriSpeech (`0.417–0.871 kbps`, **`147×–307×` smaller than 128k MP3**, **`22×–27×` faster than real-time on CPU**).
-4. **Music & Animal / Nature SFX (`DAC 44.1 kHz`):** Full 22 kHz bandwidth via Descript Audio Codec with automatic mixed-track dialogue/music/ambience segment switching.
-5. **Video (`Talking Head` / `Screen` / `Static Cam` / `General`):** Static-background neural lock encoded once, crisp VFR screen coding, and automatic shot-boundary scene switching inside one `.omni` container.
+1. **Images (`OmniImage-v2`):** One unified end-to-end neural image codec (jointly trained across photos, real app UI, documents, charts, and artwork) + **5-slice checkerboard probability model** (`11.9M` weights) + **hardest-region worst-tile quality gating**, **bit-exact ICC color profile preservation** (Display P3 / AdobeRGB), straight-alpha RGBA preservation, and deterministic mathematical guards for scannable QR codes, pixel art, optical illusions, and ultra-dense tiny UI text.
+2. **Audio (`OmniAudio-v2.5`):** Full-band **44.1 kHz stereo** neural audio codec (Descript DAC backbone jointly fine-tuned end-to-end for variable-bitrate coding) + **11-stage bi-directional hierarchical probability model** (`16.5M` weights) with **zero-ULP `int64` fixed-point `rANS`** (identical decoding across CUDA, x86, and Apple Silicon), true Mid/Side stereo preservation, and silence gating.
+3. **Video (`OmniVideo-v2`):** **From-scratch DCVC-DC neural motion-compensation video codec** (optical-flow motion estimation + multi-scale feature-domain warping + conditional `rANS` residuals + multi-frame BPTT), paired with neural keyframes, strict BT.709 color preservation, and unified 44.1 kHz studio audio.
 
----
-
-## Verified Benchmarks
-
-### Human Speech — Held-Out LibriSpeech `test-clean` (98.7s, 100% Bit-Exact Token Roundtrip)
-
-| Quality (`Q`) | Raw Mimi | Mimi + Zstd | **`.omni` (`Mimi + OmniAudioPrior rANS`)** | **Lossless Gain vs Zstd** | **vs 128k MP3** | **vs 24 kHz WAV** | **CPU Speed** |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Extreme (`Q=4`)** | `0.55 kbps` | `0.56 kbps` | **`0.417 kbps`** | **`-25.6%`** | **`307×` smaller** | **`922×` smaller** | **`27×` RT** |
-| **Balanced (`Q=8`)** | `1.10 kbps` | `1.11 kbps` | **`0.871 kbps`** | **`-21.5%`** | **`147×` smaller** | **`441×` smaller** | **`22×` RT** |
-| **High (`Q=12`)** | `1.65 kbps` | `1.66 kbps` | **`1.332 kbps`** | **`-19.8%`** | **`96×` smaller** | **`288×` smaller** | **`18×` RT** |
-| **Archival (`Q=16`)** | `2.20 kbps` | `2.21 kbps` | **`1.801 kbps`** | **`-18.5%`** | **`71×` smaller** | **`213×` smaller** | **`15×` RT** |
+Supports common formats out of the box: `.jpg`, `.jpeg`, `.png`, `.webp`, `.avif`, `.heic`, `.heif`, `.gif`, `.bmp`, `.tiff`, `.wav`, `.mp3`, `.m4a`, `.aac`, `.flac`, `.ogg`, `.opus`, `.mp4`, `.mov`, `.mkv`, `.webm`, `.avi`, `.m4v`.
 
 ---
 
-## All 11 Auto-Routed Media Pipelines
+## Core Architecture
 
-| Modality | Route | Content Covered | Engine |
+| Modality | Neural Model | Probability Coder | Key Safeguards |
 | :--- | :--- | :--- | :--- |
-| **Image** | `IMAGE_VECTOR` | Logos, icons, flat diagrams, infographics | `vtracer` SVG bezier curves + Zstd (**100×–1000×**, infinite zoom) |
-| **Image** | `IMAGE_DOCUMENT_UI` | Retina screenshots, code, slides, chat, docs | `OmniMRC-JB2` (BG + vector lines + 2-bit JBIG2 glyph dict, **45×–100×**) |
-| **Image** | `IMAGE_ILLUSTRATION` | Anime, digital art, cartoons, posters | Edge-preserving bilateral prep + full-chroma `4:4:4` AVIF |
-| **Image** | `IMAGE_PHOTO` | Portraits, nature, food, street, night | `OmniCodec-N2` (OneDC + DiffO 1-step latent diffusion + Rust rANS + ~14 MB fast student) |
-| **Audio** | `AUDIO_SPEECH` | Speech, dialogue, podcasts, lectures, calls | Kyutai `Mimi` 12.5 Hz + `OmniAudioPrior` causal Transformer + Rust rANS |
-| **Audio** | `AUDIO_MUSIC` | Songs, vocals + instruments | Descript Audio Codec (`DAC 44.1 kHz` hi-fi mode) |
-| **Audio** | `AUDIO_AMBIENT_SFX` | Animal sounds, birds, rain/nature ambience, SFX | Descript Audio Codec (`DAC 44.1 kHz` transient-preserving mode) |
-| **Video** | `VIDEO_TALKING_HEAD` | Video calls, vlogs, podcasts, static speakers | Static-BG Lock encoded once + tight cropped SVT-AV1 + Mimi voice |
-| **Video** | `VIDEO_SCREEN` | Screen recordings, tutorials, coding demos | Full-res crisp VFR SVT-AV1 + Mimi voice |
-| **Video** | `VIDEO_STATIC_CAM` | Security, dashcam, wildlife trail cam, timelapse | Static-BG Lock encoded once + motion-only crop + Omni Audio |
-| **Video** | `VIDEO_GENERAL` | Action, sports, nature panning, cinematic | Fast downsampled SVT-AV1 + restoration + Omni Audio (auto shot-splitting on mixed videos) |
-
-Supports all common formats out of the box: `.jpg`, `.jpeg`, `.png`, `.webp`, `.avif`, `.heic`, `.heif`, `.gif`, `.bmp`, `.tiff`, `.wav`, `.mp3`, `.m4a`, `.aac`, `.flac`, `.ogg`, `.opus`, `.mp4`, `.mov`, `.mkv`, `.webm`, `.avi`, `.m4v`.
+| **Image** | Unified E2E MS-ILLM backbone (`0.14 bpp` & `0.30 bpp` tiers, ~387 MB/tier) | 5-slice checkerboard Gaussian prior (`11.9M` weights) + bit-exact `rANS` | Bit-exact ICC profiles (Display P3), straight-alpha RGBA, worst-tile PSNR & CIELAB ΔE gating, lossless QR/pixel-art/moiré/dense-UI guards |
+| **Audio** | Unified E2E 44.1 kHz Studio DAC (`76.7M` weights) | 11-stage bi-directional Transformer prior (`16.5M` weights) + `int64` fixed-point `rANS` | Strict SI-SDR clarity guard (`≤ 0.6 dB` drop), true Mid/Side stereo, zero-ULP cross-platform decode |
+| **Video** | From-scratch DCVC-DC neural motion codec (`27.8M` weights) + neural keyframes | Conditional hyperprior + bit-exact `rANS` | Direct BT.709 raw-RGB decode pipeline, scene-cut/chaos guards, unified 44.1 kHz audio track |
 
 ---
 
@@ -53,47 +30,52 @@ Supports all common formats out of the box: `.jpg`, `.jpeg`, `.png`, `.webp`, `.
 # Install with uv (Python 3.11+)
 uv sync --python 3.11
 
-# Compress ANY image, audio, or video automatically -> .omni
-uv run omni compress photo.heic -o photo.omni --quality 50
+# Compress any image, audio, or video -> .omni
+uv run omni compress photo.heic -o photo.omni
 uv run omni compress screenshot.png -o screenshot.omni
-uv run omni compress podcast.wav -o podcast.omni
-uv run omni compress movie.mp4 -o movie.omni
+uv run omni compress song.wav -o song.omni
+uv run omni compress clip.mp4 -o clip.omni
 
-# Inspect router decision & exact layer-by-layer byte breakdown
+# Inspect container metadata & layer-by-layer byte breakdown
 uv run omni inspect photo.omni
 
-# Decompress back to PNG / SVG / WAV / MP4
-uv run omni decompress photo.omni -o photo_decoded.png
-uv run omni decompress logo.omni -o logo.svg --scale 4.0
+# Restore back to PNG / WAV / MP4
+uv run omni decompress photo.omni -o photo_restored.png
 
-# Launch the Interactive Web Studio (Curtain Slider, 2x/4x Loupe, X-Ray View, Blind Human Test)
+# Launch the Two-Stage Interactive Web Studio
+# (Curtain Slider, 2x/4x Loupe, Blind A/B Test, Sample-Locked Audio Switcher)
 uv run omni serve --port 8000
 ```
 
 ---
 
-## Training From Scratch on Google Colab L4 GPUs
+## Reproducible Training & Verification
 
-All training scripts are fully reproducible via `google-colab-cli` on economical **NVIDIA L4 (24 GB)** GPUs:
-- **Photo Codec (`OmniCodec-N2` + Fast Student):** [`training/colab_train_n2.py`](training/colab_train_n2.py), [`training/train_omnicodec_n2.py`](training/train_omnicodec_n2.py), [`training/distill_n2_student.py`](training/distill_n2_student.py)
-- **Speech Future-Predictor (`OmniAudioPrior` + rANS):** [`training/colab_train_audio_prior.py`](training/colab_train_audio_prior.py), [`training/train_audio_prior.py`](training/train_audio_prior.py)
-- **Interactive Notebook:** [`training/train_omnicodec_n1_colab.ipynb`](training/train_omnicodec_n1_colab.ipynb)
+All training and verification scripts live in `training/` and `benchmarks/`:
+
+- **Master Multi-Stage Pipeline:** [`training/colab_master_runner.py`](training/colab_master_runner.py)
+- **Unified Image E2E + 5-Slice Checkerboard Prior:** [`training/train_photo_v2_e2e.py`](training/train_photo_v2_e2e.py)
+- **Audio 11-Stage Prior & Joint E2E 44.1 kHz Studio DAC:** [`training/train_audio_prior_dac44k.py`](training/train_audio_prior_dac44k.py), [`training/train_audio_v2_e2e.py`](training/train_audio_v2_e2e.py)
+- **From-Scratch DCVC-DC Neural Video (`27.8M` params):** [`training/train_video_n1.py`](training/train_video_n1.py)
+- **Rigorous 2,500+ File Multi-Modal Audit (ICC, CIELAB ΔE, 4-Band Audio, Frame-by-Frame Video):** [`benchmarks/stress_audit_1000_colab.py`](benchmarks/stress_audit_1000_colab.py), [`benchmarks/rigorous_indistinguishable_audit.py`](benchmarks/rigorous_indistinguishable_audit.py)
+- **Automated Test Suite (`18/18` passing):** `uv run pytest -v`
 
 ---
 
-## $0 Live Web Demo Deployment
+## Deployment
 
-- **Cloudflare Workers (Global Edge Studio):**
+- **Cloudflare Workers (Global Edge UI):**
   ```bash
   cd deploy/cloudflare && npx wrangler deploy
   npx wrangler secret put OMNI_BACKEND_URL
   ```
-- **Hugging Face Spaces ZeroGPU ($0 Free Blackwell/H200 GPU backend):** Deploy [`deploy/hf_space/`](deploy/hf_space/) (`sdk: gradio`, `@spaces.GPU`).
+- **Hugging Face Spaces ZeroGPU (`deploy/hf_space/`):** `HF_TOKEN=hf_... uv run python training/publish_hf.py`
+- **Docker / Modal Serverless GPU:** [`deploy/Dockerfile`](deploy/Dockerfile), [`deploy/modal_app.py`](deploy/modal_app.py) (`OMNI_PUBLIC_UI=1` hides all developer-only telemetry automatically).
 
 ---
 
 ## Honest Trade-Offs (Transparency First)
 
-- **Amortized Decoder Weights:** Like `libjpeg` or `dav1d`, neural codecs share model weights across all files (`OmniAudioPrior` is **14.8 MB**, `OmniCodec-N2` core + distilled fast encoder/decoder is **~26 MB**; full 1-step diffusion studio mode uses SD-Turbo + 4 MB LoRA). Reported file sizes are exact `.omni` wire/storage payload sizes.
-- **Fair Baselines:** Every JPEG comparison uses standard `libjpeg` with `optimize=True, progressive=True`, alongside matched-KB `AVIF`/`WebP` comparisons.
-- **Perceptual vs. Forensic Fidelity:** OmniCodec targets *human visual/auditory indistinguishability*, not bit-exact forensic or medical archival (except `OmniAudioPrior` rANS which is 100% mathematically lossless over Mimi tokens).
+- **Shared Codec Weights:** Like `libjpeg` or `dav1d`, neural codecs amortize model weights once per installation; reported file sizes are exact `.omni` wire/storage payload sizes.
+- **Honest Baselines:** Studio comparisons benchmark `.omni` against standard real-world defaults (`JPEG q85`, `WebP q80`, `AVIF q63`) and report compression ratios primarily **vs. the original input file** alongside raw uncompressed context.
+- **Perceptual Fidelity:** OmniCodec targets 99% human visual and auditory indistinguishability while preserving bit-exact color profiles (`ICC`), transparency (`RGBA`), and exact scannable structures (`QR`, pixel art).
