@@ -708,21 +708,29 @@ def train_omni_image_v3(
             )
 
         sc = _val_score(vk, vu, vm)
-        if sc < best_score or ep == 1:
+        is_best = (sc < best_score) or (ep == 1)
+        if is_best:
             best_score = min(best_score, sc)
-            extra_m = {
-                "epoch": ep,
-                "score": round(sc, 4),
-                "kodak24": vk,
-                "ui_docs": vu,
-                "multilingual": vm,
-                "baseline_kodak24": base_k,
-                "baseline_ui_docs": base_u,
-                "baseline_multilingual": base_m,
-            }
-            codec.save_checkpoint(OUT_CKPT, extra=extra_m)
-            OUT_CKPT.with_suffix(".metrics.json").write_text(json.dumps(extra_m, indent=2), encoding="utf-8")
-            print(f"    *** SAVED NEW BEST OmniImage-V3 Option B -> {OUT_CKPT} (score={sc:.4f}) ***", flush=True)
+        extra_m = {
+            "epoch": ep,
+            "score": round(sc, 4),
+            "best_score": round(best_score, 4),
+            "is_best": bool(is_best),
+            "kodak24": vk,
+            "ui_docs": vu,
+            "multilingual": vm,
+            "baseline_kodak24": base_k,
+            "baseline_ui_docs": base_u,
+            "baseline_multilingual": base_m,
+        }
+        # Rule R197: ALWAYS save the newest checkpoint every epoch so Studio stays live & zero progress is lost!
+        codec.save_checkpoint(OUT_CKPT, extra=extra_m)
+        OUT_CKPT.with_suffix(".metrics.json").write_text(json.dumps(extra_m, indent=2), encoding="utf-8")
+        if is_best:
+            codec.save_checkpoint(OUT_CKPT.with_suffix(".best.pt"), extra=extra_m)
+            print(f"    *** SAVED NEW BEST (Ep {ep}) OmniImage-V3 Option B -> {OUT_CKPT} (score={sc:.4f}) ***", flush=True)
+        else:
+            print(f"    *** SAVED LATEST (Ep {ep}) OmniImage-V3 Option B -> {OUT_CKPT} (score={sc:.4f}, best={best_score:.4f}) ***", flush=True)
 
     return OUT_CKPT
 

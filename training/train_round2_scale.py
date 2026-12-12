@@ -71,11 +71,12 @@ def main() -> None:
             True,
         ),
         (
-            "Round-2 Video N2 Everyday DCVC-DC Scale (27.8M + ColorVideoVDP Spatiotemporal, 50 ep)",
-            Path("models/omni_video_n2_round2.stage_done"),
+            "Round-2 Video DCVC-UF (HT-S, 81M) Everyday 320px Scale (ColorVideoVDP + SigLIP-2, 24 ep)",
+            Path("models/omni_video_uf_round2.stage_done"),
             [
-                sys.executable, "-u", "training/train_video_n1.py",
-                "--epochs", "50", "--epoch-size", "16000", "--batch-size", "16",
+                sys.executable, "-u", "training/train_video_dcvc_uf.py",
+                "--resume", "--epochs", "48", "--steps-per-epoch", "1800",
+                "--batch-size", "4", "--crop-size", "320", "--lr", "1.5e-5",
             ],
             True,
         ),

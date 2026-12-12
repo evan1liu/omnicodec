@@ -600,35 +600,49 @@ def main() -> None:
             flush=True,
         )
 
-        if ep == 1 or ep % 2 == 0 or ep == args.epochs:
-            val_m = eval_audio_v2_on_stocks(dac, prior, val_paths, device)
-            print(f"    >>> VAL REAL Rust rANS: {val_m} (vs baseline {base_m})", flush=True)
-            # Strict 99%-indistinguishable audio quality gate (MAX -0.6 dB SI-SDR & +0.0025 spectral error!)
-            spec_ok = val_m["log_spec_l1"] <= base_m["log_spec_l1"] + 0.0025
-            sdr_ok = val_m["si_sdr_db"] >= base_m["si_sdr_db"] - 0.60
-            cur_score = val_m["real_rans_kbps"] - 0.35 * val_m["si_sdr_db"]
-            improved = (val_m["real_rans_kbps"] < best_kbps) or (
-                args.resume_v2 and val_m["real_rans_kbps"] <= best_kbps + 0.15 and cur_score < best_score - 0.05
+        # Rule R197: Evaluate and save newest checkpoint EVERY epoch (while preserving .best.pt under strict 99% quality gate!)
+        val_m = eval_audio_v2_on_stocks(dac, prior, val_paths, device)
+        print(f"    >>> VAL REAL Rust rANS: {val_m} (vs baseline {base_m})", flush=True)
+        spec_ok = val_m["log_spec_l1"] <= base_m["log_spec_l1"] + 0.0025
+        sdr_ok = val_m["si_sdr_db"] >= base_m["si_sdr_db"] - 0.60
+        healthy = val_m["si_sdr_db"] >= base_m["si_sdr_db"] - 2.0 and val_m["log_spec_l1"] <= base_m["log_spec_l1"] + 0.010
+        cur_score = val_m["real_rans_kbps"] - 0.35 * val_m["si_sdr_db"]
+        improved = (val_m["real_rans_kbps"] < best_kbps) or (
+            args.resume_v2 and val_m["real_rans_kbps"] <= best_kbps + 0.15 and cur_score < best_score - 0.05
+        )
+        is_best = bool(spec_ok and sdr_ok and improved)
+        payload = {
+            "dac_state_dict": {k: v.detach().cpu().half() for k, v in dac.state_dict().items()},
+            "prior_config": prior_ck["config"],
+            "prior_state_dict": {k: v.detach().cpu().half() for k, v in prior.state_dict().items()},
+            "epoch": ep,
+            "metrics": val_m,
+            "baseline": base_m,
+            "is_best": is_best,
+        }
+        OUT_CKPT.parent.mkdir(parents=True, exist_ok=True)
+        # Always persist newest pass to latest backup so zero training progress is ever lost
+        latest_p = OUT_CKPT.with_suffix(".latest.pt")
+        tmp_lat = latest_p.with_suffix(".pt.tmp")
+        torch.save(payload, tmp_lat)
+        tmp_lat.replace(latest_p)
+        if healthy or is_best:
+            tmp_p = OUT_CKPT.with_suffix(OUT_CKPT.suffix + ".tmp")
+            torch.save(payload, tmp_p)
+            tmp_p.replace(OUT_CKPT)
+            OUT_CKPT.with_suffix(".metrics.json").write_text(
+                json.dumps({"epoch": ep, "is_best": is_best, **val_m, "baseline": base_m}, indent=2)
             )
-            if spec_ok and sdr_ok and improved:
-                best_kbps = min(best_kbps, val_m["real_rans_kbps"])
-                best_score = min(best_score, cur_score)
-                OUT_CKPT.parent.mkdir(parents=True, exist_ok=True)
-                tmp_p = OUT_CKPT.with_suffix(OUT_CKPT.suffix + ".tmp")
-                torch.save(
-                    {
-                        "dac_state_dict": {k: v.detach().cpu().half() for k, v in dac.state_dict().items()},
-                        "prior_config": prior_ck["config"],
-                        "prior_state_dict": {k: v.detach().cpu().half() for k, v in prior.state_dict().items()},
-                        "epoch": ep,
-                        "metrics": val_m,
-                        "baseline": base_m,
-                    },
-                    tmp_p,
-                )
-                tmp_p.replace(OUT_CKPT)
-                OUT_CKPT.with_suffix(".metrics.json").write_text(json.dumps({"epoch": ep, **val_m, "baseline": base_m}, indent=2))
-                print(f"    *** SAVED NEW BEST OmniAudio-v2 {OUT_CKPT} ({best_kbps:.2f} kbps, MSpecL1={val_m['log_spec_l1']:.4f}, SI-SDR={val_m['si_sdr_db']:.2f} dB) ***", flush=True)
+        if is_best:
+            best_kbps = min(best_kbps, val_m["real_rans_kbps"])
+            best_score = min(best_score, cur_score)
+            best_p = OUT_CKPT.with_suffix(".best.pt")
+            tmp_b = best_p.with_suffix(".pt.tmp")
+            torch.save(payload, tmp_b)
+            tmp_b.replace(best_p)
+            print(f"    *** SAVED NEW BEST (Ep {ep}) OmniAudio-v2 {OUT_CKPT} ({best_kbps:.2f} kbps, MSpecL1={val_m['log_spec_l1']:.4f}, SI-SDR={val_m['si_sdr_db']:.2f} dB) ***", flush=True)
+        else:
+            print(f"    *** SAVED LATEST (Ep {ep}) OmniAudio-v2 ({val_m['real_rans_kbps']:.2f} kbps, SI-SDR={val_m['si_sdr_db']:.2f} dB, live_served={healthy}) ***", flush=True)
 
 
 if __name__ == "__main__":

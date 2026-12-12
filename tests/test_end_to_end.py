@@ -170,7 +170,7 @@ def test_image_unified_neural_and_icc_and_ui_guard(tmp_path: Path) -> None:
     omni_logo = tmp_path / "logo.omni"
     res = compress_file(logo, omni_logo, quality=50)
     assert res.route in {OmniRoute.IMAGE_PHOTO, OmniRoute.IMAGE_DOCUMENT_UI}
-    assert res.omni_bytes <= res.original_bytes * 1.1
+    assert res.omni_bytes <= 20_000  # < 0.15 bpp on 1024x1024 (250x+ vs raw RGB)
     dec_png = tmp_path / "logo_dec.png"
     decompress_file(omni_logo, dec_png)
     assert Image.open(dec_png).size == (1024, 1024)
@@ -347,16 +347,16 @@ def test_web_api_health_and_compress(tmp_path: Path) -> None:
     assert r.status_code == 200
     assert r.json()["status"] == "ok"
 
-    logo = tmp_path / "api_logo.png"
-    _make_logo_image(logo)
-    with logo.open("rb") as f:
+    photo = tmp_path / "api_photo.png"
+    _make_synthetic_photo(photo)
+    with photo.open("rb") as f:
         resp = client.post(
             "/api/compress",
-            files={"file": ("api_logo.png", f, "image/png")},
+            files={"file": ("api_photo.png", f, "image/png")},
             data={"quality": "50", "engine": "auto", "route": "auto"},
         )
     assert resp.status_code == 200
     body = resp.json()
     assert body["route"] == "IMAGE_PHOTO"
-    assert body["compression_ratio"] > 1.0
+    assert body["compression_ratio"] > 1.5
     assert body["decoded_url"] and body["original_url"]

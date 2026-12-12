@@ -580,6 +580,16 @@ def main() -> None:
     ap.add_argument("--epoch-size", type=int, default=14000)
     args = ap.parse_args()
 
+    # Rule R196: Forward Stage 3 cleanly to pretrained MIT Microsoft DCVC-UF (HT-S, 81M) Option-B fine-tuning
+    if os.environ.get("OMNI_LEGACY_VIDEO_N1") != "1":
+        import subprocess
+        import sys
+        print(">>> [Rule R196] Forwarding Stage 3 -> training/train_video_dcvc_uf.py (Pretrained MIT DCVC-UF HT-S 81M)!", flush=True)
+        rc = subprocess.run(
+            [sys.executable, "-u", "training/train_video_dcvc_uf.py", "--epochs", "24", "--steps-per-epoch", "1800", "--batch-size", "4"]
+        ).returncode
+        raise SystemExit(rc)
+
     import lpips
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")

@@ -22,6 +22,163 @@ from omnicodec.metrics import get_device
 from omnicodec.router import RouteDecision, probe_video, route_video
 
 _VIDEO_N1_CACHE: dict[str, Any] = {"path": None, "mtime": 0.0, "model": None}
+_VIDEO_UF_CACHE: dict[str, Any] = {"path": None, "mtime": 0.0, "model": None}
+
+
+def _get_video_dcvc_uf_model() -> Any | None:
+    from omnicodec.neural.video_dcvc_uf import OmniVideoDCVCUF, find_video_dcvc_uf_checkpoint
+
+    p = find_video_dcvc_uf_checkpoint()
+    if p is None:
+        return None
+    mt = p.stat().st_mtime
+    if _VIDEO_UF_CACHE["path"] != str(p) or _VIDEO_UF_CACHE["mtime"] != mt:
+        _VIDEO_UF_CACHE["model"] = OmniVideoDCVCUF.load_checkpoint(p, device=get_device())
+        _VIDEO_UF_CACHE["path"] = str(p)
+        _VIDEO_UF_CACHE["mtime"] = mt
+    return _VIDEO_UF_CACHE["model"]
+
+
+def _video_dcvc_uf_is_production_ready() -> bool:
+    from omnicodec.neural.video_dcvc_uf import find_video_dcvc_uf_checkpoint
+
+    p = find_video_dcvc_uf_checkpoint()
+    if p is None or p.stat().st_size < 20_000_000:
+        return False
+    mp = p.with_suffix(".metrics.json")
+    if mp.exists():
+        try:
+            m = json.loads(mp.read_text(encoding="utf-8"))
+            return float(m.get("val_psnr_db", 0.0)) >= 32.0
+        except Exception:
+            return False
+    return True
+
+
+def encode_video_dcvc_uf(
+    video_path: str | Path,
+    quality: int = 50,
+    gop_chunks: int = 8,
+    max_dim: int = 1920,
+) -> tuple[OmniContainer, RouteDecision]:
+    """Unified Option-B Neural Video Codec: OmniImage-V3 keyframes + Fine-Tuned DCVC-UF (HT-S) 8-frame chunks + OmniAudio-V3."""
+    from omnicodec.neural.video_dcvc_uf import HT_FRAME_DELAY, quality_to_dcvc_qp
+
+    model = _get_video_dcvc_uf_model()
+    if model is None:
+        raise FileNotFoundError("models/omni_video_dcvc_uf.pt not found — run Stage 3 DCVC-UF first.")
+
+    orig_p = Path(video_path)
+    orig_size = orig_p.stat().st_size
+    cap = cv2.VideoCapture(str(orig_p))
+    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
+    frames_rgb: list[np.ndarray] = []
+    while True:
+        ok, bgr = cap.read()
+        if not ok or bgr is None:
+            break
+        frames_rgb.append(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+    cap.release()
+    if not frames_rgb:
+        raise ValueError(f"Empty video file: {orig_p}")
+
+    # Preserve exact 1:1 native resolution up to 1080p (DCVC-UF pads internally with replicate!)
+    if max(width, height) <= max_dim:
+        ew, eh = width, height
+    else:
+        scale = float(max_dim) / float(max(width, height))
+        ew = max(64, (int(round(width * scale)) // 2) * 2)
+        eh = max(64, (int(round(height * scale)) // 2) * 2)
+    duration_ms = int(round((len(frames_rgb) / max(1.0, fps)) * 1000.0))
+
+    dev = next(model.parameters()).device
+    qp = quality_to_dcvc_qp(quality)
+    gop_frames = 1 + gop_chunks * HT_FRAME_DELAY  # default 65 frames (1 I + 8x8 P)
+
+    gops: list[dict[str, Any]] = []
+    idx = 0
+    n_total = len(frames_rgb)
+    total_chunks = 0
+    while idx < n_total:
+        fr0 = frames_rgb[idx]
+        if fr0.shape[1] != ew or fr0.shape[0] != eh:
+            fr0 = cv2.resize(fr0, (ew, eh), interpolation=cv2.INTER_AREA)
+        # Keyframe via unified OmniImage-V3
+        ic, _ = encode_photo_image(Image.fromarray(fr0, mode="RGB"), quality=quality, enable_roi=False)
+        ib = ic.to_bytes()
+        dec_im, _ = decode_photo_image(OmniContainer.from_bytes(ib))
+        dec_np = np.asarray(dec_im.resize((ew, eh), Image.Resampling.LANCZOS), dtype=np.float32) / 255.0
+        kf_t = torch.from_numpy(dec_np).permute(2, 0, 1).unsqueeze(0).to(dev)
+        model.set_keyframe_rgb(kf_t)
+        idx += 1
+
+        chunk_blobs: list[bytes] = []
+        chunk_valids: list[int] = []
+        chunk_resets: list[bool] = []
+        c_idx = 0
+        while idx < n_total and c_idx < gop_chunks:
+            end = min(n_total, idx + HT_FRAME_DELAY)
+            valid = end - idx
+            batch_t: list[torch.Tensor] = []
+            for j in range(idx, end):
+                fj = frames_rgb[j]
+                if fj.shape[1] != ew or fj.shape[0] != eh:
+                    fj = cv2.resize(fj, (ew, eh), interpolation=cv2.INTER_AREA)
+                batch_t.append(torch.from_numpy(fj.astype(np.float32) / 255.0).permute(2, 0, 1).unsqueeze(0).to(dev))
+            while len(batch_t) < HT_FRAME_DELAY:
+                batch_t.append(batch_t[-1])
+            reset_mem = (c_idx + 1) % 4 == 0 and (c_idx + 1) < gop_chunks
+            blob, _ = model.compress_chunk(batch_t, qp=qp, reset_feature_memory=reset_mem)
+            chunk_blobs.append(blob)
+            chunk_valids.append(valid)
+            chunk_resets.append(reset_mem)
+            idx = end
+            c_idx += 1
+            total_chunks += 1
+
+        gops.append({"i_frame": ib, "chunks": chunk_blobs, "valids": chunk_valids, "resets": chunk_resets})
+
+    packed = msgpack.packb(
+        {"gops": gops, "ew": ew, "eh": eh, "qp": qp, "num_frames": n_total},
+        use_bin_type=True,
+    )
+    audio_omni = _extract_and_compress_audio(orig_p, quality=quality, force_speech=False)
+    dec = RouteDecision(
+        route=OmniRoute.VIDEO_GENERAL,
+        confidence=0.99,
+        reason=(
+            f"Unified Neural Video (OmniImage-V3 {len(gops)} keyframes + "
+            f"DCVC-UF HT-S {total_chunks}x8-frame Rust rANS chunks, QP={qp})"
+        ),
+        features={"fps": round(fps, 2), "total_frames": float(n_total)},
+    )
+    header = OmniHeader(
+        route=OmniRoute.VIDEO_GENERAL,
+        quality=quality,
+        width=width,
+        height=height,
+        fps=fps,
+        duration_ms=duration_ms,
+        original_size_bytes=orig_size,
+        original_format=orig_p.suffix.lstrip("."),
+        model_id="omni-video-dcvc-uf-hts+omni-image-v3+omni-audio-v3",
+        extra={
+            "codec": "omni_video_dcvc_uf",
+            "encoded_size": [ew, eh],
+            "gop_frames": gop_frames,
+            "dcvc_qp": qp,
+            "num_frames": n_total,
+            "has_audio": audio_omni is not None,
+            "router_reason": dec.reason,
+        },
+    )
+    container = OmniContainer(header=header)
+    container.add_chunk(ChunkType.VIDEO_BASE_STREAM, packed, compress=False)
+    if audio_omni is not None:
+        container.add_chunk(ChunkType.VIDEO_AUDIO_STREAM, audio_omni, compress=False)
+    return container, dec
 
 
 def _get_video_n1_model() -> Any | None:
@@ -406,7 +563,12 @@ def encode_video_file(
     """
     _ = _allow_scene_split
     orig_p = Path(video_path)
-    if (route_override or "").lower().strip() in {"neural_n1", "neural-n1", "dcvc"} or (
+    ro = (route_override or "").lower().strip()
+    if ro in {"dcvc_uf", "dcvc-uf", "dcvc", "neural"} or (
+        route_override is None and _video_dcvc_uf_is_production_ready()
+    ):
+        return encode_video_dcvc_uf(orig_p, quality=quality)
+    if ro in {"neural_n1", "neural-n1"} or (
         route_override is None and _video_n1_is_production_ready()
     ):
         return encode_video_neural_n1(orig_p, quality=quality)
@@ -516,6 +678,60 @@ def decode_video_container(
     base_stream = container.get_chunk(ChunkType.VIDEO_BASE_STREAM)
     if base_stream is None:
         raise ValueError("Missing VIDEO_BASE_STREAM chunk in video .omni container")
+
+    # Decode Unified Option-B Neural Video (OmniImage-V3 keyframes + DCVC-UF HT-S 8-frame Rust rANS chunks)!
+    if extra.get("codec") == "omni_video_dcvc_uf":
+        model = _get_video_dcvc_uf_model()
+        if model is None:
+            raise FileNotFoundError("models/omni_video_dcvc_uf.pt required to decode an OmniVideo DCVC-UF .omni container.")
+        rec = msgpack.unpackb(base_stream, raw=False)
+        ew, eh = int(rec["ew"]), int(rec["eh"])
+        dev = next(model.parameters()).device
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            audio_wav_path: Path | None = None
+            audio_bytes = container.get_chunk(ChunkType.VIDEO_AUDIO_STREAM)
+            if audio_bytes:
+                wav, sr = decode_audio_container(OmniContainer.from_bytes(audio_bytes))
+                audio_wav_path = tmp / "audio.wav"
+                save_audio_file(audio_wav_path, wav, sr)
+            cmd = [
+                "ffmpeg", "-y", "-v", "error",
+                "-f", "rawvideo", "-pix_fmt", "rgb24",
+                "-s", f"{header.width}x{header.height}", "-r", f"{fps:.6f}",
+                "-i", "pipe:0",
+            ]
+            if audio_wav_path:
+                cmd += ["-i", str(audio_wav_path), "-c:a", "aac", "-b:a", "128k", "-shortest"]
+            cmd += [
+                "-c:v", "libx264", "-crf", "16", "-pix_fmt", "yuv420p",
+                "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
+                "-movflags", "+faststart", str(out_path),
+            ]
+            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+            assert proc.stdin is not None
+            for gop in rec["gops"]:
+                dec_im, _ = decode_photo_image(OmniContainer.from_bytes(gop["i_frame"]))
+                dec_np = np.asarray(dec_im.resize((ew, eh), Image.Resampling.LANCZOS), dtype=np.float32) / 255.0
+                kf_t = torch.from_numpy(dec_np).permute(2, 0, 1).unsqueeze(0).to(dev)
+                model.set_keyframe_rgb(kf_t)
+                kf_u8 = np.clip(np.round(dec_np * 255.0), 0, 255).astype(np.uint8)
+                if (ew, eh) != (header.width, header.height):
+                    kf_u8 = _sharpen_upscale(kf_u8, header.width, header.height)
+                proc.stdin.write(np.ascontiguousarray(kf_u8).tobytes())
+                for blob, valid, reset_mem in zip(gop["chunks"], gop["valids"], gop["resets"]):
+                    out_frames = model.decompress_chunk(blob, reset_feature_memory=bool(reset_mem))
+                    for xf in out_frames[: int(valid)]:
+                        fr_u8 = np.clip(
+                            np.round(xf[0].detach().cpu().permute(1, 2, 0).numpy() * 255.0), 0, 255
+                        ).astype(np.uint8)
+                        if (ew, eh) != (header.width, header.height):
+                            fr_u8 = _sharpen_upscale(fr_u8, header.width, header.height)
+                        proc.stdin.write(np.ascontiguousarray(fr_u8).tobytes())
+            proc.stdin.close()
+            if proc.wait() != 0:
+                raise RuntimeError("ffmpeg video muxing failed during OmniVideo DCVC-UF decode")
+        return out_path
 
     # Decode Pure Neural OmniVideo-N1 DCVC bitstreams seamlessly!
     if extra.get("codec") == "omni_video_n1":

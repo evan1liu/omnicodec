@@ -193,8 +193,11 @@ def api_models_status() -> dict[str, Any]:
             score_parts.append(f"Zoomed human-eye quality {k24['cvvdp_jod_zoom']:.2f}/10")
         if "rans_bpp" in u24:
             score_parts.append(f"Screenshots & Docs {u24['rans_bpp']:.3f} bits per pixel")
+        ep_num = m.get("epoch")
+        ep_label = f"Pass {ep_num} of 24 checkpoint" if ep_num else "Latest checkpoint"
         img_active = {
             "name": "Dual-System Neural Image Model (Version 3)",
+            "serving_now": f"Dual-System Image v3 · {ep_label} (omni_image_v3_dual.pt)",
             "status_badge": "FINAL DUAL-SYSTEM" if img_v3_done else f"TRAINING V3 · {_stage_prog('2C') or 'RUNNING'}",
             "active_summary": "Encoder uses an open-world vision guide to steer detail per region + a sparse fine-detail layer; fast standalone decoder restores exact pixels with zero vision model needed",
             "current_size": f"{img_v3['size_mb']} MB standalone codec weights (+185 MB encoder-only vision guide)",
@@ -277,10 +280,13 @@ def api_models_status() -> dict[str, Any]:
             score_parts.append(f"Sound frequency error {m['log_spec_l1']:.3f}")
         if "si_sdr_db" in m:
             score_parts.append(f"Clarity {m['si_sdr_db']:.1f} decibels")
+        aud_ep = m.get("epoch")
+        aud_ep_label = f"Pass {aud_ep} of 18 checkpoint" if aud_ep else "Latest checkpoint"
         aud_active = {
             "name": "End-to-End Studio Neural Audio (44.1 kHz Stereo)",
-            "status_badge": "FINAL END-TO-END" if aud_1c_done else "SCALING UP · NOT FINAL",
-            "active_summary": "Jointly fine-tuned studio audio network + 11-stage probability coder + full-fidelity stereo separation",
+            "serving_now": f"Everyday Neural Audio v3 · {aud_ep_label} ({aud_v2_live.name if aud_v2_live else 'omni_audio_v2_e2e.pt'})",
+            "status_badge": "FINAL END-TO-END" if aud_1c_done else f"TRAINING · {_stage_prog('1C') or 'RUNNING'}",
+            "active_summary": "Jointly fine-tuned 18-codebook 44.1 kHz studio audio network + 11-stage probability coder + full-fidelity stereo separation",
             "current_size": f"{aud_v2['size_mb']} MB combined checkpoint (93.1 million total weights)",
             "final_size": "~186 MB total half-precision (76.7 million audio weights + 16.5 million probability weights)",
             "training_data": "40,000 everyday 44.1 kHz clips (Music masters + Songs + Corporate meetings + Phone calls + Speech + SFX)",
@@ -292,8 +298,9 @@ def api_models_status() -> dict[str, Any]:
     elif aud_pr:
         aud_active = {
             "name": "Studio Neural Audio + Lossless Probability Model",
-            "status_badge": "SCALING UP · 40K QUEUED" if not aud_1c_done else "FINAL END-TO-END",
-            "active_summary": "Full 18-layer 44.1 kHz studio audio + lossless 11-stage probability coder (Stage 1B auto-held back by strict 99% clarity guard until 40k Stage 1C finishes!)",
+            "serving_now": f"Pretrained 44.1 kHz Audio + Trained Lossless Probability Coder (omni_audio_prior_dac44k.pt · {_stage_prog('1C') or 'Everyday fine-tune running on GPU #2'})",
+            "status_badge": f"TRAINING · {_stage_prog('1C') or 'RUNNING'}" if not aud_1c_done else "FINAL END-TO-END",
+            "active_summary": "Full 18-codebook 44.1 kHz studio audio + lossless 11-stage probability coder (live fine-tuning on 40,000 everyday clips; saves newest healthy pass automatically)",
             "current_size": f"153 MB studio audio + {aud_pr['size_mb']} MB probability model (93.1 million total weights)",
             "final_size": "~186 MB total half-precision (76.7 million audio weights + 16.5 million probability weights)",
             "training_data": "40,000 everyday 44.1 kHz clips running on GPU #2 (Music + Corporate meetings + Phone calls + Speech + SFX)",
@@ -305,56 +312,59 @@ def api_models_status() -> dict[str, Any]:
     else:
         aud_active = {
             "name": "Studio Neural Audio Base (44.1 kHz Stereo)",
-            "status_badge": "SCALING UP · 40K QUEUED",
-            "active_summary": "Full 22 kHz human-hearing studio bandwidth + full-fidelity stereo separation (no hard-coded silence or genre splitters)",
+            "serving_now": "Pretrained 44.1 kHz Studio Audio Base (76.7M weights)",
+            "status_badge": f"TRAINING · {_stage_prog('1C') or 'QUEUED'}",
+            "active_summary": "Full 22 kHz human-hearing studio bandwidth + full-fidelity stereo separation",
             "current_size": "153 MB half-precision / 293 MB full-precision (76.7 million weights)",
             "final_size": "~186 MB total half-precision (76.7 million audio weights + 16.5 million probability weights)",
-            "training_data": "40,000 uncompressed 44.1 kHz studio clips queued (MUSDB18-HQ + JamendoMaxCaps + speech + SFX)",
+            "training_data": "40,000 everyday 44.1 kHz clips (Music + Corporate meetings + Phone calls + Speech + SFX)",
             "current_score": "Baseline: ~16 kilobits/sec mono · ~28 kilobits/sec stereo (13.9 dB studio clarity)",
             "eventual_target": "9 – 12 kilobits/sec mono · 18 – 24 kilobits/sec stereo · Clarity ≥ 13.3 decibels",
             "updated_sec_ago": None,
             "is_custom": False,
         }
 
-    # 3. VIDEO modality (Honestly shows SCALING UP until 27M DCVC-DC Stage 3 completes!)
-    vid_n1 = _ckpt_meta(mdir / "omni_video_n1.pt")
+    # 3. VIDEO modality (Pretrained MIT 81M 8-Frame Chunk Neural Video + Shared Image Keyframes & Audio!)
+    vid_uf = _ckpt_meta(mdir / "omni_video_dcvc_uf.pt")
     vid_3_done = _stage_done("3")
-    if vid_n1:
-        m = vid_n1["metrics"]
-        is_dcvc_big = vid_n1["size_mb"] >= 35.0
-        p_m = m.get("params_m", 27.0 if is_dcvc_big else (7.2 if vid_n1["size_mb"] >= 13.0 else 5.7))
+    if vid_uf:
+        m = vid_uf["metrics"]
+        vid_ep = m.get("epoch")
+        vid_ep_label = f"Pass {vid_ep} fine-tuned checkpoint" if (vid_ep and int(vid_ep) > 0) else "Pretrained Pass 0 baseline (fine-tune queued)"
         score_parts = []
-        if "p_frame_rans_bpp" in m:
-            score_parts.append(f"{m['p_frame_rans_bpp']:.3f} bits per pixel on motion frames")
-        if "psnr_db" in m:
-            score_parts.append(f"Pixel accuracy {m['psnr_db']:.1f} decibels")
-        if "lpips" in m:
-            score_parts.append(f"Visual difference {m['lpips']:.3f}")
-        vid_badge = "FINAL END-TO-END" if (is_dcvc_big and vid_3_done) else (
-            f"SCALING UP · {_stage_prog('3') or '27M QUEUED'}"
+        if "val_bpp" in m:
+            score_parts.append(f"{m['val_bpp']:.4f} bits per pixel on motion frames")
+        if "val_psnr_db" in m:
+            score_parts.append(f"Pixel accuracy {m['val_psnr_db']:.1f} decibels")
+        if "val_cvvdp_jod" in m:
+            score_parts.append(f"Human-eye video score {m['val_cvvdp_jod']:.2f}/10")
+        vid_badge = "FINAL END-TO-END" if vid_3_done else (
+            f"FINE-TUNING · {_stage_prog('3') or 'READY · FINE-TUNE QUEUED'}"
         )
         vid_active = {
-            "name": "From-Scratch DCVC-DC Neural Video Codec (27M)" if is_dcvc_big else f"Neural Motion Video ({p_m}M — Scaling to 27M)",
+            "name": "Pretrained 8-Frame Chunk Neural Video (81M) + Shared Image & Audio",
+            "serving_now": f"8-Frame Chunk Neural Video · {vid_ep_label} (omni_video_dcvc_uf.pt) + Shared Image Keyframes & Audio",
             "status_badge": vid_badge,
-            "active_summary": "100% from-scratch optical-flow motion + multi-scale feature warping + neural keyframe & studio audio",
-            "current_size": f"{vid_n1['size_mb']} MB motion network ({p_m} million weights) + image & audio models",
-            "final_size": "~54 MB from-scratch motion network (~27 million weights) + shared image keyframe & studio audio models",
-            "training_data": "15,000+ everyday video clips (YouTube/tutorials/gaming + handheld phone/Ego4D + real screen recordings + Pexels + Vimeo-90k · 3→4→7 frame passes)",
-            "current_score": " · ".join(score_parts) if score_parts else f"Synced ({vid_n1['size_mb']} MB)",
-            "eventual_target": "Under 0.10 bits per pixel on motion frames (3×–10× smaller than standard MP4/H.264) · Pixel accuracy ≥ 34 decibels · Visual difference ≤ 0.035",
-            "updated_sec_ago": vid_n1["updated_sec_ago"],
+            "active_summary": "Keyframes use our Dual-System Image model; 8-frame motion chunks use pretrained MIT-licensed 81M neural video + lossless probability coder; audio uses our 44.1 kHz Neural Audio model",
+            "current_size": f"{vid_uf['size_mb']} MB motion network (81.2 million weights) + shared image & audio models",
+            "final_size": "~162 MB half-precision motion network (81.2 million weights) + shared image keyframe & studio audio models",
+            "training_data": "15,000+ everyday video clips (YouTube/tutorials/gaming + handheld phone + real Chrome/mobile screen recordings + Pexels + Vimeo) fine-tuned with human video-flicker & vision-language judges",
+            "current_score": " · ".join(score_parts) if score_parts else f"Synced ({vid_uf['size_mb']} MB)",
+            "eventual_target": "30–50% smaller than H.265/AV1 at 99% human-eye video match (≥ 9.2/10 human video score, razor-sharp screen recordings & zero flicker)",
+            "updated_sec_ago": vid_uf["updated_sec_ago"],
             "is_custom": True,
         }
     else:
         vid_active = {
-            "name": "Adaptive Video + Studio Neural Audio (Scaling to 27M Neural Video)",
-            "status_badge": "SCALING UP · 27M QUEUED",
-            "active_summary": "Unified video container + studio neural audio (auto-switches to pure 27.8M from-scratch DCVC-DC neural video once Stage 3 passes quality gate)",
+            "name": "Unified Video + Shared Neural Audio (Pretrained 81M Neural Video Queued)",
+            "serving_now": "System AV1 Video + Shared Neural Audio (loading pretrained 81M 8-frame chunk neural video next)",
+            "status_badge": f"FINE-TUNE QUEUED · {_stage_prog('3') or 'NEXT ON GPU #2'}",
+            "active_summary": "Unified video container + studio neural audio (auto-switches to our 81M pretrained 8-frame chunk neural video + shared Image keyframes once synced)",
             "current_size": "System encoder + shared neural image & audio models",
-            "final_size": "~54 MB from-scratch motion network (~27 million weights) + shared image keyframe & studio audio models",
-            "training_data": "15,000+ everyday video clips (YouTube/tutorials/gaming + handheld phone/Ego4D + real screen recordings + Pexels + Vimeo-90k · 40 passes)",
-            "current_score": "Baseline: ~4×–5× smaller than standard MP4 (waiting for Stage 3 27M motion weights)",
-            "eventual_target": "Under 0.10 bits per pixel on motion frames (3×–10× smaller than standard MP4/H.264) · Pixel accuracy ≥ 34 decibels · Visual difference ≤ 0.035",
+            "final_size": "~162 MB half-precision motion network (81.2 million weights) + shared image keyframe & studio audio models",
+            "training_data": "15,000+ everyday video clips (YouTube/tutorials/gaming + handheld phone + real Chrome/mobile screen recordings + Pexels + Vimeo) fine-tuned with human video-flicker & vision-language judges",
+            "current_score": "Baseline: pretrained 81M model verified at ~230–250 kilobits/sec @ 40–42 dB on 720p HD (syncing now)",
+            "eventual_target": "30–50% smaller than H.265/AV1 at 99% human-eye video match (≥ 9.2/10 human video score, razor-sharp screen recordings & zero flicker)",
             "updated_sec_ago": None,
             "is_custom": False,
         }

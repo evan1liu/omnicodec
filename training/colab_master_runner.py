@@ -90,9 +90,9 @@ def _build_stages() -> list[tuple[str, Path, list[str], bool]]:
             True,
         ),
         (
-            "Stage 3: OmniVideo-N2 Option B (27M DCVC-DC + ColorVideoVDP Spatiotemporal + SigLIP-2, 40 ep)",
-            Path("models/omni_video_n1.pt"),
-            [sys.executable, "-u", "training/train_video_n1.py", "--epochs", "40", "--epoch-size", "14000"],
+            "Stage 3: Pretrained DCVC-UF (HT-S, 81M) Option-B Everyday Video Fine-Tune (ColorVideoVDP + SigLIP-2, 24 ep)",
+            Path("models/omni_video_dcvc_uf.pt"),
+            [sys.executable, "-u", "training/train_video_dcvc_uf.py", "--epochs", "24", "--steps-per-epoch", "1800", "--batch-size", "4"],
             True,
         ),
         (

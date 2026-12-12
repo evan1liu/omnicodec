@@ -468,7 +468,22 @@ async def health() -> JSONResponse:
 
 @app.get("/api/models_status")
 async def models_status() -> dict[str, Any]:
-    # Always serve fresh local models/ + models/training_status.json (works even when Cloud GPU is stopped!)
+    # Prefer live ground-truth from omni-train so "Serving Now" always matches the exact active GPU checkpoint!
+    with _STATE_LOCK:
+        st = _GPU_STATE["state"]
+        user_stopped = _USER_STOPPED
+    if not user_stopped and st == "online" and _HTTP_CLIENT is not None:
+        try:
+            r = await _HTTP_CLIENT.get("/api/models_status", timeout=8.0)
+            if r.status_code == 200:
+                data = r.json()
+                # Merge local live training_status.json (fed by sync daemon across BOTH Blackwell GPUs)
+                local_meta = api_models_status()
+                if local_meta.get("training_status"):
+                    data["training_status"] = local_meta["training_status"]
+                return data
+        except Exception:
+            pass
     return api_models_status()
 
 
@@ -564,8 +579,72 @@ async def proxy_api(path: str, request: Request) -> Response:
     return StreamingResponse(_stream_resp(), status_code=resp.status_code, headers=resp_headers)
 
 
+# ---------------------------------------------------------------------------
+# Separate Dev & Training Dashboard Server (Port 8080 — completely isolated from Public Studio :8000!)
+# ---------------------------------------------------------------------------
+DEV_PORT = int(os.environ.get("OMNI_DEV_PORT", "8080"))
+dev_app = FastAPI(title="OmniCodec Dev & Training Dashboard", version=__version__)
+
+
+@dev_app.get("/", response_class=HTMLResponse)
+def dev_dashboard_index() -> HTMLResponse:
+    dash = STATIC_DIR / "dashboard.html"
+    if not dash.exists():
+        return HTMLResponse("<h1>Building .omni Dev & Training Dashboard… refresh in a few seconds.</h1>")
+    return HTMLResponse(
+        dash.read_text(encoding="utf-8"),
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"},
+    )
+
+
+@dev_app.get("/api/health")
+async def dev_health() -> JSONResponse:
+    return await health()
+
+
+@dev_app.get("/api/models_status")
+async def dev_models_status() -> dict[str, Any]:
+    return await models_status()
+
+
+@dev_app.get("/api/training_status")
+async def dev_training_status(request: Request) -> Response:
+    local_ts = Path("models/training_status.json")
+    if local_ts.exists():
+        try:
+            return JSONResponse(json.loads(local_ts.read_text(encoding="utf-8")))
+        except Exception:
+            pass
+    return await proxy_api("training_status", request)
+
+
+@dev_app.post("/api/internal/training_status")
+async def dev_internal_training_status(request: Request) -> JSONResponse:
+    body = await request.body()
+    Path("models").mkdir(parents=True, exist_ok=True)
+    Path("models/training_status.json").write_bytes(body)
+    return JSONResponse({"ok": True})
+
+
+@dev_app.post("/api/dev/gpu/start")
+def dev_port_gpu_start() -> JSONResponse:
+    return dev_gpu_start()
+
+
+@dev_app.post("/api/dev/gpu/stop")
+def dev_port_gpu_stop() -> JSONResponse:
+    return dev_gpu_stop()
+
+
 def main() -> None:
     os.chdir(REPO_ROOT)
+
+    def _run_dev_dashboard() -> None:
+        uvicorn.run(dev_app, host="127.0.0.1", port=DEV_PORT, log_level="warning")
+
+    threading.Thread(target=_run_dev_dashboard, daemon=True).start()
+    print(f">>> Public .omni Studio:          http://127.0.0.1:8000", flush=True)
+    print(f">>> Dev & Training Dashboard:     http://127.0.0.1:{DEV_PORT}", flush=True)
     uvicorn.run(app, host="127.0.0.1", port=8000, log_level="warning")
 
 
