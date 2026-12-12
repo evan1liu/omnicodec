@@ -77,6 +77,12 @@ def main() -> None:
             [sys.executable, "-u", "benchmarks/stress_audit_1000_colab.py"],
             False,
         ),
+        (
+            "Final Perceptual Threshold Curve Calibration (Rule R192)",
+            Path("models/omni_image_v3_calibration.stage_done"),
+            [sys.executable, "-u", "benchmarks/calibrate_perceptual_curve.py"],
+            False,
+        ),
     ]
 
     t_all = time.perf_counter()
