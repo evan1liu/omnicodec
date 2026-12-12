@@ -134,6 +134,13 @@ main{min-width:0;display:flex;flex-direction:column;gap:18px}
 .strip .mode-tag{padding:3px 9px;border-radius:99px;font-size:11px;font-weight:600;background:var(--accent-d);color:var(--cyan);border:1px solid rgba(56,189,248,.3)}
 .btn.upload-new{background:#f8fafc;color:#06080f;border-color:#f8fafc;font-weight:650;padding:7px 14px}
 .btn.upload-new:hover{background:#e2e8f0}
+.qbar{display:inline-flex;align-items:center;gap:3px;background:var(--elev);border:1px solid var(--border);border-radius:9px;padding:3px}
+.qbar button{padding:5px 11px;border-radius:6px;font-size:12px;font-weight:550;color:var(--muted);transition:background .15s,color .15s}
+.qbar button:hover{color:var(--text)}
+.qbar button.on{background:#f8fafc;color:#06080f}
+.landing-q{display:flex;justify-content:center;align-items:center;gap:8px;margin-top:-6px}
+.landing-q span{font-size:12px;color:var(--dim)}
+.strip-actions{display:flex;align-items:center;gap:10px;margin-left:auto;flex-wrap:wrap}
 
 /* Working / Busy banner with real upload progress bar */
 .busy{display:flex;flex-direction:column;gap:10px;padding:16px 20px;background:var(--surface);border:1px solid rgba(56,189,248,.32);border-radius:var(--r)}
@@ -273,7 +280,7 @@ audio{width:100%;height:38px}
   <section class="landing" id="landing">
     <div class="landing-head">
       <h1>One format. <span>Indistinguishable.</span></h1>
-      <p>99% human-indistinguishable neural compression. Zero settings.</p>
+      <p>99% human-indistinguishable neural compression.</p>
     </div>
 
     <div class="hero-drop" id="heroDrop">
@@ -286,6 +293,15 @@ audio{width:100%;height:38px}
       <div class="drop-sub">Image · Audio · Video · .omni</div>
     </div>
 
+    <div class="landing-q">
+      <span>Quality:</span>
+      <div class="qbar" data-qbar>
+        <button type="button" data-q="30">Compact</button>
+        <button type="button" data-q="50" class="on">99% Match</button>
+        <button type="button" data-q="80">Ultra-Sharp</button>
+      </div>
+    </div>
+
     <div class="feature-row">
       <div class="feat"><b>Auto-Detect</b><span>Media compresses to .omni; .omni restores back instantly.</span></div>
       <div class="feat"><b>Smaller &amp; Sharper</b><span>Beats JPEG, WebP, MP3, Opus, and standard video formats.</span></div>
@@ -293,13 +309,20 @@ audio{width:100%;height:38px}
     </div>
   </section>
 
-  <!-- Current File Bar + Single Clear Upload New Button -->
+  <!-- Current File Bar + Quality Preset + Single Clear Upload New Button -->
   <div class="strip hidden" id="strip">
     <div class="chip">
       <b id="chipName"></b>
       <span class="num" style="color:var(--muted)" id="chipSize"></span>
     </div>
-    <button class="btn upload-new" id="uploadNewBtn">+ Upload new file</button>
+    <div class="strip-actions">
+      <div class="qbar" data-qbar>
+        <button type="button" data-q="30">Compact</button>
+        <button type="button" data-q="50" class="on">99% Match</button>
+        <button type="button" data-q="80">Ultra-Sharp</button>
+      </div>
+      <button class="btn upload-new" id="uploadNewBtn">+ Upload new file</button>
+    </div>
   </div>
 
   <!-- Busy Indicator (Upload Progress -> Compression) -->
@@ -708,12 +731,29 @@ async function handleFile(f) {
 }
 
 let lastCompressedJobId = null;
+let lastSourceFile = null;
+let selectedQuality = 50;
+
+document.querySelectorAll('[data-qbar] button[data-q]').forEach(btn => {
+  btn.addEventListener('click', () => {
+    const q = Number(btn.dataset.q || 50);
+    if (q === selectedQuality) return;
+    selectedQuality = q;
+    document.querySelectorAll('[data-qbar] button[data-q]').forEach(b => {
+      b.classList.toggle('on', Number(b.dataset.q) === selectedQuality);
+    });
+    if (lastSourceFile && !$('strip').classList.contains('hidden')) {
+      runCompress(lastSourceFile);
+    }
+  });
+});
 
 async function runCompress(f) {
+  lastSourceFile = f;
   setBusy(true, 'Uploading…', `0 B / ${fmtB(f.size)}`, 0, false);
   const fd = new FormData();
   fd.append('file', f);
-  fd.append('quality', '50');
+  fd.append('quality', String(selectedQuality));
   fd.append('route', 'auto');
   fd.append('engine', 'auto');
   try {
