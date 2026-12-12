@@ -49,6 +49,11 @@ export default {
       });
     }
 
+    // Never expose dev dashboard on public Cloudflare Edge
+    if (url.pathname === "/dashboard.html" || url.pathname === "/dashboard") {
+      return new Response("Not Found", { status: 404 });
+    }
+
     // Serve the Web Studio UI assets directly from Cloudflare Edge
     return env.ASSETS.fetch(request);
   },
