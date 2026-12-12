@@ -5,13 +5,13 @@ completes (~500-650 CUs cumulative), this runner scales ALL 3 modalities cleanly
 remaining 75% monthly compute budget (strictly stopping at 1,810 CUs, under the 1,869 CU cap):
 
   1. Round-2 Image V3 Scale: Resumes `models/omni_image_v3_dual.pt` at 640x640 crisp crops
-     (effective batch 16 on 96GB Blackwell G4 / 80GB H100) for 32 more epochs with cosine LR
+     (effective batch 18 on 96GB Blackwell G4 / 80GB H100) for 36 more epochs with cosine LR
      annealing and tighter zoomed ColorVideoVDP + TOPIQ-FR-PIPAL perceptual calibration.
-  2. Round-2 Video N2 Scale: Resumes `models/omni_video_n1.pt` (27.8M DCVC-DC) for 40 more
-     epochs of 7-frame BPTT with ColorVideoVDP spatiotemporal flicker + SigLIP-2 anchor.
-  3. Round-2 Audio V3 Scale: Resumes `models/omni_audio_v2_dac44k.pt` (--resume-v2) for 20
-     more epochs on 40,000 studio clips with CDPAM (16-bit PCM) + WavLM-Base+ + Bark STFT.
-  4. Final 2,500+ Zero-Shot Multi-Modal Audit + Qwen3-VL Perceptual Critic verification!
+  2. Round-2 Audio V3 Scale: Resumes `models/omni_audio_v2_dac44k.pt` (--resume-v2) for 24
+     more epochs on 40,000 everyday clips with CDPAM (16-bit PCM) + WavLM-Base+ + Bark STFT.
+  3. Round-2 Video DCVC-UF (HT-S, 81M) Scale: Resumes `models/omni_video_dcvc_uf.pt` at
+     320x320 everyday video chunks for 24 more epochs with 30fps ColorVideoVDP + SigLIP-2.
+  4. Final 2,500+ Zero-Shot Multi-Modal Audit + Qwen3-VL Perceptual Critic + Calibration!
 """
 
 from __future__ import annotations

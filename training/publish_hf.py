@@ -63,7 +63,7 @@ def publish_weights(
         folder_path=str(weights_dir),
         repo_id=repo_id,
         repo_type="model",
-        ignore_patterns=["*.tar.gz", "*.tmp", "training_status.json", "*.stage_done"],
+        ignore_patterns=["*.tar.gz", "*.tmp", "*.best.pt", "*backup*.pt", "training_status.json", "*.stage_done", "*.marker", "dac/**", "msillm/**"],
         commit_message="Upload trained unified OmniCodec Image, Audio, and Video weights",
     )
     urls = {"model_url": f"https://huggingface.co/{repo_id}"}

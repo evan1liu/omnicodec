@@ -5,8 +5,9 @@ Trains ALL 3 modalities cleanly under Evan's Bitter-Lesson Option B architecture
      MS-ILLM + Sparse 8x Residual, ZERO VLM on decode) trained with ColorVideoVDP (std + 2.5x zoom),
      DeepGazeIIE human eye-tracking, TOPIQ-FR-PIPAL (1.13M human ratings), SigLIP-2 semantic patch loss,
      and Top-5% worst-32px-patch minimax on 65k+ universal real images (photos + UI + docs + CJK/JA/KO)!
-  2. Stage 3: OmniVideo-N2 Option B (27M DCVC-DC trained from scratch with ColorVideoVDP spatiotemporal
-     JOD/flicker + SigLIP-2 + Top-5% worst-patch minimax across 3f->4f->7f BPTT curriculum).
+  2. Stage 3: Pretrained MIT Microsoft DCVC-UF (HT-S, 81M, CVPR 2026) 8-frame chunk neural video
+     paired with OmniImage-V3 keyframes & OmniAudio-V3 audio, fine-tuned with 30 fps ColorVideoVDP
+     spatiotemporal JOD/flicker + SigLIP-2 + worst-patch minimax on everyday developed-country video.
   3. Stage 1C: OmniAudio-V3 Option B (44.1 kHz studio DAC + Prior trained on 40k clips with CDPAM human
      audio JND + WavLM-Base+ + Bark psychoacoustic STFT + Top-10% transient minimax).
   4. Stage 5: Massive 2,500+ File Rigorous Multi-Modality Audit.
