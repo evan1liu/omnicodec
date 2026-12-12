@@ -919,6 +919,9 @@ def decode_video_container(
             try:
                 g_idx = 0
                 n_gops = len(gops_list)
+                est_dec_chunks = max(1, sum(len(g.get("chunks") or []) for g in gops_list))
+                dec_chunks_done = 0
+                _report_video_progress(4.0, "Decoding video…")
                 while g_idx < n_gops:
                     cur_gops: list[int] = [g_idx]
                     n_ch0 = len(gops_list[g_idx]["chunks"])
@@ -959,9 +962,12 @@ def decode_video_container(
                     for bi in range(b_sz):
                         for fb in per_gop_frames[bi]:
                             proc.stdin.write(fb)
+                    dec_chunks_done += n_ch0 * b_sz
+                    _report_video_progress(6.0 + 88.0 * min(1.0, dec_chunks_done / float(est_dec_chunks)), "Decoding video…")
                     g_idx += b_sz
             finally:
                 rans_pool.shutdown(wait=True)
+            _report_video_progress(96.0, "Finalizing video…")
             proc.stdin.close()
             if proc.wait() != 0:
                 raise RuntimeError("ffmpeg video muxing failed during OmniVideo DCVC-UF decode")

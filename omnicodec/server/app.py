@@ -874,8 +874,25 @@ async def api_inspect_async(job_id: str, request: Request) -> JSONResponse:
     }
 
     async def _run() -> None:
+        from omnicodec.codecs.video import set_video_progress_callback
+
+        def _dec_cb(pct: float, msg: str) -> None:
+            j = _ASYNC_JOBS.get(insp_id)
+            if j is not None:
+                j["pct"] = max(0.0, min(99.0, float(pct)))
+                j["has_exact_pct"] = True
+                j["message"] = msg
+
         try:
-            full_payload = await _build_inspection_payload(safe_job, job_dir, in_path, omni_path, payload, req_headers=req_headers)
+            def _sync_wrapper() -> dict[str, Any]:
+                set_video_progress_callback(_dec_cb)
+                try:
+                    import asyncio as _a
+                    return _a.run(_build_inspection_payload(safe_job, job_dir, in_path, omni_path, payload, req_headers=req_headers))
+                finally:
+                    set_video_progress_callback(None)
+
+            full_payload = await run_in_threadpool(_sync_wrapper)
             _ASYNC_JOBS[insp_id].update({"status": "done", "pct": 100.0, "message": "Done", "result": full_payload})
         except Exception as exc:
             _ASYNC_JOBS[insp_id].update({"status": "error", "error": str(exc)})
