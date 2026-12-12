@@ -34,7 +34,7 @@ No cherry-picked low-bitrate screenshots. Every comparison matches real-world pe
 
 - **Images (`OmniImage-V3`):** `[PENDING_FINAL_AUDIT]`
 - **Audio (`OmniAudio-V3` 44.1 kHz Stereo):** `[PENDING_FINAL_AUDIT]`
-- **Video (`OmniVideo-N2` 27.8M from-scratch DCVC-DC):** `[PENDING_FINAL_AUDIT]`
+- **Video (Fine-tuned MIT `DCVC-UF HT-S` 81M + shared `OmniImage-V3` keyframes & `OmniAudio-V3`):** `[PENDING_FINAL_AUDIT]`
 - **2,500+ File Zero-Shot Multi-Modal Audit + `Qwen3-VL` Worst-Crop Critic:** `[PENDING_FINAL_AUDIT]`
 
 ---
