@@ -75,9 +75,9 @@ def _compress_duration(spec_json: str) -> int:
         spec = json.loads(spec_json)
         ext = Path(spec["in_path"]).suffix.lower()
         if ext in VIDEO_EXTS:
-            return 120
+            return 60
         if ext in AUDIO_EXTS:
-            return 25
+            return 20
     except Exception:
         pass
     return 15
@@ -85,60 +85,70 @@ def _compress_duration(spec_json: str) -> int:
 
 @spaces.GPU(duration=_compress_duration)
 def _zero_compress_and_decode_json(spec_json: str) -> str:
-    spec = json.loads(spec_json)
-    in_path = Path(spec["in_path"])
-    omni_path = Path(spec["omni_path"])
-    job_dir = Path(spec["job_dir"])
+    import traceback
 
-    comp = studio_srv.compress_file(
-        input_path=in_path,
-        output_path=omni_path,
-        quality=int(spec.get("quality", 16)),
-        target_kb=spec.get("target_kb"),
-        route_override=spec.get("route_override"),
-        photo_engine=spec.get("engine", "auto"),
-        prompt=spec.get("prompt", ""),
-    )
+    try:
+        spec = json.loads(spec_json)
+        in_path = Path(spec["in_path"])
+        omni_path = Path(spec["omni_path"])
+        job_dir = Path(spec["job_dir"])
 
-    # Pre-decode right inside this SAME single GPU allocation so /api/inspect needs 0 GPU calls!
-    dec_s = 0.0
-    if comp.media_type == "image":
-        dec = studio_srv.decompress_file(omni_path, job_dir / "decoded.png")
-        dec_s = float(dec.decode_seconds)
-    elif comp.media_type == "audio":
-        t0 = time.perf_counter()
-        cont = OmniContainer.load(omni_path)
-        full_dur_s = float(cont.header.duration_ms or 0) / 1000.0
-        est_wav, sr = studio_srv.decode_audio_container(cont, max_seconds=60.0 if full_dur_s > 65.0 else None)
-        studio_srv.save_audio_file(job_dir / "decoded.wav", est_wav, sr)
-        dec_s = round(time.perf_counter() - t0, 3)
-    elif comp.media_type == "video":
-        dec = studio_srv.decompress_file(omni_path, job_dir / "decoded.mp4")
-        dec_s = float(dec.decode_seconds)
+        comp = studio_srv.compress_file(
+            input_path=in_path,
+            output_path=omni_path,
+            quality=int(spec.get("quality", 16)),
+            target_kb=spec.get("target_kb"),
+            route_override=spec.get("route_override"),
+            photo_engine=spec.get("engine", "auto"),
+            prompt=spec.get("prompt", ""),
+        )
 
-    return json.dumps({
-        "media_type": comp.media_type,
-        "route": comp.route.name,
-        "router_reason": comp.router_reason,
-        "original_bytes": int(comp.original_bytes),
-        "omni_bytes": int(comp.omni_bytes),
-        "compression_ratio": float(comp.compression_ratio),
-        "encode_seconds": float(comp.encode_seconds),
-        "decode_seconds": float(dec_s),
-        "layer_breakdown": comp.layer_breakdown,
-        "extra": comp.extra,
-    })
+        # Pre-decode images & audio inside this SAME single GPU allocation (0 extra GPU calls on /api/inspect!).
+        # For video, skip pre-decode here so large clips never blow past ZeroGPU's 60s reservation limit.
+        dec_s: float | None = None
+        if comp.media_type == "image":
+            dec = studio_srv.decompress_file(omni_path, job_dir / "decoded.png")
+            dec_s = float(dec.decode_seconds)
+        elif comp.media_type == "audio":
+            t0 = time.perf_counter()
+            cont = OmniContainer.load(omni_path)
+            full_dur_s = float(cont.header.duration_ms or 0) / 1000.0
+            est_wav, sr = studio_srv.decode_audio_container(cont, max_seconds=60.0 if full_dur_s > 65.0 else None)
+            studio_srv.save_audio_file(job_dir / "decoded.wav", est_wav, sr)
+            dec_s = round(time.perf_counter() - t0, 3)
+
+        return json.dumps({
+            "media_type": comp.media_type,
+            "route": comp.route.name,
+            "router_reason": comp.router_reason,
+            "original_bytes": int(comp.original_bytes),
+            "omni_bytes": int(comp.omni_bytes),
+            "compression_ratio": float(comp.compression_ratio),
+            "encode_seconds": float(comp.encode_seconds),
+            "decode_seconds": dec_s,
+            "layer_breakdown": comp.layer_breakdown,
+            "extra": comp.extra,
+        })
+    except Exception as exc:
+        traceback.print_exc()
+        return json.dumps({"__error__": f"{type(exc).__name__}: {exc}"})
 
 
-@spaces.GPU(duration=15)
+@spaces.GPU(duration=30)
 def _zero_decompress_json(spec_json: str) -> str:
-    spec = json.loads(spec_json)
-    dec = studio_srv.decompress_file(
-        Path(spec["omni_path"]),
-        Path(spec["out_path"]),
-        scale=float(spec.get("scale", 1.0)),
-    )
-    return json.dumps({"decode_seconds": float(dec.decode_seconds)})
+    import traceback
+
+    try:
+        spec = json.loads(spec_json)
+        dec = studio_srv.decompress_file(
+            Path(spec["omni_path"]),
+            Path(spec["out_path"]),
+            scale=float(spec.get("scale", 1.0)),
+        )
+        return json.dumps({"decode_seconds": float(dec.decode_seconds)})
+    except Exception as exc:
+        traceback.print_exc()
+        return json.dumps({"__error__": f"{type(exc).__name__}: {exc}"})
 
 
 def _call_local_gradio_zero(api_name: str, spec: dict[str, Any], req_headers: dict[str, str]) -> dict[str, Any]:
@@ -173,8 +183,12 @@ def _call_local_gradio_zero(api_name: str, spec: dict[str, Any], req_headers: di
                 data_str = line[5:].strip()
                 if cur_event == "complete":
                     arr = json.loads(data_str)
-                    return json.loads(arr[0])
+                    out_obj = json.loads(arr[0])
+                    if isinstance(out_obj, dict) and out_obj.get("__error__"):
+                        raise RuntimeError(str(out_obj["__error__"]))
+                    return out_obj
                 if cur_event == "error":
+                    print(f"[hf_zero] SSE error for {api_name}: raw={data_str!r} fwd_keys={sorted(fwd_headers.keys())}", flush=True)
                     try:
                         parsed = json.loads(data_str)
                         if isinstance(parsed, dict):
@@ -186,7 +200,10 @@ def _call_local_gradio_zero(api_name: str, spec: dict[str, Any], req_headers: di
                     except Exception:
                         err_msg = data_str or ""
                     if not err_msg or err_msg.lower() in {"none", "null"}:
-                        err_msg = "ZeroGPU timed out or reclaimed the GPU worker while processing this file. Try again or use a shorter clip."
+                        err_msg = (
+                            "Hugging Face ZeroGPU rejected or timed out this GPU reservation "
+                            "(free accounts share a 5-min/day ZeroGPU pool; for large 4K videos, use your local Studio on 127.0.0.1:8000)."
+                        )
                     raise RuntimeError(err_msg)
     raise RuntimeError(err_msg or "ZeroGPU worker closed without returning a result")
 
@@ -229,7 +246,8 @@ def _hf_compress_request(
         layer_breakdown=res.get("layer_breakdown") or {},
         extra=res.get("extra") or {},
     )
-    return comp, float(res.get("decode_seconds", 0.0))
+    dec_val = res.get("decode_seconds")
+    return comp, (float(dec_val) if dec_val is not None else None)
 
 
 def _hf_decompress_request(
@@ -237,12 +255,13 @@ def _hf_decompress_request(
     omni_path: Path,
     out_path: Path,
     scale: float,
-) -> None:
-    _call_local_gradio_zero(
+) -> float:
+    res = _call_local_gradio_zero(
         "decompress_job",
         {"omni_path": str(omni_path), "out_path": str(out_path), "scale": float(scale)},
         req_headers,
     )
+    return float(res.get("decode_seconds", 0.0))
 
 
 studio_srv._run_gpu_compress_request = _hf_compress_request

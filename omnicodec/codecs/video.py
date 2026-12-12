@@ -132,6 +132,7 @@ def _read_video_frames_fast(orig_p: Path, max_dim: int) -> tuple[list[np.ndarray
     width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
+    est_frames = max(1, int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0))
     ok0, bgr0 = cap.read()
     cap.release()
     if ok0 and bgr0 is not None:
@@ -152,8 +153,8 @@ def _read_video_frames_fast(orig_p: Path, max_dim: int) -> tuple[list[np.ndarray
     frame_bytes = ew * eh * 3
     try:
         cmd = [
-            "ffmpeg", "-v", "error", "-threads", "4", "-i", str(orig_p),
-            "-vf", f"scale={ew}:{eh}:flags=area",
+            "ffmpeg", "-v", "error", "-threads", "8", "-i", str(orig_p),
+            "-vf", f"scale={ew}:{eh}:flags=fast_bilinear",
             "-vsync", "0", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
         ]
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
@@ -163,6 +164,9 @@ def _read_video_frames_fast(orig_p: Path, max_dim: int) -> tuple[list[np.ndarray
             if len(buf) < frame_bytes:
                 break
             frames_rgb.append(np.frombuffer(buf, dtype=np.uint8).reshape(eh, ew, 3).copy())
+            if len(frames_rgb) % 120 == 0:
+                frac = min(1.0, len(frames_rgb) / float(max(est_frames, len(frames_rgb))))
+                _report_video_progress(4.0 + 10.0 * frac, f"Reading video frames ({len(frames_rgb)}/{max(est_frames, len(frames_rgb))})…")
         proc.stdout.close()
         proc.wait(timeout=15)
     except Exception:

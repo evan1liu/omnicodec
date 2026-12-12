@@ -491,7 +491,7 @@ function estimateCompressSec(f, dim) {
     return Math.max(2.0, 1.5 + 0.85 * mp);
   }
   if (k === 'Audio') return Math.max(2.0, 1.5 + (f.size / 500000));
-  if (k === 'Video') return Math.max(3.0, 2.5 + (f.size / 7000000));
+  if (k === 'Video') return Math.max(4.0, 4.0 + (f.size / 2600000));
   return Math.max(2.0, 1.8 + (f.size / 600000));
 }
 let estTimer = 0;
@@ -507,7 +507,11 @@ function startCompressEta(estSec, getServer) {
     let detail;
     if (srv && srv.has_exact_pct && Number(srv.pct) > 1) {
       pct = Math.max(1, Math.min(99, Number(srv.pct)));
-      const rem = pct < 99 ? ((100 - pct) / pct) * elapsed : 0;
+      // Blend server estimate with linear extrapolation so low % (e.g. 4% at 12s) never spikes to 5+ min!
+      const linRem = pct < 99 ? ((100 - pct) / pct) * elapsed : 0;
+      const estRem = Math.max(1.0, est - elapsed);
+      const w = Math.max(0, Math.min(1, (pct - 12) / 28));
+      const rem = pct < 99 ? (w * linRem + (1 - w) * estRem) : 0;
       detail = `${srv.message || 'Compressing'} · ${fmtEta(rem)} left (${elapsed.toFixed(1)}s elapsed)`;
     } else {
       // Smooth honest time-based progress bar (never stuck at 3%!)

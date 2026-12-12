@@ -566,7 +566,7 @@ async def api_compress(
     if not include_preview:
         return JSONResponse(payload)
 
-    full_payload = await _build_inspection_payload(job_id, job_dir, in_path, omni_path, payload)
+    full_payload = await _build_inspection_payload(job_id, job_dir, in_path, omni_path, payload, req_headers=dict(request.headers))
     return JSONResponse(full_payload)
 
 
@@ -579,14 +579,23 @@ def _estimate_compress_seconds(in_path: Path, total_bytes: int, img_wh: tuple[in
 
     ext = in_path.suffix.lower()
     if ext in VIDEO_EXTS:
+        # Honest ETA: account for active background GPU training sharing the VM (~0.90s/s vs ~0.35s/s idle)
+        training_busy = False
+        try:
+            ts = Path("models/training_status.json")
+            if ts.exists():
+                training_busy = json.loads(ts.read_text(encoding="utf-8")).get("state") == "training"
+        except Exception:
+            pass
+        sec_per_vid_sec = 0.90 if training_busy else 0.35
         try:
             info = probe_video(in_path)
             dur = float(info.get("duration", 0.0) or 0.0)
             if dur > 0:
-                return round(max(3.0, 2.5 + 0.30 * dur), 1)
+                return round(max(4.0, 3.0 + sec_per_vid_sec * dur), 1)
         except Exception:
             pass
-        return round(max(3.0, 2.5 + (total_bytes / 6_000_000.0)), 1)
+        return round(max(4.0, 3.0 + (total_bytes / (2_600_000.0 if training_busy else 6_000_000.0))), 1)
     if ext in AUDIO_EXTS:
         try:
             import soundfile as sf
@@ -820,7 +829,7 @@ def api_job_status(job_id: str) -> JSONResponse:
 
 
 @app.post("/api/inspect/{job_id}")
-async def api_inspect_job(job_id: str) -> JSONResponse:
+async def api_inspect_job(job_id: str, request: Request) -> JSONResponse:
     """Stage 2 (Optional): Decode an already-compressed .omni job and build A/B comparison & baselines."""
     safe_job = Path(job_id).name
     job_dir = SESSION_DIR / safe_job
@@ -831,7 +840,7 @@ async def api_inspect_job(job_id: str) -> JSONResponse:
     in_path = job_dir / meta["in_name"]
     omni_path = job_dir / meta["omni_name"]
     payload = dict(meta["payload"])
-    full_payload = await _build_inspection_payload(safe_job, job_dir, in_path, omni_path, payload)
+    full_payload = await _build_inspection_payload(safe_job, job_dir, in_path, omni_path, payload, req_headers=dict(request.headers))
     return JSONResponse(full_payload)
 
 
@@ -989,6 +998,7 @@ async def _build_inspection_payload(
     in_path: Path,
     omni_path: Path,
     payload: dict[str, Any],
+    req_headers: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     media_type = payload["media_type"]
 
@@ -1004,6 +1014,10 @@ async def _build_inspection_payload(
         decoded_path = job_dir / "decoded.mp4"
         if decoded_path.exists() and decoded_path.stat().st_size > 0 and payload.get("decode_seconds") is not None:
             vid_dec_s = float(payload["decode_seconds"])
+        elif _run_gpu_decompress_request is not None:
+            t0 = time.perf_counter()
+            ret = await run_in_threadpool(_run_gpu_decompress_request, req_headers or {}, omni_path, decoded_path, 1.0)
+            vid_dec_s = float(ret) if isinstance(ret, (int, float)) else round(time.perf_counter() - t0, 3)
         else:
             dec = await run_in_threadpool(_run_gpu_decompress, omni_path, decoded_path)
             vid_dec_s = dec.decode_seconds
