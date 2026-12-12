@@ -7,13 +7,13 @@ name = "omnicodec"
 version = "0.2.0"
 description = "Unified end-to-end neural media codec (.omni) for 99% human-indistinguishable compression of images, audio, and video."
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.10"
 license = { text = "MIT" }
 dependencies = [
     "numpy>=1.26.0,<2.3.0",
     "pillow>=10.4.0",
     "pillow-avif-plugin>=1.4.5",
-    "pillow-heif>=1.9.0",
+    "pillow-heif>=1.0.0",
     "opencv-python-headless>=4.10.0",
     "scipy>=1.13.0",
     "zstandard>=0.23.0",

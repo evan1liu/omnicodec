@@ -5,6 +5,7 @@ colorFrom: blue
 colorTo: indigo
 sdk: gradio
 sdk_version: 5.20.0
+python_version: 3.11
 suggested_hardware: zero-a10g
 app_file: app.py
 pinned: false
