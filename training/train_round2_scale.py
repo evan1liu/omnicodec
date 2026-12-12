@@ -37,42 +37,52 @@ def _spent_cus() -> float:
 
 
 def main() -> None:
+    import argparse
+
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--role", choices=("all", "image", "audio_video"), default="all")
+    args = ap.parse_args()
+
     env = dict(os.environ)
     env["PYTHONPATH"] = str(Path.cwd()) + (":" + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
     env["TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD"] = "1"
 
-    stages = [
+    img_stages = [
         (
-            "Round-2 Image V3 Open-World Scale (640px crisp crops, bs=6x3=18, 32 ep)",
+            "Round-2 Image V3 Open-World High-Res Scale (640px crisp crops, bs=6x3=18, 36 ep)",
             Path("models/omni_image_v3_round2.stage_done"),
             [
                 sys.executable, "-u", "training/train_image_v3_dual.py",
-                "--epochs", "32", "--batch-size", "6", "--grad-accum", "3",
+                "--epochs", "36", "--batch-size", "6", "--grad-accum", "3",
                 "--crop-size", "640", "--lambda-rate", "2.60", "--max-steps-per-epoch", "4500",
             ],
             True,
         ),
+    ]
+    av_stages = [
         (
-            "Round-2 Video N2 DCVC-DC Scale (27.8M + ColorVideoVDP Spatiotemporal, 40 ep)",
-            Path("models/omni_video_n2_round2.stage_done"),
-            [
-                sys.executable, "-u", "training/train_video_n1.py",
-                "--epochs", "40", "--epoch-size", "16000", "--batch-size", "16",
-            ],
-            True,
-        ),
-        (
-            "Round-2 Audio V3 Studio Scale (40k clips + CDPAM + WavLM, 20 ep)",
+            "Round-2 Audio V3 Everyday Scale (40k everyday clips + CDPAM + WavLM, 24 ep)",
             Path("models/omni_audio_v3_round2.stage_done"),
             [
                 sys.executable, "-u", "training/train_audio_v2_e2e.py",
-                "--resume-v2", "--epochs", "20", "--max-clips", "40000",
-                "--lambda-rate", "0.24", "--batch-size", "8", "--grad-accum", "1",
+                "--resume-v2", "--epochs", "24", "--max-clips", "40000",
+                "--lambda-rate", "0.24", "--batch-size", "12", "--grad-accum", "1",
             ],
             True,
         ),
         (
-            "Final Stage 5: 2,500+ File Zero-Shot Multi-Modal Audit + Qwen3-VL Critic",
+            "Round-2 Video N2 Everyday DCVC-DC Scale (27.8M + ColorVideoVDP Spatiotemporal, 50 ep)",
+            Path("models/omni_video_n2_round2.stage_done"),
+            [
+                sys.executable, "-u", "training/train_video_n1.py",
+                "--epochs", "50", "--epoch-size", "16000", "--batch-size", "16",
+            ],
+            True,
+        ),
+    ]
+    audit_stages = [
+        (
+            "Final Stage 5: 2,500+ File Zero-Shot Multi-Modal Audit + Hardened Qwen3-VL Critic",
             Path("benchmark_results/stress_audit_round2.stage_done"),
             [sys.executable, "-u", "benchmarks/stress_audit_1000_colab.py"],
             False,
@@ -84,6 +94,13 @@ def main() -> None:
             False,
         ),
     ]
+
+    if args.role == "image":
+        stages = img_stages + audit_stages
+    elif args.role == "audio_video":
+        stages = av_stages
+    else:
+        stages = img_stages + av_stages + audit_stages
 
     t_all = time.perf_counter()
     for name, done_flag, cmd, is_heavy in stages:

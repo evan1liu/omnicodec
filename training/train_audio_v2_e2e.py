@@ -587,6 +587,12 @@ def main() -> None:
             ep_wav += float(l_wav.item())
             ep_cdpam += float(l_cdpam.item())
             steps += 1
+            if steps % 1000 == 0:
+                print(
+                    f"  [Audio-OptB Ep {ep:02d} {steps:4d}/{len(loader)}] bits/tok={ep_bits/steps:.3f} | "
+                    f"stft={ep_stft/steps:.3f} | cdpam={ep_cdpam/steps:.5f} | {time.perf_counter()-t0:.0f}s",
+                    flush=True,
+                )
 
         print(
             f"  [Audio-OptB] Ep {ep:02d}/{args.epochs} | bits/tok={ep_bits/max(1,steps):.3f} | stft={ep_stft/max(1,steps):.3f} | "
