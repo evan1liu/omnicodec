@@ -240,7 +240,7 @@ tr:last-child td{border-bottom:0}
 </header>
 
 <div class="drag hidden" id="dragOverlay"><div><b>Drop to compress</b><span>Or drop a .omni file to restore it</span></div></div>
-<input type="file" id="fileIn" class="sr-only" accept="image/*,video/*,audio/*">
+<input type="file" id="fileIn" class="sr-only">
 <input type="file" id="omniIn" class="sr-only">
 
 <main class="wrap">
@@ -251,7 +251,7 @@ tr:last-child td{border-bottom:0}
       <label class="drop-hit" id="dropHit" for="fileIn" tabindex="0" aria-label="Choose a photo, audio, or video file">
         <div class="drop-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 15V4M7.5 8.5 12 4l4.5 4.5"/><path d="M4 15v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/></svg></div>
         <div class="drop-t">Choose a file</div>
-        <div class="drop-s">Drop, browse, or press ⌘V to paste · Images, audio, or video</div>
+        <div class="drop-s">Drop, browse, or press ⌘V to paste · Images, audio, video, or .omni</div>
       </label>
       <div class="drop-alt">Restoring a compressed file? <label for="omniIn">Browse .omni or any file</label></div>
       <div class="drop-foot">

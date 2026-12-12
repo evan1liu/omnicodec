@@ -129,8 +129,8 @@ def test_public_studio_safari_picker_and_zero_dev_clutter() -> None:
     assert len(file_inputs) >= 2, "Public Studio must have both media picker (#fileIn) and unrestricted .omni picker (#omniIn)"
     media_tag = next((t for t in file_inputs if 'id="fileIn"' in t), "")
     omni_tag = next((t for t in file_inputs if 'id="omniIn"' in t), "")
-    assert media_tag and 'accept="image/*,video/*,audio/*"' in media_tag, f"Expected pure standard media accept on #fileIn: {media_tag}"
-    assert ".omni" not in media_tag.lower() and " hidden" not in media_tag.lower(), f"#fileIn must not include .omni or hidden: {media_tag}"
+    assert media_tag and "accept=" not in media_tag.lower(), f"#fileIn must have zero accept= filter so macOS Safari never greys out .omni: {media_tag}"
+    assert " hidden" not in media_tag.lower(), f"#fileIn must not have hidden attr: {media_tag}"
     assert omni_tag and "accept=" not in omni_tag.lower(), f"#omniIn must have zero accept= filter: {omni_tag}"
     assert 'for="fileIn"' in html and 'for="omniIn"' in html, "Must use native <label for=...> triggers for macOS Safari"
     assert "let quality = 16;" in html and "Maximum Compression" in html and "Balanced" in html and "Highest Quality" in html
