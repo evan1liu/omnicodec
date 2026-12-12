@@ -68,7 +68,12 @@ def _get_http_client() -> httpx.AsyncClient:
     lid = id(asyncio.get_running_loop())
     c = _HTTP_CLIENTS.get(lid)
     if c is None:
-        c = httpx.AsyncClient(base_url=UPSTREAM, timeout=None, limits=httpx.Limits(max_connections=32, max_keepalive_connections=16))
+        c = httpx.AsyncClient(
+            base_url=UPSTREAM,
+            timeout=None,
+            trust_env=False,
+            limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
+        )
         _HTTP_CLIENTS[lid] = c
     return c
 
@@ -77,7 +82,11 @@ def _get_cf_client() -> httpx.AsyncClient:
     lid = id(asyncio.get_running_loop())
     c = _CF_CLIENTS.get(lid)
     if c is None:
-        c = httpx.AsyncClient(timeout=None, limits=httpx.Limits(max_connections=32, max_keepalive_connections=16))
+        c = httpx.AsyncClient(
+            timeout=None,
+            trust_env=False,
+            limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
+        )
         _CF_CLIENTS[lid] = c
     return c
 
@@ -155,7 +164,7 @@ def _set_state(state: str, message: str, gpu_name: str | None = None, error: str
 
 def _probe_upstream_sync(timeout: float = 1.8) -> dict[str, Any] | None:
     try:
-        r = httpx.get(f"{UPSTREAM}/api/health", timeout=timeout)
+        r = httpx.get(f"{UPSTREAM}/api/health", timeout=timeout, trust_env=False)
         if r.status_code == 200:
             return r.json()
     except Exception:
