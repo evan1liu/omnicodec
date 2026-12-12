@@ -580,7 +580,7 @@ def main() -> None:
     ap.add_argument("--epoch-size", type=int, default=14000)
     args = ap.parse_args()
 
-    # Rule R196: Forward Stage 3 cleanly to pretrained MIT Microsoft DCVC-UF (HT-S, 81M) Option-B fine-tuning
+    # Rule R196: Forward Stage 3 cleanly to pretrained MIT Microsoft DCVC-UF (HT-S, 81M) fine-tuning
     if os.environ.get("OMNI_LEGACY_VIDEO_N1") != "1":
         import subprocess
         import sys
@@ -643,7 +643,7 @@ def main() -> None:
 
     cv_vid = pycvvdp.cvvdp(display_name="standard_4k", device=device)
     s2_vis = System2SigLIP2Vision()
-    print(">>> Enabled Option-B Human Spatiotemporal ColorVideoVDP + SigLIP-2 + Worst-Patch Video Loss!", flush=True)
+    print(">>> Enabled Human Spatiotemporal ColorVideoVDP + SigLIP-2 + Worst-Patch Video Loss!", flush=True)
 
     opt = torch.optim.AdamW(model.parameters(), lr=1.4e-4, weight_decay=1e-4)
     n_params = sum(p.numel() for p in model.parameters())
@@ -785,7 +785,7 @@ def main() -> None:
                     json.dumps({"epoch": ep, "params_m": round(n_params / 1e6, 2), **val_m}, indent=2)
                 )
                 print(
-                    f"    *** SAVED NEW BEST Option-B OmniVideo-N2 {OUT_CKPT} "
+                    f"    *** SAVED NEW BEST OmniVideo-N2 {OUT_CKPT} "
                     f"(bpp={val_m['p_frame_rans_bpp']}, PSNR={val_m['psnr_db']}dB, SSIM={val_m['ssim']}, LPIPS={val_m['lpips']}) ***",
                     flush=True,
                 )

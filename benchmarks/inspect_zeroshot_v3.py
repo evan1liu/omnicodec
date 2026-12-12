@@ -1,4 +1,4 @@
-"""Zero-Shot Visual Inspection Harness for Option-B OmniImage-V3.
+"""Zero-Shot Visual Inspection Harness for OmniImage-V3.
 
 Tests a trained `models/omni_image_v3_dual.pt` checkpoint strictly ZERO-SHOT on:
   - Any user-specified image(s) (e.g. Traditional Chinese architectural floorplan)

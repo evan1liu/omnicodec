@@ -1,6 +1,6 @@
 # OmniCodec (`.omni`) — X Launch Thread Draft
 
-> **Note:** Numeric placeholders marked `[PENDING_FINAL_AUDIT]` will be filled strictly with verified post-training Option-B Stage-5 (`2,500+` file zero-shot audit + `Qwen3-VL` critic) measurements before posting.
+> **Note:** Numeric placeholders marked `[PENDING_FINAL_AUDIT]` will be filled strictly with verified post-training Stage-5 (`2,500+` file zero-shot audit + `Qwen3-VL` critic) measurements before posting.
 
 ---
 

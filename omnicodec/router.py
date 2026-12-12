@@ -2,7 +2,7 @@
 
 ZERO hand-coded content classifiers or subcategory splitters!
 Dispatches strictly by physical media modality (Image / Audio / Video):
-  - All Images -> ONE Generalized Option-B Dual-System Neural Image Codec (`IMAGE_PHOTO`)
+  - All Images -> ONE Generalized Dual-System Neural Image Codec (`IMAGE_PHOTO`)
   - All Audio  -> ONE Generalized 44.1 kHz Stereo Neural Audio Codec (`AUDIO_MUSIC`)
   - All Video  -> ONE Generalized Neural Video Codec (`VIDEO_GENERAL`)
 """

@@ -1,6 +1,6 @@
-"""Master Colab Pipeline — Option B Dual-System VLM + Human-Judge Training (75% Monthly CU Budget!).
+"""Master Colab Pipeline — Dual-System VLM + Human-Judge Training (75% Monthly CU Budget!).
 
-Trains ALL 3 modalities cleanly under Evan's Bitter-Lesson Option B architecture:
+Trains ALL 3 modalities cleanly under Evan's Bitter-Lesson Dual-System architecture:
   1. Stage 2C: OmniImage-V3 Dual-System (System 2 SigLIP-2 NaFlex encoder + System 1 Spatially-Adaptive
      MS-ILLM + Sparse 8x Residual, ZERO VLM on decode) trained with ColorVideoVDP (std + 2.5x zoom),
      DeepGazeIIE human eye-tracking, TOPIQ-FR-PIPAL (1.13M human ratings), SigLIP-2 semantic patch loss,
@@ -8,7 +8,7 @@ Trains ALL 3 modalities cleanly under Evan's Bitter-Lesson Option B architecture
   2. Stage 3: Pretrained MIT Microsoft DCVC-UF (HT-S, 81M, CVPR 2026) 8-frame chunk neural video
      paired with OmniImage-V3 keyframes & OmniAudio-V3 audio, fine-tuned with 30 fps ColorVideoVDP
      spatiotemporal JOD/flicker + SigLIP-2 + worst-patch minimax on everyday developed-country video.
-  3. Stage 1C: OmniAudio-V3 Option B (44.1 kHz studio DAC + Prior trained on 40k clips with CDPAM human
+  3. Stage 1C: OmniAudio-V3 (44.1 kHz studio DAC + Prior trained on 40k clips with CDPAM human
      audio JND + WavLM-Base+ + Bark psychoacoustic STFT + Top-10% transient minimax).
   4. Stage 5: Massive 2,500+ File Rigorous Multi-Modality Audit.
 
@@ -49,7 +49,7 @@ def _build_stages() -> list[tuple[str, Path, list[str], bool]]:
     aud_ga = "1" if vram_gb >= 72.0 else "2"
     return [
         (
-            f"Stage 2C: OmniImage-V3 Option B Open-World (SigLIP-2 + Sparse 8x + ColorVideoVDP/DeepGaze/PIPAL, crop={img_crop}, {img_ep} ep)",
+            f"Stage 2C: OmniImage-V3 Open-World (SigLIP-2 + Sparse 8x + ColorVideoVDP/DeepGaze/PIPAL, crop={img_crop}, {img_ep} ep)",
             Path("models/omni_image_v3_dual.pt"),
             [
                 sys.executable,
@@ -71,7 +71,7 @@ def _build_stages() -> list[tuple[str, Path, list[str], bool]]:
             True,
         ),
         (
-            "Stage 1C: OmniAudio-V3 Option B (40k studio clips + CDPAM Human JND + WavLM + Bark STFT, 18 ep)",
+            "Stage 1C: OmniAudio-V3 (40k studio clips + CDPAM Human JND + WavLM + Bark STFT, 18 ep)",
             Path("models/omni_audio_v3_done.marker"),
             [
                 sys.executable,
@@ -91,7 +91,7 @@ def _build_stages() -> list[tuple[str, Path, list[str], bool]]:
             True,
         ),
         (
-            "Stage 3: Pretrained DCVC-UF (HT-S, 81M) Option-B Everyday Video Fine-Tune (ColorVideoVDP + SigLIP-2, 24 ep)",
+            "Stage 3: Pretrained DCVC-UF (HT-S, 81M) Everyday Video Fine-Tune (ColorVideoVDP + SigLIP-2, 24 ep)",
             Path("models/omni_video_dcvc_uf.pt"),
             [sys.executable, "-u", "training/train_video_dcvc_uf.py", "--epochs", "24", "--steps-per-epoch", "1800", "--batch-size", "4"],
             True,

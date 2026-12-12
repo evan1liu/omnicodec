@@ -63,9 +63,9 @@ All training, H100/G4 availability watching, and zero-shot verification scripts 
 
 - **Automated 0-CU/hr `H100` / `G4` Availability Watcher:** [`training/wait_for_colab_gpu.py`](training/wait_for_colab_gpu.py)
 - **Master Multi-Stage Pipeline:** [`training/colab_master_runner.py`](training/colab_master_runner.py)
-- **Option-B Dual-System Open-World Image V3 (`SigLIP-2` + `Sparse8x` + `ColorVideoVDP`/`DeepGazeIIE`/`TOPIQ-FR-PIPAL`):** [`training/train_image_v3_dual.py`](training/train_image_v3_dual.py)
-- **Option-B 44.1 kHz Studio Audio V3 (`CDPAM` + `WavLM` + Bark STFT):** [`training/train_audio_v2_e2e.py`](training/train_audio_v2_e2e.py)
-- **Option-B Pretrained MIT `DCVC-UF (HT-S)` Neural Video Fine-Tune (`81.2M`, `ColorVideoVDP` 30 fps + `SigLIP-2`):** [`training/train_video_dcvc_uf.py`](training/train_video_dcvc_uf.py)
+- **Dual-System Open-World Image V3 (`SigLIP-2` + `Sparse8x` + `ColorVideoVDP`/`DeepGazeIIE`/`TOPIQ-FR-PIPAL`):** [`training/train_image_v3_dual.py`](training/train_image_v3_dual.py)
+- **44.1 kHz Studio Audio V3 (`CDPAM` + `WavLM` + Bark STFT):** [`training/train_audio_v2_e2e.py`](training/train_audio_v2_e2e.py)
+- **Pretrained MIT `DCVC-UF (HT-S)` Neural Video Fine-Tune (`81.2M`, `ColorVideoVDP` 30 fps + `SigLIP-2`):** [`training/train_video_dcvc_uf.py`](training/train_video_dcvc_uf.py)
 - **2,500+ File Zero-Shot Multi-Modal Audit + `Qwen3-VL` Perceptual Critic:** [`benchmarks/stress_audit_1000_colab.py`](benchmarks/stress_audit_1000_colab.py), [`benchmarks/qwen3vl_critic.py`](benchmarks/qwen3vl_critic.py)
 - **Empirical Human-Calibrated Quality Knob Curve (Post-Training Temperature-Style Knob):** [`benchmarks/calibrate_perceptual_curve.py`](benchmarks/calibrate_perceptual_curve.py)
 - **Automated Test Suite (`25/25` passing):** `uv run pytest -v`

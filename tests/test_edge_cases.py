@@ -1,4 +1,4 @@
-"""Regression tests for true container metadata & bit-exact Option-B OmniImageV3 neural coding."""
+"""Regression tests for true container metadata & bit-exact OmniImage-V3 neural coding."""
 
 from __future__ import annotations
 
@@ -72,7 +72,7 @@ def test_magic_byte_sniffing_and_exif_transpose(tmp_path: Path) -> None:
 
 
 def test_omni_image_v3_dual_system_bit_exact_and_zero_vlm_decode() -> None:
-    """Verify Option-B OmniImageV3 has live gradients, 0-ULP bit-exact Rust rANS, and zero-VLM decode."""
+    """Verify OmniImage-V3 has live gradients, 0-ULP bit-exact Rust rANS, and zero-VLM decode."""
     torch.manual_seed(7)
     codec = OmniImageV3Codec(OmniMSILLMCodec(), OmniPhotoPriorMSILLM(), use_siglip2=False)
     x = torch.rand(1, 3, 128, 128)

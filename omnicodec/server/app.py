@@ -55,9 +55,18 @@ app.add_middleware(
 )
 
 
+# Optional GPU dispatch hooks (wrapped with @spaces.GPU on Hugging Face ZeroGPU Spaces)
+_run_gpu_compress = compress_file
+_run_gpu_decompress = decompress_file
+_run_gpu_inspect_image: Any = None
+_run_gpu_inspect_audio: Any = None
+
+
 @app.on_event("startup")
 def _prewarm_gpu_models() -> None:
-    """Warm up Option-B Image V3, Audio V3, and Video DCVC-UF models on GPU so first drop is <1s!"""
+    """Warm up Image V3, Audio V3, and Video DCVC-UF models on GPU so first drop is <1s!"""
+    if os.environ.get("SPACE_ID") or os.environ.get("OMNI_DISABLE_PREWARM") == "1":
+        return
     import threading
 
     def _load() -> None:
@@ -102,6 +111,15 @@ def index() -> HTMLResponse:
 
 @app.get("/api/health")
 async def health() -> dict[str, Any]:
+    if os.environ.get("SPACE_ID"):
+        return {
+            "status": "ok",
+            "version": __version__,
+            "device": "zerogpu",
+            "gpu_name": "Hugging Face ZeroGPU",
+            "gpu_state": "online",
+            "gpu_control_available": False,
+        }
     dev = get_device()
     gpu_name = ""
     if str(dev).startswith("cuda"):
@@ -184,7 +202,7 @@ def api_models_status() -> dict[str, Any]:
     video_data = "15,000+ clips from phones, screen recordings and online videos"
     video_target = "Video quality ≥ 9.2/10 · 30–50% smaller than H.265 or AV1"
 
-    # 1. IMAGE modality (Option B Dual-System V3 -> Base neural fallback)
+    # 1. IMAGE modality (Dual-System V3 -> Base neural fallback)
     img_v3 = _ckpt_meta(mdir / "omni_image_v3_dual.pt")
     img_v2_14 = _ckpt_meta(mdir / "omni_photo_v2_0.14bpp.pt")
     img_v2_30 = _ckpt_meta(mdir / "omni_photo_v2_0.3bpp.pt")
@@ -490,7 +508,7 @@ async def api_compress(
 
     try:
         comp = await run_in_threadpool(
-            compress_file,
+            _run_gpu_compress,
             input_path=in_path,
             output_path=omni_path,
             quality=quality,
@@ -573,6 +591,8 @@ async def api_compress_async(
     prompt: str = Form(""),
 ) -> JSONResponse:
     """Non-blocking Stage 1 compression: returns job_id immediately after upload so multi-hour files never hit HTTP timeouts!"""
+    if os.environ.get("SPACE_ID"):
+        raise HTTPException(status_code=404, detail="Use /api/compress on ZeroGPU")
     import threading
     from omnicodec.codecs.audio import set_audio_progress_callback
 
@@ -711,6 +731,146 @@ async def api_inspect_job(job_id: str) -> JSONResponse:
     return JSONResponse(full_payload)
 
 
+def _inspect_image_sync(
+    job_id: str,
+    job_dir: Path,
+    in_path: Path,
+    omni_path: Path,
+    payload: dict[str, Any],
+) -> dict[str, Any]:
+    from concurrent.futures import ThreadPoolExecutor
+
+    omni_bytes = int(payload["omni_bytes"])
+    original_bytes = int(payload["original_bytes"])
+    decoded_path = job_dir / "decoded.png"
+    dec = decompress_file(omni_path, decoded_path)
+    orig_raw = ImageOps.exif_transpose(Image.open(in_path))
+    dec_raw = Image.open(decoded_path)
+    has_alpha = bool(payload.get("extra", {}).get("has_alpha", False))
+    orig_img = load_image_rgb_clean(in_path)
+    dec_img = dec_raw.convert("RGB")
+    if has_alpha and orig_raw.mode in {"RGBA", "LA", "P"}:
+        bg_o = Image.new("RGB", orig_raw.size, (255, 255, 255))
+        o_rgba = orig_raw.convert("RGBA")
+        bg_o.paste(o_rgba, mask=o_rgba.split()[3])
+        if orig_img.info.get("icc_profile"):
+            bg_o.info["icc_profile"] = orig_img.info["icc_profile"]
+        orig_img = bg_o
+    if has_alpha and dec_raw.mode == "RGBA":
+        bg = Image.new("RGB", dec_raw.size, (255, 255, 255))
+        bg.paste(dec_raw, mask=dec_raw.split()[3])
+        dec_img = bg
+
+    orig_preview_path = job_dir / "original_view.png"
+    dec_preview_path = job_dir / "decoded_view.png"
+    orig_icc = orig_img.info.get("icc_profile") or orig_raw.info.get("icc_profile")
+    dec_icc = dec_raw.info.get("icc_profile")
+
+    def _save_previews() -> None:
+        o_kw: dict[str, Any] = {"compress_level": 6}
+        d_kw: dict[str, Any] = {"compress_level": 6}
+        if orig_icc:
+            o_kw["icc_profile"] = orig_icc
+        if dec_icc:
+            d_kw["icc_profile"] = dec_icc
+        if has_alpha and orig_raw.mode in {"RGBA", "LA", "P"} and dec_raw.mode == "RGBA":
+            orig_raw.convert("RGBA").save(orig_preview_path, format="PNG", **o_kw)
+            dec_raw.save(dec_preview_path, format="PNG", **d_kw)
+        else:
+            orig_img.save(orig_preview_path, format="PNG", **o_kw)
+            dec_img.save(dec_preview_path, format="PNG", **d_kw)
+
+    def _make_jpeg():
+        img_j, b_j, q_j = make_standard_default_baseline(orig_img, fmt="JPEG")
+        p_j = job_dir / "matched_jpeg.jpg"
+        p_j.write_bytes(b_j)
+        return img_j, b_j, q_j, p_j.name
+
+    def _make_alt():
+        fmt_a = "AVIF" if orig_img.width * orig_img.height <= 2_500_000 else "WEBP"
+        img_a, b_a, q_a = make_standard_default_baseline(orig_img, fmt=fmt_a)
+        p_a = job_dir / "matched_alt.webp"
+        w_kw: dict[str, Any] = {"quality": 95, "method": 0}
+        if orig_icc:
+            w_kw["icc_profile"] = orig_icc
+        img_a.save(p_a, format="WEBP", **w_kw)
+        return fmt_a, img_a, b_a, q_a, p_a.name
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        f_prev = pool.submit(_save_previews)
+        f_jpeg = pool.submit(_make_jpeg)
+        f_alt = pool.submit(_make_alt)
+        f_prev.result()
+        jpeg_img, jpeg_bytes, jpeg_q, jpeg_name = f_jpeg.result()
+        alt_fmt, avif_img, avif_bytes, avif_q, alt_name = f_alt.result()
+
+    metrics_omni = evaluate_image_pair(orig_img, dec_img, omni_bytes, original_bytes)
+    metrics_jpeg = evaluate_image_pair(orig_img, jpeg_img, len(jpeg_bytes), original_bytes)
+    metrics_avif = evaluate_image_pair(orig_img, avif_img, len(avif_bytes), original_bytes)
+
+    return {
+        "preview_ready": True,
+        "decode_seconds": dec.decode_seconds,
+        "width": orig_img.width,
+        "height": orig_img.height,
+        "svg_download_url": None,
+        "original_url": f"/api/files/{job_id}/{orig_preview_path.name}",
+        "decoded_url": f"/api/files/{job_id}/{dec_preview_path.name}",
+        "matched_jpeg_url": f"/api/files/{job_id}/{jpeg_name}",
+        "matched_avif_url": f"/api/files/{job_id}/{alt_name}",
+        "matched_alt_format": alt_fmt,
+        "matched_jpeg_bytes": len(jpeg_bytes),
+        "matched_jpeg_q": jpeg_q,
+        "matched_avif_bytes": len(avif_bytes),
+        "matched_avif_q": avif_q,
+        "metrics": {
+            "omni": metrics_omni,
+            "matched_jpeg": metrics_jpeg,
+            "matched_avif": metrics_avif,
+        },
+    }
+
+
+def _inspect_audio_sync(
+    job_id: str,
+    job_dir: Path,
+    in_path: Path,
+    omni_path: Path,
+    payload: dict[str, Any],
+) -> dict[str, Any]:
+    omni_bytes = int(payload["omni_bytes"])
+    original_bytes = int(payload["original_bytes"])
+    t_d0 = time.perf_counter()
+    cont = OmniContainer.load(omni_path)
+    full_dur_s = float(cont.header.duration_ms or 0) / 1000.0
+    preview_only = full_dur_s > 65.0
+    est_wav, sr = decode_audio_container(cont, max_seconds=60.0 if preview_only else None)
+    decoded_path = job_dir / "decoded.wav"
+    save_audio_file(decoded_path, est_wav, sr)
+    dec_s = round(time.perf_counter() - t_d0, 3)
+    ref_wav, _ = load_audio_file(
+        in_path, target_sr=sr, preserve_stereo=True, max_seconds=60.0 if preview_only else None
+    )
+    orig_preview_path = job_dir / "original_preview.wav"
+    save_audio_file(orig_preview_path, ref_wav, sr)
+    a_metrics = compute_audio_metrics(ref_wav, est_wav, sr, omni_bytes, original_bytes)
+    if full_dur_s > 0.1:
+        ch = int(cont.header.channels or 1)
+        raw_wav_full = int(round(full_dur_s * sr)) * 2 * ch
+        a_metrics["duration_s"] = round(full_dur_s, 2)
+        a_metrics["bitrate_kbps"] = round((omni_bytes * 8.0) / (full_dur_s * 1000.0), 2)
+        a_metrics["ratio_vs_wav"] = round(raw_wav_full / max(1, omni_bytes), 2)
+        a_metrics["preview_capped_60s"] = preview_only
+    return {
+        "preview_ready": True,
+        "decode_seconds": dec_s,
+        "original_media_url": f"/api/files/{job_id}/original_preview.wav",
+        "decoded_media_url": f"/api/files/{job_id}/decoded.wav",
+        "metrics": {"omni": a_metrics},
+        "preview_capped_60s": preview_only,
+    }
+
+
 async def _build_inspection_payload(
     job_id: str,
     job_dir: Path,
@@ -719,144 +879,18 @@ async def _build_inspection_payload(
     payload: dict[str, Any],
 ) -> dict[str, Any]:
     media_type = payload["media_type"]
-    route_name = payload["route"]
-    omni_bytes = int(payload["omni_bytes"])
-    original_bytes = int(payload["original_bytes"])
 
     if media_type == "image":
-        def _inspect_image() -> dict[str, Any]:
-            from concurrent.futures import ThreadPoolExecutor
-
-            decoded_path = job_dir / "decoded.png"
-            dec = decompress_file(omni_path, decoded_path)
-            orig_raw = ImageOps.exif_transpose(Image.open(in_path))
-            dec_raw = Image.open(decoded_path)
-            has_alpha = bool(payload.get("extra", {}).get("has_alpha", False))
-            orig_img = load_image_rgb_clean(in_path)
-            dec_img = dec_raw.convert("RGB")
-            if has_alpha and orig_raw.mode in {"RGBA", "LA", "P"}:
-                bg_o = Image.new("RGB", orig_raw.size, (255, 255, 255))
-                o_rgba = orig_raw.convert("RGBA")
-                bg_o.paste(o_rgba, mask=o_rgba.split()[3])
-                if orig_img.info.get("icc_profile"):
-                    bg_o.info["icc_profile"] = orig_img.info["icc_profile"]
-                orig_img = bg_o
-            if has_alpha and dec_raw.mode == "RGBA":
-                bg = Image.new("RGB", dec_raw.size, (255, 255, 255))
-                bg.paste(dec_raw, mask=dec_raw.split()[3])
-                dec_img = bg
-
-            orig_preview_path = job_dir / "original_view.png"
-            dec_preview_path = job_dir / "decoded_view.png"
-            orig_icc = orig_img.info.get("icc_profile") or orig_raw.info.get("icc_profile")
-            # Decoded preview uses ONLY .omni's own restored ICC profile (never copied from original!)
-            dec_icc = dec_raw.info.get("icc_profile")
-
-            def _save_previews() -> None:
-                o_kw: dict[str, Any] = {"compress_level": 6}
-                d_kw: dict[str, Any] = {"compress_level": 6}
-                if orig_icc:
-                    o_kw["icc_profile"] = orig_icc
-                if dec_icc:
-                    d_kw["icc_profile"] = dec_icc
-                if has_alpha and orig_raw.mode in {"RGBA", "LA", "P"} and dec_raw.mode == "RGBA":
-                    orig_raw.convert("RGBA").save(orig_preview_path, format="PNG", **o_kw)
-                    dec_raw.save(dec_preview_path, format="PNG", **d_kw)
-                else:
-                    orig_img.save(orig_preview_path, format="PNG", **o_kw)
-                    dec_img.save(dec_preview_path, format="PNG", **d_kw)
-
-            def _make_jpeg():
-                img_j, b_j, q_j = make_standard_default_baseline(orig_img, fmt="JPEG")
-                p_j = job_dir / "matched_jpeg.jpg"
-                p_j.write_bytes(b_j)
-                return img_j, b_j, q_j, p_j.name
-
-            def _make_alt():
-                fmt_a = "AVIF" if orig_img.width * orig_img.height <= 2_500_000 else "WEBP"
-                img_a, b_a, q_a = make_standard_default_baseline(orig_img, fmt=fmt_a)
-                p_a = job_dir / "matched_alt.webp"
-                w_kw: dict[str, Any] = {"quality": 95, "method": 0}
-                if orig_icc:
-                    w_kw["icc_profile"] = orig_icc
-                img_a.save(p_a, format="WEBP", **w_kw)
-                return fmt_a, img_a, b_a, q_a, p_a.name
-
-            with ThreadPoolExecutor(max_workers=3) as pool:
-                f_prev = pool.submit(_save_previews)
-                f_jpeg = pool.submit(_make_jpeg)
-                f_alt = pool.submit(_make_alt)
-                f_prev.result()
-                jpeg_img, jpeg_bytes, jpeg_q, jpeg_name = f_jpeg.result()
-                alt_fmt, avif_img, avif_bytes, avif_q, alt_name = f_alt.result()
-
-            svg_url = None
-
-            metrics_omni = evaluate_image_pair(orig_img, dec_img, omni_bytes, original_bytes)
-            metrics_jpeg = evaluate_image_pair(orig_img, jpeg_img, len(jpeg_bytes), original_bytes)
-            metrics_avif = evaluate_image_pair(orig_img, avif_img, len(avif_bytes), original_bytes)
-
-            return {
-                "preview_ready": True,
-                "decode_seconds": dec.decode_seconds,
-                "width": orig_img.width,
-                "height": orig_img.height,
-                "svg_download_url": svg_url,
-                "original_url": f"/api/files/{job_id}/{orig_preview_path.name}",
-                "decoded_url": f"/api/files/{job_id}/{dec_preview_path.name}",
-                "matched_jpeg_url": f"/api/files/{job_id}/{jpeg_name}",
-                "matched_avif_url": f"/api/files/{job_id}/{alt_name}",
-                "matched_alt_format": alt_fmt,
-                "matched_jpeg_bytes": len(jpeg_bytes),
-                "matched_jpeg_q": jpeg_q,
-                "matched_avif_bytes": len(avif_bytes),
-                "matched_avif_q": avif_q,
-                "metrics": {
-                    "omni": metrics_omni,
-                    "matched_jpeg": metrics_jpeg,
-                    "matched_avif": metrics_avif,
-                },
-            }
-
-        payload.update(await run_in_threadpool(_inspect_image))
+        fn = _run_gpu_inspect_image or _inspect_image_sync
+        payload.update(await run_in_threadpool(fn, job_id, job_dir, in_path, omni_path, payload))
 
     elif media_type == "audio":
-        def _build_audio_preview() -> dict[str, Any]:
-            t_d0 = time.perf_counter()
-            cont = OmniContainer.load(omni_path)
-            full_dur_s = float(cont.header.duration_ms or 0) / 1000.0
-            preview_only = full_dur_s > 65.0
-            est_wav, sr = decode_audio_container(cont, max_seconds=60.0 if preview_only else None)
-            decoded_path = job_dir / "decoded.wav"
-            save_audio_file(decoded_path, est_wav, sr)
-            dec_s = round(time.perf_counter() - t_d0, 3)
-            ref_wav, _ = load_audio_file(
-                in_path, target_sr=sr, preserve_stereo=True, max_seconds=60.0 if preview_only else None
-            )
-            orig_preview_path = job_dir / "original_preview.wav"
-            save_audio_file(orig_preview_path, ref_wav, sr)
-            a_metrics = compute_audio_metrics(ref_wav, est_wav, sr, omni_bytes, original_bytes)
-            if full_dur_s > 0.1:
-                ch = int(cont.header.channels or 1)
-                raw_wav_full = int(round(full_dur_s * sr)) * 2 * ch
-                a_metrics["duration_s"] = round(full_dur_s, 2)
-                a_metrics["bitrate_kbps"] = round((omni_bytes * 8.0) / (full_dur_s * 1000.0), 2)
-                a_metrics["ratio_vs_wav"] = round(raw_wav_full / max(1, omni_bytes), 2)
-                a_metrics["preview_capped_60s"] = preview_only
-            return {
-                "preview_ready": True,
-                "decode_seconds": dec_s,
-                "original_media_url": f"/api/files/{job_id}/original_preview.wav",
-                "decoded_media_url": f"/api/files/{job_id}/decoded.wav",
-                "metrics": {"omni": a_metrics},
-                "preview_capped_60s": preview_only,
-            }
-
-        payload.update(await run_in_threadpool(_build_audio_preview))
+        fn = _run_gpu_inspect_audio or _inspect_audio_sync
+        payload.update(await run_in_threadpool(fn, job_id, job_dir, in_path, omni_path, payload))
 
     elif media_type == "video":
         decoded_path = job_dir / "decoded.mp4"
-        dec = await run_in_threadpool(decompress_file, omni_path, decoded_path)
+        dec = await run_in_threadpool(_run_gpu_decompress, omni_path, decoded_path)
         orig_media_name = in_path.name
         if in_path.suffix.lower() == ".gif":
             # Browser <video> elements cannot play .gif — transcode original GIF losslessly to H.264 preview
@@ -906,7 +940,7 @@ async def api_decompress(file: UploadFile = File(...), scale: float = Form(1.0))
         ext = {"image": ".png", "audio": ".wav", "video": ".mp4"}.get(info["media_type"], ".bin")
         mime = {"image": "image/png", "audio": "audio/wav", "video": "video/mp4"}.get(info["media_type"], "application/octet-stream")
         out_path = job_dir / f"decoded{ext}"
-        await run_in_threadpool(decompress_file, omni_path, out_path, scale=safe_scale)
+        await run_in_threadpool(_run_gpu_decompress, omni_path, out_path, scale=safe_scale)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Decompression failed: {exc}") from exc
     return FileResponse(

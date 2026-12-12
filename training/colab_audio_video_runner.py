@@ -1,4 +1,4 @@
-"""Parallel 2nd-GPU Runner (H100 / G4 Blackwell): Option-B Audio V3 -> Option-B Video N2.
+"""Parallel 2nd-GPU Runner (H100 / G4 Blackwell): Audio V3 -> Video N2.
 
 Runs on `omni-train-2` whenever a 2nd H100/G4 slot opens up so Audio V3 and Video N2 train
 in parallel alongside Image V3 on `omni-train`, cutting total wall-clock time in half while
@@ -34,7 +34,7 @@ def main() -> None:
 
     stages = [
         (
-            "Stage 1C: OmniAudio-V3 Option B (40k everyday clips + SI-SDR + CDPAM Human JND + WavLM, 14 ep)",
+            "Stage 1C: OmniAudio-V3 (40k everyday clips + SI-SDR + CDPAM Human JND + WavLM, 14 ep)",
             Path("models/omni_audio_v3_done.marker"),
             [
                 sys.executable, "-u", "training/train_audio_v2_e2e.py",
@@ -43,7 +43,7 @@ def main() -> None:
             ],
         ),
         (
-            "Stage 3: Pretrained DCVC-UF (HT-S, 81M) Option-B Everyday Video Fine-Tune (ColorVideoVDP + SigLIP-2, 24 ep)",
+            "Stage 3: Pretrained DCVC-UF (HT-S, 81M) Everyday Video Fine-Tune (ColorVideoVDP + SigLIP-2, 24 ep)",
             Path("models/omni_video_dcvc_uf.pt"),
             [
                 sys.executable, "-u", "training/train_video_dcvc_uf.py",

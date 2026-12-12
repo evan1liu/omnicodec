@@ -1,4 +1,4 @@
-"""Train OmniImage-V3 (Option B: Dual-System SigLIP-2 NaFlex + Spatially-Adaptive MS-ILLM + Sparse 8x Residual)
+"""Train OmniImage-V3 (Dual-System SigLIP-2 NaFlex + Spatially-Adaptive MS-ILLM + Sparse 8x Residual)
 using Real Human-Labeled Perceptual Models & 2026 Frontier VLM Judges:
 
   1. Human Eye Psychophysics: ColorVideoVDP (`pycvvdp`, SIGGRAPH 2024) at BOTH normal (ppd=60)
@@ -429,7 +429,7 @@ def train_omni_image_v3(
     #    (or resume from models/omni_image_v3_dual.pt if already started!)
     res8_reopened = False
     if OUT_CKPT.exists() and OUT_CKPT.stat().st_size > 20_000_000:
-        print(f">>> Resuming OmniImage-V3 Option B from {OUT_CKPT}...", flush=True)
+        print(f">>> Resuming OmniImage-V3 from {OUT_CKPT}...", flush=True)
         ckpt_meta = torch.load(OUT_CKPT, map_location="cpu", weights_only=False).get("extra", {})
         codec = OmniImageV3Codec.from_checkpoint(OUT_CKPT, device=device, load_encoder_vlm=True)
         prev_res8_act = float(ckpt_meta.get("kodak24", {}).get("res8_active_pct", 100.0))
@@ -556,7 +556,7 @@ def train_omni_image_v3(
     t_start = time.perf_counter()
 
     print(
-        f"\n>>> Starting OmniImage-V3 Option B Training: {epochs} epochs x {steps_per_ep} steps "
+        f"\n>>> Starting OmniImage-V3 Dual-System training: {epochs} epochs x {steps_per_ep} steps "
         f"(bs={batch_size}x{ga}={batch_size*ga}, crop={crop_size}, lambda_rate={lambda_rate})...",
         flush=True,
     )
@@ -728,9 +728,9 @@ def train_omni_image_v3(
         OUT_CKPT.with_suffix(".metrics.json").write_text(json.dumps(extra_m, indent=2), encoding="utf-8")
         if is_best:
             codec.save_checkpoint(OUT_CKPT.with_suffix(".best.pt"), extra=extra_m)
-            print(f"    *** SAVED NEW BEST (Ep {ep}) OmniImage-V3 Option B -> {OUT_CKPT} (score={sc:.4f}) ***", flush=True)
+            print(f"    *** SAVED NEW BEST (Ep {ep}) OmniImage-V3 -> {OUT_CKPT} (score={sc:.4f}) ***", flush=True)
         else:
-            print(f"    *** SAVED LATEST (Ep {ep}) OmniImage-V3 Option B -> {OUT_CKPT} (score={sc:.4f}, best={best_score:.4f}) ***", flush=True)
+            print(f"    *** SAVED LATEST (Ep {ep}) OmniImage-V3 -> {OUT_CKPT} (score={sc:.4f}, best={best_score:.4f}) ***", flush=True)
 
     return OUT_CKPT
 

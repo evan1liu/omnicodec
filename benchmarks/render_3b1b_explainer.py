@@ -1476,7 +1476,7 @@ class Chapter5(Chapter):
         fallback = source == "live_snapshot"
         count = sum(rec["n"] for rec in samples)
         omitted = sum(rec["excluded"] for rec in samples)
-        provenance = (f"live_snapshot   /   {count} stock files   /   separate from Option-B results" if fallback
+        provenance = (f"live_snapshot   /   {count} stock files   /   separate from full benchmark results" if fallback
                       else f"stress_audit_1000   /   {count} valid files   /   {omitted} rows excluded")
         self.cue("files", "Ratio vs original file")
         rows = []

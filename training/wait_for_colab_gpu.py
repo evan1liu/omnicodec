@@ -6,7 +6,7 @@ G4 (96 GB Blackwell) GPU without ever spawning stray CPU/A100/L4 VMs.
 The instant an H100 or G4 is acquired:
   1. Verifies `/tmp/omni_train_ctl` SSH ControlMaster connects cleanly.
   2. Streams a lightweight (<500 KB) code tarball to `/workspace/omni_codec` and links `/content/omnicodec`.
-  3. Copies local base prior checkpoints (for fast warm-start) and installs pinned Option-B judges.
+  3. Copies local base prior checkpoints (for fast warm-start) and installs pinned perceptual judges.
   4. Launches Studio API (`uvicorn`) + `training/colab_master_runner.py` via `setsid`.
   5. Writes `/tmp/omni_gpu_acquired.json` and exits 0 to wake up the coordinator immediately.
 """
@@ -80,9 +80,9 @@ def _post_waiting_status(attempt: int, last_msg: str) -> None:
         "compute_budget_cap_units": cap,
         "compute_budget_used_pct": round(min(100.0, (spent / cap) * 100.0), 1) if spent is not None else None,
         "stages": [
-            {"id": "2C", "label": "Option-B Open-World Image V3 (SigLIP-2 + Sparse 8x + ColorVideoVDP/DeepGaze/PIPAL · 512px · 24 passes)", "status": "pending", "progress": "Waiting for H100/G4", "est_time": "~10 hr (H100)", "est_cu": "~120 units"},
-            {"id": "1C", "label": "Option-B Neural Audio V3 (40k studio clips + CDPAM Human JND + WavLM · 18 passes)", "status": "pending", "progress": "Queued", "est_time": "~3.5 hr (H100)", "est_cu": "~42 units"},
-            {"id": "3", "label": "Option-B Neural Video N2 (27M DCVC-DC + ColorVideoVDP Flicker + SigLIP-2 · 40 passes)", "status": "pending", "progress": "Queued", "est_time": "~8 hr (H100)", "est_cu": "~95 units"},
+            {"id": "2C", "label": "Open-World Image V3 (SigLIP-2 + Sparse 8x + ColorVideoVDP/DeepGaze/PIPAL · 512px · 24 passes)", "status": "pending", "progress": "Waiting for H100/G4", "est_time": "~10 hr (H100)", "est_cu": "~120 units"},
+            {"id": "1C", "label": "Neural Audio V3 (40k studio clips + CDPAM Human JND + WavLM · 18 passes)", "status": "pending", "progress": "Queued", "est_time": "~3.5 hr (H100)", "est_cu": "~42 units"},
+            {"id": "3", "label": "Neural Video N2 (27M DCVC-DC + ColorVideoVDP Flicker + SigLIP-2 · 40 passes)", "status": "pending", "progress": "Queued", "est_time": "~8 hr (H100)", "est_cu": "~95 units"},
             {"id": "5", "label": "2,500+ File Zero-Shot Multi-Modal Audit + Qwen3-VL Perceptual Critic", "status": "pending", "progress": "Queued", "est_time": "~1 hr (H100)", "est_cu": "~12 units"},
         ],
     }
@@ -176,7 +176,7 @@ def _bootstrap_and_launch(gpu: str, session: str = SESSION, ctl: Path = CTL, run
                 check=True,
             )
 
-    print(">>> Installing pinned Option-B perceptual judges & codec deps on remote GPU...", flush=True)
+    print(">>> Installing pinned Perceptual judges & codec deps on remote GPU...", flush=True)
     install_script = r"""
 set -e
 cd /workspace/omni_codec
@@ -216,7 +216,7 @@ sleep 2
 ps aux | grep -E "colab_audio_video_runner" | grep -v grep
 """
     else:
-        print(">>> Launching Studio API (:8000) + Master Option-B Open-World Trainer via setsid...", flush=True)
+        print(">>> Launching Studio API (:8000) + Master Open-World Trainer via setsid...", flush=True)
         launch_script = r"""
 set -e
 cd /workspace/omni_codec

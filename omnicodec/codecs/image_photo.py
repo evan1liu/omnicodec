@@ -1,4 +1,4 @@
-"""Unified Option-B Dual-System Neural Image Codec (OmniImage-V3 + Bit-Exact Rust rANS).
+"""Unified Dual-System Neural Image Codec (OmniImage-V3 + Bit-Exact Rust rANS).
 
 ONE generalized end-to-end neural image codec for ALL images (photos, screenshots, multilingual
 documents, CAD blueprints, charts, UI, artwork, pixel grids, QR codes, starfields) with ZERO
@@ -225,7 +225,7 @@ def encode_photo_image(
     q = max(1, min(100, int(quality)))
     ef = edge_flags or {}
 
-    # 1. Primary Option-B Dual-System OmniImage-V3 (System 2 SigLIP-2 NaFlex + System 1 Spatially-Adaptive + Sparse 8x)
+    # 1. Primary Dual-System OmniImage-V3 (System 2 SigLIP-2 NaFlex + System 1 Spatially-Adaptive + Sparse 8x)
     v3 = _load_v3_codec(for_encode=True)
     if v3 is not None:
         bitstream, rec, neural_meta = _encode_neural_tiled(v3, rgb, need_rec=False, quality=q)

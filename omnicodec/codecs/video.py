@@ -61,7 +61,7 @@ def encode_video_dcvc_uf(
     gop_chunks: int = 8,
     max_dim: int = 1920,
 ) -> tuple[OmniContainer, RouteDecision]:
-    """Unified Option-B Neural Video Codec: OmniImage-V3 keyframes + Fine-Tuned DCVC-UF (HT-S) 8-frame chunks + OmniAudio-V3."""
+    """Unified Neural Video Codec: OmniImage-V3 keyframes + Fine-Tuned DCVC-UF (HT-S) 8-frame chunks + OmniAudio-V3."""
     from omnicodec.neural.video_dcvc_uf import HT_FRAME_DELAY, quality_to_dcvc_qp
 
     model = _get_video_dcvc_uf_model()
@@ -534,7 +534,7 @@ def _detect_video_scene_cuts(video_path: Path, min_shot_sec: float = 3.5) -> lis
 
 
 def _video_n1_is_production_ready() -> bool:
-    """Return True when our full-scale Option-B trained 27M OmniVideo neural checkpoint is ready."""
+    """Return True when our full-scale trained 27M OmniVideo neural checkpoint is ready."""
     from omnicodec.neural.video_n1 import find_video_n1_checkpoint
 
     p = find_video_n1_checkpoint()
@@ -679,7 +679,7 @@ def decode_video_container(
     if base_stream is None:
         raise ValueError("Missing VIDEO_BASE_STREAM chunk in video .omni container")
 
-    # Decode Unified Option-B Neural Video (OmniImage-V3 keyframes + DCVC-UF HT-S 8-frame Rust rANS chunks)!
+    # Decode Unified Neural Video (OmniImage-V3 keyframes + DCVC-UF HT-S 8-frame Rust rANS chunks)!
     if extra.get("codec") == "omni_video_dcvc_uf":
         model = _get_video_dcvc_uf_model()
         if model is None:

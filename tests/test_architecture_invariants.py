@@ -1,10 +1,10 @@
-"""Automated Bitter-Lesson & Option-B Architecture Invariant Tests.
+"""Automated Bitter-Lesson & Dual-System Architecture Invariant Tests.
 
 Verifies permanently that:
   1. Zero non-generalizable short-fix detectors/routers exist in `omnicodec/`.
   2. Training code (`train_image_v3_dual.py`, `train_photo_v2_e2e.py`) contains zero
      cherry-picked language or synthetic edge-case training patches (Rule R188).
-  3. All Option-B training losses & neural modules compile and propagate finite gradients
+  3. All Dual-System training losses & neural modules compile and propagate finite gradients
      cleanly across Image V3, Audio V3, and Video N2.
 """
 
@@ -80,7 +80,7 @@ def test_audio_hf_bytes_unpacking_and_cdpam_pcm_scale() -> None:
 
 
 def test_omni_image_v3_bit_exact_and_zero_vlm_decode(tmp_path: Path) -> None:
-    """Verify Option-B OmniImage-V3 compresses non-64-multiple shapes, saves atomically,
+    """Verify OmniImage-V3 compresses non-64-multiple shapes, saves atomically,
     and decodes bit-exact with ZERO VLM loaded on the decoder (`s2_vision is None`)."""
     from omnicodec.neural.msillm import OmniMSILLMCodec
     from omnicodec.neural.omni_image_v3 import MAGIC_V3, OmniImageV3Codec

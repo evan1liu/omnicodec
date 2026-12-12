@@ -1,9 +1,9 @@
-"""Stage 3: Option-B Perceptual Fine-Tuning of Pretrained MIT-Licensed Microsoft DCVC-UF (HT-S, CVPR 2026).
+"""Stage 3: Perceptual Fine-Tuning of Pretrained MIT-Licensed Microsoft DCVC-UF (HT-S, CVPR 2026).
 
 Architecture & Strategy (Rule R195 + R196 + R197):
   - Starts from official pretrained MIT `cvpr2026_video_hts.pth.tar` (81.16M params, -31.6% BD-rate
     vs H.266/VVC, -58.8% on video conferencing, 8-frame joint spatiotemporal chunks, 64 QPs).
-  - Accepts OmniImage-V3 Option-B keyframes directly as starting reference (`pixel_unshuffle(kf, 8)`).
+  - Accepts OmniImage-V3 keyframes directly as starting reference (`pixel_unshuffle(kf, 8)`).
   - Immediately validates & saves Pass 0 fp16 checkpoint (`models/omni_video_dcvc_uf.pt`, ~162 MB)
     so Studio serves real 81M DCVC-UF video immediately!
   - Fine-tunes end-to-end across our true developed-country everyday video corpus (`train_cache_video_v2/`):
@@ -11,7 +11,7 @@ Architecture & Strategy (Rule R195 + R196 + R197):
       * Everyday handheld phone / Ego4D (`llava_handheld_everyday`)
       * Real Chrome / mobile app screen recordings (`real_screen_recordings`)
       * Everyday Pexels & Vimeo-90k motion clips
-  - Option-B Perceptual Loss (Zero category routers / zero synthetic edge patches):
+  - Perceptual Loss (Zero category routers / zero synthetic edge patches):
       1. Native 64-QP Multi-Rate R-D Anchor (`lambda(qp) * mse_8 + bpp_chunk`) across qp in [20..58]
       2. True 8-Frame 30 fps ColorVideoVDP Spatiotemporal Human JND Loss (flicker + motion blur + detail)
       3. System 2 SigLIP-2 Semantic Feature Anchor (preserves text, faces, UI icons, objects)

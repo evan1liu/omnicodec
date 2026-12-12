@@ -1,4 +1,4 @@
-"""Regression tests covering real user-reported bugs & unified Option-B pipelines."""
+"""Regression tests covering real user-reported bugs & unified Dual-System pipelines."""
 
 from __future__ import annotations
 

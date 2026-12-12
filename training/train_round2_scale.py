@@ -1,6 +1,6 @@
 """Round-2 Bitter-Lesson 75%-Budget Scaling Orchestrator (Pure Open-World Scale — Rule R187/R188).
 
-After Round-1 Option-B training + Stage-5 2,500+ Zero-Shot Audit + Qwen3-VL Perceptual Critic
+After Round-1 Dual-System training + Stage-5 2,500+ Zero-Shot Audit + Qwen3-VL Perceptual Critic
 completes (~500-650 CUs cumulative), this runner scales ALL 3 modalities cleanly across the
 remaining 75% monthly compute budget (strictly stopping at 1,810 CUs, under the 1,869 CU cap):
 

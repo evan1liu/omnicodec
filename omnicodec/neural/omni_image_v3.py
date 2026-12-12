@@ -391,7 +391,7 @@ def _decode_binary_mask_rans(blob: bytes, h8: int, w8: int) -> np.ndarray:
 
 
 class OmniImageV3Codec(nn.Module):
-    """Unified Option-B Dual-System Spatially-Adaptive Neural Image Codec.
+    """Unified Dual-System Spatially-Adaptive Neural Image Codec.
 
     - Encoder: Frozen System 2 (`SigLIP-2 NaFlex`) + `SpatialImportanceController` +
       `OmniMSILLMCodec` (16x) + `OmniPhotoPriorMSILLM` + `Sparse8xDetailResidual`.

@@ -4,19 +4,18 @@ Original Architecture & Pretrained Weights:
   Copyright (c) Microsoft Corporation — MIT License
   "Ultra-Fast Neural Video Compression" (Li et al., CVPR 2026, microsoft/DCVC)
 
-OmniCodec Option-B Integration & Bit-Exact Pure-PyTorch + Rust rANS Adaptations:
+OmniCodec Integration & Bit-Exact Pure-PyTorch + Rust rANS Adaptations:
   - Loads official pretrained MIT `cvpr2026_video_hts.pth.tar` (81.16M, -31.6% vs H.266/VVC,
     -58.8% on conferencing, 8-frame joint spatiotemporal chunk) or `cvpr2026_video_ld.pth.tar`
     (9.65M low-delay) with `strict=True` key parity.
-  - Accepts OmniImage-V3 Option-B keyframes directly as initial reference (`pixel_unshuffle(kf_ycbcr, 8)`),
+  - Accepts OmniImage-V3 keyframes directly as initial reference (`pixel_unshuffle(kf_ycbcr, 8)`),
     requiring ZERO extra 168 MB I-frame network.
   - 100% pure PyTorch + 0-ULP cross-platform deterministic Rust `constriction` rANS entropy coding
     (runs bit-exact identically on Mac Apple Silicon, Linux CPU, HF ZeroGPU, and NVIDIA Blackwell G4
     with ZERO CUTLASS/C++ compilation dependencies).
   - Always uses `mode="replicate"` padding (never `mode="reflect"`).
   - Native 64-level continuous QP (`0..63`) mapped directly from OmniCodec's post-training Quality knob.
-  - Differentiable `forward_chunk_train` returns full RGB reconstructions for end-to-end Option-B
-    perceptual fine-tuning with ColorVideoVDP spatiotemporal flicker loss + SigLIP-2 semantic anchor
+  - Differentiable `forward_chunk_train` returns full RGB reconstructions for end-to-end Perceptual fine-tuning with ColorVideoVDP spatiotemporal flicker loss + SigLIP-2 semantic anchor
     on everyday developed-country video (YouTube, handheld phone, real screen recordings, Pexels, Vimeo).
 """
 
@@ -612,7 +611,7 @@ class _HTTemporalPriorEncoder(CkptModule):
 class OmniVideoDCVCUF(nn.Module):
     """Pretrained Microsoft DCVC-UF (HT-S, CVPR 2026) with pure-PyTorch + bit-exact Rust rANS.
 
-    Encodes/decodes 8-frame chunks conditioned on any keyframe (OmniImage-V3 Option B!) or
+    Encodes/decodes 8-frame chunks conditioned on any keyframe (OmniImage-V3!) or
     previous chunk memory with 64 continuous QP levels (`qp=0..63`).
     """
 
@@ -741,7 +740,7 @@ class OmniVideoDCVCUF(nn.Module):
         return self.y_prior_fusion(hyper_params, temporal_params)
 
     # -----------------------------------------------------------------------
-    # Differentiable Training Forward (Option-B Perceptual + Everyday Video)
+    # Differentiable Training Forward (Perceptual + Everyday Video)
     # -----------------------------------------------------------------------
 
     def forward_chunk_train(
