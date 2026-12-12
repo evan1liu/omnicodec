@@ -1,7 +1,7 @@
 """Hugging Face Spaces ZeroGPU ($0 Free GPU) App for OmniCodec (.omni).
 
-Unified end-to-end neural compression for images, audio, and video at 99%
-human-indistinguishable quality, or instant decoding when a .omni file is dropped.
+Unified Option-B end-to-end neural compression for images, audio, and video
+at 99% human-indistinguishable quality, or instant decoding of .omni files.
 """
 
 from __future__ import annotations
@@ -55,17 +55,27 @@ def _ensure_weights() -> None:
 _ensure_weights()
 
 
-def _standard_jpeg(img: Image.Image, quality: int = 85) -> tuple[Image.Image, bytes]:
+def _standard_baseline(img: Image.Image, fmt: str, quality: int) -> tuple[Image.Image, bytes]:
     buf = io.BytesIO()
-    img.save(buf, format="JPEG", quality=quality, optimize=True)
+    if fmt == "WEBP":
+        img.save(buf, format="WEBP", quality=quality, method=6)
+    else:
+        img.save(buf, format="JPEG", quality=quality, optimize=True)
     raw = buf.getvalue()
     return Image.open(io.BytesIO(raw)).convert("RGB"), raw
 
 
 @spaces.GPU(duration=60)
-def process_any_file_gpu(file_path: str | None, quality_preset: str = "Maximum Compression") -> tuple[Any, Any, Any, Any, str, str | None]:
+def process_any_file_gpu(
+    file_path: str | None,
+    quality_preset: str = "Maximum Compression",
+) -> tuple[Any, Any, Any, Any, Any, str, str | None]:
+    hide_img = gr.update(value=None, visible=False)
+    hide_aud = gr.update(value=None, visible=False)
+    hide_vid = gr.update(value=None, visible=False)
+
     if not file_path:
-        return None, None, None, None, "Drop any image, audio, video, or `.omni` file.", None
+        return hide_img, hide_img, hide_img, hide_aud, hide_vid, "Drop any image, audio, video, or `.omni` file.", None
 
     ql = str(quality_preset).lower()
     q_val = 16 if ("max" in ql or "small" in ql or "16" in ql) else (55 if ("high" in ql or "55" in ql) else 32)
@@ -84,15 +94,15 @@ def process_any_file_gpu(file_path: str | None, quality_preset: str = "Maximum C
         )
         if mtype == "image":
             im = Image.open(out_p)
-            return (im, im), None, None, None, md, str(out_p)
+            return hide_img, gr.update(value=im, visible=True, label="Restored from .omni"), hide_img, hide_aud, hide_vid, md, str(out_p)
         if mtype == "audio":
-            return None, None, str(out_p), None, md, str(out_p)
-        return None, None, None, str(out_p), md, str(out_p)
+            return hide_img, hide_img, hide_img, gr.update(value=str(out_p), visible=True), hide_vid, md, str(out_p)
+        return hide_img, hide_img, hide_img, hide_aud, gr.update(value=str(out_p), visible=True), md, str(out_p)
 
     try:
         with Image.open(in_p) as _pim:
             if not getattr(_pim, "is_animated", False) and min(_pim.size) < 64:
-                return None, None, None, None, f"Image is too small (`{_pim.width}×{_pim.height}` px). Minimum size is `64×64` px.", None
+                return hide_img, hide_img, hide_img, hide_aud, hide_vid, f"Image is too small (`{_pim.width}×{_pim.height}` px). Minimum size is `64×64` px.", None
     except Exception:
         pass
 
@@ -104,67 +114,74 @@ def process_any_file_gpu(file_path: str | None, quality_preset: str = "Maximum C
         dec = decompress_file(omni_p, dec_p)
         orig = load_image_rgb_clean(in_p)
         recon = Image.open(dec_p).convert("RGB")
-        jpeg_img, jpeg_b = _standard_jpeg(orig, quality=85)
+        webp_img, webp_b = _standard_baseline(orig, "WEBP", 80)
+        jpeg_img, jpeg_b = _standard_baseline(orig, "JPEG", 85)
         m_o = evaluate_image_pair(orig, recon, res.omni_bytes, res.original_bytes)
+        m_w = evaluate_image_pair(orig, webp_img, len(webp_b), res.original_bytes)
         m_j = evaluate_image_pair(orig, jpeg_img, len(jpeg_b), res.original_bytes)
 
         md = (
             f"### **{res.compression_ratio:.1f}× smaller** "
-            f"(`{res.original_bytes/1024:.1f} KB` → **`{res.omni_bytes/1024:.1f} KB`**)\n"
+            f"(`{res.original_bytes/1024:.1f} KB` → **`{res.omni_bytes/1024:.1f} KB`** · Mode: **{quality_preset}**)\n"
             f"- **Compress / Restore:** `{res.encode_seconds:.2f}s` / `{dec.decode_seconds:.2f}s`\n"
-            f"- **OmniCodec (`.omni`):** Visual difference `{m_o['lpips']}` · Structure match `{m_o['ssim']}` · Pixel accuracy `{m_o['psnr_db']} dB`\n"
-            f"- **Standard JPEG (Quality 85, `{len(jpeg_b)/1024:.1f} KB`):** Visual difference `{m_j['lpips']}` · Structure match `{m_j['ssim']}` · Pixel accuracy `{m_j['psnr_db']} dB`"
+            f"- **OmniCodec (`.omni`):** `{res.omni_bytes/1024:.1f} KB` · LPIPS `{m_o['lpips']}` · SSIM `{m_o['ssim']}` · PSNR `{m_o['psnr_db']} dB`\n"
+            f"- **Standard WebP (q=80):** `{len(webp_b)/1024:.1f} KB` (`{len(webp_b)/max(1,res.omni_bytes):.2f}×` larger than `.omni`) · LPIPS `{m_w['lpips']}` · PSNR `{m_w['psnr_db']} dB`\n"
+            f"- **Standard JPEG (q=85):** `{len(jpeg_b)/1024:.1f} KB` (`{len(jpeg_b)/max(1,res.omni_bytes):.2f}×` larger than `.omni`) · LPIPS `{m_j['lpips']}` · PSNR `{m_j['psnr_db']} dB`"
         )
-        return (orig, recon), (jpeg_img, recon), None, None, md, str(omni_p)
+        return (
+            gr.update(value=orig, visible=True, label=f"Original ({res.original_bytes/1024:.1f} KB)"),
+            gr.update(value=recon, visible=True, label=f".omni ({res.omni_bytes/1024:.1f} KB)"),
+            gr.update(value=webp_img, visible=True, label=f"Standard WebP q80 ({len(webp_b)/1024:.1f} KB)"),
+            hide_aud,
+            hide_vid,
+            md,
+            str(omni_p),
+        )
 
     if res.media_type == "audio":
         dec_p = out_dir / "decoded.wav"
         dec = decompress_file(omni_p, dec_p)
         md = (
             f"### **{res.compression_ratio:.1f}× smaller** "
-            f"(`{res.original_bytes/1024:.1f} KB` → **`{res.omni_bytes/1024:.1f} KB`**)\n"
+            f"(`{res.original_bytes/1024:.1f} KB` → **`{res.omni_bytes/1024:.1f} KB`** · Mode: **{quality_preset}**)\n"
             f"- **Compress / Restore:** `{res.encode_seconds:.2f}s` / `{dec.decode_seconds:.2f}s`"
         )
-        return None, None, str(dec_p), None, md, str(omni_p)
+        return hide_img, hide_img, hide_img, gr.update(value=str(dec_p), visible=True), hide_vid, md, str(omni_p)
 
     dec_p = out_dir / "decoded.mp4"
     dec = decompress_file(omni_p, dec_p)
     md = (
         f"### **{res.compression_ratio:.1f}× smaller** "
-        f"(`{res.original_bytes/1024:.1f} KB` → **`{res.omni_bytes/1024:.1f} KB`**)\n"
+        f"(`{res.original_bytes/1024:.1f} KB` → **`{res.omni_bytes/1024:.1f} KB`** · Mode: **{quality_preset}**)\n"
         f"- **Compress / Restore:** `{res.encode_seconds:.2f}s` / `{dec.decode_seconds:.2f}s`"
     )
-    return None, None, None, str(dec_p), md, str(omni_p)
+    return hide_img, hide_img, hide_img, hide_aud, gr.update(value=str(dec_p), visible=True), md, str(omni_p)
 
 
-with gr.Blocks(title=".omni — Unified Neural Media Codec", theme=gr.themes.Monochrome()) as demo:
+with gr.Blocks(title=".omni Studio — Unified Neural Media Codec", theme=gr.themes.Monochrome()) as demo:
     gr.Markdown(
         "# `.omni` Studio — Unified Neural Media Codec\n"
-        "Drop any image, audio, or video to compress at 99% human-indistinguishable quality — or drop a `.omni` file to restore it instantly."
+        "Drop any image, audio, or video to compress with our Option-B Dual-System neural codec — or drop a `.omni` file to restore it instantly."
     )
-    inp = gr.File(label="Drop any media file or .omni archive")
-    q_sel = gr.Radio(
-        choices=["Maximum Compression", "Balanced", "Highest Quality"],
-        value="Maximum Compression",
-        label="Mode",
-    )
+    with gr.Row():
+        inp = gr.File(label="Drop any image, audio, video, or .omni file")
+        q_sel = gr.Radio(
+            choices=["Maximum Compression", "Balanced", "Highest Quality"],
+            value="Maximum Compression",
+            label="Mode",
+        )
     summary = gr.Markdown()
     dl = gr.File(label="Download Output")
-    cmp_orig = gr.ImageSlider(label="Original (Left) vs .omni (Right)")
-    cmp_jpeg = gr.ImageSlider(label="Standard JPEG Quality 85 (Left) vs .omni (Right)")
-    aud_out = gr.Audio(label=".omni Restored Audio")
-    vid_out = gr.Video(label=".omni Restored Video")
+    with gr.Row():
+        img_orig = gr.Image(label="Original", visible=False)
+        img_omni = gr.Image(label=".omni", visible=False)
+        img_webp = gr.Image(label="Standard WebP (q=80)", visible=False)
+    aud_out = gr.Audio(label=".omni Restored Audio", visible=False)
+    vid_out = gr.Video(label=".omni Restored Video", visible=False)
 
-    inp.change(
-        process_any_file_gpu,
-        inputs=[inp, q_sel],
-        outputs=[cmp_orig, cmp_jpeg, aud_out, vid_out, summary, dl],
-    )
-    q_sel.change(
-        process_any_file_gpu,
-        inputs=[inp, q_sel],
-        outputs=[cmp_orig, cmp_jpeg, aud_out, vid_out, summary, dl],
-    )
+    outs = [img_orig, img_omni, img_webp, aud_out, vid_out, summary, dl]
+    inp.change(process_any_file_gpu, inputs=[inp, q_sel], outputs=outs)
+    q_sel.change(process_any_file_gpu, inputs=[inp, q_sel], outputs=outs)
 
 if __name__ == "__main__":
     demo.launch(server_name="0.0.0.0", server_port=7860)
