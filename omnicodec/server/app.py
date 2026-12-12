@@ -1113,6 +1113,82 @@ async def _build_inspection_payload(
     return payload
 
 
+@app.post("/api/decompress_async")
+async def api_decompress_async(file: UploadFile = File(...), scale: float = Form(1.0)) -> JSONResponse:
+    """Non-blocking .omni restore so large 4K .omni videos never hit Cloudflare's 100s HTTP 524 timeout!"""
+    if os.environ.get("SPACE_ID"):
+        raise HTTPException(status_code=404, detail="Use /api/decompress on ZeroGPU")
+    import threading
+    from omnicodec.codecs.video import set_video_progress_callback
+
+    job_id = f"dec_{uuid.uuid4().hex[:10]}"
+    job_dir = SESSION_DIR / job_id
+    job_dir.mkdir(parents=True, exist_ok=True)
+    omni_path = job_dir / "upload.omni"
+    with omni_path.open("wb") as out_f:
+        while chunk := await file.read(1024 * 1024):
+            out_f.write(chunk)
+    safe_scale = max(0.25, min(8.0, float(scale)))
+    stem = Path(file.filename or "decoded").stem or "decoded"
+    try:
+        info = await run_in_threadpool(inspect_file, omni_path)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid .omni file: {exc}") from exc
+
+    media_type = str(info.get("media_type", "image"))
+    ext = {"image": ".png", "audio": ".wav", "video": ".mp4"}.get(media_type, ".bin")
+    est_s = 35.0 if media_type == "video" else (4.0 if media_type == "audio" else 2.5)
+    _ASYNC_JOBS[job_id] = {
+        "status": "running",
+        "pct": 2.0,
+        "has_exact_pct": False,
+        "estimated_seconds": est_s,
+        "message": "Restoring…",
+        "started_at": time.time(),
+        "result": None,
+        "error": None,
+    }
+
+    def _worker() -> None:
+        def _cb(pct: float, msg: str) -> None:
+            j = _ASYNC_JOBS.get(job_id)
+            if j is not None:
+                j["pct"] = max(0.0, min(99.0, float(pct)))
+                j["has_exact_pct"] = True
+                j["message"] = msg
+
+        set_video_progress_callback(_cb)
+        try:
+            t0 = time.perf_counter()
+            out_name = f"decoded{ext}"
+            out_path = job_dir / out_name
+            _run_gpu_decompress(omni_path, out_path, scale=safe_scale)
+            dt = round(time.perf_counter() - t0, 3)
+            _ASYNC_JOBS[job_id].update({
+                "status": "done",
+                "pct": 100.0,
+                "message": "Done",
+                "result": {
+                    "job_id": job_id,
+                    "media_type": media_type,
+                    "route": str(info.get("route", "")),
+                    "ext": ext.lstrip("."),
+                    "filename": f"{stem}{ext}",
+                    "restored_bytes": out_path.stat().st_size,
+                    "restore_seconds": dt,
+                    "media_url": f"/api/files/{job_id}/{out_name}",
+                    "download_url": f"/api/files/{job_id}/{out_name}?download=true",
+                },
+            })
+        except Exception as exc:
+            _ASYNC_JOBS[job_id].update({"status": "error", "error": str(exc)})
+        finally:
+            set_video_progress_callback(None)
+
+    threading.Thread(target=_worker, daemon=True).start()
+    return JSONResponse({"job_id": job_id, "status": "running", "estimated_seconds": est_s})
+
+
 @app.post("/api/decompress")
 async def api_decompress(request: Request, file: UploadFile = File(...), scale: float = Form(1.0)) -> FileResponse:
     job_id = uuid.uuid4().hex[:12]
