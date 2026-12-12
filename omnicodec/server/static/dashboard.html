@@ -1,0 +1,507 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>.omni Dev &amp; Training</title>
+<style>
+:root{
+  --bg:#09090b;--s1:#0f1014;--s2:#15161b;--s3:#1c1d24;
+  --line:rgba(255,255,255,.08);--line2:rgba(255,255,255,.14);
+  --text:#ededef;--muted:#a1a1aa;--dim:#90909b;
+  --accent:#6d8dff;--accent2:#8b7bff;--accent-soft:rgba(109,141,255,.12);--accent-line:rgba(109,141,255,.38);
+  --ok:#34d399;--ok-soft:rgba(52,211,153,.12);--warn:#fbbf24;--err:#f87171;
+  --sans:Inter,-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",Roboto,sans-serif;
+  --mono:"SF Mono","JetBrains Mono",ui-monospace,Menlo,Consolas,monospace;
+  --r:12px;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{background:var(--bg);color:var(--text);font:14px/1.5 var(--sans);-webkit-font-smoothing:antialiased;min-height:100vh}
+button{font:inherit;color:inherit;cursor:pointer;border:0;background:none}
+a{color:inherit}
+.hidden{display:none!important}
+:focus-visible{outline:2px solid var(--accent-line);outline-offset:2px}
+@keyframes pulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.45;transform:scale(.85)}}
+
+.wrap{max-width:1280px;margin:0 auto;padding:18px 28px 24px;display:grid;gap:14px}
+.wrap > *{min-width:0}
+
+/* ---------- Header ---------- */
+.top{position:sticky;top:0;z-index:20;border-bottom:1px solid var(--line);background:rgba(9,9,11,.8);backdrop-filter:saturate(160%) blur(14px);-webkit-backdrop-filter:saturate(160%) blur(14px)}
+.top-in{max-width:1280px;margin:0 auto;padding:0 28px;height:60px;display:flex;align-items:center;gap:16px}
+.mark{display:flex;align-items:center;gap:10px;font-weight:650;font-size:15.5px;letter-spacing:-.02em;white-space:nowrap}
+.mark i{width:16px;height:16px;border-radius:5px;background:linear-gradient(135deg,var(--accent),var(--accent2));box-shadow:inset 0 0 0 1px rgba(255,255,255,.18)}
+.mark span{color:var(--dim);font-weight:500}
+.status{display:inline-flex;align-items:center;gap:8px;height:28px;padding:0 12px;border-radius:99px;border:1px solid var(--line);background:var(--s1);font-size:12.5px;color:var(--muted);white-space:nowrap}
+.status i{width:7px;height:7px;border-radius:50%;background:var(--dim)}
+.status.on{color:var(--text)}
+.status.on i{background:var(--ok);box-shadow:0 0 0 3px var(--ok-soft)}
+.status.busy i{background:var(--warn);animation:pulse 1.3s ease-in-out infinite}
+.status.off i{background:var(--dim)}
+.status.err i{background:var(--err)}
+.top-r{margin-left:auto;display:flex;align-items:center;gap:10px}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:7px;height:34px;padding:0 14px;border-radius:9px;border:1px solid var(--line2);background:var(--s2);font-size:13px;font-weight:550;text-decoration:none;white-space:nowrap;transition:background .15s,border-color .15s,opacity .15s}
+.btn:hover{background:var(--s3);border-color:rgba(255,255,255,.2)}
+.btn.primary{background:var(--text);color:#0b0b0d;border-color:var(--text);font-weight:620}
+.btn.primary:hover{background:#fff}
+.btn.stop{color:#fecaca;border-color:rgba(248,113,113,.3);background:rgba(248,113,113,.06)}
+.btn.stop:hover{background:rgba(248,113,113,.12);border-color:rgba(248,113,113,.5)}
+.btn.ghost{background:transparent;border-color:var(--line)}
+.btn.ghost:hover{background:var(--s2)}
+.btn:disabled{opacity:.55;cursor:default}
+.subline{max-width:1280px;margin:0 auto;padding:10px 28px 0;font-size:12.5px;color:var(--dim);display:flex;gap:8px;align-items:center}
+.subline.err{color:#fca5a5}
+
+/* ---------- Summary strip ---------- */
+.sum,.activity,.models{display:grid;gap:14px}
+.sum{grid-template-columns:repeat(4,minmax(0,1fr))}
+.activity{grid-template-columns:repeat(2,minmax(0,1fr))}
+.models{grid-template-columns:repeat(3, minmax(0, 1fr))}
+.card{background:var(--s1);border:1px solid var(--line);border-radius:var(--r);min-width:0}
+.scard{padding:14px 16px;display:flex;flex-direction:column;gap:6px;font-variant-numeric:tabular-nums}
+.scard .k{font-size:12.5px;color:var(--muted);font-weight:550}
+.scard .v{font-size:24px;font-weight:630;letter-spacing:-.03em;line-height:1.2}
+.scard .v small{font-size:13px;color:var(--muted);font-weight:450;letter-spacing:0;margin-left:5px}
+.scard .s{font-size:12px;color:var(--muted);overflow-wrap:anywhere}
+.scard .bar{margin-top:auto}
+.bar{position:relative;height:5px;border-radius:99px;background:rgba(255,255,255,.07);overflow:visible}
+.bar .f{height:100%;border-radius:99px;background:linear-gradient(90deg,var(--accent),var(--accent2));transition:width .4s ease;max-width:100%}
+.bar .f.ok{background:var(--ok)}
+.bar .f.warn{background:var(--warn)}
+.bar .f.err{background:var(--err)}
+.bar .tick{position:absolute;top:-3px;bottom:-3px;width:1.5px;background:rgba(255,255,255,.5);border-radius:1px}
+
+/* Pipeline and log */
+.ch,.mh{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.ch{padding:12px 16px;border-bottom:1px solid var(--line)}
+.ch h2,.mh h2{font-size:14px;font-weight:600;letter-spacing:-.015em}
+.ch span,.est,.foot{font-size:12px;color:var(--dim)}
+.stages,.feed{list-style:none;padding:0 16px}
+.stg{display:grid;grid-template-columns:minmax(0,1fr) 92px auto;align-items:center;gap:10px;padding:10px 0;font-size:13px;font-variant-numeric:tabular-nums}
+.stg + .stg,.feed li + li{border-top:1px solid var(--line)}
+.stg .t{font-weight:520;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.est{text-align:right;white-space:nowrap}
+.chip{display:inline-flex;justify-self:start;align-items:center;height:22px;padding:0 8px;border-radius:99px;font-size:11.5px;font-weight:550;border:1px solid var(--line);color:var(--muted);background:var(--s2);font-variant-numeric:tabular-nums;white-space:nowrap}
+.chip.run{color:#c7d2ff;border-color:var(--accent-line);background:var(--accent-soft)}
+.chip.done{color:#a7f3d0;background:var(--ok-soft)}
+.chip.fail{color:var(--err)}
+.empty{padding:18px 0;color:var(--dim);font-size:13px}
+.log{display:flex;flex-direction:column}
+.feed{contain:size;flex:1 1 0;min-height:90px;overflow:auto}
+.feed li{display:grid;grid-template-columns:auto minmax(0,1fr);gap:12px;padding:10px 0;font:12px/1.6 var(--mono);color:var(--muted)}
+.feed time{color:var(--dim)}
+.feed li:first-child{color:var(--text)}
+.feed li div,.subline{overflow-wrap:anywhere}
+
+/* Models */
+.mcard{padding:15px 16px}
+.mh h2{font-size:16px}
+.serving{margin:12px 0;padding:10px 12px;border-radius:8px;background:rgba(109,141,255,.08);border:1px solid rgba(109,141,255,.22);overflow-wrap:anywhere}
+.serving .lbl{display:flex;align-items:center;gap:7px;font-size:11.5px;font-weight:600;color:#c7d2ff}
+.serving .lbl i{width:6px;height:6px;border-radius:50%;background:var(--ok);box-shadow:0 0 0 3px var(--ok-soft)}
+.serving .lbl span{margin-left:auto;font-weight:450;color:var(--muted)}
+.serving .val{font-size:13px;font-weight:560;margin-top:5px}
+.serving .file{font:11.5px/1.5 var(--mono);color:var(--muted);min-height:1.5em;margin-top:2px}
+.spec{display:grid;grid-template-columns:auto minmax(0,1fr);gap:7px 14px;font-size:12.5px;font-variant-numeric:tabular-nums}
+.spec dt{color:var(--muted)}
+.spec dd{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.spec dd:last-child{white-space:normal;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2}
+.foot{display:flex;justify-content:space-between;flex-wrap:wrap;gap:6px}
+@media(max-width:1050px){
+  .wrap,.top-in,.subline{padding-inline:16px}
+  .wrap,.sum,.activity,.models{gap:10px}
+  .scard,.mcard,.ch,.stages,.feed{padding-inline:12px}
+  .spec{column-gap:10px}
+}
+@media(max-width:880px){
+  .sum{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .activity,.models{grid-template-columns:minmax(0,1fr)}
+  .feed{flex-basis:160px}
+}
+@media(max-width:740px){
+  .top-in{height:auto;flex-wrap:wrap;padding-block:10px;gap:10px;justify-content:space-between}
+  .top-r{width:100%;margin:0;justify-content:space-between}
+  .btn,.status{font-size:12px;padding-inline:9px}
+  .mark{gap:6px;font-size:14px}
+  .scard .v{font-size:20px}
+  .scard .v small{font-size:12px}
+}
+@media(max-width:440px){
+  .wrap,.top-in{padding-inline:10px}
+  .status{font-size:11px;white-space:normal;height:auto;padding:4px 8px}
+  .stg{grid-template-columns:1fr auto;gap:3px 8px}
+  .stg .chip{justify-self:end}
+  .est{grid-column:1/-1;text-align:left}
+  .spec dd{white-space:normal;overflow-wrap:anywhere}
+}
+</style>
+</head>
+<body>
+<header class="top">
+  <div class="top-in">
+    <h1 class="mark"><i></i>.omni<span>Dev &amp; Training</span></h1>
+    <div class="status" id="gpuPill"><i></i><span id="gpuPillTxt">Connecting…</span></div>
+    <div class="top-r">
+      <a class="btn ghost" href="http://127.0.0.1:8000" target="_blank" rel="noopener">Open Public Studio ↗</a>
+      <button class="btn" id="gpuBtn" disabled>Checking…</button>
+    </div>
+  </div>
+</header>
+<div class="subline hidden" id="gpuSub"></div>
+
+<main class="wrap">
+  <!-- Summary strip -->
+  <section class="sum">
+    <div class="card scard">
+      <div class="k">Active GPUs</div>
+      <div class="v" id="gV">—</div>
+      <div class="s" id="gList"></div>
+    </div>
+    <div class="card scard">
+      <div class="k">75% Budget</div>
+      <div class="v" id="bV">—</div>
+      <div class="s" id="bS"></div>
+      <div class="bar" id="bBar" title=""><div class="f" id="bFill" style="width:0"></div><div class="tick hidden" id="bTick"></div></div>
+    </div>
+    <div class="card scard">
+      <div class="k">Balance</div>
+      <div class="v" id="aV">—</div>
+      <div class="s" id="aS"></div>
+    </div>
+    <div class="card scard">
+      <div class="k">Progress</div>
+      <div class="v" id="pV">—</div>
+      <div class="s" id="pS"></div>
+      <div class="bar"><div class="f" id="pFill" style="width:0"></div></div>
+    </div>
+  </section>
+
+  <section class="activity">
+    <div class="card">
+      <div class="ch"><h2>Training Pipeline</h2><span id="stCount"></span></div>
+      <ol class="stages" id="stages"><li class="empty">Waiting for training status…</li></ol>
+    </div>
+    <div class="card log">
+      <div class="ch"><h2>Live Status</h2><span id="feedAgo"></span></div>
+      <ul class="feed" id="feed"><li>Waiting for the trainer…</li></ul>
+    </div>
+  </section>
+
+  <section class="models" id="models" aria-label="Models"></section>
+  <footer class="foot">
+    <span id="mAgo"></span><span>Auto-stop at 1,810 units</span>
+  </footer>
+</main>
+
+<script>
+(() => {
+'use strict';
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const num = v => v == null || v === '' || isNaN(Number(v)) ? null : Number(v);
+const nf = (v, d = 1) => num(v) == null ? '—' : Number(v).toLocaleString(undefined, { maximumFractionDigits: d });
+const ago = s => {
+  if (s == null || isNaN(s)) return '';
+  s = Math.max(0, Math.round(s));
+  if (s < 10) return 'just now';
+  if (s < 60) return `${s}s ago`;
+  if (s < 3600) return `${Math.floor(s / 60)}m ago`;
+  if (s < 86400) return `${Math.floor(s / 3600)}h ago`;
+  return `${Math.floor(s / 86400)}d ago`;
+};
+const BUDGET_CAP = 1869, AUTO_STOP = 1810;
+
+/* Plain-English translation for jargon that arrives from the trainer */
+const JARGON = [
+  [/\bCU\/hr\b/g, 'units/hr'], [/\bCUs?\b/g, 'units'],
+  [/\bOption-B\s*/g, ''], [/\bSigLIP-?2(?:\s+NaFlex)?\b/g, 'vision guide'], [/\bQwen3-VL\b/g, 'vision-language critic'],
+  [/\bVLMs?\b/g, 'vision-language model'], [/\bColorVideoVDP\b/g, 'human-eye video judge'], [/\bDeepGaze\b/g, 'eye-tracking model'],
+  [/\bTOPIQ(?:-FR)?(?:-PIPAL)?\b/g, 'human-rating judge'], [/\bPIPAL\b/g, 'human ratings'], [/\bCDPAM\b/g, 'human-hearing judge'],
+  [/\bWavLM\b/g, 'speech guide'], [/\bOpenMuQ\b/g, 'music judge'], [/\bDCVC-(?:DC|UF|FM)\b/g, 'neural video'],
+  [/\bMS-ILLM\b/g, 'neural image base'], [/\bDAC\b/g, 'audio network'], [/\brANS\b/g, 'probability coder'],
+  [/\bPSNR\b/g, 'pixel accuracy'], [/\bLPIPS\b/g, 'visual difference'], [/\bSSIM\b/g, 'structure match'],
+  [/\bSI-SDR\b/g, 'clarity'], [/\bJOD\b/g, 'human-eye score'], [/\bJND\b/g, 'just-noticeable difference'],
+  [/\bbits\/(?:px|pixel)\b/g, 'bits per pixel'], [/\bbpp\b/g, 'bits per pixel'], [/\bkbps\b/g, 'kilobits/sec'],
+  [/(\d)\s?dB\b/g, '$1 decibels'], [/\bVRAM\b/g, 'memory'], [/\bSFX\b/g, 'sound effects'], [/\bE2E\b/g, 'end-to-end'],
+  [/\bfp16\b/gi, 'half-precision'], [/\bCJK\b/g, 'Chinese/Japanese/Korean'],
+];
+const METRIC_NAMES = {
+  rans_bpp: 'bits per pixel', bpp: 'bits per pixel', prior_rans_bpp: 'bits per pixel', val_bpp: 'bits per pixel',
+  psnr_db: 'pixel accuracy (decibels)', val_psnr_db: 'pixel accuracy (decibels)', worst64_psnr_db: 'worst-tile pixel accuracy (decibels)',
+  ssim: 'structure match', lpips: 'visual difference', cvvdp_jod: 'human-eye score', cvvdp_jod_zoom: 'zoomed human-eye score',
+  val_cvvdp_jod: 'human-eye video score', si_sdr_db: 'clarity (decibels)', log_spec_l1: 'sound frequency error',
+  real_rans_kbps: 'kilobits/sec', kbps: 'kilobits/sec', loss: 'training loss', lr: 'learning rate',
+};
+const metricName = k => METRIC_NAMES[k] || k.replace(/_/g, ' ');
+// Turn "{'psnr_db': 38.4, 'ssim': 0.97}" into "pixel accuracy (decibels) 38.4 · structure match 0.97"
+const prettyDicts = t => t.replace(/\{([^{}]*)\}/g, (all, body) => {
+  const pairs = [...body.matchAll(/['"]?([A-Za-z][\w]*)['"]?\s*:\s*(-?[\d.]+(?:e-?\d+)?)/g)];
+  if (!pairs.length) return all;
+  return pairs.map(([, k, v]) => `${metricName(k)} ${Number(v) % 1 ? Number(Number(v).toPrecision(4)) : v}`).join(' · ');
+});
+const H = s => {
+  let t = prettyDicts(String(s ?? ''));
+  t = t.replace(/\b(?:val_|real_|worst64_)?(?:rans_bpp|psnr_db|si_sdr_db|cvvdp_jod(?:_zoom)?|log_spec_l1)\b/g, m => metricName(m));
+  for (const [re, to] of JARGON) t = t.replace(re, to);
+  return t.replace(/\s{2,}/g, ' ').trim();
+};
+const STAGE_NAMES = { '2C': 'Image training', '1C': 'Audio training', '3': 'Video tuning', '5': 'Quality audit' };
+const humanGpu = name => {
+  const n = String(name || '');
+  if (/blackwell|rtx pro 6000|\bG4\b/i.test(n)) return 'Blackwell GPU';
+  if (/H100/i.test(n)) return 'H100 GPU';
+  if (/A100/i.test(n)) return 'A100 GPU';
+  if (/\bL4\b/i.test(n)) return 'L4 GPU';
+  return n ? n.replace(/^NVIDIA\s+/i, '') : 'Cloud GPU';
+};
+
+const STATE = { ts: null, tsAt: 0, ms: null, health: null, busy: false, feed: [], lastDetail: '' };
+
+/* =================== GPU control =================== */
+function renderHealth(j, failed) {
+  const pill = $('gpuPill'), txt = $('gpuPillTxt'), btn = $('gpuBtn'), sub = $('gpuSub');
+  sub.classList.add('hidden'); sub.classList.remove('err');
+  if (failed || !j) {
+    pill.className = 'status err'; txt.textContent = 'Dashboard server offline';
+    btn.disabled = true; btn.className = 'btn'; btn.textContent = 'Unavailable';
+    return;
+  }
+  const st = j.gpu_state || (j.status === 'ok' ? 'online' : 'stopped');
+  if (st === 'online') {
+    pill.className = 'status on'; txt.textContent = `Online · ${humanGpu(j.gpu_name)}`;
+    btn.className = 'btn stop'; btn.textContent = 'Stop Cloud GPU';
+    btn.title = 'Stop the Studio GPU now (drops to 0 units/hr; this dashboard stays up)';
+    btn.disabled = STATE.busy || j.gpu_control_available === false;
+  } else if (st === 'starting' || st === 'stopping') {
+    pill.className = 'status busy'; txt.textContent = st === 'starting' ? 'Starting…' : 'Stopping…';
+    btn.className = 'btn'; btn.textContent = st === 'starting' ? 'Starting…' : 'Stopping…'; btn.disabled = true;
+    if (j.gpu_message) { sub.textContent = H(j.gpu_message); sub.classList.remove('hidden'); }
+  } else {
+    pill.className = 'status off'; txt.textContent = 'Stopped · 0 units/hr';
+    btn.className = 'btn primary'; btn.textContent = 'Start Cloud GPU';
+    btn.title = 'Launch an H100 or Blackwell GPU and sync the newest trained weights';
+    btn.disabled = STATE.busy || j.gpu_control_available === false;
+    if (j.gpu_error) { sub.textContent = `Last start failed: ${H(j.gpu_error)}`; sub.classList.add('err'); sub.classList.remove('hidden'); }
+  }
+}
+async function pollHealth() {
+  try {
+    const r = await fetch('/api/health', { cache: 'no-store' });
+    const j = await r.json();
+    STATE.health = j; renderHealth(j, false);
+  } catch { renderHealth(null, true); }
+}
+$('gpuBtn').addEventListener('click', async () => {
+  if (STATE.busy) return;
+  const stopping = $('gpuBtn').classList.contains('stop');
+  STATE.busy = true; $('gpuBtn').disabled = true;
+  $('gpuBtn').textContent = stopping ? 'Stopping…' : 'Starting…';
+  try {
+    const r = await fetch(stopping ? '/api/dev/gpu/stop' : '/api/dev/gpu/start', { method: 'POST' });
+    if (!r.ok) throw new Error(`Request failed (${r.status})`);
+  } catch (e) {
+    const sub = $('gpuSub');
+    sub.textContent = `Couldn't ${stopping ? 'stop' : 'start'} the GPU: ${e.message}`;
+    sub.classList.add('err'); sub.classList.remove('hidden');
+  }
+  STATE.busy = false;
+  pollHealth();
+});
+
+/* =================== Training status =================== */
+function parseGpus(ts) {
+  if (Array.isArray(ts.gpus) && ts.gpus.length) {
+    return { list: ts.gpus.map(g => ({ name: g.name || g.gpu_name, util: num(g.util ?? g.utilization), used: num(g.vram_used_gb ?? g.memory_used_gb), total: num(g.vram_total_gb ?? g.memory_total_gb) })) };
+  }
+  if (ts.gpu_name) {
+    return { list: [{ name: ts.gpu_name, util: num(ts.gpu_util ?? ts.utilization), used: num(ts.vram_used_gb), total: num(ts.vram_total_gb) }] };
+  }
+  const raw = String(ts.gpu || '').trim();
+  if (!raw) return { list: [] };
+  const parts = raw.split(/\s+\+\s+/);
+  const list = [];
+  for (const p of parts) {
+    const util = p.match(/(\d+(?:\.\d+)?)\s*%/);
+    const mem = p.match(/([\d.]+)\s*\/\s*([\d.]+)\s*GB/i);
+    if (!util && !mem) return { list: [], note: raw };
+    list.push({ name: p.split('·')[0].trim(), util: util ? Number(util[1]) : null, used: mem ? Number(mem[1]) : null, total: mem ? Number(mem[2]) : null });
+  }
+  return { list };
+}
+function renderSummary(ts) {
+  const { list, note } = parseGpus(ts);
+  $('gV').textContent = list.length || (note ? '—' : '0');
+  $('gList').textContent = list.map(g => {
+    const name = humanGpu(g.name).replace(/ GPU$/, '');
+    return g.util == null ? name : `${name} ${nf(g.util, 0)}%`;
+  }).join(' · ') || H(note || 'Idle');
+  $('gList').title = list.map(g => g.used == null || g.total == null ? g.name : `${g.name} · ${nf(g.used)}/${nf(g.total)} GB`).join('\n');
+
+  // Budget
+  const spent = num(ts.compute_spent_units ?? ts.spent_units);
+  const cap = num(ts.compute_budget_cap_units ?? ts.budget_cap_units) ?? BUDGET_CAP;
+  const rate = num(ts.compute_rate_per_hour ?? ts.rate_per_hour);
+  if (spent != null) {
+    const pct = num(ts.compute_budget_used_pct) ?? (spent / cap * 100);
+    const left = num(ts.compute_budget_remaining_units) ?? Math.max(0, cap - spent);
+    $('bV').innerHTML = `${nf(pct)}<small>% used</small>`;
+    const f = $('bFill');
+    f.style.width = `${Math.max(0, Math.min(100, pct))}%`;
+    f.className = 'f' + (spent >= AUTO_STOP * 0.95 ? ' err' : pct >= 80 ? ' warn' : '');
+    const tick = $('bTick');
+    tick.classList.toggle('hidden', !(cap > AUTO_STOP));
+    tick.style.left = `${AUTO_STOP / cap * 100}%`;
+    $('bBar').title = `Automatic stop at ${nf(AUTO_STOP, 0)} units`;
+    $('bS').textContent = `${nf(spent)} of ${nf(cap, 0)} units`;
+    $('bS').title = `${nf(left)} units left`;
+  } else {
+    $('bV').textContent = '—'; $('bS').textContent = 'Awaiting usage'; $('bFill').style.width = '0';
+  }
+
+  const bal = num(ts.compute_balance_units ?? ts.balance_units);
+  $('aV').innerHTML = bal == null ? '—' : `${nf(bal)}<small>units</small>`;
+  $('aS').textContent = rate == null ? 'Awaiting rate' : `${nf(rate)} units/hr`;
+
+  // Pipeline
+  const overall = Math.max(0, Math.min(100, num(ts.overall_pct) ?? 0));
+  $('pV').innerHTML = `${nf(overall)}<small>%</small>`;
+  $('pFill').style.width = `${overall}%`;
+  $('pFill').className = 'f' + (String(ts.state).toLowerCase() === 'done' ? ' ok' : '');
+  const running = (ts.stages || []).filter(s => s.status === 'running').length;
+  $('pS').textContent = running ? `${running} stage${running === 1 ? '' : 's'} running` : H(ts.state || 'Idle');
+}
+function updatedAgo(ts) {
+  if (num(ts.timestamp) != null) return Date.now() / 1000 - Number(ts.timestamp);
+  if (num(ts.updated_sec_ago) != null) return Number(ts.updated_sec_ago) + (Date.now() - STATE.tsAt) / 1000;
+  return null;
+}
+
+function statusPill(status, progress) {
+  const pass = String(progress || '').match(/Pass\s+(\d+)\s*(?:of|\/)\s*(\d+)/i);
+  let label = 'Queued', cls = '';
+  if (/done|final|complete/i.test(status)) { label = 'Done'; cls = 'done'; }
+  else if (/fail|error/i.test(status)) { label = 'Failed'; cls = 'fail'; }
+  else if (!/queued|pending/i.test(status) && (pass || /running|training|fine-tuning/i.test(status))) {
+    label = pass ? `Pass ${pass[1]}/${pass[2]}` : 'Running';
+    cls = 'run';
+  }
+  return `<span class="chip ${cls}">${label}</span>`;
+}
+function renderStages(ts) {
+  const list = ts.stages || [];
+  const done = list.filter(s => s.status === 'done').length;
+  $('stCount').textContent = list.length ? `${done}/${list.length} complete` : '';
+  $('stages').innerHTML = list.map(s => {
+    const title = STAGE_NAMES[s.id] || H(s.label || s.id || 'Stage').split(' (')[0];
+    const time = H(s.est_time).split(' (')[0].replace(/\.0 hr$/, ' hr');
+    const estimate = [time, H(s.est_cu)].filter(Boolean).join(' · ');
+    return `<li class="stg"><span class="t">${esc(title)}</span>${statusPill(s.status, s.progress)}
+      <span class="est">${esc(estimate)}</span></li>`;
+  }).join('') || '<li class="empty">No stages reported yet.</li>';
+}
+function renderFeed(ts) {
+  const detail = H(ts.current_detail || ts.detail || ts.current_stage);
+  if (detail && detail !== STATE.lastDetail) {
+    STATE.lastDetail = detail;
+    const when = num(ts.timestamp) != null ? new Date(Number(ts.timestamp) * 1000) : new Date();
+    STATE.feed.unshift({ t: when, lines: detail.split(/\s+\|\s+/) });
+    STATE.feed = STATE.feed.slice(0, 12);
+  }
+  const fmt = d => d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
+  $('feed').innerHTML = STATE.feed.length
+    ? STATE.feed.map(e => `<li><time>${fmt(e.t)}</time><div>${e.lines.map(esc).join('<br>')}</div></li>`).join('')
+    : '<li><time></time><div>No messages yet.</div></li>';
+  const upd = updatedAgo(ts);
+  $('feedAgo').textContent = upd != null ? `Updated ${ago(upd)}` : '';
+}
+function renderTraining(ts) {
+  if (!ts) return;
+  renderSummary(ts); renderStages(ts); renderFeed(ts);
+  if (STATE.ms) renderModels(STATE.ms);
+}
+async function pollTraining() {
+  let ts = null;
+  try {
+    const r = await fetch('/api/training_status', { cache: 'no-store' });
+    if (r.ok) ts = await r.json();
+  } catch {}
+  if (!ts && STATE.ms && STATE.ms.training) ts = STATE.ms.training;
+  if (ts) { STATE.ts = ts; STATE.tsAt = Date.now(); renderTraining(ts); }
+}
+
+/* =================== Models =================== */
+// The serving GPU may still return the longer checkpoint and metric labels.
+function splitServing(value) {
+  const file = value.match(/[\w.-]+\.pt\b/)?.[0] || '';
+  const name = value.split(/\s*\([\w.-]+\.pt\b/)[0]
+    .replace(/Pass (\d+) of (\d+) checkpoint/i, 'Pass $1/$2')
+    .replace('Pretrained Pass 0 baseline (fine-tune queued)', 'Pass 0')
+    .replace(' fine-tuned checkpoint', '')
+    .replace('8-Frame Chunk Neural Video', '8-Frame Neural Video')
+    .replace('Pretrained 44.1 kHz Audio + Trained Lossless Probability Coder', 'Studio Audio + Lossless Coder');
+  return [name, file];
+}
+function compactSize(value) {
+  const parts = value?.match(/^([\d.]+) MB[^+()]*\+ ([\d.]+) MB/);
+  if (parts) return `${nf(Number(parts[1]) + Number(parts[2]))} MB`;
+  return value?.match(/^~?[\d.]+ MB(?: per model)?/)?.[0] || value?.split(' + ')[0] || '—';
+}
+function metric(value) {
+  const text = H(value);
+  const quality = text.match(/(≥\s*)?([\d.]+)\s*\/\s*10/);
+  if (quality) return `${/zoom/i.test(text) ? 'Zoom' : 'Video'} quality ${quality[1] || ''}${quality[2]}/10`;
+  const clarity = text.match(/clarity\s*(≥\s*)?[\d.-]+ decibels/i);
+  if (clarity) return clarity[0].replace(/^clarity/i, 'Clarity');
+  return text.split(' · ')[0].split(' (')[0] || '—';
+}
+function renderModels(ms) {
+  const stages = STATE.ts?.stages || ms.training?.stages || [];
+  const mods = [['Image', '2C'], ['Audio', '1C'], ['Video', '3']];
+  $('models').innerHTML = mods.map(([label, id]) => {
+    const m = ms.models?.[label.toLowerCase()];
+    if (!m) return '';
+    const stage = stages.find(s => String(s.id) === id);
+    const pill = statusPill(stage?.status || m.status_badge, stage?.progress || m.status_badge);
+    const [serving, file] = splitServing(m.serving_now || m.name || '—');
+    const synced = m.updated_sec_ago != null ? `synced ${ago(m.updated_sec_ago)}` : '';
+    const specs = [
+      ['Size', `${compactSize(m.current_size)} → ${compactSize(m.final_size)}`],
+      ['Score', metric(m.current_score), m.current_score],
+      ['Target', metric(m.eventual_target), m.eventual_target],
+      ['Data', H(m.training_data).split(' (')[0].replace('pure open-world real ', '') || '—'],
+    ];
+    return `<article class="card mcard">
+      <div class="mh"><h2>${label}</h2>${pill}</div>
+      <div class="serving">
+        <div class="lbl"><i></i>Serving now<span>${esc(synced)}</span></div>
+        <div class="val">${esc(serving)}</div>
+        <div class="file">${esc(file)}</div>
+      </div>
+      <dl class="spec">${specs.map(([key, value, full]) =>
+        `<dt>${key}</dt><dd title="${esc(H(full || value))}">${esc(value)}</dd>`
+      ).join('')}</dl>
+    </article>`;
+  }).join('') || '<div class="empty">No model information yet.</div>';
+}
+async function pollModels() {
+  try {
+    const r = await fetch('/api/models_status', { cache: 'no-store' });
+    if (!r.ok) return;
+    const ms = await r.json();
+    STATE.ms = ms;
+    $('mAgo').textContent = `Models updated ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false })}`;
+    if (!STATE.ts && ms.training) { STATE.ts = ms.training; STATE.tsAt = Date.now(); renderTraining(ms.training); }
+    else renderModels(ms);
+  } catch {}
+}
+
+pollHealth(); setInterval(pollHealth, 6000);
+pollTraining(); setInterval(pollTraining, 5000);
+pollModels(); setInterval(pollModels, 10000);
+// keep "updated X ago" labels fresh between polls
+setInterval(() => { if (STATE.ts) { const u = updatedAgo(STATE.ts); $('feedAgo').textContent = u != null ? `Updated ${ago(u)}` : ''; } }, 15000);
+})();
+</script>
+</body>
+</html>

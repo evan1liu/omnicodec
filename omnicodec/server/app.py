@@ -177,6 +177,13 @@ def api_models_status() -> dict[str, Any]:
     def _stage_prog(sid: str) -> str:
         return str(stage_by_id.get(sid, {}).get("progress") or "")
 
+    image_data = "81,000+ photos, web pages, diagrams, charts and artworks"
+    image_target = "Zoom quality ≥ 9/10 · 0.10–0.22 bits per pixel"
+    audio_data = "40,000 clips of music, meetings, calls and sound effects"
+    audio_target = "Clarity ≥ 13.3 decibels · 9–12 kilobits/sec mono · 18–24 kilobits/sec stereo"
+    video_data = "15,000+ clips from phones, screen recordings and online videos"
+    video_target = "Video quality ≥ 9.2/10 · 30–50% smaller than H.265 or AV1"
+
     # 1. IMAGE modality (Option B Dual-System V3 -> Base neural fallback)
     img_v3 = _ckpt_meta(mdir / "omni_image_v3_dual.pt")
     img_v2_14 = _ckpt_meta(mdir / "omni_photo_v2_0.14bpp.pt")
@@ -193,21 +200,21 @@ def api_models_status() -> dict[str, Any]:
         if "rans_bpp" in k24:
             score_parts.append(f"Photos {k24['rans_bpp']:.3f} bits per pixel")
         if "cvvdp_jod_zoom" in k24:
-            score_parts.append(f"Zoomed human-eye quality {k24['cvvdp_jod_zoom']:.2f}/10")
+            score_parts.append(f"Zoom quality {k24['cvvdp_jod_zoom']:.2f}/10")
         if "rans_bpp" in u24:
-            score_parts.append(f"Screenshots & Docs {u24['rans_bpp']:.3f} bits per pixel")
+            score_parts.append(f"Screens {u24['rans_bpp']:.3f} bits per pixel")
         ep_num = m.get("epoch")
-        ep_label = f"Pass {ep_num} of 24 checkpoint" if ep_num else "Latest checkpoint"
+        ep_label = f"Pass {ep_num}/24" if ep_num is not None else "Latest checkpoint"
         img_active = {
             "name": "Dual-System Neural Image Model (Version 3)",
             "serving_now": f"Dual-System Image v3 · {ep_label} (omni_image_v3_dual.pt)",
             "status_badge": "FINAL DUAL-SYSTEM" if img_v3_done else f"TRAINING V3 · {_stage_prog('2C') or 'RUNNING'}",
-            "active_summary": "Encoder uses an open-world vision guide to steer detail per region + a sparse fine-detail layer; fast standalone decoder restores exact pixels with zero vision model needed",
-            "current_size": f"{img_v3['size_mb']} MB standalone codec weights (+185 MB encoder-only vision guide)",
-            "final_size": "~410 MB standalone codec weights (zero vision-language model needed on restore)",
-            "training_data": "81,000+ pure open-world real images (photos, web pages, diagrams, charts & art; zero language or edge-case patches) guided by human vision psychophysics, human eye-tracking & 1.13 million human artifact ratings",
-            "current_score": " · ".join(score_parts) if score_parts else "Synced — improving each pass",
-            "eventual_target": "0.10 – 0.22 adaptive bits per pixel · Zoomed human-eye quality ≥ 9.0 / 10 across photos, tiny text, blueprints & graphics (zero hand-coded edge rules)",
+            "active_summary": "A vision guide helps preserve fine detail during compression.",
+            "current_size": f"{img_v3['size_mb']} MB",
+            "final_size": "~410 MB",
+            "training_data": image_data,
+            "current_score": " · ".join(score_parts) if score_parts else "Awaiting score",
+            "eventual_target": image_target,
             "updated_sec_ago": img_v3["updated_sec_ago"],
             "is_custom": True,
         }
@@ -222,13 +229,14 @@ def api_models_status() -> dict[str, Any]:
             score_parts.append(f"Visual difference {m['lpips']:.3f}")
         img_active = {
             "name": "Unified Neural Image Model (Version 3 Dual-System Training)",
+            "serving_now": f"Neural Image v2 ({cur['file']})",
             "status_badge": f"TRAINING V3 · {_stage_prog('2C') or 'STARTING'}" if img_v3_running else "V2 BASE · V3 QUEUED",
-            "active_summary": "Active neural image weights running while the new Dual-System model (Open-World Vision Guide + Sparse Detail Layer + Human-Eye Judges) trains on cloud graphics card",
-            "current_size": f"{cur['size_mb']} MB active checkpoint (~193 million weights)",
-            "final_size": "~410 MB standalone codec weights (+185 MB encoder-only vision guide; zero vision model needed on restore)",
-            "training_data": "81,000+ pure open-world real images (unseen scripts & edge cases held out strictly for zero-shot testing) guided by human vision psychophysics, eye-tracking & 1.13 million human ratings",
-            "current_score": " · ".join(score_parts) if score_parts else "Synced — Version 3 training live",
-            "eventual_target": "0.10 – 0.22 adaptive bits per pixel · Zoomed human-eye quality ≥ 9.0 / 10 across all everyday & fine-detail images",
+            "active_summary": "Image v2 serves files while v3 is in development.",
+            "current_size": f"{cur['size_mb']} MB",
+            "final_size": "~410 MB",
+            "training_data": image_data,
+            "current_score": " · ".join(score_parts) if score_parts else "Awaiting score",
+            "eventual_target": image_target,
             "updated_sec_ago": cur["updated_sec_ago"],
             "is_custom": True,
         }
@@ -238,31 +246,33 @@ def api_models_status() -> dict[str, Any]:
         m = cur["metrics"]
         score_parts = []
         if "savings_pct" in m:
-            score_parts.append(f"{m['savings_pct']}% extra lossless shrink")
+            score_parts.append(f"{m['savings_pct']}% smaller without quality loss")
         if "prior_rans_bpp" in m:
             score_parts.append(f"{m['prior_rans_bpp']:.3f} bits per pixel")
         img_active = {
             "name": "Neural Image Base + Trained Probability Model",
+            "serving_now": f"Image Base + Probability Model ({cur['file']})",
             "status_badge": f"TRAINING V3 · {_stage_prog('2C') or 'RUNNING'}" if img_v3_running else "BASE · V3 QUEUED",
-            "active_summary": "Base neural image network + 5-stage checkerboard probability compressor while Option-B Dual-System V3 trains",
-            "current_size": f"363 MB base + {cur['size_mb']} MB probability model (193.4 million weights)",
-            "final_size": "~410 MB System-1 weights (+185 MB encoder-only SigLIP-2 guide; zero VLM on decode)",
-            "training_data": "81,000+ pure open-world real images (DIV2K + COCO + 80 random FineVision web/UI/docs/charts/art sources; zero language/edge patches)",
-            "current_score": " · ".join(score_parts) if score_parts else "Probability model synced",
-            "eventual_target": "0.10 – 0.22 adaptive bits/px · Zoomed human JOD ≥ 9.0/10 across all everyday & fine-detail images",
+            "active_summary": "The base image model uses a second model to reduce file size without quality loss.",
+            "current_size": f"{363 + cur['size_mb']:.1f} MB",
+            "final_size": "~410 MB",
+            "training_data": image_data,
+            "current_score": " · ".join(score_parts) if score_parts else "Awaiting score",
+            "eventual_target": image_target,
             "updated_sec_ago": cur["updated_sec_ago"],
             "is_custom": True,
         }
     else:
         img_active = {
             "name": "Unified Neural Image Base (Compact + High Detail)",
+            "serving_now": "Neural Image Base",
             "status_badge": "BASE MODEL · SCALING QUEUED",
-            "active_summary": "Pretrained neural image network + Display P3 color & straight-alpha RGBA container preservation",
-            "current_size": "363 MB per tier half-precision / 692 MB full-precision (181.5 million weights per tier)",
-            "final_size": "~387 MB per quality tier (~774 MB for both compact + high-detail tiers · 193 million weights each)",
-            "training_data": "50,000+ real images (high-res photos, app screenshots, documents, charts, art, street signs)",
-            "current_score": "Baseline: ~0.14 – 0.30 bits per pixel · Visual difference ~0.017",
-            "eventual_target": "0.10 – 0.21 bits per pixel (25–35% smaller than base model, 10×–70× smaller than PNG, 5×–12× smaller than JPEG) · Visual difference ≤ 0.018 · Screenshot accuracy ≥ 32 decibels",
+            "active_summary": "The base image model preserves wide color and transparency.",
+            "current_size": "363 MB per model",
+            "final_size": "~387 MB per model",
+            "training_data": "50,000+ photos, screenshots, documents, charts and artworks",
+            "current_score": "Baseline ~0.14–0.30 bits per pixel · Visual difference ~0.017",
+            "eventual_target": "0.10–0.21 bits per pixel · Visual difference ≤ 0.018",
             "updated_sec_ago": None,
             "is_custom": False,
         }
@@ -280,49 +290,49 @@ def api_models_status() -> dict[str, Any]:
         if "real_rans_kbps" in m:
             score_parts.append(f"{m['real_rans_kbps']:.1f} kilobits/sec mono")
         if "log_spec_l1" in m:
-            score_parts.append(f"Sound frequency error {m['log_spec_l1']:.3f}")
+            score_parts.append(f"Sound error {m['log_spec_l1']:.3f}")
         if "si_sdr_db" in m:
             score_parts.append(f"Clarity {m['si_sdr_db']:.1f} decibels")
         aud_ep = m.get("epoch")
-        aud_ep_label = f"Pass {aud_ep} of 18 checkpoint" if aud_ep else "Latest checkpoint"
+        aud_ep_label = f"Pass {aud_ep}/18" if aud_ep is not None else "Latest checkpoint"
         aud_active = {
             "name": "End-to-End Studio Neural Audio (44.1 kHz Stereo)",
-            "serving_now": f"Everyday Neural Audio v3 · {aud_ep_label} ({aud_v2_live.name if aud_v2_live else 'omni_audio_v2_e2e.pt'})",
+            "serving_now": f"Everyday Neural Audio v3 · {aud_ep_label} ({aud_v2['file']})",
             "status_badge": "FINAL END-TO-END" if aud_1c_done else f"TRAINING · {_stage_prog('1C') or 'RUNNING'}",
-            "active_summary": "Jointly fine-tuned 18-codebook 44.1 kHz studio audio network + 11-stage probability coder + full-fidelity stereo separation",
-            "current_size": f"{aud_v2['size_mb']} MB combined checkpoint (93.1 million total weights)",
-            "final_size": "~186 MB total half-precision (76.7 million audio weights + 16.5 million probability weights)",
-            "training_data": "40,000 everyday 44.1 kHz clips (Music masters + Songs + Corporate meetings + Phone calls + Speech + SFX)",
-            "current_score": " · ".join(score_parts) if score_parts else "Synced — improving each training pass",
-            "eventual_target": "9 – 12 kilobits/sec mono · 18 – 24 kilobits/sec stereo · Clarity ≥ 13.3 decibels (strictly ≤ 0.6 dB from studio reference)",
+            "active_summary": "The audio model compresses stereo sound at 44.1 kHz.",
+            "current_size": f"{aud_v2['size_mb']} MB",
+            "final_size": "~186 MB",
+            "training_data": audio_data,
+            "current_score": " · ".join(score_parts) if score_parts else "Awaiting score",
+            "eventual_target": audio_target,
             "updated_sec_ago": aud_v2["updated_sec_ago"],
             "is_custom": True,
         }
     elif aud_pr:
         aud_active = {
             "name": "Studio Neural Audio + Lossless Probability Model",
-            "serving_now": f"Pretrained 44.1 kHz Audio + Trained Lossless Probability Coder (omni_audio_prior_dac44k.pt · {_stage_prog('1C') or 'Everyday fine-tune running on GPU #2'})",
+            "serving_now": "Studio Audio + Lossless Coder (omni_audio_prior_dac44k.pt)",
             "status_badge": f"TRAINING · {_stage_prog('1C') or 'RUNNING'}" if not aud_1c_done else "FINAL END-TO-END",
-            "active_summary": "Full 18-codebook 44.1 kHz studio audio + lossless 11-stage probability coder (live fine-tuning on 40,000 everyday clips; saves newest healthy pass automatically)",
-            "current_size": f"153 MB studio audio + {aud_pr['size_mb']} MB probability model (93.1 million total weights)",
-            "final_size": "~186 MB total half-precision (76.7 million audio weights + 16.5 million probability weights)",
-            "training_data": "40,000 everyday 44.1 kHz clips running on GPU #2 (Music + Corporate meetings + Phone calls + Speech + SFX)",
-            "current_score": "Full-fidelity 13.9 decibel clarity · 0.000 dB lossless probability coding (-31.5% size)",
-            "eventual_target": "9 – 12 kilobits/sec mono · 18 – 24 kilobits/sec stereo · Clarity ≥ 13.3 decibels (strictly ≤ 0.6 dB from studio reference)",
+            "active_summary": "Studio audio uses an extra lossless compression step.",
+            "current_size": f"{153 + aud_pr['size_mb']:.1f} MB",
+            "final_size": "~186 MB",
+            "training_data": audio_data,
+            "current_score": "Clarity 13.9 decibels · 31.5% smaller",
+            "eventual_target": audio_target,
             "updated_sec_ago": aud_pr["updated_sec_ago"],
             "is_custom": True,
         }
     else:
         aud_active = {
             "name": "Studio Neural Audio Base (44.1 kHz Stereo)",
-            "serving_now": "Pretrained 44.1 kHz Studio Audio Base (76.7M weights)",
+            "serving_now": "Studio Audio Base · 44.1 kHz",
             "status_badge": f"TRAINING · {_stage_prog('1C') or 'QUEUED'}",
-            "active_summary": "Full 22 kHz human-hearing studio bandwidth + full-fidelity stereo separation",
-            "current_size": "153 MB half-precision / 293 MB full-precision (76.7 million weights)",
-            "final_size": "~186 MB total half-precision (76.7 million audio weights + 16.5 million probability weights)",
-            "training_data": "40,000 everyday 44.1 kHz clips (Music + Corporate meetings + Phone calls + Speech + SFX)",
-            "current_score": "Baseline: ~16 kilobits/sec mono · ~28 kilobits/sec stereo (13.9 dB studio clarity)",
-            "eventual_target": "9 – 12 kilobits/sec mono · 18 – 24 kilobits/sec stereo · Clarity ≥ 13.3 decibels",
+            "active_summary": "The base audio model preserves separate stereo channels.",
+            "current_size": "153 MB",
+            "final_size": "~186 MB",
+            "training_data": audio_data,
+            "current_score": "Baseline clarity 13.9 decibels · ~16 kilobits/sec mono · ~28 stereo",
+            "eventual_target": audio_target,
             "updated_sec_ago": None,
             "is_custom": False,
         }
@@ -333,41 +343,41 @@ def api_models_status() -> dict[str, Any]:
     if vid_uf:
         m = vid_uf["metrics"]
         vid_ep = m.get("epoch")
-        vid_ep_label = f"Pass {vid_ep} fine-tuned checkpoint" if (vid_ep and int(vid_ep) > 0) else "Pretrained Pass 0 baseline (fine-tune queued)"
+        vid_ep_label = f"Pass {vid_ep}" if vid_ep else "Pass 0"
         score_parts = []
         if "val_bpp" in m:
-            score_parts.append(f"{m['val_bpp']:.4f} bits per pixel on motion frames")
+            score_parts.append(f"Motion frames {m['val_bpp']:.4f} bits per pixel")
         if "val_psnr_db" in m:
             score_parts.append(f"Pixel accuracy {m['val_psnr_db']:.1f} decibels")
         if "val_cvvdp_jod" in m:
-            score_parts.append(f"Human-eye video score {m['val_cvvdp_jod']:.2f}/10")
+            score_parts.append(f"Video quality {m['val_cvvdp_jod']:.2f}/10")
         vid_badge = "FINAL END-TO-END" if vid_3_done else (
             f"FINE-TUNING · {_stage_prog('3') or 'READY · FINE-TUNE QUEUED'}"
         )
         vid_active = {
             "name": "Pretrained 8-Frame Chunk Neural Video (81M) + Shared Image & Audio",
-            "serving_now": f"8-Frame Chunk Neural Video · {vid_ep_label} (omni_video_dcvc_uf.pt) + Shared Image Keyframes & Audio",
+            "serving_now": f"8-Frame Neural Video · {vid_ep_label} (omni_video_dcvc_uf.pt)",
             "status_badge": vid_badge,
-            "active_summary": "Keyframes use our Dual-System Image model; 8-frame motion chunks use pretrained MIT-licensed 81M neural video + lossless probability coder; audio uses our 44.1 kHz Neural Audio model",
-            "current_size": f"{vid_uf['size_mb']} MB motion network (81.2 million weights) + shared image & audio models",
-            "final_size": "~162 MB half-precision motion network (81.2 million weights) + shared image keyframe & studio audio models",
-            "training_data": "15,000+ everyday video clips (YouTube/tutorials/gaming + handheld phone + real Chrome/mobile screen recordings + Pexels + Vimeo) fine-tuned with human video-flicker & vision-language judges",
-            "current_score": " · ".join(score_parts) if score_parts else f"Synced ({vid_uf['size_mb']} MB)",
-            "eventual_target": "30–50% smaller than H.265/AV1 at 99% human-eye video match (≥ 9.2/10 human video score, razor-sharp screen recordings & zero flicker)",
+            "active_summary": "The motion model processes eight frames at a time and shares image and audio models.",
+            "current_size": f"{vid_uf['size_mb']} MB",
+            "final_size": "~162 MB",
+            "training_data": video_data,
+            "current_score": " · ".join(score_parts) if score_parts else "Awaiting score",
+            "eventual_target": video_target,
             "updated_sec_ago": vid_uf["updated_sec_ago"],
             "is_custom": True,
         }
     else:
         vid_active = {
             "name": "Unified Video + Shared Neural Audio (Pretrained 81M Neural Video Queued)",
-            "serving_now": "System AV1 Video + Shared Neural Audio (loading pretrained 81M 8-frame chunk neural video next)",
+            "serving_now": "System AV1 + Neural Audio",
             "status_badge": f"FINE-TUNE QUEUED · {_stage_prog('3') or 'NEXT ON GPU #2'}",
-            "active_summary": "Unified video container + studio neural audio (auto-switches to our 81M pretrained 8-frame chunk neural video + shared Image keyframes once synced)",
-            "current_size": "System encoder + shared neural image & audio models",
-            "final_size": "~162 MB half-precision motion network (81.2 million weights) + shared image keyframe & studio audio models",
-            "training_data": "15,000+ everyday video clips (YouTube/tutorials/gaming + handheld phone + real Chrome/mobile screen recordings + Pexels + Vimeo) fine-tuned with human video-flicker & vision-language judges",
-            "current_score": "Baseline: pretrained 81M model verified at ~230–250 kilobits/sec @ 40–42 dB on 720p HD (syncing now)",
-            "eventual_target": "30–50% smaller than H.265/AV1 at 99% human-eye video match (≥ 9.2/10 human video score, razor-sharp screen recordings & zero flicker)",
+            "active_summary": "The system video encoder uses the studio audio model.",
+            "current_size": "System encoder",
+            "final_size": "~162 MB",
+            "training_data": video_data,
+            "current_score": "Awaiting score",
+            "eventual_target": video_target,
             "updated_sec_ago": None,
             "is_custom": False,
         }

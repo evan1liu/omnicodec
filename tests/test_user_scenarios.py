@@ -118,3 +118,20 @@ def test_video_n1_bit_exact_roundtrip() -> None:
     x_dec, f_dec = m.decompress_p_frame(blob, ref)
     assert float((x_enc - x_dec).abs().max().item()) < 1e-5
     assert float((f_enc - f_dec).abs().max().item()) < 1e-5
+
+
+def test_public_studio_safari_picker_and_zero_dev_clutter() -> None:
+    """Rule R198 & R199: Public Studio (:8000) has zero dev clutter, native label picker with pure media MIME accept (zero .omni), plus unrestricted .omni input."""
+    import re
+
+    html = Path("omnicodec/server/static/index.html").read_text(encoding="utf-8")
+    file_inputs = re.findall(r"<input[^>]*type=[\"']file[\"'][^>]*>", html, flags=re.I)
+    assert len(file_inputs) >= 2, "Public Studio must have both media picker (#fileIn) and unrestricted .omni picker (#omniIn)"
+    media_tag = next((t for t in file_inputs if 'id="fileIn"' in t), "")
+    omni_tag = next((t for t in file_inputs if 'id="omniIn"' in t), "")
+    assert media_tag and 'accept="image/*,video/*,audio/*"' in media_tag, f"Expected pure standard media accept on #fileIn: {media_tag}"
+    assert ".omni" not in media_tag.lower() and " hidden" not in media_tag.lower(), f"#fileIn must not include .omni or hidden: {media_tag}"
+    assert omni_tag and "accept=" not in omni_tag.lower(), f"#omniIn must have zero accept= filter: {omni_tag}"
+    assert 'for="fileIn"' in html and 'for="omniIn"' in html, "Must use native <label for=...> triggers for macOS Safari"
+    for dev_tok in ("DEV ONLY", "Stop Cloud GPU", "Start Cloud GPU", "CLOUD TRAINING", "MODELS & EVENTUAL TARGETS"):
+        assert dev_tok not in html, f"Public Studio index.html must not contain dev panel token: {dev_tok}"
