@@ -242,6 +242,7 @@ tr:last-child td{border-bottom:0}
 <div class="drag hidden" id="dragOverlay"><div><b>Drop to compress</b><span>Or drop a .omni file to restore it</span></div></div>
 <input type="file" id="fileIn" class="sr-only">
 <input type="file" id="omniIn" class="sr-only">
+<input type="file" id="cmpOrigIn" class="sr-only">
 
 <main class="wrap">
   <!-- Landing -->
@@ -282,10 +283,13 @@ tr:last-child td{border-bottom:0}
     <div class="result card hidden" id="result">
       <div><div class="res-lbl" id="resLbl"></div><div class="res-big" id="resBig"></div></div>
       <div class="res-stats" id="resStats"></div>
-      <a class="btn primary dl" id="resDl" download>
-        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.5v8M4.5 7 8 10.5 11.5 7M3 13.5h10"/></svg>
-        <span id="resDlTxt">Download .omni</span>
-      </a>
+      <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+        <label class="btn ghost hidden" id="cmpOrigBtn" for="cmpOrigIn">Compare with original</label>
+        <a class="btn primary dl" id="resDl" download>
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.5v8M4.5 7 8 10.5 11.5 7M3 13.5h10"/></svg>
+          <span id="resDlTxt">Download .omni</span>
+        </a>
+      </div>
     </div>
 
     <div class="prog card hidden" id="prog">
@@ -928,7 +932,7 @@ $('resDl').addEventListener('click', e => {
   downloadWithProgress(href, dlName).catch(() => { window.location.href = href; });
 });
 
-function setResult(label, big, stats, href, dlName, dlText) {
+function setResult(label, big, stats, href, dlName, dlText, showCompareOrig = false) {
   $('result').classList.remove('hidden');
   $('resLbl').textContent = label;
   $('resBig').textContent = big;
@@ -936,6 +940,7 @@ function setResult(label, big, stats, href, dlName, dlText) {
   $('resDl').href = href;
   $('resDl').setAttribute('download', dlName || '');
   $('resDlTxt').textContent = dlText;
+  $('cmpOrigBtn').classList.toggle('hidden', !showCompareOrig);
 }
 
 function renderEncoded(d) {
@@ -1071,11 +1076,12 @@ async function runDecompress(f, scale = 1) {
       const mediaUrl = asyncResult.media_url;
       const dlUrl = asyncResult.download_url || mediaUrl;
       up.enterDownload();
+      S.restored = { ext, mediaUrl, omniBytes: f.size, restoredBytes, kind, sec };
       setResult('Restored', kind, [
         ['.omni file', fmtB(f.size)],
         ['Restored file', fmtB(restoredBytes), 1],
         ['Restore time', fmtSec(sec)],
-      ], dlUrl, name, `Download ${ext.toUpperCase()}`);
+      ], dlUrl, name, `Download ${ext.toUpperCase()}`, true);
       if (ext === 'wav') {
         $('audView').classList.remove('hidden');
         metrics($('audStats'), [['.omni file', fmtB(f.size)], ['Restored file', fmtB(restoredBytes), 1], ['Type', kind], ['Restore time', fmtSec(sec)]]);
@@ -1116,11 +1122,12 @@ async function runDecompress(f, scale = 1) {
     if (S.decUrl) URL.revokeObjectURL(S.decUrl);
     S.decUrl = URL.createObjectURL(blob);
 
+    S.restored = { ext, mediaUrl: S.decUrl, omniBytes: f.size, restoredBytes: blob.size, kind, sec: ms / 1000 };
     setResult('Restored', kind, [
       ['.omni file', fmtB(f.size)],
       ['Restored file', fmtB(blob.size), 1],
       ['Restore time', fmtSec(ms / 1000)],
-    ], S.decUrl, name, `Download ${ext.toUpperCase()}`);
+    ], S.decUrl, name, `Download ${ext.toUpperCase()}`, true);
 
     if (ext === 'wav') {
       $('audView').classList.remove('hidden');
@@ -1726,6 +1733,50 @@ function renderVideo(d) {
   vpLoad(tracks);
   VP.objUrls.push(...localObjUrls);
 }
+
+$('cmpOrigIn').addEventListener('change', async () => {
+  const origFile = $('cmpOrigIn').files && $('cmpOrigIn').files[0];
+  $('cmpOrigIn').value = '';
+  if (!origFile || !S.restored) return;
+  const r = S.restored;
+  const origUrl = URL.createObjectURL(origFile);
+  if (r.ext === 'mp4') {
+    $('vidView').classList.remove('hidden');
+    const ratio = origFile.size > 0 && r.omniBytes > 0 ? origFile.size / r.omniBytes : null;
+    metrics($('vidStats'), [
+      ['Original size', fmtB(origFile.size)],
+      ['.omni size', fmtB(r.omniBytes), 1],
+      ratio ? ['Size reduction (vs original)', ratioTxt(ratio), 1] : null,
+      ['Restore time', fmtSec(r.sec)],
+    ].filter(Boolean));
+    vpLoad([
+      { label: 'Original', url: origUrl, bytes: origFile.size },
+      { label: '.omni', url: r.mediaUrl, bytes: r.omniBytes, omni: true },
+    ]);
+    VP.objUrls.push(origUrl);
+  } else if (r.ext === 'wav') {
+    $('audView').classList.remove('hidden');
+    apLoad([
+      { label: 'Original', url: origUrl, bytes: origFile.size },
+      { label: '.omni', url: r.mediaUrl, bytes: r.omniBytes, omni: true },
+    ]);
+  } else {
+    $('decView').classList.add('hidden');
+    const im = await loadImg(document.createElement('img'), origUrl);
+    await renderImage({
+      original_url: origUrl,
+      decoded_url: r.mediaUrl,
+      original_bytes: origFile.size,
+      omni_bytes: r.omniBytes,
+      compression_ratio: origFile.size / Math.max(1, r.omniBytes),
+      width: im.naturalWidth || 1024,
+      height: im.naturalHeight || 1024,
+      encode_seconds: 0,
+      decode_seconds: r.sec,
+      metrics: { omni: {} },
+    });
+  }
+});
 
 /* Space bar plays / pauses whichever player is on screen */
 document.addEventListener('keydown', e => {

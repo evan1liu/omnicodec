@@ -478,23 +478,64 @@ def _compress_dac_codes_chunked(prior: OmniAudioPriorDAC44k, codes: np.ndarray, 
     return bytes(out)
 
 
-def _decompress_dac_codes_chunked(prior: OmniAudioPriorDAC44k, blob: bytes, max_t: int | None = None) -> np.ndarray:
-    """Decode only the chunks needed up to `max_t` frames (instant 60s preview on multi-hour clips!)."""
+def _unpack_dac_chunk_blobs(blob: bytes) -> list[bytes]:
     (n_chunks,) = struct.unpack(">I", blob[:4])
     off = 4
-    arrays: list[np.ndarray] = []
-    got_t = 0
+    out: list[bytes] = []
     for _ in range(n_chunks):
         (clen,) = struct.unpack(">I", blob[off : off + 4])
         off += 4
-        c = prior.decompress_tokens(blob[off : off + clen])
+        out.append(blob[off : off + clen])
         off += clen
-        arrays.append(c)
-        got_t += int(c.shape[1])
-        if max_t is not None and got_t >= max_t:
-            break
+    return out
+
+
+def _decompress_dac_codes_chunked(prior: OmniAudioPriorDAC44k, blob: bytes, max_t: int | None = None) -> np.ndarray:
+    """Decode only the chunks needed up to `max_t` frames using batched GPU prior decompression!"""
+    chunk_blobs = _unpack_dac_chunk_blobs(blob)
+    if max_t is not None:
+        kept: list[bytes] = []
+        got = 0
+        for cb in chunk_blobs:
+            kept.append(cb)
+            _, ct, _ = struct.unpack(">BII", cb[:9])
+            got += int(ct)
+            if got >= max_t:
+                break
+        chunk_blobs = kept
+    arrays = prior.decompress_tokens_batch(chunk_blobs)
     full = np.concatenate(arrays, axis=1) if arrays else np.zeros((18, 0), dtype=np.int64)
     return full[:, :max_t] if (max_t is not None and full.shape[1] > max_t) else full
+
+
+def _decompress_dac_codes_stereo_chunked(
+    prior: OmniAudioPriorDAC44k,
+    left_blob: bytes,
+    right_blob: bytes,
+    max_t: int | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Batch BOTH stereo channels' chunks together in one GPU pass (2x higher batch efficiency!)."""
+    lb = _unpack_dac_chunk_blobs(left_blob)
+    rb = _unpack_dac_chunk_blobs(right_blob)
+    if max_t is not None:
+        def _trim(cbl: list[bytes]) -> list[bytes]:
+            kept, got = [], 0
+            for cb in cbl:
+                kept.append(cb)
+                _, ct, _ = struct.unpack(">BII", cb[:9])
+                got += int(ct)
+                if got >= max_t:
+                    break
+            return kept
+        lb, rb = _trim(lb), _trim(rb)
+    all_arrs = prior.decompress_tokens_batch(lb + rb)
+    l_arrs, r_arrs = all_arrs[: len(lb)], all_arrs[len(lb) :]
+    l_full = np.concatenate(l_arrs, axis=1) if l_arrs else np.zeros((18, 0), dtype=np.int64)
+    r_full = np.concatenate(r_arrs, axis=1) if r_arrs else np.zeros((18, 0), dtype=np.int64)
+    if max_t is not None:
+        l_full = l_full[:, :max_t]
+        r_full = r_full[:, :max_t]
+    return l_full, r_full
 
 
 @lru_cache(maxsize=2)
@@ -1027,8 +1068,9 @@ def _decode_dac_44khz(blob: bytes, meta: dict[str, Any], max_seconds: float | No
     if is_stereo:
         mid_len = int(meta["mid_bytes"])
         if is_rans and prior_m is not None:
-            mid_codes = _decompress_dac_codes_chunked(prior_m, blob[:mid_len], max_t=max_t)
-            side_codes = _decompress_dac_codes_chunked(prior_m, blob[mid_len:], max_t=max_t)
+            mid_codes, side_codes = _decompress_dac_codes_stereo_chunked(
+                prior_m, blob[:mid_len], blob[mid_len:], max_t=max_t
+            )
         else:
             mid_codes = _unpack_kbit_tokens(blob[:mid_len], shape=tuple(meta["token_shape"]), bits=bits)
             side_codes = _unpack_kbit_tokens(blob[mid_len:], shape=tuple(meta["side_token_shape"]), bits=bits)

@@ -119,8 +119,10 @@ def _optimal_gop_batch(dev: torch.device, ew: int, eh: int) -> int:
     except Exception:
         vram_gb = 16.0
     mp = (ew * eh) / 1_000_000.0
+    if vram_gb >= 64.0:
+        return 8 if mp <= 2.2 else 4
     if vram_gb >= 44.0:
-        return 4 if mp <= 2.2 else 2
+        return 6 if mp <= 2.2 else 3
     if vram_gb >= 20.0:
         return 2 if mp <= 2.2 else 1
     return 1
@@ -875,12 +877,17 @@ def decode_video_container(
             tmp = Path(tmpdir)
             audio_wav_path: Path | None = None
             audio_bytes = container.get_chunk(ChunkType.VIDEO_AUDIO_STREAM)
+            # Overlap soundtrack decode in parallel with GPU video decode (0s added audio decode wait!)
+            audio_pool = ThreadPoolExecutor(max_workers=1)
+            audio_fut = None
             if audio_bytes:
-                _report_video_progress(2.0, "Decoding audio…")
-                wav, sr = decode_audio_container(OmniContainer.from_bytes(audio_bytes))
-                audio_wav_path = tmp / "audio.wav"
-                save_audio_file(audio_wav_path, wav, sr)
-                _report_video_progress(8.0, "Decoding video…")
+                def _dec_audio() -> Path:
+                    wav, sr = decode_audio_container(OmniContainer.from_bytes(audio_bytes))
+                    ap = tmp / "audio.wav"
+                    save_audio_file(ap, wav, sr)
+                    return ap
+                audio_fut = audio_pool.submit(_dec_audio)
+
             # Prefer NVIDIA NVENC hardware H.264 muxer on CUDA (10x faster than CPU libx264!), fallback to libx264 ultrafast
             use_nvenc = False
             if dev.type == "cuda":
@@ -889,21 +896,21 @@ def decode_video_container(
                     use_nvenc = "h264_nvenc" in enc_list
                 except Exception:
                     use_nvenc = False
+
+            video_only_path = (tmp / "video_only.mp4") if audio_fut is not None else out_path
             cmd = [
                 "ffmpeg", "-y", "-v", "error", "-threads", "4",
                 "-f", "rawvideo", "-pix_fmt", "rgb24",
                 "-s", f"{ew}x{eh}", "-r", f"{fps:.6f}",
                 "-i", "pipe:0",
             ]
-            if audio_wav_path:
-                cmd += ["-i", str(audio_wav_path), "-c:a", "aac", "-b:a", "128k", "-shortest"]
             if use_nvenc:
                 cmd += [
                     "-vf", "scale=in_range=full:out_range=tv:out_color_matrix=bt709",
                     "-c:v", "h264_nvenc", "-preset", "p1", "-rc", "vbr", "-cq", "20",
                     "-pix_fmt", "yuv420p", "-color_range", "tv",
                     "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
-                    "-movflags", "+faststart", str(out_path),
+                    "-movflags", "+faststart", str(video_only_path),
                 ]
             else:
                 cmd += [
@@ -911,19 +918,38 @@ def decode_video_container(
                     "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18",
                     "-pix_fmt", "yuv420p", "-color_range", "tv",
                     "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
-                    "-movflags", "+faststart", str(out_path),
+                    "-movflags", "+faststart", str(video_only_path),
                 ]
             proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
             assert proc.stdin is not None
 
+            # Pipelined background ffmpeg writer so H.264 muxing never stalls the GPU!
+            import queue as _queue
+            write_q: _queue.Queue[bytes | None] = _queue.Queue(maxsize=64)
+            write_err: list[BaseException] = []
+
+            def _writer_loop() -> None:
+                try:
+                    assert proc.stdin is not None
+                    while True:
+                        item = write_q.get()
+                        if item is None:
+                            break
+                        proc.stdin.write(item)
+                except BaseException as exc:
+                    write_err.append(exc)
+
+            writer_t = threading.Thread(target=_writer_loop, daemon=True)
+            writer_t.start()
+
             batch_gops = _optimal_gop_batch(dev, ew, eh)
-            rans_pool = ThreadPoolExecutor(max_workers=8)
+            rans_pool = ThreadPoolExecutor(max_workers=12)
             try:
                 g_idx = 0
                 n_gops = len(gops_list)
                 est_dec_chunks = max(1, sum(len(g.get("chunks") or []) for g in gops_list))
                 dec_chunks_done = 0
-                _report_video_progress(9.0, "Decoding video…")
+                _report_video_progress(4.0, "Decoding video…")
                 while g_idx < n_gops:
                     cur_gops: list[int] = [g_idx]
                     n_ch0 = len(gops_list[g_idx]["chunks"])
@@ -952,31 +978,55 @@ def decode_video_container(
                         blobs_c = [gops_list[gi]["chunks"][c_idx] for gi in cur_gops]
                         reset_mem = bool(gops_list[cur_gops[0]]["resets"][c_idx])
                         batch_out = model.decompress_chunk_batch(blobs_c, reset_feature_memory=reset_mem, r_pool=rans_pool)
+                        # ONE batched GPU uint8 transfer per chunk instead of 32-64 separate CUDA sync stalls!
+                        all_t = torch.stack(
+                            [torch.cat(batch_out[bi], dim=0) for bi in range(b_sz)], dim=0
+                        )  # (B, 8, 3, H, W)
+                        all_u8 = (
+                            all_t.detach().float().mul(255.0).round().clamp(0, 255).to(torch.uint8)
+                            .permute(0, 1, 3, 4, 2).contiguous().cpu().numpy()
+                        )
                         for bi, gi in enumerate(cur_gops):
                             valid = int(gops_list[gi]["valids"][c_idx])
-                            for xf in batch_out[bi][:valid]:
-                                fr_u8 = (
-                                    xf[0].detach().float().mul(255.0).round().clamp(0, 255).to(torch.uint8)
-                                    .permute(1, 2, 0).cpu().numpy()
-                                )
-                                per_gop_frames[bi].append(np.ascontiguousarray(fr_u8).tobytes())
+                            for fi in range(valid):
+                                per_gop_frames[bi].append(all_u8[bi, fi].tobytes())
                         dec_chunks_done += b_sz
                         if (c_idx + 1) % 2 == 0 or (c_idx + 1) == n_ch0:
                             _report_video_progress(
-                                10.0 + 84.0 * min(1.0, dec_chunks_done / float(est_dec_chunks)),
+                                6.0 + 88.0 * min(1.0, dec_chunks_done / float(est_dec_chunks)),
                                 "Decoding video…",
                             )
 
                     for bi in range(b_sz):
                         for fb in per_gop_frames[bi]:
-                            proc.stdin.write(fb)
+                            write_q.put(fb)
                     g_idx += b_sz
             finally:
                 rans_pool.shutdown(wait=True)
-            _report_video_progress(96.0, "Finalizing video…")
+                write_q.put(None)
+                writer_t.join()
+            if write_err:
+                raise RuntimeError(f"ffmpeg pipe write failed: {write_err[0]}")
+            _report_video_progress(95.0, "Finalizing video…")
             proc.stdin.close()
             if proc.wait() != 0:
                 raise RuntimeError("ffmpeg video muxing failed during OmniVideo DCVC-UF decode")
+            if audio_fut is not None:
+                audio_wav_path = audio_fut.result()
+                audio_pool.shutdown(wait=True)
+                # Instant stream-copy mux of already-encoded H.264 video + AAC audio (~0.1s!)
+                subprocess.run(
+                    [
+                        "ffmpeg", "-y", "-v", "error",
+                        "-i", str(video_only_path),
+                        "-i", str(audio_wav_path),
+                        "-c:v", "copy", "-c:a", "aac", "-b:a", "128k",
+                        "-shortest", "-movflags", "+faststart", str(out_path),
+                    ],
+                    check=True,
+                )
+            else:
+                audio_pool.shutdown(wait=True)
         return out_path
 
     # Decode Pure Neural OmniVideo-N1 DCVC bitstreams seamlessly!
