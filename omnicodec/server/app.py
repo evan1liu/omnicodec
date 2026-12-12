@@ -94,6 +94,68 @@ def _prewarm_gpu_models() -> None:
 
     threading.Thread(target=_load, daemon=True).start()
 
+    # Keep GPU-1 Studio automatically synced with GPU-2's newest Audio & Video checkpoints on HF Hub!
+    if os.environ.get("OMNI_DISABLE_HF_SYNC") != "1":
+        def _hf_sync_loop() -> None:
+            try:
+                import torch
+                if not torch.cuda.is_available():
+                    return
+            except Exception:
+                return
+            import shutil as _shutil
+            from huggingface_hub import HfApi, hf_hub_download
+
+            repo_id = os.environ.get("OMNI_HF_WEIGHTS_REPO", "evan1liu/omnicodec-weights")
+            mdir = Path(__file__).resolve().parents[2] / "models"
+            mdir.mkdir(parents=True, exist_ok=True)
+            watch_files = [
+                "omni_audio_v2_dac44k.metrics.json",
+                "omni_audio_v2_dac44k.pt",
+                "omni_audio_prior_dac44k.pt",
+                "omni_video_dcvc_uf.metrics.json",
+                "omni_video_dcvc_uf.pt",
+            ]
+            last_blobs: dict[str, str] = {}
+            api = HfApi()
+            time.sleep(20)
+            while True:
+                try:
+                    infos = api.get_paths_info(repo_id=repo_id, paths=watch_files, repo_type="model")
+                    info_by_path = {getattr(x, "path", ""): x for x in infos}
+                    # Sync paired metrics + checkpoint cleanly (archive previous audio v2 before swap!)
+                    for fname in watch_files:
+                        info = info_by_path.get(fname)
+                        if info is None:
+                            continue
+                        blob_id = str(getattr(info, "blob_id", "") or "")
+                        rsize = int(getattr(info, "size", 0) or 0)
+                        dst = mdir / fname
+                        if blob_id and last_blobs.get(fname) == blob_id and dst.exists():
+                            continue
+                        if not blob_id and dst.exists() and rsize > 0 and dst.stat().st_size == rsize:
+                            continue
+                        # Skip initial redundant re-download if local file already matches size & is recent
+                        if fname not in last_blobs and dst.exists() and rsize > 0 and dst.stat().st_size == rsize:
+                            last_blobs[fname] = blob_id
+                            continue
+                        if fname == "omni_audio_v2_dac44k.pt" and dst.exists():
+                            try:
+                                from omnicodec.codecs.audio import _archive_audio_ckpt
+                                _archive_audio_ckpt(dst)
+                            except Exception:
+                                pass
+                        dl = hf_hub_download(repo_id=repo_id, filename=fname, repo_type="model")
+                        tmp = mdir / f".sync_tmp_{fname}"
+                        _shutil.copy2(dl, tmp)
+                        tmp.replace(dst)
+                        last_blobs[fname] = blob_id
+                except Exception:
+                    pass
+                time.sleep(300)
+
+        threading.Thread(target=_hf_sync_loop, daemon=True).start()
+
 
 import atexit
 import contextlib
@@ -234,6 +296,8 @@ def _read_metrics_json(path: Path) -> dict[str, Any]:
 def api_models_status() -> dict[str, Any]:
     """Return active loaded models, current vs eventual sizes/targets (dev-only rail), and live training telemetry."""
     mdir = Path("models")
+    if not mdir.exists():
+        mdir = Path(__file__).resolve().parents[2] / "models"
     now = time.time()
     dev_panel = os.environ.get("OMNI_PUBLIC_UI", "0").strip() != "1"
 
@@ -271,11 +335,32 @@ def api_models_status() -> dict[str, Any]:
 
     stage_by_id = {str(s.get("id", "")): s for s in (training.get("stages") or [])}
 
-    def _stage_done(sid: str) -> bool:
-        return stage_by_id.get(sid, {}).get("status") == "done"
+    def _stage_for(ids: tuple[str, ...]) -> dict[str, Any]:
+        for sid in ids:
+            if sid in stage_by_id:
+                return stage_by_id[sid]
+        return {}
 
-    def _stage_prog(sid: str) -> str:
-        return str(stage_by_id.get(sid, {}).get("progress") or "")
+    def _stage_done(*ids: str) -> bool:
+        return _stage_for(ids).get("status") == "done"
+
+    def _stage_prog(*ids: str) -> str:
+        return str(_stage_for(ids).get("progress") or "")
+
+    def _total_passes(ids: tuple[str, ...], default_total: int) -> int:
+        import re as _re
+        # Ignore stale Round-1 stage totals (>30 min old) so Round-2 pass counts never show /24 instead of /36
+        stale = (training.get("updated_sec_ago") or 0) > 1800
+        if not stale:
+            prog = _stage_prog(*ids)
+            m_tot = _re.search(r"Pass\s+\d+\s*(?:of|/)\s*(\d+)", prog, _re.I)
+            if m_tot:
+                return int(m_tot.group(1))
+            lbl = str(_stage_for(ids).get("label") or "")
+            m_lbl = _re.search(r"(\d+)\s+passes", lbl, _re.I)
+            if m_lbl:
+                return int(m_lbl.group(1))
+        return default_total
 
     image_data = "81,000+ photos, web pages, diagrams, charts and artworks"
     image_target = "Zoom quality ≥ 9/10 · 0.10–0.22 bits per pixel"
@@ -290,8 +375,8 @@ def api_models_status() -> dict[str, Any]:
     img_v2_30 = _ckpt_meta(mdir / "omni_photo_v2_0.3bpp.pt")
     img_p14 = _ckpt_meta(mdir / "omni_photo_prior_msillm_0.14bpp.pt")
     img_p30 = _ckpt_meta(mdir / "omni_photo_prior_msillm_0.3bpp.pt")
-    img_v3_done = _stage_done("2C")
-    img_v3_running = stage_by_id.get("2C", {}).get("status") == "running"
+    img_v3_done = _stage_done("R2-IMG", "2C")
+    img_v3_running = _stage_for(("R2-IMG", "2C")).get("status") == "running"
     if img_v3:
         m = img_v3["metrics"]
         k24 = m.get("kodak24") or {}
@@ -304,11 +389,12 @@ def api_models_status() -> dict[str, Any]:
         if "rans_bpp" in u24:
             score_parts.append(f"Screens {u24['rans_bpp']:.3f} bits per pixel")
         ep_num = m.get("epoch")
-        ep_label = f"Pass {ep_num}/24" if ep_num is not None else "Latest checkpoint"
+        img_tot = _total_passes(("R2-IMG", "2C"), 36)
+        ep_label = f"Pass {ep_num}/{img_tot}" if ep_num is not None else "Latest checkpoint"
         img_active = {
             "name": "Dual-System Neural Image Model (Version 3)",
             "serving_now": f"Dual-System Image v3 · {ep_label} (omni_image_v3_dual.pt)",
-            "status_badge": "FINAL DUAL-SYSTEM" if img_v3_done else f"TRAINING V3 · {_stage_prog('2C') or 'RUNNING'}",
+            "status_badge": "FINAL DUAL-SYSTEM" if img_v3_done else f"TRAINING V3 · {_stage_prog('R2-IMG', '2C') or 'RUNNING'}",
             "active_summary": "A vision guide helps preserve fine detail during compression.",
             "current_size": f"{img_v3['size_mb']} MB",
             "final_size": "~410 MB",
@@ -383,7 +469,7 @@ def api_models_status() -> dict[str, Any]:
     aud_v2_live = _find_audio_v2_checkpoint()
     aud_v2 = _ckpt_meta(aud_v2_live) if aud_v2_live is not None else None
     aud_pr = _ckpt_meta(mdir / "omni_audio_prior_dac44k.pt")
-    aud_1c_done = _stage_done("1C")
+    aud_1c_done = _stage_done("R2-AUD", "1C")
     if aud_v2:
         m = aud_v2["metrics"]
         score_parts = []
@@ -394,11 +480,12 @@ def api_models_status() -> dict[str, Any]:
         if "si_sdr_db" in m:
             score_parts.append(f"Clarity {m['si_sdr_db']:.1f} decibels")
         aud_ep = m.get("epoch")
-        aud_ep_label = f"Pass {aud_ep}/18" if aud_ep is not None else "Latest checkpoint"
+        aud_tot = _total_passes(("R2-AUD", "1C"), 24)
+        aud_ep_label = f"Pass {aud_ep}/{aud_tot}" if aud_ep is not None else "Latest checkpoint"
         aud_active = {
             "name": "End-to-End Studio Neural Audio (44.1 kHz Stereo)",
-            "serving_now": f"Everyday Neural Audio v3 · {aud_ep_label} ({aud_v2['file']})",
-            "status_badge": "FINAL END-TO-END" if aud_1c_done else f"TRAINING · {_stage_prog('1C') or 'RUNNING'}",
+            "serving_now": f"Studio Neural Audio v3 · {aud_ep_label} ({aud_v2['file']})",
+            "status_badge": "FINAL END-TO-END" if aud_1c_done else f"TRAINING · {_stage_prog('R2-AUD', '1C') or 'RUNNING'}",
             "active_summary": "The audio model compresses stereo sound at 44.1 kHz.",
             "current_size": f"{aud_v2['size_mb']} MB",
             "final_size": "~186 MB",
@@ -439,11 +526,12 @@ def api_models_status() -> dict[str, Any]:
 
     # 3. VIDEO modality (Pretrained MIT 81M 8-Frame Chunk Neural Video + Shared Image Keyframes & Audio!)
     vid_uf = _ckpt_meta(mdir / "omni_video_dcvc_uf.pt")
-    vid_3_done = _stage_done("3")
+    vid_3_done = _stage_done("R2-VID", "3")
     if vid_uf:
         m = vid_uf["metrics"]
         vid_ep = m.get("epoch")
-        vid_ep_label = f"Pass {vid_ep}" if vid_ep else "Pass 0"
+        vid_tot = _total_passes(("R2-VID", "3"), 48)
+        vid_ep_label = f"Pass {vid_ep}/{vid_tot}" if vid_ep else "Pass 0"
         score_parts = []
         if "val_bpp" in m:
             score_parts.append(f"Motion frames {m['val_bpp']:.4f} bits per pixel")
@@ -452,7 +540,7 @@ def api_models_status() -> dict[str, Any]:
         if "val_cvvdp_jod" in m:
             score_parts.append(f"Video quality {m['val_cvvdp_jod']:.2f}/10")
         vid_badge = "FINAL END-TO-END" if vid_3_done else (
-            f"FINE-TUNING · {_stage_prog('3') or 'READY · FINE-TUNE QUEUED'}"
+            f"FINE-TUNING · {_stage_prog('R2-VID', '3') or 'READY · FINE-TUNE QUEUED'}"
         )
         vid_active = {
             "name": "Pretrained 8-Frame Chunk Neural Video (81M) + Shared Image & Audio",

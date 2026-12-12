@@ -98,7 +98,7 @@ def _load_v3_codec(for_encode: bool = True, target_sha8: str | None = None) -> t
             if not dst.exists():
                 shutil.copy2(p, dst)
             snaps = sorted(arch_dir.glob("omni_image_v3_*.pt"), key=lambda q: q.stat().st_mtime, reverse=True)
-            for old in snaps[3:]:
+            for old in snaps[24:]:
                 old.unlink(missing_ok=True)
         except Exception:
             pass
@@ -338,9 +338,16 @@ def decode_photo_image(
     tiled = bool(container.header.extra.get("tiled", False))
     is_v3 = bool(container.header.extra.get("pure_neural_v3")) or (not tiled and bitstream[:2] == MAGIC_V3)
     if is_v3:
-        v3_dec, _ = _load_v3_codec(for_encode=False, target_sha8=container.header.extra.get("model_sha8"))
+        want_sha8 = str(container.header.extra.get("model_sha8") or "").strip()
+        v3_dec, loaded_sha8 = _load_v3_codec(for_encode=False, target_sha8=want_sha8 or None)
         if v3_dec is None:
             raise RuntimeError("This .omni file uses OmniImage-V3, but models/omni_image_v3_dual.pt is not available.")
+        if want_sha8 and loaded_sha8 and loaded_sha8 != want_sha8:
+            raise ValueError(
+                f"This .omni file was created with an earlier training checkpoint ({want_sha8}) that has since been "
+                f"replaced by newer training passes ({loaded_sha8}). Please re-compress the original file with the "
+                "current model — once training finishes and weights are locked, every .omni file will decode forever."
+            )
         layer1 = _decode_neural_tiled(v3_dec, bitstream, tiled=tiled)
     else:
         tier = str(container.header.extra.get("msillm_tier", "0.3bpp"))

@@ -81,9 +81,9 @@ def _get_video_dcvc_uf_model(target_sha8: str | None = None) -> tuple[Any | None
             dst = arch_dir / f"omni_video_dcvc_uf_{sha8}.pt"
             if not dst.exists():
                 shutil.copy2(p, dst)
-            # Keep only the 3 most recent archived snapshots so /tmp never bloats
+            # Keep up to 24 archived snapshots so older in-session .omni videos still decode cleanly!
             snaps = sorted(arch_dir.glob("omni_video_dcvc_uf_*.pt"), key=lambda q: q.stat().st_mtime, reverse=True)
-            for old in snaps[3:]:
+            for old in snaps[24:]:
                 old.unlink(missing_ok=True)
         except Exception:
             pass
@@ -866,9 +866,16 @@ def decode_video_container(
 
     # Decode Unified Neural Video (OmniImage-V3 keyframes + Batched BF16 DCVC-UF HT-S 8-frame Rust rANS chunks)!
     if extra.get("codec") == "omni_video_dcvc_uf":
-        model, _ = _get_video_dcvc_uf_model(target_sha8=extra.get("model_sha8"))
+        want_sha8 = str(extra.get("model_sha8") or "").strip()
+        model, loaded_sha8 = _get_video_dcvc_uf_model(target_sha8=want_sha8 or None)
         if model is None:
             raise FileNotFoundError("models/omni_video_dcvc_uf.pt required to decode an OmniVideo DCVC-UF .omni container.")
+        if want_sha8 and loaded_sha8 and loaded_sha8 != want_sha8:
+            raise ValueError(
+                f"This .omni video was created with an earlier training checkpoint ({want_sha8}) that has since been "
+                f"replaced by newer training passes ({loaded_sha8}). Please re-compress the original video with the "
+                "current model — once training finishes and weights are locked, every .omni file will decode forever."
+            )
         rec = msgpack.unpackb(base_stream, raw=False)
         ew, eh = int(rec["ew"]), int(rec["eh"])
         dev = next(model.parameters()).device

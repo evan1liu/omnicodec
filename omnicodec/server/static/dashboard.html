@@ -452,16 +452,22 @@ function metric(value) {
   const quality = text.match(/(≥\s*)?([\d.]+)\s*\/\s*10/);
   if (quality) return `${/zoom/i.test(text) ? 'Zoom' : 'Video'} quality ${quality[1] || ''}${quality[2]}/10`;
   const clarity = text.match(/clarity\s*(≥\s*)?[\d.-]+ decibels/i);
+  const kbps = text.match(/([\d.]+)\s*kilobits\/sec/i);
+  if (clarity && kbps) return `${kbps[1]} kilobits/sec · ${clarity[0].replace(/^clarity/i, 'Clarity')}`;
   if (clarity) return clarity[0].replace(/^clarity/i, 'Clarity');
   return text.split(' · ')[0].split(' (')[0] || '—';
 }
 function renderModels(ms) {
   const stages = STATE.ts?.stages || ms.training?.stages || [];
-  const mods = [['Image', '2C'], ['Audio', '1C'], ['Video', '3']];
-  $('models').innerHTML = mods.map(([label, id]) => {
+  const mods = [
+    ['Image', ['R2-IMG', '2C']],
+    ['Audio', ['R2-AUD', '1C']],
+    ['Video', ['R2-VID', '3']],
+  ];
+  $('models').innerHTML = mods.map(([label, ids]) => {
     const m = ms.models?.[label.toLowerCase()];
     if (!m) return '';
-    const stage = stages.find(s => String(s.id) === id);
+    const stage = ids.map(id => stages.find(s => String(s.id) === id)).find(Boolean);
     const pill = statusPill(stage?.status || m.status_badge, stage?.progress || m.status_badge);
     const [serving, file] = splitServing(m.serving_now || m.name || '—');
     const synced = m.updated_sec_ago != null ? `synced ${ago(m.updated_sec_ago)}` : '';

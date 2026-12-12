@@ -349,6 +349,7 @@ tr:last-child td{border-bottom:0}
           <div class="p-grow"></div>
           <div class="seg" id="aSeg"></div>
           <div class="p-single hidden" id="aSingle"></div>
+          <label class="btn ghost sm hidden" id="aCmpBtn" for="cmpOrigIn">+ Compare with original</label>
         </div>
         <canvas class="wave" id="wave" aria-label="Waveform. Click or drag to jump to a point in time."></canvas>
         <div class="p-note hidden" id="aNote"></div>
@@ -370,6 +371,7 @@ tr:last-child td{border-bottom:0}
           <div class="p-row">
             <div class="seg" id="vSeg"></div>
             <div class="p-single hidden" id="vSingle"></div>
+            <label class="btn ghost sm hidden" id="vCmpBtn" for="cmpOrigIn">+ Compare with original</label>
           </div>
         </div>
       </div>
@@ -752,9 +754,14 @@ function kindOf(f) {
   const t = (f.type || '').split('/')[0];
   return t === 'image' ? 'Image' : t === 'audio' ? 'Audio' : t === 'video' ? 'Video' : 'File';
 }
+function stemOf(name) {
+  return String(name || '').replace(/\.[^.]+$/, '').toLowerCase();
+}
 function hideViews() {
   ['imgView', 'audView', 'vidView', 'decView'].forEach(id => $(id).classList.add('hidden'));
+  ['aCmpBtn', 'vCmpBtn'].forEach(id => $(id).classList.add('hidden'));
   imgA.removeAttribute('src'); imgB.removeAttribute('src');
+  if (S.imgOrigObjUrl) { try { URL.revokeObjectURL(S.imgOrigObjUrl); } catch {} S.imgOrigObjUrl = null; }
   apUnload(); vpUnload();
   $('decImg').removeAttribute('src');
 }
@@ -772,6 +779,8 @@ async function handleFile(f) {
   S.run++;
   S.file = f;
   S.isOmni = f.name.toLowerCase().endsWith('.omni');
+  if (!S.lastOriginals) S.lastOriginals = new Map();
+  if (!S.isOmni) S.lastOriginals.set(stemOf(f.name), f);
   $('landing').classList.add('hidden');
   $('work').classList.remove('hidden');
   $('newBtn').classList.remove('hidden');
@@ -1083,13 +1092,43 @@ async function runDecompress(f, scale = 1) {
       ], dlUrl, name, `Download ${ext.toUpperCase()}`, true);
       if (ext === 'wav') {
         $('audView').classList.remove('hidden');
-        metrics($('audStats'), [['.omni file', fmtB(f.size)], ['Restored file', fmtB(restoredBytes), 1], ['Type', kind], ['Restore time', fmtSec(sec)]]);
-        $('aNote').classList.add('hidden');
-        apLoad([{ label: 'Restored', url: mediaUrl, bytes: restoredBytes, omni: true }]);
+        const matchedOrig = S.lastOriginals && S.lastOriginals.get(stemOf(f.name));
+        if (matchedOrig) {
+          const origUrl = URL.createObjectURL(matchedOrig);
+          metrics($('audStats'), [['Original size', fmtB(matchedOrig.size)], ['.omni file', fmtB(f.size), 1], ['Restore time', fmtSec(sec)]]);
+          $('aNote').classList.add('hidden');
+          apLoad([
+            { label: 'Original', url: origUrl, bytes: matchedOrig.size, objUrl: origUrl },
+            { label: '.omni', url: mediaUrl, bytes: f.size, omni: true },
+          ]);
+        } else {
+          metrics($('audStats'), [['.omni file', fmtB(f.size)], ['Restored file', fmtB(restoredBytes), 1], ['Type', kind], ['Restore time', fmtSec(sec)]]);
+          $('aNote').classList.add('hidden');
+          apLoad([{ label: 'Restored', url: mediaUrl, bytes: restoredBytes, omni: true }]);
+          $('aCmpBtn').classList.remove('hidden');
+        }
       } else if (ext === 'mp4') {
         $('vidView').classList.remove('hidden');
-        metrics($('vidStats'), [['.omni file', fmtB(f.size)], ['Restored file', fmtB(restoredBytes), 1], ['Type', kind], ['Restore time', fmtSec(sec)]]);
-        vpLoad([{ label: 'Restored', url: mediaUrl, bytes: restoredBytes, omni: true }]);
+        const matchedOrig = S.lastOriginals && S.lastOriginals.get(stemOf(f.name));
+        if (matchedOrig) {
+          const origUrl = URL.createObjectURL(matchedOrig);
+          const ratio = matchedOrig.size > 0 && f.size > 0 ? matchedOrig.size / f.size : null;
+          metrics($('vidStats'), [
+            ['Original size', fmtB(matchedOrig.size)],
+            ['.omni file', fmtB(f.size), 1],
+            ratio ? ['Size reduction (vs original)', ratioTxt(ratio), 1] : null,
+            ['Restore time', fmtSec(sec)],
+          ].filter(Boolean));
+          vpLoad([
+            { label: 'Original', url: origUrl, bytes: matchedOrig.size },
+            { label: '.omni', url: mediaUrl, bytes: f.size, omni: true },
+          ]);
+          VP.objUrls.push(origUrl);
+        } else {
+          metrics($('vidStats'), [['.omni file', fmtB(f.size)], ['Restored file', fmtB(restoredBytes), 1], ['Type', kind], ['Restore time', fmtSec(sec)]]);
+          vpLoad([{ label: 'Restored', url: mediaUrl, bytes: restoredBytes, omni: true }]);
+          $('vCmpBtn').classList.remove('hidden');
+        }
       } else {
         await loadImg($('decImg'), mediaUrl);
         if (run !== S.run) return;
@@ -1133,10 +1172,12 @@ async function runDecompress(f, scale = 1) {
       metrics($('audStats'), [['.omni file', fmtB(f.size)], ['Restored file', fmtB(blob.size), 1], ['Type', kind], ['Restore time', fmtSec(ms / 1000)]]);
       $('aNote').classList.add('hidden');
       apLoad([{ label: 'Restored', url: S.decUrl, bytes: blob.size, omni: true }]);
+      $('aCmpBtn').classList.remove('hidden');
     } else if (ext === 'mp4') {
       $('vidView').classList.remove('hidden');
       metrics($('vidStats'), [['.omni file', fmtB(f.size)], ['Restored file', fmtB(blob.size), 1], ['Type', kind], ['Restore time', fmtSec(ms / 1000)]]);
       vpLoad([{ label: 'Restored', url: S.decUrl, bytes: blob.size, omni: true }]);
+      $('vCmpBtn').classList.remove('hidden');
     } else {
       $('decView').classList.remove('hidden');
       $('decImg').src = S.decUrl;
@@ -1193,8 +1234,17 @@ function loadImg(im, url, maxRetries = 4) {
 async function renderImage(d) {
   V.d = d;
   const bust = `?v=${encodeURIComponent(d.job_id || Date.now())}`;
-  const fix = u => u ? u.split('?')[0] + bust : u;
-  d.original_url = fix(d.original_url); d.decoded_url = fix(d.decoded_url);
+  const fix = u => u && !u.startsWith('blob:') ? u.split('?')[0] + bust : u;
+  // Use local original image directly (0 bytes downloaded back from server!) for standard web formats
+  const localImgOk = S.source && !d.extra?.has_alpha && /\.(png|jpe?g|webp|avif)$/i.test(S.source.name || '');
+  if (localImgOk && !String(d.original_url || '').startsWith('blob:')) {
+    if (S.imgOrigObjUrl) { try { URL.revokeObjectURL(S.imgOrigObjUrl); } catch {} }
+    S.imgOrigObjUrl = URL.createObjectURL(S.source);
+    d.original_url = S.imgOrigObjUrl;
+  } else {
+    d.original_url = fix(d.original_url);
+  }
+  d.decoded_url = fix(d.decoded_url);
   d.matched_jpeg_url = fix(d.matched_jpeg_url); d.matched_avif_url = fix(d.matched_avif_url);
 
   const alt = d.matched_alt_format || 'AVIF';
@@ -1523,6 +1573,7 @@ function apUnload() {
   AP.seq++;
   if (AP.ready && AP.playing) apStopNodes();
   AP.els.forEach(e => { e.pause(); e.removeAttribute('src'); try { e.load(); } catch {} });
+  (AP.tracks || []).forEach(t => { if (t.objUrl) { try { URL.revokeObjectURL(t.objUrl); } catch {} } });
   audEls.innerHTML = '';
   AP.els = []; AP.tracks = []; AP.bufs = null; AP.ready = false; AP.peaks = null; AP.playing = false; AP.offset = 0; AP.dur = 0; AP.scrub = null;
   cancelAnimationFrame(AP.raf); AP.raf = 0;
@@ -1579,10 +1630,19 @@ new ResizeObserver(() => apDraw()).observe(wave);
 
 function renderAudio(d) {
   $('audView').classList.remove('hidden');
+  $('aCmpBtn').classList.add('hidden');
   const o = d.metrics?.omni || {};
   const ratio = d.compression_ratio ?? o.ratio_vs_original;
+  const capped = d.preview_capped_60s || o.preview_capped_60s;
+  // Never re-download original audio from the server when the user already has it locally!
+  let origUrl = d.original_media_url;
+  let origObjUrl = null;
+  if (!capped && S.source && ((S.source.type || '').startsWith('audio/') || /\.(wav|mp3|m4a|aac|flac|ogg|opus)$/i.test(S.source.name || ''))) {
+    origObjUrl = URL.createObjectURL(S.source);
+    origUrl = origObjUrl;
+  }
   const tracks = [
-    { label: 'Original', url: d.original_media_url, bytes: o.original_bytes ?? d.original_bytes },
+    { label: 'Original', url: origUrl, objUrl: origObjUrl, bytes: o.original_bytes ?? d.original_bytes },
     { label: '.omni', url: d.decoded_media_url, bytes: o.compressed_bytes ?? d.omni_bytes, omni: true },
     ...collectBaselines(d),
   ];
@@ -1597,7 +1657,6 @@ function renderAudio(d) {
     ['Compress time', fmtSec(d.encode_seconds)],
   ];
   metrics($('audStats'), items);
-  const capped = d.preview_capped_60s || o.preview_capped_60s;
   $('aNote').classList.toggle('hidden', !capped);
   $('aNote').textContent = capped ? 'Preview covers the first 60 seconds. Your .omni file contains the full recording.' : '';
   apLoad(tracks);
@@ -1709,10 +1768,13 @@ vScrub.addEventListener('pointerup', scrubUp); vScrub.addEventListener('pointerc
 
 function renderVideo(d) {
   $('vidView').classList.remove('hidden');
+  $('vCmpBtn').classList.add('hidden');
   let origUrl = d.original_media_url;
   let origFallback = null;
   const localObjUrls = [];
-  if (S.source && S.source.type && S.source.type.startsWith('video/') && !S.source.name.toLowerCase().endsWith('.gif')) {
+  const isLocalVid = S.source && !String(S.source.name || '').toLowerCase().endsWith('.gif')
+    && ((S.source.type || '').startsWith('video/') || /\.(mp4|mov|m4v|webm|ogv)$/i.test(S.source.name || ''));
+  if (isLocalVid) {
     origUrl = URL.createObjectURL(S.source);
     origFallback = d.original_media_url;
     localObjUrls.push(origUrl);
@@ -1741,6 +1803,7 @@ $('cmpOrigIn').addEventListener('change', async () => {
   const origUrl = URL.createObjectURL(origFile);
   if (r.ext === 'mp4') {
     $('vidView').classList.remove('hidden');
+    $('vCmpBtn').classList.add('hidden');
     const ratio = origFile.size > 0 && r.omniBytes > 0 ? origFile.size / r.omniBytes : null;
     metrics($('vidStats'), [
       ['Original size', fmtB(origFile.size)],
@@ -1755,8 +1818,9 @@ $('cmpOrigIn').addEventListener('change', async () => {
     VP.objUrls.push(origUrl);
   } else if (r.ext === 'wav') {
     $('audView').classList.remove('hidden');
+    $('aCmpBtn').classList.add('hidden');
     apLoad([
-      { label: 'Original', url: origUrl, bytes: origFile.size },
+      { label: 'Original', url: origUrl, objUrl: origUrl, bytes: origFile.size },
       { label: '.omni', url: r.mediaUrl, bytes: r.omniBytes, omni: true },
     ]);
   } else {

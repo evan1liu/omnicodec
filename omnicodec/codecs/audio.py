@@ -19,6 +19,9 @@ Built-in Real-World Edge-Case Protections:
 
 from __future__ import annotations
 
+import hashlib
+import json
+import shutil
 import struct
 import subprocess
 import tempfile
@@ -420,9 +423,64 @@ def _mimi_available() -> bool:
         return False
 
 
+_AUDIO_CKPT_ARCHIVE_DIR = Path(tempfile.gettempdir()) / "omnicodec_ckpt_archive"
+
+
+def _audio_ckpt_sha8(p: Path) -> str:
+    h = hashlib.sha256()
+    with p.open("rb") as f:
+        while True:
+            chunk = f.read(1 << 20)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()[:8]
+
+
+def _archive_audio_ckpt(p: Path) -> str:
+    """Keep a snapshot of each served OmniAudio-v2 checkpoint so live hot-swaps never break rANS decode."""
+    sha8 = _audio_ckpt_sha8(p)
+    try:
+        _AUDIO_CKPT_ARCHIVE_DIR.mkdir(parents=True, exist_ok=True)
+        dst = _AUDIO_CKPT_ARCHIVE_DIR / f"omni_audio_v2_{sha8}.pt"
+        if not dst.exists() or dst.stat().st_size != p.stat().st_size:
+            tmp = _AUDIO_CKPT_ARCHIVE_DIR / f".tmp_audio_{sha8}.pt"
+            shutil.copy2(p, tmp)
+            tmp.replace(dst)
+        snaps = sorted(_AUDIO_CKPT_ARCHIVE_DIR.glob("omni_audio_v2_*.pt"), key=lambda q: q.stat().st_mtime, reverse=True)
+        for old in snaps[24:]:
+            old.unlink(missing_ok=True)
+    except Exception:
+        pass
+    return sha8
+
+
+def _find_archived_audio_ckpt(sha8: str) -> Path | None:
+    if not sha8:
+        return None
+    cand = _AUDIO_CKPT_ARCHIVE_DIR / f"omni_audio_v2_{sha8}.pt"
+    if cand.exists() and cand.stat().st_size > 20_000_000:
+        return cand
+    return None
+
+
 def _find_audio_v2_checkpoint() -> Path | None:
     """Return joint E2E OmniAudio-v2 ONLY if its verified metrics pass our strict 99%-indistinguishable gate."""
-    for cand in [Path("models/omni_audio_v2_dac44k.pt"), Path.home() / ".cache" / "omnicodec" / "omni_audio_v2_dac44k.pt"]:
+    repo_models = Path(__file__).resolve().parents[2] / "models" / "omni_audio_v2_dac44k.pt"
+    candidates = [
+        Path("models/omni_audio_v2_dac44k.pt"),
+        repo_models,
+        Path.home() / ".cache" / "omnicodec" / "omni_audio_v2_dac44k.pt",
+    ]
+    seen: set[Path] = set()
+    for cand in candidates:
+        try:
+            rc = cand.resolve()
+        except Exception:
+            rc = cand
+        if rc in seen:
+            continue
+        seen.add(rc)
         if cand.exists() and cand.stat().st_size > 20_000_000:
             mp = cand.with_suffix(".metrics.json")
             if mp.exists():
@@ -442,7 +500,7 @@ def _find_audio_v2_checkpoint() -> Path | None:
     return None
 
 
-@lru_cache(maxsize=2)
+@lru_cache(maxsize=4)
 def _load_dac44k_prior_cached(ckpt_path: str, mtime_ns: int) -> OmniAudioPriorDAC44k:
     _ = mtime_ns
     target_dev = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
@@ -956,6 +1014,11 @@ def _encode_dac_44khz(
 
     codec_tag = "dac_44khz_16k" if max_cb >= 18 else "dac_44khz"
     prior_info = _get_dac44k_prior() if max_cb >= 18 else None
+    prior_sha8 = ""
+    if prior_info is not None and prior_info[1] == "omni_audio_v2":
+        v2_p = _find_audio_v2_checkpoint()
+        if v2_p is not None:
+            prior_sha8 = _archive_audio_ckpt(v2_p)
     use_prior_ok = (prior_info is not None) and (orig_samples <= target_sr * 240)
 
     if is_stereo:
@@ -991,6 +1054,7 @@ def _encode_dac_44khz(
             "stereo": True,
             "stereo_layout": "lr",
             "entropy_coder": ent_coder,
+            "prior_sha8": prior_sha8 if ent_coder == "omni_audio_v2_rans" else "",
             "num_quantizers": int(num_q),
             "side_quantizers": int(num_q),
             "token_shape": [int(l_codes.shape[0]), int(l_codes.shape[1])],
@@ -1025,6 +1089,7 @@ def _encode_dac_44khz(
         "mode": "unified_neural_mono",
         "stereo": False,
         "entropy_coder": ent_coder,
+        "prior_sha8": prior_sha8 if ent_coder == "omni_audio_v2_rans" else "",
         "num_quantizers": int(num_q),
         "token_shape": [int(codes_cat.shape[0]), int(codes_cat.shape[1])],
         "token_bits": 10,
@@ -1047,23 +1112,56 @@ def _decode_dac_44khz(blob: bytes, meta: dict[str, Any], max_seconds: float | No
         shape = (orig_samples, 2) if is_stereo else (orig_samples,)
         return np.zeros(shape, dtype=np.float32), target_sr
 
+    ent_coder = str(meta.get("entropy_coder", "bitpack_zstd"))
+    is_rans = ent_coder.endswith("_rans")
+    want_sha8 = str(meta.get("prior_sha8") or "").strip()
+    prior_m: OmniAudioPriorDAC44k | None = None
+    matched_v2_path: Path | None = None
+
     if meta.get("codec") == "dac_44khz":
         model, device = _load_dac_44khz_legacy8k()
+    elif ent_coder == "omni_audio_prior_dac44k_rans":
+        # Legacy baseline prior (.omni encoded before OmniAudio-v2): match exact baseline DAC + prior!
+        model, device = _load_dac_44khz_cached("", 0)
+        p_leg = find_dac44k_prior_checkpoint()
+        if p_leg is None:
+            raise FileNotFoundError(
+                "This .omni audio file uses baseline OmniAudioPrior-DAC44k rANS, but models/omni_audio_prior_dac44k.pt was not found."
+            )
+        prior_m = _load_dac44k_prior_cached(str(p_leg), p_leg.stat().st_mtime_ns)
+    elif ent_coder == "omni_audio_v2_rans":
+        cur_v2 = _find_audio_v2_checkpoint()
+        cur_sha8 = _audio_ckpt_sha8(cur_v2) if cur_v2 is not None else ""
+        if cur_v2 is not None and (not want_sha8 or cur_sha8 == want_sha8):
+            matched_v2_path = cur_v2
+        elif want_sha8:
+            matched_v2_path = _find_archived_audio_ckpt(want_sha8)
+            if matched_v2_path is None:
+                raise ValueError(
+                    f"This .omni audio was created with an earlier training checkpoint ({want_sha8}) that has since been "
+                    f"replaced by newer training passes ({cur_sha8 or 'updated'}). Please re-compress the original audio "
+                    "with the current model — once training finishes and weights are locked, every .omni file will decode forever."
+                )
+        else:
+            matched_v2_path = cur_v2
+        if matched_v2_path is None:
+            raise FileNotFoundError(
+                "This .omni audio file uses OmniAudio-v2 rANS, but models/omni_audio_v2_dac44k.pt was not found."
+            )
+        prior_m = _load_dac44k_prior_cached(str(matched_v2_path), matched_v2_path.stat().st_mtime_ns)
+        model, device = _load_dac_44khz_cached(str(matched_v2_path), matched_v2_path.stat().st_mtime_ns)
     else:
         model, device = _load_dac_44khz()
+        if is_rans:
+            pinfo = _get_dac44k_prior()
+            if pinfo is None:
+                raise FileNotFoundError(
+                    "This .omni audio file uses OmniAudioPrior-DAC44k rANS, but models/omni_audio_prior_dac44k.pt was not found."
+                )
+            prior_m = pinfo[0]
     bits = int(meta.get("token_bits", 10))
     hop = int(getattr(model.config, "hop_length", 512))
     max_t = int((orig_samples + hop - 1) // hop) + 2 if (max_seconds is not None and orig_samples > 0) else None
-    ent_coder = str(meta.get("entropy_coder", "bitpack_zstd"))
-    is_rans = ent_coder.endswith("_rans")
-    prior_m: OmniAudioPriorDAC44k | None = None
-    if is_rans:
-        pinfo = _get_dac44k_prior()
-        if pinfo is None:
-            raise FileNotFoundError(
-                "This .omni audio file uses OmniAudioPrior-DAC44k rANS, but models/omni_audio_prior_dac44k.pt was not found."
-            )
-        prior_m = pinfo[0]
 
     if is_stereo:
         mid_len = int(meta["mid_bytes"])

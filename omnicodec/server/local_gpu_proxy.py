@@ -575,10 +575,10 @@ async def models_status() -> dict[str, Any]:
             r = await _get_http_client().get("/api/models_status", timeout=8.0)
             if r.status_code == 200:
                 data = r.json()
-                # Merge local live training_status.json (fed by sync daemon across BOTH Blackwell GPUs)
+                # Merge local live training telemetry (fed by sync daemon across BOTH Blackwell GPUs)
                 local_meta = api_models_status()
-                if local_meta.get("training_status"):
-                    data["training_status"] = local_meta["training_status"]
+                if local_meta.get("training"):
+                    data["training"] = local_meta["training"]
                 return data
         except Exception:
             pass
