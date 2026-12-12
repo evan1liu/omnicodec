@@ -960,7 +960,11 @@ function fitViewport() {
 function loadImg(im, url, maxRetries = 4) {
   return new Promise(res => {
     let tries = 0;
-    im.onload = () => { fitViewport(); res(true); };
+    im.onload = () => {
+      const done = () => { fitViewport(); res(true); };
+      if (typeof im.decode === 'function') im.decode().then(done, done);
+      else done();
+    };
     im.onerror = () => {
       if (++tries <= maxRetries) {
         const sep = url.includes('?') ? '&' : '?';
@@ -991,11 +995,12 @@ async function renderImage(d) {
   if (!hasBoxes) { V.xray = false; $('xrayBtn').classList.remove('on'); $('xkey').classList.add('hidden'); }
   $('imgMore').open = false;
 
-  // Unhide first so Safari has real geometry before decoding <img>
+  // Preload & rasterize both preview images BEFORE revealing #imgView (never show a blank checkerboard box!)
+  V.split = 50;
+  const initCmp = (V.cmp === 'jpeg' && !d.matched_jpeg_url) || (V.cmp === 'alt' && !d.matched_avif_url) ? 'orig' : V.cmp;
+  await setCmp(initCmp);
   $('imgView').classList.remove('hidden');
-  fitViewport();
-  V.split = 50; setZoom(1);
-  await setCmp((V.cmp === 'jpeg' && !d.matched_jpeg_url) || (V.cmp === 'alt' && !d.matched_avif_url) ? 'orig' : V.cmp);
+  setZoom(1);
   fitViewport();
 
   const m = d.metrics || {}, o = m.omni || {}, j = m.matched_jpeg || {}, a = m.matched_avif || {};

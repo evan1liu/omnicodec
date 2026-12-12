@@ -194,11 +194,13 @@ def decompress_file(
                 im = bg
             else:
                 im = im.convert("RGB")
+        save_kw: dict[str, Any] = {}
+        if dst.suffix.lower() == ".png":
+            save_kw["compress_level"] = 1
         if icc_blob:
             im.info["icc_profile"] = icc_blob
-            im.save(dst, icc_profile=icc_blob)
-        else:
-            im.save(dst)
+            save_kw["icc_profile"] = icc_blob
+        im.save(dst, **save_kw)
 
     if route == OmniRoute.IMAGE_DOCUMENT_UI and container.header.extra.get("lossless_discrete"):
         raw_d = container.get_chunk(ChunkType.BASE_SCAFFOLD)

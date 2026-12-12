@@ -785,21 +785,26 @@ def _inspect_image_sync(
         bg.paste(dec_raw, mask=dec_raw.split()[3])
         dec_img = bg
 
-    orig_preview_path = job_dir / "original_view.png"
-    dec_preview_path = job_dir / "decoded_view.png"
+    use_alpha_png = bool(has_alpha and orig_raw.mode in {"RGBA", "LA", "P"} and dec_raw.mode == "RGBA")
+    use_fast_webp = (not use_alpha_png) and (orig_img.width * orig_img.height > 2_000_000)
+    orig_preview_path = job_dir / ("original_view.webp" if use_fast_webp else "original_view.png")
+    dec_preview_path = job_dir / ("decoded_view.webp" if use_fast_webp else "decoded_view.png")
     orig_icc = orig_img.info.get("icc_profile") or orig_raw.info.get("icc_profile")
     dec_icc = dec_raw.info.get("icc_profile")
 
     def _save_previews() -> None:
-        o_kw: dict[str, Any] = {"compress_level": 1}
-        d_kw: dict[str, Any] = {"compress_level": 1}
+        o_kw: dict[str, Any] = {"quality": 96, "method": 0} if use_fast_webp else {"compress_level": 1}
+        d_kw: dict[str, Any] = {"quality": 96, "method": 0} if use_fast_webp else {"compress_level": 1}
         if orig_icc:
             o_kw["icc_profile"] = orig_icc
         if dec_icc:
             d_kw["icc_profile"] = dec_icc
-        if has_alpha and orig_raw.mode in {"RGBA", "LA", "P"} and dec_raw.mode == "RGBA":
+        if use_alpha_png:
             orig_raw.convert("RGBA").save(orig_preview_path, format="PNG", **o_kw)
             dec_raw.save(dec_preview_path, format="PNG", **d_kw)
+        elif use_fast_webp:
+            orig_img.save(orig_preview_path, format="WEBP", **o_kw)
+            dec_img.save(dec_preview_path, format="WEBP", **d_kw)
         else:
             orig_img.save(orig_preview_path, format="PNG", **o_kw)
             dec_img.save(dec_preview_path, format="PNG", **d_kw)
