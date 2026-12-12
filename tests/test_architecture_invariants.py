@@ -49,7 +49,7 @@ def test_open_world_training_has_no_cherry_picked_patches() -> None:
     assert "zeroshot_eval_only" in v3_src
 
 
-def test_video_n1_option_b_loss_and_grad_flow() -> None:
+def test_video_n1_perceptual_loss_and_grad_flow() -> None:
     from omnicodec.neural.video_n1 import OmniVideoN1
     from training.train_image_v3_dual import _worst_patch_minimax_loss
     import training.train_video_n1 as tv1
