@@ -533,9 +533,10 @@ class OmniImageV3Codec(nn.Module):
             self._sync_cpu_entropy_copies()
 
         q = max(1, min(100, int(quality)))
-        # Continuous human-calibratable threshold knob: q=50 -> 0 shift; q=15 -> -2 steps; q=85 -> +2 steps
-        gain_shift = int(round((q - 50) / 18.0))
-        res8_mult = 1.0 + max(-0.5, min(0.8, (q - 50) / 55.0))
+        # Continuous human-calibratable threshold knob:
+        # q=16 (Maximum Compression) -> -2 steps, res8=0.40; q=32 (Balanced) -> -1 step; q=55 (Highest Quality) -> 0 shift
+        gain_shift = int(round((q - 50) / 16.0))
+        res8_mult = 1.0 + max(-0.6, min(0.8, (q - 50) / 55.0))
 
         arr = np.asarray(img.convert("RGB"), dtype=np.float32) / 255.0
         x = torch.from_numpy(arr).permute(2, 0, 1).unsqueeze(0).to(self.device_obj)

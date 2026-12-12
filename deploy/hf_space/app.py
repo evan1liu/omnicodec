@@ -36,14 +36,18 @@ def _ensure_weights() -> None:
     models_dir = Path("models")
     if (
         (models_dir / "omni_image_v3_dual.pt").exists()
-        and (models_dir / "omni_audio_v2_dac44k.pt").exists()
+        and (models_dir / "omni_audio_prior_dac44k.pt").exists()
         and (models_dir / "omni_video_dcvc_uf.pt").exists()
     ):
         return
     try:
         from huggingface_hub import snapshot_download
 
-        snapshot_download(repo_id=HF_WEIGHTS_REPO, local_dir=str(models_dir))
+        snapshot_download(
+            repo_id=HF_WEIGHTS_REPO,
+            local_dir=str(models_dir),
+            ignore_patterns=["base_models/*"],
+        )
     except Exception:
         pass
 
@@ -64,7 +68,7 @@ def process_any_file_gpu(file_path: str | None, quality_preset: str = "Maximum C
         return None, None, None, None, "Drop any image, audio, video, or `.omni` file.", None
 
     ql = str(quality_preset).lower()
-    q_val = 30 if ("max" in ql or "small" in ql or "30" in ql) else (80 if ("high" in ql or "80" in ql) else 50)
+    q_val = 16 if ("max" in ql or "small" in ql or "16" in ql) else (55 if ("high" in ql or "55" in ql) else 32)
     in_p = Path(file_path)
     out_dir = Path(tempfile.mkdtemp(prefix="omni_hf_"))
 

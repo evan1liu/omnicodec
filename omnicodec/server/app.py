@@ -533,6 +533,36 @@ async def api_compress(
 _ASYNC_JOBS: dict[str, dict[str, Any]] = {}
 
 
+def _estimate_compress_seconds(in_path: Path, total_bytes: int, img_wh: tuple[int, int] | None = None) -> float:
+    """Honest rough compression ETA in seconds based on media type & dimensions/duration."""
+    from omnicodec.router import AUDIO_EXTS, VIDEO_EXTS, probe_video
+
+    ext = in_path.suffix.lower()
+    if ext in VIDEO_EXTS:
+        try:
+            info = probe_video(in_path)
+            dur = float(info.get("duration", 0.0) or 0.0)
+            if dur > 0:
+                return round(max(4.0, 2.5 + 1.45 * dur), 1)
+        except Exception:
+            pass
+        return round(max(4.0, 2.5 + (total_bytes / 350_000.0)), 1)
+    if ext in AUDIO_EXTS:
+        try:
+            import soundfile as sf
+
+            dur = float(sf.info(str(in_path)).duration)
+            if dur > 0:
+                return round(max(2.0, 1.5 + 0.08 * dur), 1)
+        except Exception:
+            pass
+        return round(max(2.0, 1.5 + (total_bytes / 500_000.0)), 1)
+    if img_wh is not None:
+        mp = (float(img_wh[0]) * float(img_wh[1])) / 1_000_000.0
+        return round(max(2.0, 1.5 + 0.85 * mp), 1)
+    return round(max(2.0, 1.8 + (total_bytes / 600_000.0)), 1)
+
+
 @app.post("/api/compress_async")
 async def api_compress_async(
     file: UploadFile = File(...),
@@ -566,10 +596,12 @@ async def api_compress_async(
     if total_written == 0:
         raise HTTPException(status_code=400, detail="File is empty (0 bytes).")
 
+    img_wh: tuple[int, int] | None = None
     try:
         with Image.open(in_path) as _probe_im:
             if not getattr(_probe_im, "is_animated", False):
                 pw, ph = _probe_im.size
+                img_wh = (pw, ph)
                 if min(pw, ph) < 64:
                     raise HTTPException(
                         status_code=400,
@@ -580,12 +612,15 @@ async def api_compress_async(
     except Exception:
         pass
 
+    est_seconds = _estimate_compress_seconds(in_path, total_written, img_wh=img_wh)
     route_override = None if route.lower() in {"", "auto"} else route
     filename_saved = file.filename
     _ASYNC_JOBS[job_id] = {
         "status": "running",
-        "pct": 3.0,
-        "message": "Loading file for neural compression…",
+        "pct": 0.0,
+        "has_exact_pct": False,
+        "estimated_seconds": est_seconds,
+        "message": "Compressing on cloud GPU…",
         "started_at": time.time(),
         "result": None,
         "error": None,
@@ -596,6 +631,7 @@ async def api_compress_async(
             j = _ASYNC_JOBS.get(job_id)
             if j is not None:
                 j["pct"] = max(0.0, min(99.0, float(pct)))
+                j["has_exact_pct"] = True
                 j["message"] = msg
 
         set_audio_progress_callback(_cb)
@@ -636,7 +672,7 @@ async def api_compress_async(
             set_audio_progress_callback(None)
 
     threading.Thread(target=_worker, daemon=True).start()
-    return JSONResponse({"job_id": job_id, "status": "running"})
+    return JSONResponse({"job_id": job_id, "status": "running", "estimated_seconds": est_seconds})
 
 
 @app.get("/api/job/{job_id}")
@@ -650,6 +686,8 @@ def api_job_status(job_id: str) -> JSONResponse:
         "job_id": safe_job,
         "status": st["status"],
         "pct": st["pct"],
+        "has_exact_pct": bool(st.get("has_exact_pct", False)),
+        "estimated_seconds": float(st.get("estimated_seconds", 4.0)),
         "message": st["message"],
         "elapsed_seconds": elapsed,
         "result": st["result"],

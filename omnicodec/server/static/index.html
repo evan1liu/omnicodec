@@ -54,7 +54,6 @@ a{color:inherit}
 .seg button .sz{margin-left:7px;color:var(--dim);font-weight:500;font-variant-numeric:tabular-nums}
 .seg button.on .sz{color:var(--muted)}
 .seg button.omni.on{color:#fff;background:var(--accent-soft);box-shadow:inset 0 0 0 1px var(--accent-line)}
-.seg.disabled{opacity:.4;pointer-events:none}
 .tog{height:28px;padding:0 11px;border-radius:8px;border:1px solid var(--line);color:var(--muted);font-size:12.5px;font-weight:550;transition:all .15s}
 .tog:hover{color:var(--text);border-color:var(--line2)}
 .tog.on{color:#fff;background:var(--accent-soft);border-color:var(--accent-line)}
@@ -163,11 +162,6 @@ a{color:inherit}
 .pill.l{left:12px}.pill.r{right:12px}
 .pill.omni{border-color:var(--accent-line)}
 .zind{position:absolute;bottom:12px;right:12px;font-size:11.5px;padding:4px 9px;border-radius:7px;background:rgba(15,16,20,.78);color:var(--muted);pointer-events:none;border:1px solid var(--line)}
-.blind{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:12px 14px;border-top:1px solid var(--line);font-size:13px}
-.blind .q{font-weight:600}
-.blind .fb{color:var(--muted)}
-.blind .fb.ok{color:var(--ok)}.blind .fb.bad{color:#fca5a5}
-.blind .score{margin-left:auto;color:var(--dim);font-size:12.5px}
 
 /* Details / table */
 details.more{border:1px solid var(--line);border-radius:var(--r2);background:var(--s1);overflow:hidden}
@@ -263,9 +257,9 @@ tr:last-child td{border-bottom:0}
       <div class="drop-foot">
         <span class="lbl">Mode</span>
         <div class="seg" data-qbar>
-          <button type="button" data-q="30" class="on">Maximum Compression</button>
-          <button type="button" data-q="50">Balanced</button>
-          <button type="button" data-q="80">Highest Quality</button>
+          <button type="button" data-q="16" class="on">Maximum Compression</button>
+          <button type="button" data-q="32">Balanced</button>
+          <button type="button" data-q="55">Highest Quality</button>
         </div>
         <span class="qhint" data-qhint>Smallest file — still looks &amp; sounds identical</span>
       </div>
@@ -277,9 +271,9 @@ tr:last-child td{border-bottom:0}
     <div class="filebar">
       <div class="fileinfo"><div class="fname" id="fName"></div><div class="fmeta num" id="fMeta"></div></div>
       <div class="seg" data-qbar id="qbarWork" title="Change compression mode and compress again">
-        <button type="button" data-q="30" class="on">Maximum Compression</button>
-        <button type="button" data-q="50">Balanced</button>
-        <button type="button" data-q="80">Highest Quality</button>
+        <button type="button" data-q="16" class="on">Maximum Compression</button>
+        <button type="button" data-q="32">Balanced</button>
+        <button type="button" data-q="55">Highest Quality</button>
       </div>
     </div>
 
@@ -315,7 +309,6 @@ tr:last-child td{border-bottom:0}
           <div class="grow"></div>
           <div class="seg" id="zoomSeg"><button class="on" data-z="1">Fit</button><button data-z="2">2×</button><button data-z="4">4×</button></div>
           <button class="tog hidden" id="xrayBtn" title="Highlight areas the encoder protected with extra detail">Protected areas</button>
-          <button class="tog" id="blindBtn" title="Hide the labels and guess which side is the original">Blind test</button>
         </div>
         <div class="stage" id="vpStage">
           <div class="vp" id="vp" tabindex="0" aria-label="Comparison slider. Use left and right arrow keys to move it.">
@@ -328,13 +321,6 @@ tr:last-child td{border-bottom:0}
           </div>
         </div>
         <div class="xkey hidden" id="xkey"><span><i style="border-color:#fbbf24"></i>Faces</span><span><i style="border-color:#6d8dff"></i>Text</span><span><i style="border-color:#8b7bff"></i>QR codes</span><span><i style="border-color:#fb7185"></i>Fine details</span></div>
-        <div class="blind hidden" id="turing">
-          <span class="q">Which side is the original?</span>
-          <button class="btn sm" data-v="A">Left</button><button class="btn sm" data-v="B">Right</button>
-          <span class="fb" id="tFb"></span>
-          <span class="score num" id="tScore"></span>
-          <button class="btn sm ghost" id="tCopy">Copy result</button>
-        </div>
       </div>
       <div class="metrics" id="imgStats"></div>
       <details class="more" id="imgMore">
@@ -433,8 +419,8 @@ const DEV_DASHBOARD = 'http://127.0.0.1:8080';
 const S = { run: 0, file: null, source: null, isOmni: false, jobId: null, decUrl: null, decScale: 1, retry: null };
 
 /* ================= Quality ================= */
-const Q_HINT = { 30: 'Smallest file — still looks & sounds identical', 50: 'Extra headroom for fine detail', 80: 'Preserves maximum fidelity' };
-let quality = 30;
+const Q_HINT = { 16: 'Smallest file — still looks & sounds identical', 32: 'Extra headroom for fine detail', 55: 'Preserves maximum fidelity' };
+let quality = 16;
 function syncQuality() {
   document.querySelectorAll('[data-qbar] button[data-q]').forEach(b => b.classList.toggle('on', Number(b.dataset.q) === quality));
   document.querySelectorAll('[data-qhint]').forEach(el => { el.textContent = Q_HINT[quality] || ''; });
@@ -442,7 +428,7 @@ function syncQuality() {
 document.querySelectorAll('[data-qbar] button[data-q]').forEach(btn => {
   btn.addEventListener('click', e => {
     e.stopPropagation();
-    const q = Number(btn.dataset.q || 50);
+    const q = Number(btn.dataset.q || 32);
     if (q === quality) return;
     quality = q; syncQuality();
     if (S.source && !S.isOmni && !$('work').classList.contains('hidden')) runCompress(S.source);
@@ -492,7 +478,51 @@ function progTicker(title, subFn) {
   const tick = () => prog(title, subFn(((performance.now() - t0) / 1000).toFixed(1)), null, true);
   tick(); progTimer = setInterval(tick, 250);
 }
-function hideProg() { clearInterval(progTimer); progTimer = 0; $('prog').classList.add('hidden'); }
+function fmtEta(sec) {
+  if (!Number.isFinite(sec) || sec <= 0.5) return 'less than a second';
+  if (sec < 60) return `about ${Math.max(1, Math.round(sec))} second${Math.round(sec) === 1 ? '' : 's'}`;
+  const m = Math.floor(sec / 60), s = Math.round(sec % 60);
+  return s ? `about ${m} min ${s} sec` : `about ${m} min`;
+}
+function estimateCompressSec(f, dim) {
+  const k = kindOf(f);
+  if (k === 'Image') {
+    const mp = dim ? (dim.w * dim.h) / 1e6 : Math.max(1, f.size / 300000);
+    return Math.max(2.0, 1.5 + 0.85 * mp);
+  }
+  if (k === 'Audio') return Math.max(2.0, 1.5 + (f.size / 500000));
+  if (k === 'Video') return Math.max(4.0, 2.5 + (f.size / 350000));
+  return Math.max(2.0, 1.8 + (f.size / 600000));
+}
+let estTimer = 0;
+function stopEstTimer() { clearInterval(estTimer); estTimer = 0; }
+function startCompressEta(estSec, getServer) {
+  stopEstTimer();
+  const t0 = performance.now();
+  const render = () => {
+    const elapsed = (performance.now() - t0) / 1000;
+    const srv = getServer ? getServer() : null;
+    const est = Math.max(1.5, Number((srv && srv.estimated_seconds) || estSec || 3.5));
+    let pct;
+    let detail;
+    if (srv && srv.has_exact_pct && Number(srv.pct) > 1) {
+      pct = Math.max(1, Math.min(99, Number(srv.pct)));
+      const rem = pct < 99 ? ((100 - pct) / pct) * elapsed : 0;
+      detail = `${srv.message || 'Compressing'} · ${fmtEta(rem)} left (${elapsed.toFixed(1)}s elapsed)`;
+    } else {
+      // Smooth honest time-based progress bar (never stuck at 3%!)
+      pct = Math.max(4, Math.min(94, (elapsed / (elapsed + est * 0.45)) * 100));
+      const rem = est - elapsed;
+      detail = rem > 0.6
+        ? `Estimated ${fmtEta(rem)} left · ${elapsed.toFixed(1)}s elapsed (est. ${fmtEta(est)})`
+        : `Wrapping up · ${elapsed.toFixed(1)}s elapsed`;
+    }
+    prog('Compressing (Step 2 of 3)', detail, pct, false);
+  };
+  render();
+  estTimer = setInterval(render, 200);
+}
+function hideProg() { clearInterval(progTimer); progTimer = 0; stopEstTimer(); $('prog').classList.add('hidden'); }
 
 /* ================= Networking ================= */
 function httpError(status, msg) { const e = new Error(msg || `Request failed (${status})`); e.status = status; return e; }
@@ -619,18 +649,20 @@ async function handleFile(f) {
   $('result').classList.add('hidden');
 
   if (f.size === 0) { showError(new Error('This file is empty (0 bytes).'), 'Nothing to compress'); return; }
+  let imgDim = null;
   if (!S.isOmni && f.type && f.type.startsWith('image/') && f.type !== 'image/gif') {
-    const dim = await new Promise(res => {
+    imgDim = await new Promise(res => {
       const url = URL.createObjectURL(f), im = new Image();
       im.onload = () => { URL.revokeObjectURL(url); res({ w: im.naturalWidth, h: im.naturalHeight }); };
       im.onerror = () => { URL.revokeObjectURL(url); res(null); };
       im.src = url;
     });
-    if (dim && Math.min(dim.w, dim.h) < 64) {
-      showError(new Error(`This image is ${dim.w}×${dim.h} pixels. The smallest size .omni accepts is 64×64 pixels.`), 'Image too small');
+    if (imgDim && Math.min(imgDim.w, imgDim.h) < 64) {
+      showError(new Error(`This image is ${imgDim.w}×${imgDim.h} pixels. The smallest size .omni accepts is 64×64 pixels.`), 'Image too small');
       return;
     }
   }
+  S.dim = imgDim;
   if (S.isOmni) { S.source = null; S.decScale = 1; await runDecompress(f, 1); }
   else await runCompress(f);
 }
@@ -645,11 +677,11 @@ function compressForm(f, extra = {}) {
   Object.entries(extra).forEach(([k, v]) => fd.append(k, v));
   return fd;
 }
-function uploadProgress(f) {
+function uploadProgress(f, estSec) {
   return (loaded, total) => {
     const pct = total > 0 ? (loaded / total) * 100 : 0;
-    if (pct < 99.5) prog('Uploading', `${fmtB(loaded)} of ${fmtB(total)}`, pct);
-    else prog('Compressing', 'Upload complete — starting the compressor', 2);
+    if (pct < 99.5) prog('Uploading (Step 1 of 3)', `${fmtB(loaded)} of ${fmtB(total)}`, pct);
+    else prog('Compressing (Step 2 of 3)', `Upload complete · estimated ${fmtEta(estSec)}`, 5, false);
   };
 }
 
@@ -658,39 +690,46 @@ async function runCompress(f) {
   S.source = f; S.jobId = null;
   clearNotice(); hideViews();
   $('result').classList.add('hidden');
-  prog('Uploading', `0 B of ${fmtB(f.size)}`, 0);
+  let estSec = estimateCompressSec(f, S.dim);
+  let serverState = { estimated_seconds: estSec, has_exact_pct: false, pct: 0, message: '' };
+  prog('Uploading (Step 1 of 3)', `0 B of ${fmtB(f.size)}`, 0);
   try {
     let payload = null;
     let jobId = null;
     try {
-      const start = await xhrPost('/api/compress_async', compressForm(f), 'json', uploadProgress(f),
-        () => prog('Compressing', 'Upload complete — starting the compressor', 3));
+      const start = await xhrPost('/api/compress_async', compressForm(f), 'json', uploadProgress(f, estSec),
+        () => startCompressEta(estSec, () => serverState));
+      if (start.response && Number(start.response.estimated_seconds) > 0) {
+        estSec = Number(start.response.estimated_seconds);
+        serverState.estimated_seconds = estSec;
+      }
       jobId = start.response && start.response.job_id;
       if (!jobId) throw httpError(500, 'The server did not return a job.');
     } catch (e) {
       if (e.status !== 404 && e.status !== 405) throw e;
-      // Fallback: single-request two-stage contract (compress now, inspect later)
       if (run !== S.run) return;
-      const res = await xhrPost('/api/compress', compressForm(f, { include_preview: 'false' }), 'json', uploadProgress(f),
-        () => progTicker('Compressing', s => `Running the compressor · ${s} seconds`));
+      const res = await xhrPost('/api/compress', compressForm(f, { include_preview: 'false' }), 'json', uploadProgress(f, estSec),
+        () => startCompressEta(estSec, () => serverState));
       payload = res.response;
     }
-    if (jobId) payload = await pollJob(jobId, run);
+    if (jobId) payload = await pollJob(jobId, run, serverState);
+    stopEstTimer();
     if (run !== S.run || !payload) return;
     hideProg();
     renderEncoded(payload);
-    await runInspect(run);
+    await runInspect(run, payload);
   } catch (e) {
+    stopEstTimer();
     if (run !== S.run) return;
     hideProg();
     showError(e, 'Compression failed', () => runCompress(f));
   }
 }
 
-async function pollJob(jobId, run) {
+async function pollJob(jobId, run, serverState) {
   let netErrs = 0;
   while (true) {
-    await new Promise(r => setTimeout(r, 450));
+    await new Promise(r => setTimeout(r, 400));
     if (run !== S.run) return null;
     let r;
     try { r = await fetch(`/api/job/${encodeURIComponent(jobId)}`, { cache: 'no-store' }); }
@@ -703,10 +742,55 @@ async function pollJob(jobId, run) {
     const st = await r.json();
     if (st.status === 'done') return st.result;
     if (st.status === 'error') throw new Error(st.error || 'Compression failed');
-    const pct = Math.max(3, Math.min(99, Number(st.pct || 0)));
-    prog('Compressing', `${st.message || 'Running the compressor'} · ${fx(st.elapsed_seconds, 1)} seconds`, pct, pct <= 4);
+    if (serverState) {
+      if (Number(st.estimated_seconds) > 0) serverState.estimated_seconds = Number(st.estimated_seconds);
+      serverState.has_exact_pct = !!st.has_exact_pct;
+      serverState.pct = Number(st.pct || 0);
+      serverState.message = st.message || '';
+    }
   }
 }
+
+async function downloadWithProgress(url, filename) {
+  const res = await fetch(url, { cache: 'no-store' });
+  if (!res.ok) throw await readErr(res);
+  const total = Number(res.headers.get('content-length') || 0);
+  if (!res.body || !res.body.getReader) {
+    const blob = await res.blob();
+    const u = URL.createObjectURL(blob);
+    const a = document.createElement('a'); a.href = u; a.download = filename || 'file.omni'; a.click();
+    setTimeout(() => URL.revokeObjectURL(u), 2000);
+    return;
+  }
+  const reader = res.body.getReader();
+  const chunks = [];
+  let loaded = 0;
+  const t0 = performance.now();
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    loaded += value.byteLength;
+    const dt = Math.max(0.05, (performance.now() - t0) / 1000);
+    const pct = total > 0 ? Math.min(100, (loaded / total) * 100) : 50;
+    const detail = total > 0
+      ? `${fmtB(loaded)} of ${fmtB(total)} · ${fmtB(loaded / dt)}/s`
+      : `${fmtB(loaded)} downloaded · ${fmtB(loaded / dt)}/s`;
+    prog('Downloading to your device', detail, pct, total === 0);
+  }
+  const blob = new Blob(chunks);
+  const u = URL.createObjectURL(blob);
+  const a = document.createElement('a'); a.href = u; a.download = filename || 'file.omni'; a.click();
+  setTimeout(() => URL.revokeObjectURL(u), 2000);
+  hideProg();
+}
+$('resDl').addEventListener('click', e => {
+  const href = $('resDl').getAttribute('href');
+  if (!href || href.startsWith('blob:')) return;
+  e.preventDefault();
+  const dlName = $('resDl').getAttribute('download') || 'file.omni';
+  downloadWithProgress(href, dlName).catch(() => { window.location.href = href; });
+});
 
 function setResult(label, big, stats, href, dlName, dlText) {
   $('result').classList.remove('hidden');
@@ -729,11 +813,19 @@ function renderEncoded(d) {
   ].filter(Boolean), d.download_url, d.omni_filename || 'file.omni', 'Download .omni');
 }
 
-/* ================= Stage 2: Inspect ================= */
-async function runInspect(run) {
+/* ================= Stage 2: Inspect & Download Previews ================= */
+async function runInspect(run, encodedPayload) {
   if (!S.jobId) return;
   const jobId = S.jobId;
-  progTicker('Preparing comparison', s => `Restoring the .omni file and building previews · ${s} seconds`);
+  const estPrev = encodedPayload && encodedPayload.encode_seconds
+    ? Math.max(1.5, Math.min(12.0, Number(encodedPayload.encode_seconds) * 0.9))
+    : 3.0;
+  progTicker('Downloading previews (Step 3 of 3)', s => {
+    const rem = estPrev - Number(s);
+    return rem > 0.6
+      ? `Restoring .omni & sending comparison to your device · ${fmtEta(rem)} left (${s}s)`
+      : `Finishing download to your device · ${s}s`;
+  });
   try {
     let r = null, lastErr = null;
     for (let attempt = 0; attempt < 2; attempt++) {
@@ -744,12 +836,12 @@ async function runInspect(run) {
     if (!r.ok) throw await readErr(r);
     const d = await r.json();
     if (run !== S.run) return;
-    hideProg();
     await renderCompared(d);
+    hideProg();
   } catch (e) {
     if (run !== S.run) return;
     hideProg();
-    showError(e, "Couldn't build the comparison — your .omni file is still ready to download", () => runInspect(S.run));
+    showError(e, "Couldn't build the comparison — your .omni file is still ready to download", () => runInspect(S.run, encodedPayload));
   }
 }
 
@@ -854,7 +946,7 @@ $('decImg').addEventListener('dragstart', e => e.preventDefault());
    IMAGE COMPARISON
    ===================================================== */
 const vpStage = $('vpStage'), vp = $('vp'), imgA = $('imgA'), imgB = $('imgB'), layerA = $('layerA'), xc = $('xc');
-const V = { d: null, split: 50, zoom: 1, px: 0, py: 0, cmp: 'orig', xray: false, blind: false, swap: false, voted: false, right: 0, total: 0 };
+const V = { d: null, split: 50, zoom: 1, px: 0, py: 0, cmp: 'orig', xray: false };
 
 function fitViewport() {
   if (!V.d || !V.d.width || !V.d.height || $('imgView').classList.contains('hidden')) return;
@@ -903,8 +995,7 @@ async function renderImage(d) {
   $('imgView').classList.remove('hidden');
   fitViewport();
   V.split = 50; setZoom(1);
-  if (V.blind) newRound();
-  await setCmp(V.blind ? 'orig' : (V.cmp === 'jpeg' && !d.matched_jpeg_url) || (V.cmp === 'alt' && !d.matched_avif_url) ? 'orig' : V.cmp);
+  await setCmp((V.cmp === 'jpeg' && !d.matched_jpeg_url) || (V.cmp === 'alt' && !d.matched_avif_url) ? 'orig' : V.cmp);
   fitViewport();
 
   const m = d.metrics || {}, o = m.omni || {}, j = m.matched_jpeg || {}, a = m.matched_avif || {};
@@ -928,7 +1019,7 @@ async function renderImage(d) {
     const vals = [o[k], j[k], a[k]], nums = vals.filter(v => typeof v === 'number');
     const best = nums.length ? (dir === 'hi' ? Math.max(...nums) : Math.min(...nums)) : null;
     return `<tr><td>${esc(lab)}</td>${vals.map(v => `<td class="${v === best && nums.length > 1 ? 'best' : ''}">${esc(f(v))}</td>`).join('')}</tr>`;
-  }).join('') + `<tr><td>Compression mode</td><td>${esc(({ 30: 'Maximum Compression', 50: 'Balanced', 80: 'Highest Quality' })[quality] || 'Automatic')}</td><td>${d.matched_jpeg_q != null ? 'Standard (' + esc(d.matched_jpeg_q) + ' of 100)' : '—'}</td><td>${d.matched_avif_q != null ? 'Standard (' + esc(d.matched_avif_q) + ' of 100)' : '—'}</td></tr>`;
+  }).join('') + `<tr><td>Compression mode</td><td>${esc(({ 16: 'Maximum Compression', 32: 'Balanced', 55: 'Highest Quality' })[quality] || 'Automatic')}</td><td>${d.matched_jpeg_q != null ? 'Standard (' + esc(d.matched_jpeg_q) + ' of 100)' : '—'}</td><td>${d.matched_avif_q != null ? 'Standard (' + esc(d.matched_avif_q) + ' of 100)' : '—'}</td></tr>`;
   $('svgSect').classList.toggle('hidden', !d.svg_download_url);
   if (d.svg_download_url) $('dlSvg').href = d.svg_download_url;
   renderBreakdown(d.layer_breakdown || {});
@@ -960,11 +1051,6 @@ function srcFor(kind) {
   }[kind];
 }
 function setTags(L, R) {
-  if (V.blind) {
-    $('tagA').textContent = 'Left'; $('tagB').textContent = 'Right';
-    $('tagA').classList.remove('omni'); $('tagB').classList.remove('omni');
-    return;
-  }
   $('tagA').innerHTML = `${esc(L[1])}<span class="sz">${fmtB(L[2])}</span>`;
   $('tagB').innerHTML = `${esc(R[1])}<span class="sz">${fmtB(R[2])}</span>`;
   $('tagA').classList.toggle('omni', !!L[3]); $('tagB').classList.toggle('omni', !!R[3]);
@@ -972,15 +1058,14 @@ function setTags(L, R) {
 async function setCmp(c) {
   V.cmp = c;
   segPick($('cmpSeg'), $('cmpSeg').querySelector(`[data-c="${c}"]`));
-  let L = srcFor(c), R = srcFor('omni');
-  if (V.blind && V.swap) [L, R] = [R, L];
+  const L = srcFor(c), R = srcFor('omni');
   setTags(L, R);
   applyView();
   const [okA, okB] = await Promise.all([loadImg(imgA, L[0]), loadImg(imgB, R[0])]);
   if (!okA || !okB) showError(new Error('The preview images did not finish loading.'), 'Preview interrupted', () => runInspect(S.run));
   applyView();
 }
-$('cmpSeg').addEventListener('click', e => { const b = e.target.closest('button'); if (b && !V.blind && V.d) setCmp(b.dataset.c); });
+$('cmpSeg').addEventListener('click', e => { const b = e.target.closest('button'); if (b && V.d) setCmp(b.dataset.c); });
 
 function setZoom(z) {
   const r = vp.getBoundingClientRect(), cx = r.width * V.split / 100, cy = r.height / 2;
@@ -1061,40 +1146,6 @@ vp.addEventListener('keydown', e => {
   const s = e.shiftKey ? 10 : 2;
   if (e.key === 'ArrowLeft') { V.split = Math.max(0, V.split - s); applyView(); e.preventDefault(); }
   else if (e.key === 'ArrowRight') { V.split = Math.min(100, V.split + s); applyView(); e.preventDefault(); }
-});
-
-/* Blind test */
-function newRound() {
-  V.swap = Math.random() < .5; V.voted = false; $('tFb').textContent = ''; $('tFb').className = 'fb';
-  V.split = 50; setCmp('orig');
-}
-function updScore() {
-  const fooled = V.total ? Math.round((V.total - V.right) / V.total * 100) : 0;
-  $('tScore').textContent = V.total ? `${V.right} of ${V.total} correct · fooled ${fooled}% of the time` : 'No guesses yet';
-}
-$('blindBtn').addEventListener('click', () => {
-  V.blind = !V.blind; $('blindBtn').classList.toggle('on', V.blind); $('turing').classList.toggle('hidden', !V.blind);
-  $('cmpSeg').classList.toggle('disabled', V.blind);
-  if (!V.d) return;
-  if (V.blind) { newRound(); updScore(); } else { V.swap = false; setCmp('orig'); }
-});
-$('turing').addEventListener('click', e => {
-  const b = e.target.closest('[data-v]'); if (!b) return;
-  if (V.voted) { newRound(); return; }
-  const origSide = V.swap ? 'B' : 'A', ok = b.dataset.v === origSide;
-  V.voted = true; V.total++; if (ok) V.right++; updScore();
-  $('tFb').className = 'fb ' + (ok ? 'ok' : 'bad');
-  $('tFb').textContent = `${ok ? 'Correct' : 'Fooled'} — the original was on the ${origSide === 'A' ? 'left' : 'right'}. Pick again for the next round.`;
-  $('tagA').textContent = V.swap ? 'Left · .omni' : 'Left · Original';
-  $('tagB').textContent = V.swap ? 'Right · Original' : 'Right · .omni';
-});
-$('tCopy').addEventListener('click', async () => {
-  const fooled = V.total ? Math.round((V.total - V.right) / V.total * 100) : 0, d = V.d;
-  const txt = `I took the .omni blind test: ${V.right} of ${V.total} correct — fooled ${fooled}% of the time.\n` +
-    (d ? `.omni at ${fmtB(d.omni_bytes)} (${ratioTxt(d.compression_ratio)} than the original).` : '');
-  try { await navigator.clipboard.writeText(txt); $('tCopy').textContent = 'Copied'; }
-  catch { $('tCopy').textContent = 'Copy failed'; }
-  setTimeout(() => { $('tCopy').textContent = 'Copy result'; }, 1600);
 });
 
 /* =====================================================
