@@ -97,4 +97,4 @@ with gr.Blocks(title=".omni Studio ZeroGPU Engine") as _zero_bridge:
 app = gr.mount_gradio_app(studio_srv.app, _zero_bridge, path="/gradio")
 
 if __name__ == "__main__":
-    uvicorn.run(app, host="0.0.0.0", port=int(os.environ.get("PORT", "7860")))
+    uvicorn.run(app, host="0.0.0.0", port=7860)
