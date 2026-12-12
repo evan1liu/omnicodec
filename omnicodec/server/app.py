@@ -57,17 +57,14 @@ app.add_middleware(
 
 @app.on_event("startup")
 def _prewarm_gpu_models() -> None:
-    """Warm up neural photo & audio models on MPS/CUDA in background so first drop is <1s!"""
+    """Warm up Option-B Image V3, Audio V3, and Video DCVC-UF models on GPU so first drop is <1s!"""
     import threading
 
     def _load() -> None:
         try:
-            from omnicodec.codecs.image_photo import _load_msillm, find_msillm_ckpt
+            from omnicodec.codecs.image_photo import _load_v3_codec
 
-            if find_msillm_ckpt("0.14bpp") is not None:
-                _load_msillm("0.14bpp")
-            if find_msillm_ckpt("0.3bpp") is not None:
-                _load_msillm("0.3bpp")
+            _load_v3_codec(for_encode=True)
         except Exception:
             pass
         try:
@@ -75,6 +72,12 @@ def _prewarm_gpu_models() -> None:
 
             _load_dac_44khz()
             _get_dac44k_prior()
+        except Exception:
+            pass
+        try:
+            from omnicodec.codecs.video import _get_video_dcvc_uf_model
+
+            _get_video_dcvc_uf_model()
         except Exception:
             pass
 

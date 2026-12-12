@@ -486,17 +486,20 @@ class OmniImageV3Codec(nn.Module):
             y8_noise = y8_raw + torch.empty_like(y8_raw).uniform_(-0.5, 0.5)
             y8_ste = y8_raw + (torch.round(y8_raw).clamp(-MAX_RES8_SYM, MAX_RES8_SYM) - y8_raw).detach()
             mu8, sc8 = self.res8.predict_prior(y_hat_16.detach().float(), gain_ste.detach().float())
-            # Gate-weighted zero-skipping rate: matches real Rust rANS (0 bits where gate8==0 + compact binary mask cost!)
+            # Uncheatable STE zero-skipping rate: pays 100.0% of real rANS bits wherever any channel rounds non-zero,
+            # and exact 0.0 bits wherever all 32 channels are zero (matches compress_pil zero-skipping Rust rANS 1:1!)
             bits_res8_map = OmniPhotoPriorMSILLM.discretized_gaussian_bits(
                 y8_noise.float(), mu8.float(), sc8.float()
             )
             gate_w = gate8.float()
-            p_bar = gate_w.mean().clamp(1e-3, 1.0 - 1e-3)
-            mask_bits = (-(gate_w * torch.log2(p_bar) + (1.0 - gate_w) * torch.log2(1.0 - p_bar))).sum() / float(b)
-            bits_res8 = (bits_res8_map * gate_w).sum() / float(b) + mask_bits
+            hard_active = (y8_ste.abs().sum(dim=1, keepdim=True) > 0).float()
+            active_ste = gate_w + (hard_active - gate_w).detach()
+            p_bar = hard_active.mean().clamp(1e-3, 1.0 - 1e-3)
+            mask_bits = (-(active_ste * torch.log2(p_bar) + (1.0 - active_ste) * torch.log2(1.0 - p_bar))).sum() / float(b)
+            bits_res8 = (bits_res8_map * active_ste).sum() / float(b) + mask_bits
             delta_x = self.res8.decode_residual(y8_ste.to(x.dtype))
             x_hat = (x_hat_16 + delta_x).clamp(0.0, 1.0)
-            active_frac = (torch.round(y8_raw).abs().sum(dim=1) > 0).float().mean()
+            active_frac = hard_active.mean()
         else:
             bits_res8 = torch.tensor(0.0, device=x.device)
             gate8 = torch.zeros((b, 1, h // 8, w // 8), device=x.device)

@@ -568,10 +568,10 @@ def train_omni_image_v3(
         codec.importance.train()
         codec.res8.train()
 
-        # Smooth temperature annealing for discrete spatial gain selection + gate-weighted res8 sparsity schedule
-        # Empirically calibrated on Blackwell G4: lambda_rate*res8_rate_scale in [0.40..0.75] wakes res8 on 4-14% hardest micro-detail patches!
+        # Smooth temperature annealing for discrete spatial gain selection + true 1:1 bit cost for res8
+        # (1 bit in res8 costs the exact same as 1 bit in base16 -> sparse activation ONLY on fine text/edges!)
         g_temp = max(0.35, 1.0 - 0.65 * float(ep - 1) / float(max(1, epochs - 1)))
-        res8_rate_scale = 0.14 if ep == 1 else (0.20 if ep == 2 else 0.26)
+        res8_rate_scale = 0.70 if ep == 1 else 1.00
 
         m_bpp, m_res8_bpp, m_act, m_gain, m_cvz, m_pip, m_s2, m_wp, n_b = 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0
         opt.zero_grad(set_to_none=True)
