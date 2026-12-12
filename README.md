@@ -14,9 +14,9 @@ Following the **Bitter Lesson** and modern robotics VLA (**Dual-System**) archit
 2. **Audio (`OmniAudio-V3`):**
    - Full-band **44.1 kHz 18-codebook stereo** neural audio codec (Descript DAC backbone jointly fine-tuned end-to-end for variable-bitrate coding) + **11-stage bi-directional Gated Dilated 1D ConvNet hierarchical prior** (`16.5M` weights) with **zero-ULP `int64` fixed-point Rust `rANS`** (identical decoding across CUDA, x86, and Apple Silicon).
    - **Human-Perception Training Judges:** `CDPAM` (real human audio JND), `WavLM-Base+` acoustic semantics, Bark/Fletcher-Munson human-ear weighted Multi-Resolution STFT, and Top-10% worst-window transient minimax.
-3. **Video (`OmniVideo-N2`):**
-   - **From-scratch 27.8M DCVC-DC neural motion-compensation video codec** (optical-flow motion estimation + multi-scale feature-domain warping + conditional `rANS` residuals + multi-frame BPTT), paired with neural keyframes, BT.709/BT.2020 color preservation, and unified 44.1 kHz studio audio.
-   - **Human-Perception Training Judges:** `ColorVideoVDP` spatiotemporal video JOD (catches both spatial blur and temporal flicker at 30 fps) + `SigLIP-2` semantic anchor + Top-5% worst-patch minimax.
+3. **Video (`OmniVideo-UF`):**
+   - **Pretrained MIT-licensed Microsoft `DCVC-UF (HT-S)` (CVPR 2026, `81.2M` params, `~162 MB` fp16)** encoding **8-frame joint spatiotemporal chunks** with native 64-level continuous QP quality control (`-31.6%` BD-rate vs H.266/VVC, `-58.8%` on video conferencing), paired directly with **`OmniImage-V3` keyframes** (zero duplicate intra codec!), BT.709/BT.2020 color preservation, bit-exact Rust `rANS`, and unified **`OmniAudio-V3`** 44.1 kHz soundtracks.
+   - **Human-Perception Training Judges & Everyday Corpus:** Fine-tuned end-to-end with `ColorVideoVDP` 30 fps spatiotemporal video JOD (flicker + motion blur) + `SigLIP-2` semantic anchor + Top-5% worst-patch minimax across everyday developed-country video (YouTube/tutorials/gaming, handheld phone/Ego4D, real Chrome/mobile screen recordings, Pexels, Vimeo-90k).
 
 Supports common formats out of the box: `.jpg`, `.jpeg`, `.png`, `.webp`, `.avif`, `.heic`, `.heif`, `.gif`, `.bmp`, `.tiff`, `.wav`, `.mp3`, `.m4a`, `.aac`, `.flac`, `.ogg`, `.opus`, `.mp4`, `.mov`, `.mkv`, `.webm`, `.avi`, `.m4v`.
 
@@ -28,7 +28,7 @@ Supports common formats out of the box: `.jpg`, `.jpeg`, `.png`, `.webp`, `.avif
 | :--- | :--- | :--- | :--- | :--- |
 | **Image** | Frozen `SigLIP-2 NaFlex` (`92.9M`) + `ColorVideoVDP` / `DeepGazeIIE` / `TOPIQ-FR-PIPAL` / `Qwen3-VL` | `OmniImage-V3` (`206.9M`): Spatially-Adaptive MS-ILLM + `SpatialImportanceController` + `Sparse8xDetailResidual` | 5-slice checkerboard Gaussian prior + zero-skipping bit-exact Rust `rANS` | Bit-exact ICC (Display P3 / AdobeRGB), straight RGBA alpha, EXIF |
 | **Audio** | `WavLM-Base+` + `CDPAM` Human JND + Bark STFT | `OmniAudio-V3`: Unified E2E 44.1 kHz 18-Codebook Stereo Neural DAC (`76.7M`) | 11-stage bi-directional Gated Dilated 1D ConvNet prior (`16.5M`) + `int64` fixed-point `rANS` | Native stereo / sample rate preservation |
-| **Video** | `ColorVideoVDP` Spatiotemporal (`BCFHW`) + `SigLIP-2` | `OmniVideo-N2`: From-scratch DCVC-DC neural motion codec (`27.8M`) + neural keyframes | Conditional hyperprior + bit-exact Rust `rANS` | BT.709 / 10-bit BT.2020 HDR color tags + unified 44.1 kHz audio |
+| **Video** | `ColorVideoVDP` Spatiotemporal (`BCFHW`) + `SigLIP-2` | `OmniVideo-UF`: Pretrained MIT Microsoft `DCVC-UF (HT-S)` (`81.2M` 8-frame chunk neural motion codec) + `OmniImage-V3` keyframes | 4-pass checkerboard Gaussian + monotonic hyperprior via bit-exact Rust `rANS` | BT.709 / 10-bit BT.2020 HDR color tags + unified `OmniAudio-V3` 44.1 kHz audio |
 
 ---
 
@@ -65,10 +65,10 @@ All training, H100/G4 availability watching, and zero-shot verification scripts 
 - **Master Multi-Stage Pipeline:** [`training/colab_master_runner.py`](training/colab_master_runner.py)
 - **Option-B Dual-System Open-World Image V3 (`SigLIP-2` + `Sparse8x` + `ColorVideoVDP`/`DeepGazeIIE`/`TOPIQ-FR-PIPAL`):** [`training/train_image_v3_dual.py`](training/train_image_v3_dual.py)
 - **Option-B 44.1 kHz Studio Audio V3 (`CDPAM` + `WavLM` + Bark STFT):** [`training/train_audio_v2_e2e.py`](training/train_audio_v2_e2e.py)
-- **Option-B From-Scratch DCVC-DC Neural Video N2 (`27.8M`, `ColorVideoVDP` Spatiotemporal):** [`training/train_video_n1.py`](training/train_video_n1.py)
+- **Option-B Pretrained MIT `DCVC-UF (HT-S)` Neural Video Fine-Tune (`81.2M`, `ColorVideoVDP` 30 fps + `SigLIP-2`):** [`training/train_video_dcvc_uf.py`](training/train_video_dcvc_uf.py)
 - **2,500+ File Zero-Shot Multi-Modal Audit + `Qwen3-VL` Perceptual Critic:** [`benchmarks/stress_audit_1000_colab.py`](benchmarks/stress_audit_1000_colab.py), [`benchmarks/qwen3vl_critic.py`](benchmarks/qwen3vl_critic.py)
 - **Empirical Human-Calibrated Quality Knob Curve (Post-Training Temperature-Style Knob):** [`benchmarks/calibrate_perceptual_curve.py`](benchmarks/calibrate_perceptual_curve.py)
-- **Automated Test Suite (`22/22` passing):** `uv run pytest -v`
+- **Automated Test Suite (`25/25` passing):** `uv run pytest -v`
 
 ---
 
