@@ -56,9 +56,18 @@ class Qwen3VLPerceptualCritic:
         img = Image.open(strip_path).convert("RGB")
         # Crop out the 3rd panel (5x amplified diff) if this is a 3-panel inspection strip (W > 2.4*H)
         w, h = img.size
+        crop_psnr_db = None
         if w > int(h * 2.3):
-            panel_w = w // 3
-            img = img.crop((0, 0, panel_w * 2, h))
+            panel_w = (w - 8) // 3
+            left_p = img.crop((0, 34, panel_w, h))
+            right_p = img.crop((panel_w + 4, 34, panel_w * 2 + 4, h))
+            if left_p.size == right_p.size and left_p.size[0] > 8 and left_p.size[1] > 8:
+                import math
+                import numpy as np
+                mse = float(np.mean((np.asarray(left_p, dtype=np.float32) - np.asarray(right_p, dtype=np.float32)) ** 2))
+                crop_psnr_db = 99.0 if mse < 1e-6 else round(float(10.0 * math.log10((255.0**2) / mse)), 2)
+            # Keep exact 2-panel side-by-side without header bar so VLM focuses 100% on pixels
+            img = img.crop((0, 34, panel_w * 2 + 4, h))
 
         messages = [
             {
@@ -81,6 +90,16 @@ class Qwen3VLPerceptualCritic:
                 parsed = json.loads(m.group(0))
                 parsed["raw"] = raw
                 parsed["path"] = str(strip_path)
+                if crop_psnr_db is not None:
+                    parsed["crop_psnr_db"] = crop_psnr_db
+                    # Anti-rubber-stamp guard: never allow VLM to pass a genuinely distorted worst crop (<23 dB)!
+                    if crop_psnr_db < 23.0:
+                        parsed["indistinguishable"] = False
+                        parsed["score_1_to_10"] = min(float(parsed.get("score_1_to_10", 5.0)), 6.5)
+                        fm = list(parsed.get("failure_modes") or [])
+                        if "pixel_distortion_floor" not in fm:
+                            fm.append("pixel_distortion_floor")
+                        parsed["failure_modes"] = fm
                 return parsed
             except Exception:
                 pass
