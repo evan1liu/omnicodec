@@ -52,10 +52,10 @@ def _worst_crop_box(a: Image.Image, b: Image.Image, tile: int = 320) -> tuple[in
     return (*best, worst_psnr)
 
 
-def inspect_image(src: Path, out_dir: Path, tag: str) -> dict:
+def inspect_image(src: Path, out_dir: Path, tag: str, quality: int = 50) -> dict:
     omni_p = out_dir / f"{tag}.omni"
     dec_p = out_dir / f"{tag}_decoded.png"
-    comp = compress_file(src, omni_p, quality=50)
+    comp = compress_file(src, omni_p, quality=quality)
     dec = decompress_file(omni_p, dec_p)
 
     orig = load_image_rgb_clean(src)
@@ -160,13 +160,14 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("images", nargs="+", type=Path)
     ap.add_argument("--out", type=Path, default=Path("/tmp/omni_v3_zeroshot_inspect"))
+    ap.add_argument("--quality", type=int, default=50)
     args = ap.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     rows = []
     for idx, p in enumerate(args.images):
         if not p.exists():
             continue
-        r = inspect_image(p, args.out, f"{idx:02d}_{p.stem}")
+        r = inspect_image(p, args.out, f"{idx:02d}_{p.stem}", quality=args.quality)
         rows.append(r)
         print(
             f"[{r['tag']}] {r['orig_kb']}KB -> {r['omni_kb']}KB ({r['ratio_vs_orig']}x) | "
