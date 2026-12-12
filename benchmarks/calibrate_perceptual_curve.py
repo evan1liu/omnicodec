@@ -176,6 +176,29 @@ def main() -> None:
         },
         "curve": curve,
     }
+
+    # Optional Video DCVC-UF (HT-S) perceptual quality curve calibration (Rule R192 + R193)
+    vid_ckpt = REPO / "models" / "omni_video_dcvc_uf.pt"
+    if vid_ckpt.exists():
+        try:
+            from omnicodec.neural.video_dcvc_uf import OmniVideoDCVCUF
+            from training.train_video_dcvc_uf import evaluate_dcvc_uf_on_stocks
+
+            print(f"\n>>> Calibrating Video DCVC-UF (HT-S) quality curve from {vid_ckpt}...", flush=True)
+            vmod = OmniVideoDCVCUF.load_checkpoint(vid_ckpt, device=device)
+            vid_curve = []
+            for vq in [15, 30, 50, 70, 85]:
+                vm = evaluate_dcvc_uf_on_stocks(vmod, device, cvvdp_eval=cv_std, quality=vq)
+                vid_curve.append(vm)
+                print(
+                    f"  [Video q={vq:2d} (qp={vm['qp']:2d})] bpp={vm['val_bpp']:.5f} | "
+                    f"PSNR={vm['val_psnr_db']:.2f}dB | VideoJOD={vm['val_cvvdp_jod']:.3f}/10",
+                    flush=True,
+                )
+            out["video_curve"] = vid_curve
+        except Exception as exc:
+            print(f"    [Video calibration note] {exc}", flush=True)
+
     OUT_JSON.parent.mkdir(parents=True, exist_ok=True)
     OUT_JSON.write_text(json.dumps(out, indent=2), encoding="utf-8")
     print(f"\n>>> Saved calibrated perceptual curve -> {OUT_JSON} (presets={out['recommended_presets']})", flush=True)
