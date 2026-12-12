@@ -59,12 +59,12 @@ def _standard_jpeg(img: Image.Image, quality: int = 85) -> tuple[Image.Image, by
 
 
 @spaces.GPU(duration=60)
-def process_any_file_gpu(file_path: str | None, quality_preset: str = "Smallest") -> tuple[Any, Any, Any, Any, str, str | None]:
+def process_any_file_gpu(file_path: str | None, quality_preset: str = "Maximum Compression") -> tuple[Any, Any, Any, Any, str, str | None]:
     if not file_path:
         return None, None, None, None, "Drop any image, audio, video, or `.omni` file.", None
 
     ql = str(quality_preset).lower()
-    q_val = 30 if ("small" in ql or "30" in ql) else (80 if ("sharp" in ql or "80" in ql) else 50)
+    q_val = 30 if ("max" in ql or "small" in ql or "30" in ql) else (80 if ("high" in ql or "80" in ql) else 50)
     in_p = Path(file_path)
     out_dir = Path(tempfile.mkdtemp(prefix="omni_hf_"))
 
@@ -140,9 +140,9 @@ with gr.Blocks(title=".omni — Unified Neural Media Codec", theme=gr.themes.Mon
     )
     inp = gr.File(label="Drop any media file or .omni archive")
     q_sel = gr.Radio(
-        choices=["Smallest", "Balanced", "Sharpest"],
-        value="Smallest",
-        label="Quality Preset",
+        choices=["Maximum Compression", "Balanced", "Highest Quality"],
+        value="Maximum Compression",
+        label="Mode",
     )
     summary = gr.Markdown()
     dl = gr.File(label="Download Output")

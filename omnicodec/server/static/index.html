@@ -261,13 +261,13 @@ tr:last-child td{border-bottom:0}
       </label>
       <div class="drop-alt">Restoring a compressed file? <label for="omniIn">Browse .omni or any file</label></div>
       <div class="drop-foot">
-        <span class="lbl">Quality</span>
+        <span class="lbl">Mode</span>
         <div class="seg" data-qbar>
-          <button type="button" data-q="30" class="on">Smallest</button>
+          <button type="button" data-q="30" class="on">Maximum Compression</button>
           <button type="button" data-q="50">Balanced</button>
-          <button type="button" data-q="80">Sharpest</button>
+          <button type="button" data-q="80">Highest Quality</button>
         </div>
-        <span class="qhint" data-qhint>Maximum compression — still looks identical</span>
+        <span class="qhint" data-qhint>Smallest file — still looks &amp; sounds identical</span>
       </div>
     </div>
   </section>
@@ -276,10 +276,10 @@ tr:last-child td{border-bottom:0}
   <section class="work hidden" id="work">
     <div class="filebar">
       <div class="fileinfo"><div class="fname" id="fName"></div><div class="fmeta num" id="fMeta"></div></div>
-      <div class="seg" data-qbar id="qbarWork" title="Change quality and compress again">
-        <button type="button" data-q="30" class="on">Smallest</button>
+      <div class="seg" data-qbar id="qbarWork" title="Change compression mode and compress again">
+        <button type="button" data-q="30" class="on">Maximum Compression</button>
         <button type="button" data-q="50">Balanced</button>
-        <button type="button" data-q="80">Sharpest</button>
+        <button type="button" data-q="80">Highest Quality</button>
       </div>
     </div>
 
@@ -433,7 +433,7 @@ const DEV_DASHBOARD = 'http://127.0.0.1:8080';
 const S = { run: 0, file: null, source: null, isOmni: false, jobId: null, decUrl: null, decScale: 1, retry: null };
 
 /* ================= Quality ================= */
-const Q_HINT = { 30: 'Maximum compression — still looks identical', 50: 'Extra headroom for fine text and texture', 80: 'Pixel-peeper detail for zooming in and printing' };
+const Q_HINT = { 30: 'Smallest file — still looks & sounds identical', 50: 'Extra headroom for fine detail', 80: 'Preserves maximum fidelity' };
 let quality = 30;
 function syncQuality() {
   document.querySelectorAll('[data-qbar] button[data-q]').forEach(b => b.classList.toggle('on', Number(b.dataset.q) === quality));
@@ -928,7 +928,7 @@ async function renderImage(d) {
     const vals = [o[k], j[k], a[k]], nums = vals.filter(v => typeof v === 'number');
     const best = nums.length ? (dir === 'hi' ? Math.max(...nums) : Math.min(...nums)) : null;
     return `<tr><td>${esc(lab)}</td>${vals.map(v => `<td class="${v === best && nums.length > 1 ? 'best' : ''}">${esc(f(v))}</td>`).join('')}</tr>`;
-  }).join('') + `<tr><td>Quality setting</td><td>${esc(({ 30: 'Smallest', 50: 'Balanced', 80: 'Sharpest' })[quality] || 'Automatic')}</td><td>${d.matched_jpeg_q != null ? 'Standard (' + esc(d.matched_jpeg_q) + ' of 100)' : '—'}</td><td>${d.matched_avif_q != null ? 'Standard (' + esc(d.matched_avif_q) + ' of 100)' : '—'}</td></tr>`;
+  }).join('') + `<tr><td>Compression mode</td><td>${esc(({ 30: 'Maximum Compression', 50: 'Balanced', 80: 'Highest Quality' })[quality] || 'Automatic')}</td><td>${d.matched_jpeg_q != null ? 'Standard (' + esc(d.matched_jpeg_q) + ' of 100)' : '—'}</td><td>${d.matched_avif_q != null ? 'Standard (' + esc(d.matched_avif_q) + ' of 100)' : '—'}</td></tr>`;
   $('svgSect').classList.toggle('hidden', !d.svg_download_url);
   if (d.svg_download_url) $('dlSvg').href = d.svg_download_url;
   renderBreakdown(d.layer_breakdown || {});
