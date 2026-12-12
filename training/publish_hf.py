@@ -35,7 +35,7 @@ Official trained checkpoints for **OmniCodec (`.omni`)**:
    - System 2 encoder-only frozen `SigLIP-2 NaFlex` vision guide + System 1 spatially-adaptive `MS-ILLM` + `SpatialImportanceController` + `Sparse8xDetailResidual` + `11.9M` checkerboard Gaussian prior + bit-exact Rust `rANS` (**zero VLM loaded on decode**).
    - Trained on pure open-world real media (`DIV2K` + `COCO` + `FineVision`) with `ColorVideoVDP` (normal & zoomed), distilled `DeepGazeIIE` human eye-tracking, and `TOPIQ-FR-PIPAL` (1.13M human ratings).
 2. **Option-B 44.1 kHz Studio Audio Codec (`omni_audio_v2_dac44k.pt`, `omni_audio_prior_dac44k.pt`)**:
-   - `16.5M`-param 11-stage bi-directional hierarchical Transformer prior (`int64` fixed-point `65,536` CDF, zero-ULP cross-platform `rANS`) + end-to-end variable-bitrate 44.1 kHz stereo DAC trained with `CDPAM` human audio JND + `WavLM-Base+`.
+   - `16.5M`-param 11-stage bi-directional Gated Dilated 1D ConvNet hierarchical prior (`int64` fixed-point `65,536` CDF, zero-ULP cross-platform `rANS`) + end-to-end variable-bitrate 44.1 kHz 18-codebook stereo DAC trained with `CDPAM` human audio JND + `WavLM-Base+`.
 3. **Option-B From-Scratch Neural Video Codec (`omni_video_n1.pt`)**:
    - From-scratch `27.8M`-param DCVC-DC neural motion-compensation and multi-scale feature-warping codec trained with `ColorVideoVDP` spatiotemporal flicker/blur loss + `SigLIP-2` + 3→4→7 frame BPTT.
 

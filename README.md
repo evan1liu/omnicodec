@@ -12,7 +12,7 @@ Following the **Bitter Lesson** and modern robotics VLA (**Dual-System**) archit
    - **Human-Perception Training Judges:** `ColorVideoVDP` (SIGGRAPH 2024 psychophysics at both normal `ppd=60` and 2.5× zoomed-in `ppd=24`), distilled `DeepGazeIIE` real human eye-tracking fixations, `TOPIQ-FR-PIPAL` (1.13M human ratings of neural artifacts), `SigLIP-2` semantic patch minimax, and `Qwen3-VL` worst-crop critic.
    - **Container Metadata Preserved Bit-Exact:** Display P3 / AdobeRGB ICC profiles, straight-alpha RGBA, EXIF orientation.
 2. **Audio (`OmniAudio-V3`):**
-   - Full-band **44.1 kHz stereo** neural audio codec (Descript DAC backbone jointly fine-tuned end-to-end for variable-bitrate coding) + **11-stage bi-directional hierarchical Transformer prior** (`16.5M` weights) with **zero-ULP `int64` fixed-point Rust `rANS`** (identical decoding across CUDA, x86, and Apple Silicon).
+   - Full-band **44.1 kHz 18-codebook stereo** neural audio codec (Descript DAC backbone jointly fine-tuned end-to-end for variable-bitrate coding) + **11-stage bi-directional Gated Dilated 1D ConvNet hierarchical prior** (`16.5M` weights) with **zero-ULP `int64` fixed-point Rust `rANS`** (identical decoding across CUDA, x86, and Apple Silicon).
    - **Human-Perception Training Judges:** `CDPAM` (real human audio JND), `WavLM-Base+` acoustic semantics, Bark/Fletcher-Munson human-ear weighted Multi-Resolution STFT, and Top-10% worst-window transient minimax.
 3. **Video (`OmniVideo-N2`):**
    - **From-scratch 27.8M DCVC-DC neural motion-compensation video codec** (optical-flow motion estimation + multi-scale feature-domain warping + conditional `rANS` residuals + multi-frame BPTT), paired with neural keyframes, BT.709/BT.2020 color preservation, and unified 44.1 kHz studio audio.
@@ -27,7 +27,7 @@ Supports common formats out of the box: `.jpg`, `.jpeg`, `.png`, `.webp`, `.avif
 | Modality | System 2 (Encode-Only / Judge) | System 1 Neural Codec (Zero-VLM Decode) | Probability Coder | Container Metadata |
 | :--- | :--- | :--- | :--- | :--- |
 | **Image** | Frozen `SigLIP-2 NaFlex` (`92.9M`) + `ColorVideoVDP` / `DeepGazeIIE` / `TOPIQ-FR-PIPAL` / `Qwen3-VL` | `OmniImage-V3` (`206.9M`): Spatially-Adaptive MS-ILLM + `SpatialImportanceController` + `Sparse8xDetailResidual` | 5-slice checkerboard Gaussian prior + zero-skipping bit-exact Rust `rANS` | Bit-exact ICC (Display P3 / AdobeRGB), straight RGBA alpha, EXIF |
-| **Audio** | `WavLM-Base+` + `CDPAM` Human JND + Bark STFT | `OmniAudio-V3`: Unified E2E 44.1 kHz Stereo Neural DAC (`76.7M`) | 11-stage bi-directional Transformer prior (`16.5M`) + `int64` fixed-point `rANS` | Native stereo / sample rate preservation |
+| **Audio** | `WavLM-Base+` + `CDPAM` Human JND + Bark STFT | `OmniAudio-V3`: Unified E2E 44.1 kHz 18-Codebook Stereo Neural DAC (`76.7M`) | 11-stage bi-directional Gated Dilated 1D ConvNet prior (`16.5M`) + `int64` fixed-point `rANS` | Native stereo / sample rate preservation |
 | **Video** | `ColorVideoVDP` Spatiotemporal (`BCFHW`) + `SigLIP-2` | `OmniVideo-N2`: From-scratch DCVC-DC neural motion codec (`27.8M`) + neural keyframes | Conditional hyperprior + bit-exact Rust `rANS` | BT.709 / 10-bit BT.2020 HDR color tags + unified 44.1 kHz audio |
 
 ---
@@ -67,7 +67,8 @@ All training, H100/G4 availability watching, and zero-shot verification scripts 
 - **Option-B 44.1 kHz Studio Audio V3 (`CDPAM` + `WavLM` + Bark STFT):** [`training/train_audio_v2_e2e.py`](training/train_audio_v2_e2e.py)
 - **Option-B From-Scratch DCVC-DC Neural Video N2 (`27.8M`, `ColorVideoVDP` Spatiotemporal):** [`training/train_video_n1.py`](training/train_video_n1.py)
 - **2,500+ File Zero-Shot Multi-Modal Audit + `Qwen3-VL` Perceptual Critic:** [`benchmarks/stress_audit_1000_colab.py`](benchmarks/stress_audit_1000_colab.py), [`benchmarks/qwen3vl_critic.py`](benchmarks/qwen3vl_critic.py)
-- **Automated Test Suite (`21/21` passing):** `uv run pytest -v`
+- **Empirical Human-Calibrated Quality Knob Curve (Post-Training Temperature-Style Knob):** [`benchmarks/calibrate_perceptual_curve.py`](benchmarks/calibrate_perceptual_curve.py)
+- **Automated Test Suite (`22/22` passing):** `uv run pytest -v`
 
 ---
 
