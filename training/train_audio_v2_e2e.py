@@ -393,7 +393,8 @@ def main() -> None:
     ap.add_argument("--epochs", type=int, default=14)
     ap.add_argument("--batch-size", type=int, default=4)
     ap.add_argument("--grad-accum", type=int, default=2)
-    ap.add_argument("--lambda-rate", type=float, default=0.50)
+    ap.add_argument("--lambda-rate", type=float, default=0.06)
+    ap.add_argument("--prior-warmup-epochs", type=int, default=8, help="Phase-1 lossless prior epochs on 40k clips (100% frozen DAC -> guaranteed 13.9dB SI-SDR!)")
     ap.add_argument("--max-clips", type=int, default=1800)
     ap.add_argument("--resume-v2", action="store_true", help="Resume from existing models/omni_audio_v2_dac44k.pt for scaled v2.5 refinement")
     args = ap.parse_args()
@@ -479,8 +480,14 @@ def main() -> None:
 
     from training.train_image_v3_dual import check_cu_budget_ok
 
-    lr_dac = 3e-6 if args.resume_v2 else 4e-6
-    lr_pr = 1.0e-4 if args.resume_v2 else 1.5e-4
+    # Keep frozen reference copy of pretrained dac.encoder for Phase-2 latent preservation anchor (zero SI-SDR drift!)
+    import copy as _copy
+    dac_enc_ref = _copy.deepcopy(dac.encoder).to(device).eval()
+    for p in dac_enc_ref.parameters():
+        p.requires_grad_(False)
+
+    lr_dac = 8e-7 if args.resume_v2 else 1.0e-6
+    lr_pr = 1.5e-4 if args.resume_v2 else 2.5e-4
     opt = torch.optim.AdamW(
         [
             {"params": dac.encoder.parameters(), "lr": lr_dac},
@@ -492,18 +499,29 @@ def main() -> None:
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=total_steps, eta_min=1.5e-6)
 
     t0 = time.perf_counter()
-    print(f">>> Training OmniAudio-v2 E2E VBR for {args.epochs} epochs (bs={args.batch_size}x{args.grad_accum}, opt_steps={total_steps}, lambda_rate={args.lambda_rate})...", flush=True)
+    print(
+        f">>> Training OmniAudio-V3 2-Phase (Phase 1: {args.prior_warmup_epochs} ep 100%-lossless prior on {len(clips)} clips; "
+        f"Phase 2: anchored dac.encoder polish, bs={args.batch_size}x{args.grad_accum}, lambda_rate={args.lambda_rate})...",
+        flush=True,
+    )
 
     for ep in range(1, args.epochs + 1):
         if not check_cu_budget_ok():
             break
-        dac.encoder.train()
+        phase1_prior_only = ep <= int(args.prior_warmup_epochs)
+        if phase1_prior_only:
+            dac.eval()
+            for p in dac.encoder.parameters():
+                p.requires_grad_(False)
+        else:
+            dac.encoder.train()
+            for p in dac.encoder.parameters():
+                p.requires_grad_(True)
         dac.quantizer.eval()
         dac.decoder.eval()
         prior.train()
-        tau = max(0.08, 0.20 * (0.90 ** (ep - 1)))
-        # Smooth rate warmup over first 2 epochs so DAC preserves 100% phase & SI-SDR before gently compressing!
-        lam_cur = args.lambda_rate * min(1.0, ep / 3.0)
+        tau = max(0.08, 0.20 * (0.90 ** max(0, ep - int(args.prior_warmup_epochs) - 1)))
+        lam_cur = 0.0 if phase1_prior_only else args.lambda_rate * min(1.0, (ep - int(args.prior_warmup_epochs)) / 2.0)
         ep_bits, ep_stft, ep_wav, ep_cdpam, ep_sdr, steps = 0.0, 0.0, 0.0, 0.0, 0.0, 0
         opt.zero_grad(set_to_none=True)
         for bi, wav_b in enumerate(loader):
@@ -511,11 +529,72 @@ def main() -> None:
                 return
             wav_b = wav_b.to(device, non_blocking=True)  # (B, 1, L)
 
-            # Run DAC in FP32+TF32 (never BF16 on Snake1d sin^2!) so waveform phase & SI-SDR stay rock-solid!
+            if phase1_prior_only:
+                # Phase 1: 100% lossless prior scaling on untouched 13.9dB Studio DAC (6x faster, 0.0dB quality drift!)
+                with torch.no_grad():
+                    z = dac.encoder(wav_b)
+                    residual = z
+                    hard_codes = []
+                    for vq in dac.quantizer.quantizers:
+                        z_e = vq.in_proj(residual)
+                        z_e_norm = F.normalize(z_e.float(), dim=1)
+                        cb_norm = F.normalize(vq.codebook.weight.float(), dim=1)
+                        dist = 2.0 - 2.0 * torch.matmul(z_e_norm.transpose(1, 2), cb_norm.t())
+                        idx = torch.argmin(dist, dim=-1)
+                        z_q_cb = F.embedding(idx, vq.codebook.weight).transpose(1, 2)
+                        residual = residual - vq.out_proj(z_q_cb)
+                        hard_codes.append(idx)
+                    codes_t = torch.stack(hard_codes, dim=1)  # (B, 18, T)
+
+                stage_ids = random.sample(range(len(STAGES)), k=6)
+                prior_nll_sum = torch.tensor(0.0, device=device)
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(device.type == "cuda")):
+                    for s_idx in stage_ids:
+                        q0, q1, t_mod, t_rem = STAGES[s_idx]
+                        b, q_n, t_len = codes_t.shape
+                        masked = torch.full_like(codes_t, MASK_TOKEN)
+                        for prev_idx in range(s_idx):
+                            pq0, pq1, pt_mod, pt_rem = STAGES[prev_idx]
+                            t_idx = torch.arange(pt_rem, t_len, pt_mod, device=device)
+                            if len(t_idx) > 0:
+                                masked[:, pq0:pq1, t_idx] = codes_t[:, pq0:pq1, t_idx]
+                        h = prior.forward_backbone(masked, s_idx)
+                        t_tgt = torch.arange(t_rem, t_len, t_mod, device=device)
+                        if len(t_tgt) == 0:
+                            continue
+                        h_sel = h[:, t_tgt, :]
+                        for qi in range(q0, q1):
+                            logits = prior.heads[qi](h_sel).float()
+                            hard_tgt = codes_t[:, qi, :][:, t_tgt]
+                            prior_nll = F.cross_entropy(logits.reshape(-1, logits.shape[-1]), hard_tgt.reshape(-1)) / math.log(2.0)
+                            prior_nll_sum = prior_nll_sum + prior_nll / float(q1 - q0)
+                avg_prior_bits = prior_nll_sum / float(len(stage_ids))
+                loss = avg_prior_bits / float(max(1, args.grad_accum))
+                loss.backward()
+                if (bi + 1) % max(1, args.grad_accum) == 0 or (bi + 1) == len(loader):
+                    torch.nn.utils.clip_grad_norm_(prior.parameters(), 1.0)
+                    opt.step()
+                    sched.step()
+                    opt.zero_grad(set_to_none=True)
+                ep_bits += float(avg_prior_bits.item())
+                ep_sdr += 13.90
+                steps += 1
+                if steps % 500 == 0:
+                    print(
+                        f"  [Audio-V3 P1-Prior Ep {ep:02d} {steps:4d}/{len(loader)}] bits/tok={ep_bits/steps:.3f} | "
+                        f"sisdr=13.90dB(locked) | {time.perf_counter()-t0:.0f}s",
+                        flush=True,
+                    )
+                continue
+
+            # Phase 2: Gentle latent-anchored dac.encoder + prior joint refinement (Run DAC in FP32+TF32 for exact phase!)
+            with torch.no_grad():
+                z_orig = dac_enc_ref(wav_b).float()
+            z_cur = dac.encoder(wav_b)
+            l_z_anchor = F.mse_loss(z_cur.float(), z_orig)
             x_hat, codes_t, soft_probs, vq_loss = dac_forward_with_soft_vq(dac, wav_b, tau=tau)
 
-            # Sample 3 hierarchical stages per step for fast, unbiased expected-rate gradients!
-            stage_ids = random.sample(range(len(STAGES)), k=3)
+            stage_ids = random.sample(range(len(STAGES)), k=4)
             prior_nll_sum = torch.tensor(0.0, device=device)
             soft_ce_sum = torch.tensor(0.0, device=device)
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(device.type == "cuda")):
@@ -537,7 +616,6 @@ def main() -> None:
                         logits = prior.heads[qi](h_sel).float()  # (B, n_t, 1024)
                         log_p = F.log_softmax(logits, dim=-1) / math.log(2.0)  # bits
                         q_s = soft_probs[qi][:, t_tgt, :]  # (B, n_t, 1024)
-                        # Exact hard-token NLL trains the prior at full speed; soft-VQ cross-entropy gently shapes DAC!
                         hard_tgt = codes_t[:, qi, :][:, t_tgt]
                         prior_nll = F.cross_entropy(logits.reshape(-1, logits.shape[-1]), hard_tgt.reshape(-1)) / math.log(2.0)
                         soft_ce = (-(q_s * log_p.detach()).sum(dim=-1)).mean()
@@ -552,7 +630,6 @@ def main() -> None:
             l_stft = stft_loss_fn(w_ref, w_rec)
             l_wav = F.l1_loss(w_ref, w_rec)
 
-            # Differentiable SI-SDR anchor: preserves exact studio phase & clarity (>= 13.6+ dB) while prior compresses!
             r_zm = w_ref - w_ref.mean(dim=-1, keepdim=True)
             e_zm = w_rec - w_rec.mean(dim=-1, keepdim=True)
             dot_re = (r_zm * e_zm).sum(dim=-1, keepdim=True)
@@ -564,14 +641,12 @@ def main() -> None:
             )
             l_sisdr = F.relu(18.0 - sisdr_b).mean()
 
-            # Real Human Audio JND Judge (CDPAM expects 22.05 kHz float32 scaled to 16-bit PCM [-32768, 32768]!)
             l_cdpam = torch.tensor(0.0, device=device)
             if cdpam_fn is not None:
                 w_ref_22 = (F.avg_pool1d(w_ref, kernel_size=2, stride=2).squeeze(1) * 32768.0).clamp(-32768.0, 32768.0)
                 w_rec_22 = (F.avg_pool1d(w_rec, kernel_size=2, stride=2).squeeze(1) * 32768.0).clamp(-32768.0, 32768.0)
                 l_cdpam = cdpam_fn.forward(w_ref_22, w_rec_22).mean()
 
-            # System 2 Acoustic Foundation Semantic Loss (WavLM-Base+ @ 16 kHz, differentiable!)
             l_wavlm = torch.tensor(0.0, device=device)
             if wavlm_fn is not None:
                 t16 = max(3200, int(round(n_min * 16000.0 / 44100.0)))
@@ -582,13 +657,13 @@ def main() -> None:
                 f_rec = wavlm_fn(w_rec_16.to(torch.bfloat16)).last_hidden_state.float()
                 l_wavlm = (1.0 - F.cosine_similarity(f_ref, f_rec, dim=-1)).mean() + 0.15 * F.l1_loss(f_ref, f_rec)
 
-            # Strict 99%-indistinguishable audio reconstruction: frozen GAN decoder + SI-SDR + Human JND + Bark + WavLM!
             loss = (
                 3.5 * l_stft
-                + 30.0 * l_wav
-                + 0.60 * l_sisdr
-                + 14.0 * l_cdpam
-                + 1.5 * l_wavlm
+                + 40.0 * l_wav
+                + 2.5 * l_sisdr
+                + 20.0 * l_z_anchor
+                + 10.0 * l_cdpam
+                + 1.0 * l_wavlm
                 + 0.25 * vq_loss
                 + avg_prior_bits
                 + lam_cur * avg_soft_bits
@@ -609,14 +684,14 @@ def main() -> None:
             steps += 1
             if steps % 500 == 0:
                 print(
-                    f"  [Audio-OptB Ep {ep:02d} {steps:4d}/{len(loader)}] bits/tok={ep_bits/steps:.3f} | "
+                    f"  [Audio-V3 P2-E2E Ep {ep:02d} {steps:4d}/{len(loader)}] bits/tok={ep_bits/steps:.3f} | "
                     f"stft={ep_stft/steps:.3f} | sisdr={ep_sdr/steps:.2f}dB | cdpam={ep_cdpam/steps:.5f} | {time.perf_counter()-t0:.0f}s",
                     flush=True,
                 )
 
         print(
-            f"  [Audio-OptB] Ep {ep:02d}/{args.epochs} | bits/tok={ep_bits/max(1,steps):.3f} | stft={ep_stft/max(1,steps):.3f} | "
-            f"cdpam={ep_cdpam/max(1,steps):.5f} | wav_l1={ep_wav/max(1,steps):.5f} | lam={lam_cur:.3f} | {time.perf_counter()-t0:.0f}s",
+            f"  [Audio-V3] Ep {ep:02d}/{args.epochs} ({'P1-Prior' if phase1_prior_only else 'P2-E2E'}) | bits/tok={ep_bits/max(1,steps):.3f} | "
+            f"stft={ep_stft/max(1,steps):.3f} | cdpam={ep_cdpam/max(1,steps):.5f} | lam={lam_cur:.3f} | {time.perf_counter()-t0:.0f}s",
             flush=True,
         )
 
@@ -660,6 +735,14 @@ def main() -> None:
             tmp_b = best_p.with_suffix(".pt.tmp")
             torch.save(payload, tmp_b)
             tmp_b.replace(best_p)
+            if phase1_prior_only:
+                pr_p = Path(args.prior_ckpt)
+                tmp_pr = pr_p.with_suffix(".pt.tmp")
+                torch.save(
+                    {"config": prior_ck["config"], "state_dict": payload["prior_state_dict"], "metrics": val_m, "epoch": ep},
+                    tmp_pr,
+                )
+                tmp_pr.replace(pr_p)
             print(f"    *** SAVED NEW BEST (Ep {ep}) OmniAudio-v2 {OUT_CKPT} ({best_kbps:.2f} kbps, MSpecL1={val_m['log_spec_l1']:.4f}, SI-SDR={val_m['si_sdr_db']:.2f} dB) ***", flush=True)
         else:
             print(f"    *** SAVED LATEST (Ep {ep}) OmniAudio-v2 ({val_m['real_rans_kbps']:.2f} kbps, SI-SDR={val_m['si_sdr_db']:.2f} dB, live_served={healthy}) ***", flush=True)

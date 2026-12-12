@@ -65,8 +65,8 @@ def main() -> None:
             Path("models/omni_audio_v3_round2.stage_done"),
             [
                 sys.executable, "-u", "training/train_audio_v2_e2e.py",
-                "--resume-v2", "--epochs", "24", "--max-clips", "40000",
-                "--lambda-rate", "0.24", "--batch-size", "12", "--grad-accum", "1",
+                "--resume-v2", "--epochs", "24", "--prior-warmup-epochs", "14", "--max-clips", "40000",
+                "--lambda-rate", "0.06", "--batch-size", "12", "--grad-accum", "1",
             ],
             True,
         ),
