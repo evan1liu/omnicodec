@@ -876,9 +876,11 @@ def decode_video_container(
             audio_wav_path: Path | None = None
             audio_bytes = container.get_chunk(ChunkType.VIDEO_AUDIO_STREAM)
             if audio_bytes:
+                _report_video_progress(2.0, "Decoding audio…")
                 wav, sr = decode_audio_container(OmniContainer.from_bytes(audio_bytes))
                 audio_wav_path = tmp / "audio.wav"
                 save_audio_file(audio_wav_path, wav, sr)
+                _report_video_progress(8.0, "Decoding video…")
             # Prefer NVIDIA NVENC hardware H.264 muxer on CUDA (10x faster than CPU libx264!), fallback to libx264 ultrafast
             use_nvenc = False
             if dev.type == "cuda":
@@ -921,7 +923,7 @@ def decode_video_container(
                 n_gops = len(gops_list)
                 est_dec_chunks = max(1, sum(len(g.get("chunks") or []) for g in gops_list))
                 dec_chunks_done = 0
-                _report_video_progress(4.0, "Decoding video…")
+                _report_video_progress(9.0, "Decoding video…")
                 while g_idx < n_gops:
                     cur_gops: list[int] = [g_idx]
                     n_ch0 = len(gops_list[g_idx]["chunks"])
@@ -958,12 +960,16 @@ def decode_video_container(
                                     .permute(1, 2, 0).cpu().numpy()
                                 )
                                 per_gop_frames[bi].append(np.ascontiguousarray(fr_u8).tobytes())
+                        dec_chunks_done += b_sz
+                        if (c_idx + 1) % 2 == 0 or (c_idx + 1) == n_ch0:
+                            _report_video_progress(
+                                10.0 + 84.0 * min(1.0, dec_chunks_done / float(est_dec_chunks)),
+                                "Decoding video…",
+                            )
 
                     for bi in range(b_sz):
                         for fb in per_gop_frames[bi]:
                             proc.stdin.write(fb)
-                    dec_chunks_done += n_ch0 * b_sz
-                    _report_video_progress(6.0 + 88.0 * min(1.0, dec_chunks_done / float(est_dec_chunks)), "Decoding video…")
                     g_idx += b_sz
             finally:
                 rans_pool.shutdown(wait=True)
@@ -986,9 +992,11 @@ def decode_video_container(
             audio_wav_path: Path | None = None
             audio_bytes = container.get_chunk(ChunkType.VIDEO_AUDIO_STREAM)
             if audio_bytes:
+                _report_video_progress(2.0, "Decoding audio…")
                 wav, sr = decode_audio_container(OmniContainer.from_bytes(audio_bytes))
                 audio_wav_path = tmp / "audio.wav"
                 save_audio_file(audio_wav_path, wav, sr)
+                _report_video_progress(8.0, "Decoding video…")
             # Direct zero-generation-loss raw RGB24 pipe into H.264 with explicit BT.709 color tagging!
             cmd = [
                 "ffmpeg", "-y", "-v", "error",

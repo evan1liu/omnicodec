@@ -496,14 +496,18 @@ function estimateCompressSec(f, dim) {
 }
 let estTimer = 0;
 function stopEstTimer() { clearInterval(estTimer); estTimer = 0; }
-function makeUnifiedProgress(f, estCompSec) {
-  const isVid = kindOf(f) === 'Video';
-  const upEst = Math.max(0.4, f.size / 24e6);
-  const compEst = Math.max(1.5, estCompSec || 3.5);
-  const decEst = isVid ? Math.max(4.0, compEst * 0.72) : Math.max(1.0, Math.min(8.0, compEst * 0.45));
-  const dlEst = isVid ? 1.0 : Math.max(0.5, Math.min(4.0, compEst * 0.25));
+function makeUnifiedProgress(f, estCompSec, mode = 'compress') {
+  const isRestore = mode === 'restore';
+  const isVid = !isRestore && kindOf(f) === 'Video';
+  const upEst = Math.max(0.25, f.size / 26e6);
+  const compEst = isRestore ? 0 : Math.max(1.5, estCompSec || 3.5);
+  const decEst = isRestore
+    ? Math.max(2.0, estCompSec || 20.0)
+    : (isVid ? Math.max(4.0, compEst * 0.80) : Math.max(1.0, Math.min(8.0, compEst * 0.45)));
+  const dlEst = isRestore ? 1.0 : (isVid ? 1.5 : Math.max(0.6, Math.min(4.0, compEst * 0.25)));
   const st = {
     t0: performance.now(),
+    mode,
     phase: 'upload', // upload | compress | decode | download
     phaseT0: performance.now(),
     upFrac: 0,
@@ -514,60 +518,76 @@ function makeUnifiedProgress(f, estCompSec) {
     dlEst,
     srvHasPct: false,
     srvPct: 0,
-    maxPct: 1,
+    srvAt: performance.now(),
+    maxPct: 0,
     lastRem: upEst + compEst + decEst + dlEst,
   };
   const render = () => {
     const now = performance.now();
     const phSec = (now - st.phaseT0) / 1000;
-    let pct = st.maxPct;
+    const tot = Math.max(1.0, st.upEst + st.compEst + st.decEst + st.dlEst);
+    const wUp = st.upEst / tot;
+    const wComp = st.compEst / tot;
+    const wDec = st.decEst / tot;
+    const wDl = st.dlEst / tot;
+
+    let frac = 0;
     let rem = 1.0;
+
     if (st.phase === 'upload') {
       const fUp = Math.max(0, Math.min(1, st.upFrac));
-      pct = 1 + fUp * 11; // 1% -> 12%
-      const upRem = fUp > 0.05 && phSec > 0.25 ? ((1 - fUp) / fUp) * phSec : st.upEst * (1 - fUp);
+      frac = fUp * wUp;
+      const upRem = fUp > 0.08 && phSec > 0.25 ? ((1 - fUp) / fUp) * phSec : st.upEst * (1 - fUp);
       rem = upRem + st.compEst + st.decEst + st.dlEst;
     } else if (st.phase === 'compress') {
       let cFrac, cRem;
-      if (st.srvHasPct && st.srvPct > 1) {
-        cFrac = Math.max(0.01, Math.min(0.99, st.srvPct / 100));
+      if (st.srvHasPct && st.srvPct >= 1) {
+        // Strictly linear server progress + tiny linear drift between 400ms polls
+        const dtPoll = Math.max(0, (now - st.srvAt) / 1000);
+        const drift = Math.min(0.015, dtPoll / Math.max(3.0, st.compEst));
+        cFrac = Math.max(0.01, Math.min(0.99, (st.srvPct / 100) + drift));
         const linRem = ((1 - cFrac) / cFrac) * phSec;
-        const estRem = Math.max(1.0, st.compEst - phSec);
-        const w = Math.max(0, Math.min(1, (st.srvPct - 15) / 30));
-        cRem = w * linRem + (1 - w) * estRem;
+        const estRem = Math.max(0.5, st.compEst * (1 - cFrac));
+        const blend = Math.max(0, Math.min(1, (st.srvPct - 12) / 25));
+        cRem = blend * linRem + (1 - blend) * estRem;
       } else {
-        cFrac = Math.max(0.02, Math.min(0.95, phSec / (phSec + st.compEst * 0.48)));
-        cRem = Math.max(1.0, st.compEst - phSec);
+        // Strictly linear progress (never front-loaded t/(t+c)!)
+        cFrac = Math.max(0.01, Math.min(0.95, phSec / Math.max(1.5, st.compEst)));
+        cRem = Math.max(0.5, st.compEst - phSec);
       }
-      pct = 12 + cFrac * 44; // 12% -> 56%
+      frac = wUp + cFrac * wComp;
       rem = cRem + st.decEst + st.dlEst;
     } else if (st.phase === 'decode') {
       let dFrac, dRem;
-      if (st.srvHasPct && st.srvPct > 1) {
-        dFrac = Math.max(0.01, Math.min(0.99, st.srvPct / 100));
+      if (st.srvHasPct && st.srvPct >= 1) {
+        const dtPoll = Math.max(0, (now - st.srvAt) / 1000);
+        const drift = Math.min(0.015, dtPoll / Math.max(3.0, st.decEst));
+        dFrac = Math.max(0.01, Math.min(0.99, (st.srvPct / 100) + drift));
         const linRem = ((1 - dFrac) / dFrac) * phSec;
-        const estRem = Math.max(1.0, st.decEst - phSec);
-        const w = Math.max(0, Math.min(1, (st.srvPct - 15) / 30));
-        dRem = w * linRem + (1 - w) * estRem;
+        const estRem = Math.max(0.5, st.decEst * (1 - dFrac));
+        const blend = Math.max(0, Math.min(1, (st.srvPct - 12) / 25));
+        dRem = blend * linRem + (1 - blend) * estRem;
       } else {
-        dFrac = Math.max(0.02, Math.min(0.96, phSec / (phSec + st.decEst * 0.50)));
-        dRem = Math.max(0.8, st.decEst - phSec);
+        dFrac = Math.max(0.01, Math.min(0.95, phSec / Math.max(1.5, st.decEst)));
+        dRem = Math.max(0.5, st.decEst - phSec);
       }
-      pct = 56 + dFrac * 36; // 56% -> 92%
+      frac = wUp + wComp + dFrac * wDec;
       rem = dRem + st.dlEst;
     } else {
-      const fDl = st.dlFrac > 0 ? Math.min(1, st.dlFrac) : Math.min(0.96, phSec / (phSec + st.dlEst * 0.5));
-      pct = 92 + fDl * 7; // 92% -> 99%
-      rem = Math.max(0.4, st.dlEst * (1 - fDl));
+      const fDl = st.dlFrac > 0 ? Math.min(1, st.dlFrac) : Math.min(0.95, phSec / Math.max(0.8, st.dlEst));
+      frac = wUp + wComp + wDec + fDl * wDl;
+      rem = Math.max(0.3, st.dlEst * (1 - fDl));
     }
-    // Strictly monotonic 0-100% progress bar — never resets or jumps backward!
-    st.maxPct = Math.max(st.maxPct, Math.min(99, pct));
-    st.lastRem = Number.isFinite(st.lastRem) ? (0.72 * st.lastRem + 0.28 * Math.max(0.5, rem)) : Math.max(0.5, rem);
+
+    const targetPct = Math.max(1, Math.min(99, frac * 100));
+    // Strictly monotonic — never goes backward!
+    st.maxPct = Math.max(st.maxPct, targetPct);
+    st.lastRem = Number.isFinite(st.lastRem) ? (0.75 * st.lastRem + 0.25 * Math.max(0.4, rem)) : Math.max(0.4, rem);
     const totalElapsed = (now - st.t0) / 1000;
     const detail = st.lastRem > 0.8
       ? `${fmtEta(st.lastRem)} left`
       : `Almost done · ${totalElapsed.toFixed(0)}s`;
-    prog('Processing…', detail, st.maxPct, false);
+    prog(isRestore ? 'Restoring…' : 'Processing…', detail, st.maxPct, false);
   };
   return {
     st,
@@ -575,8 +595,10 @@ function makeUnifiedProgress(f, estCompSec) {
     onUpload(loaded, total) {
       st.upFrac = total > 0 ? Math.min(1, loaded / total) : 0;
       if (st.upFrac >= 0.995 && st.phase === 'upload') {
-        st.phase = 'compress';
+        st.phase = isRestore ? 'decode' : 'compress';
         st.phaseT0 = performance.now();
+        st.srvHasPct = false;
+        st.srvPct = 0;
       }
       render();
     },
@@ -595,17 +617,22 @@ function makeUnifiedProgress(f, estCompSec) {
         if (st.phase === 'decode') st.decEst = Number(srv.estimated_seconds);
         else st.compEst = Number(srv.estimated_seconds);
       }
-      st.srvHasPct = !!srv.has_exact_pct;
-      st.srvPct = Number(srv.pct || 0);
+      if (srv.has_exact_pct) {
+        st.srvHasPct = true;
+        st.srvPct = Math.max(st.srvPct, Number(srv.pct || 0));
+        st.srvAt = performance.now();
+      }
     },
-    enterDecode(actualEncodeSec) {
-      if (actualEncodeSec > 0) {
-        st.decEst = isVid ? Math.max(3.0, Math.min(160.0, actualEncodeSec * 0.78)) : Math.max(1.0, Math.min(12.0, actualEncodeSec * 0.55));
+    enterDecode(actualSec) {
+      if (actualSec > 0) {
+        if (isRestore) st.decEst = Number(actualSec);
+        else st.decEst = isVid ? Math.max(3.0, Math.min(160.0, actualSec * 0.80)) : Math.max(1.0, Math.min(12.0, actualSec * 0.55));
       }
       st.phase = 'decode';
       st.phaseT0 = performance.now();
       st.srvHasPct = false;
       st.srvPct = 0;
+      st.srvAt = performance.now();
       render();
     },
     enterDownload() {
@@ -928,11 +955,10 @@ async function runInspect(run, encodedPayload, up) {
   const jobId = S.jobId;
   let ownedUp = false;
   if (!up) {
-    // Retry click: still use a real determinate 0-100% progress bar (never an indeterminate sliding bar!)
-    const fakeFile = S.source || { size: 0, name: (encodedPayload && encodedPayload.filename) || 'file.mp4', type: '' };
-    up = makeUnifiedProgress(fakeFile, Number((encodedPayload && encodedPayload.encode_seconds) || 6));
-    up.st.maxPct = 2;
-    up.enterDecode(Number((encodedPayload && encodedPayload.encode_seconds) || 6));
+    // Retry click: linear 0-100% progress bar scoped cleanly to decode + download only!
+    const fakeFile = { size: 0, name: (encodedPayload && encodedPayload.filename) || 'file.mp4', type: '' };
+    up = makeUnifiedProgress(fakeFile, Number((encodedPayload && encodedPayload.encode_seconds) || 10) * 0.8, 'restore');
+    up.enterDecode(Number((encodedPayload && encodedPayload.encode_seconds) || 10) * 0.8);
     up.start();
     ownedUp = true;
   }
@@ -1007,7 +1033,7 @@ async function runDecompress(f, scale = 1) {
   const run = ++S.run;
   clearNotice(); hideViews();
   $('result').classList.add('hidden');
-  const up = makeUnifiedProgress(f, f.size > 1_000_000 ? 40 : 4);
+  const up = makeUnifiedProgress(f, f.size > 1_000_000 ? 55 : 4, 'restore');
   up.start();
   const fd = new FormData();
   fd.append('file', f);

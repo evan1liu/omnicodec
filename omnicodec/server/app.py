@@ -1137,7 +1137,13 @@ async def api_decompress_async(file: UploadFile = File(...), scale: float = Form
 
     media_type = str(info.get("media_type", "image"))
     ext = {"image": ".png", "audio": ".wav", "video": ".mp4"}.get(media_type, ".bin")
-    est_s = 35.0 if media_type == "video" else (4.0 if media_type == "audio" else 2.5)
+    dur_s = float(info.get("duration_ms", 0) or 0) / 1000.0
+    if media_type == "video":
+        est_s = round(max(4.0, 3.0 + (dur_s * 0.72 if dur_s > 0 else 32.0)), 1)
+    elif media_type == "audio":
+        est_s = round(max(2.0, 1.5 + (dur_s * 0.06 if dur_s > 0 else 2.5)), 1)
+    else:
+        est_s = 2.5
     _ASYNC_JOBS[job_id] = {
         "status": "running",
         "pct": 2.0,
