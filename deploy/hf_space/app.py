@@ -1,25 +1,36 @@
 """Hugging Face Spaces ZeroGPU ($0 Free GPU) Host for .omni Studio.
 
-Serves the exact same pixel-for-pixel .omni Studio web interface (`index.html`)
-at `/` while executing neural compression, restoration, and A/B inspection inside
-official `@spaces.GPU` ZeroGPU workers.
+Serves the exact pixel-for-pixel .omni Studio interface (`index.html`) at `/`,
+while routing GPU inference through mounted Gradio `/gradio` endpoints with
+visitor `x-ip-token` forwarding so:
+  1. Authenticated Hugging Face visitors receive their real ZeroGPU quota
+     (not the shared anonymous fallback limit).
+  2. Each upload runs BOTH compress + preview decode inside ONE single
+     short-duration `@spaces.GPU` call and immediately detaches the GPU,
+     leaving `/api/inspect` 100% on free CPU (zero extra GPU seconds!).
 """
 
 from __future__ import annotations
 
+import json
 import os
+import time
+import urllib.request
 from pathlib import Path
+from typing import Any
 
 # Disable Gradio SSR before importing gradio/spaces so FastAPI owns `/` cleanly
 os.environ.setdefault("GRADIO_SSR_MODE", "false")
 os.environ.setdefault("OMNI_DISABLE_PREWARM", "1")
+# Keep Stage-2 /api/inspect LPIPS on free CPU so inspect consumes ZERO ZeroGPU quota!
+os.environ.setdefault("OMNI_CPU_METRICS", "1")
 
 try:
     import spaces  # MUST be imported before torch / transformers / omnicodec
 except ImportError:
     class _DummySpaces:
         @staticmethod
-        def GPU(duration: int = 60):
+        def GPU(duration: Any = 30):
             def _dec(fn):
                 return fn
             return _dec
@@ -54,45 +65,192 @@ def _ensure_weights() -> None:
 _ensure_weights()
 
 import omnicodec.server.app as studio_srv  # noqa: E402
+from omnicodec.container import OmniContainer, OmniRoute  # noqa: E402
+from omnicodec.engine import CompressionResult  # noqa: E402
+from omnicodec.router import AUDIO_EXTS, VIDEO_EXTS  # noqa: E402
 
 
-@spaces.GPU(duration=60)
-def _gpu_compress(*args, **kwargs):
-    return studio_srv.compress_file(*args, **kwargs)
+def _compress_duration(spec_json: str) -> int:
+    try:
+        spec = json.loads(spec_json)
+        ext = Path(spec["in_path"]).suffix.lower()
+        if ext in VIDEO_EXTS:
+            return 45
+        if ext in AUDIO_EXTS:
+            return 20
+    except Exception:
+        pass
+    return 15
 
 
-@spaces.GPU(duration=60)
-def _gpu_decompress(*args, **kwargs):
-    return studio_srv.decompress_file(*args, **kwargs)
+@spaces.GPU(duration=_compress_duration)
+def _zero_compress_and_decode_json(spec_json: str) -> str:
+    spec = json.loads(spec_json)
+    in_path = Path(spec["in_path"])
+    omni_path = Path(spec["omni_path"])
+    job_dir = Path(spec["job_dir"])
 
+    comp = studio_srv.compress_file(
+        input_path=in_path,
+        output_path=omni_path,
+        quality=int(spec.get("quality", 16)),
+        target_kb=spec.get("target_kb"),
+        route_override=spec.get("route_override"),
+        photo_engine=spec.get("engine", "auto"),
+        prompt=spec.get("prompt", ""),
+    )
 
-@spaces.GPU(duration=60)
-def _gpu_inspect_image(job_id, job_dir, in_path, omni_path, payload):
-    return studio_srv._inspect_image_sync(job_id, job_dir, in_path, omni_path, payload)
+    # Pre-decode right inside this SAME single GPU allocation so /api/inspect needs 0 GPU calls!
+    dec_s = 0.0
+    if comp.media_type == "image":
+        dec = studio_srv.decompress_file(omni_path, job_dir / "decoded.png")
+        dec_s = float(dec.decode_seconds)
+    elif comp.media_type == "audio":
+        t0 = time.perf_counter()
+        cont = OmniContainer.load(omni_path)
+        full_dur_s = float(cont.header.duration_ms or 0) / 1000.0
+        est_wav, sr = studio_srv.decode_audio_container(cont, max_seconds=60.0 if full_dur_s > 65.0 else None)
+        studio_srv.save_audio_file(job_dir / "decoded.wav", est_wav, sr)
+        dec_s = round(time.perf_counter() - t0, 3)
+    elif comp.media_type == "video":
+        dec = studio_srv.decompress_file(omni_path, job_dir / "decoded.mp4")
+        dec_s = float(dec.decode_seconds)
 
-
-@spaces.GPU(duration=60)
-def _gpu_inspect_audio(job_id, job_dir, in_path, omni_path, payload):
-    return studio_srv._inspect_audio_sync(job_id, job_dir, in_path, omni_path, payload)
+    return json.dumps({
+        "media_type": comp.media_type,
+        "route": comp.route.name,
+        "router_reason": comp.router_reason,
+        "original_bytes": int(comp.original_bytes),
+        "omni_bytes": int(comp.omni_bytes),
+        "compression_ratio": float(comp.compression_ratio),
+        "encode_seconds": float(comp.encode_seconds),
+        "decode_seconds": float(dec_s),
+        "layer_breakdown": comp.layer_breakdown,
+        "extra": comp.extra,
+    })
 
 
 @spaces.GPU(duration=15)
-def _gpu_ping() -> str:
-    return "ready"
+def _zero_decompress_json(spec_json: str) -> str:
+    spec = json.loads(spec_json)
+    dec = studio_srv.decompress_file(
+        Path(spec["omni_path"]),
+        Path(spec["out_path"]),
+        scale=float(spec.get("scale", 1.0)),
+    )
+    return json.dumps({"decode_seconds": float(dec.decode_seconds)})
 
 
-studio_srv._run_gpu_compress = _gpu_compress
-studio_srv._run_gpu_decompress = _gpu_decompress
-studio_srv._run_gpu_inspect_image = _gpu_inspect_image
-studio_srv._run_gpu_inspect_audio = _gpu_inspect_audio
+def _call_local_gradio_zero(api_name: str, spec: dict[str, Any], req_headers: dict[str, str]) -> dict[str, Any]:
+    """Forward the visitor's real HF x-ip-token header into Gradio's ZeroGPU route."""
+    fwd_headers = {"Content-Type": "application/json"}
+    for hk in ("x-ip-token", "x-forwarded-for", "authorization", "cookie"):
+        for k, v in req_headers.items():
+            if k.lower() == hk and v:
+                fwd_headers[hk] = v
+                break
 
-# Mount minimal Gradio ZeroGPU bridge at /gradio so HF ZeroGPU SDK registers cleanly,
-# while FastAPI serves the exact .omni Studio UI & APIs at `/` and `/api/*`.
+    base = "http://127.0.0.1:7860/gradio/gradio_api/call"
+    req = urllib.request.Request(
+        f"{base}/{api_name}",
+        data=json.dumps({"data": [json.dumps(spec)]}).encode("utf-8"),
+        headers=fwd_headers,
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=30) as r:
+        ev = json.loads(r.read().decode("utf-8"))
+    event_id = ev["event_id"]
+
+    req2 = urllib.request.Request(f"{base}/{api_name}/{event_id}", headers=fwd_headers)
+    cur_event = ""
+    err_msg = ""
+    with urllib.request.urlopen(req2, timeout=180) as r2:
+        for raw in r2:
+            line = raw.decode("utf-8", "replace").strip()
+            if line.startswith("event:"):
+                cur_event = line[6:].strip()
+            elif line.startswith("data:"):
+                data_str = line[5:].strip()
+                if cur_event == "complete":
+                    arr = json.loads(data_str)
+                    return json.loads(arr[0])
+                if cur_event == "error":
+                    try:
+                        parsed = json.loads(data_str)
+                        err_msg = str(parsed.get("message") or parsed) if isinstance(parsed, dict) else str(parsed)
+                    except Exception:
+                        err_msg = data_str or "ZeroGPU execution failed"
+                    raise RuntimeError(err_msg)
+    raise RuntimeError(err_msg or "ZeroGPU worker closed without returning a result")
+
+
+def _hf_compress_request(
+    req_headers: dict[str, str],
+    job_dir: Path,
+    in_path: Path,
+    omni_path: Path,
+    quality: int,
+    target_kb: float | None,
+    route_override: str | None,
+    engine: str,
+    prompt: str,
+) -> tuple[CompressionResult, float]:
+    res = _call_local_gradio_zero(
+        "compress_job",
+        {
+            "job_dir": str(job_dir),
+            "in_path": str(in_path),
+            "omni_path": str(omni_path),
+            "quality": int(quality),
+            "target_kb": target_kb,
+            "route_override": route_override,
+            "engine": engine,
+            "prompt": prompt,
+        },
+        req_headers,
+    )
+    comp = CompressionResult(
+        output_path=omni_path,
+        media_type=res["media_type"],
+        route=OmniRoute[res["route"]],
+        router_reason=res["router_reason"],
+        original_bytes=res["original_bytes"],
+        omni_bytes=res["omni_bytes"],
+        compression_ratio=res["compression_ratio"],
+        encode_seconds=res["encode_seconds"],
+        layer_breakdown=res.get("layer_breakdown") or {},
+        extra=res.get("extra") or {},
+    )
+    return comp, float(res.get("decode_seconds", 0.0))
+
+
+def _hf_decompress_request(
+    req_headers: dict[str, str],
+    omni_path: Path,
+    out_path: Path,
+    scale: float,
+) -> None:
+    _call_local_gradio_zero(
+        "decompress_job",
+        {"omni_path": str(omni_path), "out_path": str(out_path), "scale": float(scale)},
+        req_headers,
+    )
+
+
+studio_srv._run_gpu_compress_request = _hf_compress_request
+studio_srv._run_gpu_decompress_request = _hf_decompress_request
+
+# Mounted Gradio ZeroGPU bridge at /gradio (receives forwarded x-ip-token headers cleanly)
 with gr.Blocks(title=".omni Studio ZeroGPU Engine") as _zero_bridge:
-    gr.Markdown("`.omni Studio` ZeroGPU backend active.")
-    _ping_btn = gr.Button("Check GPU")
-    _ping_out = gr.Textbox(label="Status")
-    _ping_btn.click(_gpu_ping, outputs=_ping_out)
+    _c_in = gr.Textbox()
+    _c_out = gr.Textbox()
+    _c_btn = gr.Button("compress")
+    _c_btn.click(_zero_compress_and_decode_json, inputs=_c_in, outputs=_c_out, api_name="compress_job")
+
+    _d_in = gr.Textbox()
+    _d_out = gr.Textbox()
+    _d_btn = gr.Button("decompress")
+    _d_btn.click(_zero_decompress_json, inputs=_d_in, outputs=_d_out, api_name="decompress_job")
 
 app = gr.mount_gradio_app(studio_srv.app, _zero_bridge, path="/gradio")
 

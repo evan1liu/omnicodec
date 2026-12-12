@@ -22,9 +22,10 @@ def get_device() -> torch.device:
 
 @lru_cache(maxsize=1)
 def _get_lpips_model() -> tuple[Any, torch.device]:
+    import os
     import lpips
 
-    device = get_device()
+    device = torch.device("cpu") if os.environ.get("OMNI_CPU_METRICS") == "1" else get_device()
     model = lpips.LPIPS(net="alex", verbose=False).to(device)
     model.eval()
     return model, device
@@ -84,7 +85,9 @@ def compute_lpips(img_a: Image.Image, img_b: Image.Image, max_side: int = 1024) 
         b = b.resize(new_sz, Image.Resampling.NEAREST)
     ta = _pil_to_lpips_tensor(a, device)
     tb = _pil_to_lpips_tensor(b, device)
-    return float(model(ta, tb).item())
+    use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+        return float(model(ta, tb).float().item())
 
 
 @torch.no_grad()

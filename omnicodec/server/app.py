@@ -23,7 +23,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from PIL import Image, ImageOps
@@ -55,9 +55,11 @@ app.add_middleware(
 )
 
 
-# Optional GPU dispatch hooks (wrapped with @spaces.GPU on Hugging Face ZeroGPU Spaces)
+# Optional GPU dispatch hooks (wrapped on Hugging Face ZeroGPU Spaces with x-ip-token attribution)
 _run_gpu_compress = compress_file
 _run_gpu_decompress = decompress_file
+_run_gpu_compress_request: Any = None
+_run_gpu_decompress_request: Any = None
 _run_gpu_inspect_image: Any = None
 _run_gpu_inspect_audio: Any = None
 
@@ -460,6 +462,7 @@ async def api_sync_checkpoint(file: UploadFile = File(...), filename: str = Form
 
 @app.post("/api/compress")
 async def api_compress(
+    request: Request,
     file: UploadFile = File(...),
     quality: int = Form(50),
     target_kb: float | None = Form(None),
@@ -507,16 +510,31 @@ async def api_compress(
     route_override = None if route.lower() in {"", "auto"} else route
 
     try:
-        comp = await run_in_threadpool(
-            _run_gpu_compress,
-            input_path=in_path,
-            output_path=omni_path,
-            quality=quality,
-            target_kb=target_kb if (target_kb and target_kb > 0) else None,
-            route_override=route_override,
-            photo_engine=engine,
-            prompt=prompt,
-        )
+        if _run_gpu_compress_request is not None:
+            comp, pre_dec_s = await run_in_threadpool(
+                _run_gpu_compress_request,
+                dict(request.headers),
+                job_dir,
+                in_path,
+                omni_path,
+                quality,
+                target_kb if (target_kb and target_kb > 0) else None,
+                route_override,
+                engine,
+                prompt,
+            )
+        else:
+            pre_dec_s = None
+            comp = await run_in_threadpool(
+                _run_gpu_compress,
+                input_path=in_path,
+                output_path=omni_path,
+                quality=quality,
+                target_kb=target_kb if (target_kb and target_kb > 0) else None,
+                route_override=route_override,
+                photo_engine=engine,
+                prompt=prompt,
+            )
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Compression failed: {exc}") from exc
 
@@ -536,6 +554,8 @@ async def api_compress(
         "extra": comp.extra,
         "preview_ready": False,
     }
+    if pre_dec_s is not None:
+        payload["decode_seconds"] = pre_dec_s
     (job_dir / "meta.json").write_text(
         json.dumps({"in_name": in_path.name, "omni_name": omni_path.name, "payload": payload}),
         encoding="utf-8",
@@ -743,7 +763,11 @@ def _inspect_image_sync(
     omni_bytes = int(payload["omni_bytes"])
     original_bytes = int(payload["original_bytes"])
     decoded_path = job_dir / "decoded.png"
-    dec = decompress_file(omni_path, decoded_path)
+    if decoded_path.exists() and decoded_path.stat().st_size > 0 and payload.get("decode_seconds") is not None:
+        dec_seconds = float(payload["decode_seconds"])
+    else:
+        dec = decompress_file(omni_path, decoded_path)
+        dec_seconds = dec.decode_seconds
     orig_raw = ImageOps.exif_transpose(Image.open(in_path))
     dec_raw = Image.open(decoded_path)
     has_alpha = bool(payload.get("extra", {}).get("has_alpha", False))
@@ -767,8 +791,8 @@ def _inspect_image_sync(
     dec_icc = dec_raw.info.get("icc_profile")
 
     def _save_previews() -> None:
-        o_kw: dict[str, Any] = {"compress_level": 6}
-        d_kw: dict[str, Any] = {"compress_level": 6}
+        o_kw: dict[str, Any] = {"compress_level": 1}
+        d_kw: dict[str, Any] = {"compress_level": 1}
         if orig_icc:
             o_kw["icc_profile"] = orig_icc
         if dec_icc:
@@ -810,7 +834,7 @@ def _inspect_image_sync(
 
     return {
         "preview_ready": True,
-        "decode_seconds": dec.decode_seconds,
+        "decode_seconds": dec_seconds,
         "width": orig_img.width,
         "height": orig_img.height,
         "svg_download_url": None,
@@ -844,10 +868,14 @@ def _inspect_audio_sync(
     cont = OmniContainer.load(omni_path)
     full_dur_s = float(cont.header.duration_ms or 0) / 1000.0
     preview_only = full_dur_s > 65.0
-    est_wav, sr = decode_audio_container(cont, max_seconds=60.0 if preview_only else None)
     decoded_path = job_dir / "decoded.wav"
-    save_audio_file(decoded_path, est_wav, sr)
-    dec_s = round(time.perf_counter() - t_d0, 3)
+    if decoded_path.exists() and decoded_path.stat().st_size > 0 and payload.get("decode_seconds") is not None:
+        est_wav, sr = load_audio_file(decoded_path, target_sr=None, preserve_stereo=True)
+        dec_s = float(payload["decode_seconds"])
+    else:
+        est_wav, sr = decode_audio_container(cont, max_seconds=60.0 if preview_only else None)
+        save_audio_file(decoded_path, est_wav, sr)
+        dec_s = round(time.perf_counter() - t_d0, 3)
     ref_wav, _ = load_audio_file(
         in_path, target_sr=sr, preserve_stereo=True, max_seconds=60.0 if preview_only else None
     )
@@ -890,7 +918,11 @@ async def _build_inspection_payload(
 
     elif media_type == "video":
         decoded_path = job_dir / "decoded.mp4"
-        dec = await run_in_threadpool(_run_gpu_decompress, omni_path, decoded_path)
+        if decoded_path.exists() and decoded_path.stat().st_size > 0 and payload.get("decode_seconds") is not None:
+            vid_dec_s = float(payload["decode_seconds"])
+        else:
+            dec = await run_in_threadpool(_run_gpu_decompress, omni_path, decoded_path)
+            vid_dec_s = dec.decode_seconds
         orig_media_name = in_path.name
         if in_path.suffix.lower() == ".gif":
             # Browser <video> elements cannot play .gif — transcode original GIF losslessly to H.264 preview
@@ -915,7 +947,7 @@ async def _build_inspection_payload(
         payload.update(
             {
                 "preview_ready": True,
-                "decode_seconds": dec.decode_seconds,
+                "decode_seconds": vid_dec_s,
                 "original_media_url": f"/api/files/{job_id}/{urllib.parse.quote(orig_media_name, safe='')}",
                 "decoded_media_url": f"/api/files/{job_id}/{decoded_path.name}",
             }
@@ -925,7 +957,7 @@ async def _build_inspection_payload(
 
 
 @app.post("/api/decompress")
-async def api_decompress(file: UploadFile = File(...), scale: float = Form(1.0)) -> FileResponse:
+async def api_decompress(request: Request, file: UploadFile = File(...), scale: float = Form(1.0)) -> FileResponse:
     job_id = uuid.uuid4().hex[:12]
     job_dir = SESSION_DIR / job_id
     job_dir.mkdir(parents=True, exist_ok=True)
@@ -940,7 +972,10 @@ async def api_decompress(file: UploadFile = File(...), scale: float = Form(1.0))
         ext = {"image": ".png", "audio": ".wav", "video": ".mp4"}.get(info["media_type"], ".bin")
         mime = {"image": "image/png", "audio": "audio/wav", "video": "video/mp4"}.get(info["media_type"], "application/octet-stream")
         out_path = job_dir / f"decoded{ext}"
-        await run_in_threadpool(_run_gpu_decompress, omni_path, out_path, scale=safe_scale)
+        if _run_gpu_decompress_request is not None:
+            await run_in_threadpool(_run_gpu_decompress_request, dict(request.headers), omni_path, out_path, safe_scale)
+        else:
+            await run_in_threadpool(_run_gpu_decompress, omni_path, out_path, scale=safe_scale)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Decompression failed: {exc}") from exc
     return FileResponse(
