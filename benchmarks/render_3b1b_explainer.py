@@ -1,2634 +1,1551 @@
-#!/usr/bin/env python
-"""
-How OmniCodec works -- a 3Blue1Brown / Welch Labs style explainer, rendered end to end.
+#!/usr/bin/env python3
+"""OmniCodec • How much does a stripe cost?
 
-    python benchmarks/render_3b1b_explainer.py --stage all            # neural -> tts -> render -> assemble -> verify
-    python benchmarks/render_3b1b_explainer.py --stage neural          # real codec data (re-execs with the repo .venv)
-    python benchmarks/render_3b1b_explainer.py --stage render -q l --chapters 2 4   # quick 480p layout pass
+    /tmp/explainer_venv/bin/python benchmarks/render_3b1b_explainer.py --stage render -q l
+    /tmp/explainer_venv/bin/python benchmarks/render_3b1b_explainer.py --stage all -q h
 
-Output: x_demo_videos/04_how_omnicodec_works_3b1b.mp4 (1920x1080, 30 fps, H.264 yuv420p +faststart,
-AAC 192 kbps 48 kHz stereo).
-
-One idea carries the whole video: compression = prediction.  The better a network predicts the next piece
-of a file, the fewer bits it takes to record the surprise (bits = -log2 p).  The same picture -- a predictor's
-bet laid out as slices of a [0, 1] ruler -- is reused for pixels (ch1), image latents (ch2), audio tokens (ch3),
-video residuals (ch4) and cross-platform determinism (ch5).
-
-Rules this renderer enforces:
-  * every visible mobject stays inside x in [-6.55, 6.55], y in [-3.55, 3.55] on EVERY frame, and no two
-    Text/MathTex mobjects ever overlap -- `check_layout()` raises on any violation;
-  * every number on screen is read from models/*.metrics.json, benchmark_results/full_audit_57.json or is
-    measured fresh by the `neural` stage on public-domain / CC0 media (Wikimedia Commons, see MANIFEST.json);
-  * scratch lives in /tmp/omnicodec_3b1b_v3; the only repo outputs are this file and the mp4.
+Manim CE (Cairo), FFmpeg and edge-tts. Both sizes use the same 30 fps timeline.
+The first run fetches two pinned NPS photographs and synthesizes the public
+script. --voice local uses macOS speech instead. No model or dataset imports.
+All outputs, including 04_how_omnicodec_works_3b1b.mp4, stay inside WORK.
 """
 from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import math
 import os
+import statistics
 import subprocess
 import sys
-import time
+from functools import lru_cache
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
-WORK = Path("/tmp/omnicodec_3b1b_v3")
-ASSETS = WORK / "assets"
-SRC_DIR = ASSETS / "dl"                    # downloaded CC0 / public-domain sources (+ MANIFEST.json)
-NEU = ASSETS / "neural"                  # measured codec data (json + png + wav)
-VOICE_DIR = WORK / "voice"
-VERIFY_DIR = Path("/tmp/verify_3b1b_v3")
-OUT_MP4 = REPO / "x_demo_videos" / "04_how_omnicodec_works_3b1b.mp4"
-VENV_BIN = Path("/tmp/explainer_venv/bin")
-REPO_PY = REPO / ".venv" / "bin" / "python"
-FFMPEG = "/opt/homebrew/bin/ffmpeg"
-FFPROBE = "/opt/homebrew/bin/ffprobe"
-ENV_PATH = "/Library/TeX/texbin:/opt/homebrew/bin:" + os.environ.get("PATH", "")
-
-SR = 48000
-FPS = 30
-TTS_VOICE = "en-US-AndrewMultilingualNeural"
-TTS_RATE = "-6%"
-
-# Palette: matte slate canvas, ivory type, three calm accents.  No neon / dark-green glow anywhere.
-BG = "#0A0D14"
-IVORY = "#F4F1EA"
-MUTED = "#9DA3AF"
-FAINT = "#5B6270"
-RULE = "#2A303C"
-SKY = "#4CC9F0"       # prediction / probability
-AMBER = "#F5B74F"     # bits / cost
-VIOLET = "#A78BFA"    # neural networks
-ROSE = "#F27A7A"      # surprise / failure
-SANS = "Avenir Next"
-MONO = "Menlo"
-
-# Safe area (Manim units; frame is 14.222 x 8)
-SAFE_X = 6.55
-SAFE_Y = 3.55
-
-
-# ---------------------------------------------------------------- small utils
-def run(cmd, **kw):
-    env = dict(os.environ, PATH=ENV_PATH)
-    return subprocess.run([str(c) for c in cmd], check=True, env=env, **kw)
-
-
-def ffprobe_duration(path) -> float:
-    out = subprocess.run(
-        [FFPROBE, "-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1", str(path)],
-        check=True, capture_output=True, text=True,
-    ).stdout.strip()
-    return float(out)
-
-
-def load_json(path):
-    return json.loads(Path(path).read_text())
-
-
-def dump_json(path, obj):
-    Path(path).parent.mkdir(parents=True, exist_ok=True)
-    Path(path).write_text(json.dumps(obj, indent=1))
-
-
-# =====================================================================================================
-# STAGE: NEURAL  (runs inside the repo .venv: torch + omnicodec, read-only use of the library)
-# =====================================================================================================
-def _neural_setup():
-    os.chdir(REPO)                      # omnicodec resolves models/ relative to the repo root
-    if str(REPO) not in sys.path:
-        sys.path.insert(0, str(REPO))
-    NEU.mkdir(parents=True, exist_ok=True)
-
-
-def _src(key: str) -> Path:
-    man = load_json(SRC_DIR / "MANIFEST.json")
-    return Path(man[key]["path"])
-
-
-def _save_png(arr, path):
-    from PIL import Image
-    Image.fromarray(arr).save(path, optimize=True)
-
-
-def _enc_still(img, fmt: str, q: int) -> bytes:
-    import io
-    b = io.BytesIO()
-    if fmt == "JPEG":
-        img.save(b, format="JPEG", quality=q, optimize=True, progressive=True)
-    elif fmt == "WEBP":
-        img.save(b, format="WEBP", quality=q, method=6)
-    else:
-        img.save(b, format="AVIF", quality=q, speed=4)
-    return b.getvalue()
-
-
-def _encode_best_under(img, fmt: str, max_bytes: int):
-    """Largest-quality JPEG / WebP / AVIF whose size is <= max_bytes (best effort for the baseline)."""
-    import io
-    from PIL import Image
-    lo, hi, best = 1, 100, None
-    while lo <= hi:
-        mid = (lo + hi) // 2
-        raw = _enc_still(img, fmt, mid)
-        if len(raw) <= max_bytes:
-            best = (mid, raw)
-            lo = mid + 1
-        else:
-            hi = mid - 1
-    if best is None:
-        best = (1, _enc_still(img, fmt, 1))
-    q, raw = best
-    return q, raw, Image.open(io.BytesIO(raw)).convert("RGB")
-
-
-def _encode_to_lpips(img, fmt: str, target_lpips: float, lpips_fn):
-    """Smallest file (bisection on quality) whose LPIPS <= target: the matched-quality size."""
-    import io
-    from PIL import Image
-    lo, hi, best = 1, 100, None
-    while lo <= hi:
-        mid = (lo + hi) // 2
-        raw = _enc_still(img, fmt, mid)
-        lp = lpips_fn(img, Image.open(io.BytesIO(raw)).convert("RGB"))
-        if lp <= target_lpips:
-            best = (mid, len(raw), lp)
-            hi = mid - 1
-        else:
-            lo = mid + 1
-    return best                          # (q, bytes, lpips) or None if even q=100 cannot reach it
-
-
-PHOTO_KEY = "balloon_bluesky"            # hook, chapter 1 and chapter 2 all follow one CC0 photo
-PHOTO_SIZE = (1800, 1200)
-
-
-def neural_photo():
-    """Hook + chapters 1-2 on one CC0 photo: the real production .omni, a real pixel strip, real predictor
-    statistics, the real MS-ILLM latent (hyperprior vs checkerboard bits) and matched-byte / matched-quality
-    JPEG / WebP / AVIF baselines."""
-    import numpy as np
-    import torch
-    from PIL import Image
-    from omnicodec.engine import compress_file, decompress_file
-    from omnicodec.metrics import compute_lpips, compute_psnr, compute_ssim, get_device
-    from omnicodec.neural.msillm import MAX_LATENT_SYM, OmniMSILLMCodec, find_or_download_msillm
-    from omnicodec.neural.photo_prior_msillm import OmniPhotoPriorMSILLM, find_msillm_photo_prior_checkpoint
-
-    out = {"key": PHOTO_KEY}
-    src = Image.open(_src(PHOTO_KEY)).convert("RGB")
-    im = src.resize(PHOTO_SIZE, Image.LANCZOS)
-    W, H = PHOTO_SIZE
-    orig_p, omni_p, dec_p = NEU / "photo_orig.png", NEU / "photo.omni", NEU / "photo_omni.png"
-    im.save(orig_p, optimize=True)
-    t0 = time.time()
-    r = compress_file(orig_p, omni_p, quality=50)
-    out["enc_s"] = round(time.time() - t0, 2)
-    t0 = time.time()
-    decompress_file(omni_p, dec_p)
-    out["dec_s"] = round(time.time() - t0, 2)
-    extra = {k: str(v)[:200] for k, v in (getattr(r, "extra", None) or {}).items() if k != "router_features"}
-    out.update({"w": W, "h": H, "png_bytes": orig_p.stat().st_size, "omni_bytes": omni_p.stat().st_size,
-                "raw_bytes": W * H * 3, "source_jpeg_bytes": _src(PHOTO_KEY).stat().st_size,
-                "route": str(getattr(r, "route", "")), "extra": extra})
-    assert (
-        extra.get("msillm_tier") in ("0.14bpp", "0.3bpp")
-        or str(extra.get("pure_neural_v3", "")).lower() == "true"
-        or extra.get("engine") == "omni-image-v3"
-    ), f"engine did not take the neural path: {extra}"
-    nbytes = out["omni_bytes"]
-    out["ratio_vs_png"] = out["png_bytes"] / nbytes
-    out["ratio_vs_raw"] = out["raw_bytes"] / nbytes
-    out["bpp"] = nbytes * 8 / (W * H)
-    dec = Image.open(dec_p).convert("RGB")
-    out["omni"] = {"lpips": compute_lpips(im, dec), "psnr": compute_psnr(im, dec), "ssim": compute_ssim(im, dec)}
-    a = np.asarray(im).astype(np.int32)
-
-    # --- MED (LOCO-I) predictor residual statistics, all three channels
-    ents = []
-    for c in range(3):
-        x = a[:, :, c]
-        A, B, C = x[1:, :-1], x[:-1, 1:], x[:-1, :-1]
-        pred = np.where(C >= np.maximum(A, B), np.minimum(A, B),
-                        np.where(C <= np.minimum(A, B), np.maximum(A, B), A + B - C))
-        res = (x[1:, 1:] - pred).ravel()
-        h = np.bincount(res + 255, minlength=511).astype(np.float64)
-        p = h[h > 0] / h.sum()
-        ents.append(float(-(p * np.log2(p)).sum()))
-    out["med_entropy_bits"] = ents
-    out["med_entropy_mean"] = float(np.mean(ents))
-
-    # --- A real six-pixel strip (blue channel): five calm sky pixels, then the balloon's edge
-    blue = a[:, :, 2]
-    best = None
-    for y in range(int(H * 0.45), int(H * 0.72)):
-        for x in range(int(W * 0.35), int(W * 0.62)):
-            sky = blue[y, x - 5:x]
-            drop = int(blue[y, x - 1]) - int(blue[y, x])
-            if sky.min() > 150 and np.ptp(sky) <= 2 and drop >= 90:
-                score = drop - abs(y - H * 0.6) * 0.05
-                if best is None or score > best[0]:
-                    best = (score, y, x)
-    assert best is not None, "no sky->edge strip found"
-    _, y, x = best
-    strip = [[int(v) for v in a[y, xx]] for xx in range(x - 5, x + 1)]   # 4 known + next (sky) + edge
-    out["strip"] = {"y": int(y), "x0": int(x - 5), "rgb": strip, "blue": [s[2] for s in strip]}
-    print("[neural] photo", json.dumps({k: v for k, v in out.items() if k not in ("extra",)}), flush=True)
-
-    # --- Matched bytes: every baseline gets its best quality that fits in the same byte budget.
-    #     Baselines carry no metadata (Pillow's AVIF writer would otherwise copy ~16 KB of source EXIF/XMP),
-    #     while the .omni total still includes its 3 KB ICC profile -- a conservative comparison.
-    im = im.copy()
-    im.info = {}
-    out["matched_bytes"] = {}
-    for fmt in ("JPEG", "WEBP", "AVIF"):
-        q, raw, img = _encode_best_under(im, fmt, nbytes)
-        img.save(NEU / f"photo_{fmt.lower()}.png")
-        out["matched_bytes"][fmt] = {"q": q, "bytes": len(raw), "lpips": compute_lpips(im, img),
-                                     "psnr": compute_psnr(im, img), "ssim": compute_ssim(im, img)}
-    # --- Matched quality: the smallest baseline file whose LPIPS is as good as .omni's.
-    out["matched_quality"] = {}
-    for fmt in ("JPEG", "WEBP", "AVIF"):
-        best_q = _encode_to_lpips(im, fmt, out["omni"]["lpips"], compute_lpips)
-        out["matched_quality"][fmt] = None if best_q is None else {
-            "q": best_q[0], "bytes": best_q[1], "lpips": best_q[2], "x_omni": best_q[1] / nbytes}
-    print("[neural] photo codecs", json.dumps({k: out[k] for k in ("omni", "matched_bytes", "matched_quality")}), flush=True)
-
-    # --- Latent anatomy: the same tier the engine chose, stock MS-ILLM vs + our checkerboard prior
-    tier = extra.get("msillm_tier", "0.3bpp")
-    dev = get_device()
-    codec = OmniMSILLMCodec.from_checkpoint(find_or_download_msillm(tier), device=dev, tier=None)
-    prior = OmniPhotoPriorMSILLM.load_checkpoint(find_msillm_photo_prior_checkpoint(tier), use_fp64=False)
-    with torch.no_grad():
-        xt = torch.from_numpy(np.asarray(im, dtype=np.float32) / 255.0).permute(2, 0, 1).unsqueeze(0).to(dev)
-        x_pad, oh, ow = codec._pad_to_64(xt)
-        y_dev = codec.encoder(x_pad)
-        z_dev = codec.hyper_analysis(y_dev)
-        yv = y_dev.float().cpu()
-        _, z_hat = codec.hyper_bottleneck.compress(z_dev.float().cpu())
-        means64, scales64 = codec._run_hyper_synth_fp64(z_hat)
-        r_hat = torch.round(yv.double() - means64).clamp(-MAX_LATENT_SYM, MAX_LATENT_SYM)
-        bits_base = OmniPhotoPriorMSILLM.discretized_gaussian_bits(r_hat, torch.zeros_like(r_hat), scales64)
-        dmu, psc = prior.forward_params(r_hat.float(), means64.float(), scales64.float())
-        bits_prior = OmniPhotoPriorMSILLM.discretized_gaussian_bits(r_hat, dmu.double(), psc.double())
-        codec.photo_prior = None
-        stock_stream, stock_info = codec.compress_pil(im)
-        codec.photo_prior = prior
-        prior_stream, prior_info = codec.compress_pil(im)
-    bb = bits_base[0].float().numpy()
-    bp = bits_prior[0].float().numpy()
-    rh = r_hat[0].numpy().astype(np.int32)
-    C, h, w = rh.shape
-    n_msillm = sum(p.numel() for n, p in codec.named_parameters()
-                   if not n.startswith(("photo_prior", "_mean_cpu64", "_scale_cpu64")))   # skip CPU twins
-    out["latent"] = {
-        "tier": tier, "C": C, "h": h, "w": w, "n": int(rh.size),
-        "params_msillm_M": round(n_msillm / 1e6, 1),
-        "params_prior_M": round(sum(p.numel() for p in prior.parameters()) / 1e6, 2),
-        "frac_zero": float(np.mean(rh == 0)),
-        "frac_p99_base": float(np.mean(bb < -math.log2(0.99))),
-        "frac_p95_base": float(np.mean(bb < -math.log2(0.95))),
-        "frac_p95_prior": float(np.mean(bp < -math.log2(0.95))),
-        "bits_base_total": float(bb.sum()), "bits_prior_total": float(bp.sum()),
-        "est_savings_pct": float(100 * (1 - bp.sum() / bb.sum())),
-        "stock_bytes": len(stock_stream), "prior_bytes": len(prior_stream),
-        "real_savings_pct": float(100 * (1 - len(prior_stream) / len(stock_stream))),
-        "stock_bpp": stock_info["bpp"], "prior_bpp": prior_info["bpp"],
-    }
-    np.save(NEU / "photo_bits_base.npy", bb.sum(0))
-    np.save(NEU / "photo_bits_prior.npy", bp.sum(0))
-    # full per-integer arrays: chapter 1 picks a real row of six latents (and the network's real bets) from these
-    np.save(NEU / "photo_rhat.npy", rh.astype(np.int16))
-    np.save(NEU / "photo_bits_base_full.npy", bb.astype(np.float32))
-    np.save(NEU / "photo_bits_prior_full.npy", bp.astype(np.float32))
-    np.save(NEU / "photo_sigma_base_full.npy", scales64[0].float().numpy())
-    out["latent"]["y_bytes"] = int(extra.get("y_bytes", 0))
-    out["latent"]["z_bytes"] = int(extra.get("z_bytes", 0))
-    out["latent"]["icc_bytes"] = 3144 if "icc_profile_bytes': 3144" in extra.get("edge_flags", "") else None
-    out["latent"]["blind_bits_per_int"] = math.log2(2 * MAX_LATENT_SYM + 1)
-    var = rh.reshape(C, -1).std(1)
-    chans = [int(c) for c in np.argsort(-var)[:4]]
-    out["latent"]["show_channels"] = chans
-    np.save(NEU / "photo_latent_channels.npy", (r_hat + means64)[0].float().numpy()[chans])
-    np.save(NEU / "photo_rhat_c0.npy", rh[chans[0]])
-
-    # A real 6x6 patch (strongest channel) where the checkerboard context helps most.
-    c0 = chans[0]
-    best = None
-    for yy in range(1, h - 7):
-        for xx in range(1, w - 7):
-            win = rh[c0, yy:yy + 6, xx:xx + 6]
-            if np.count_nonzero(win) < 10 or np.abs(win).max() > 9:
-                continue
-            gain = float(bb[c0, yy:yy + 6, xx:xx + 6].sum() - bp[c0, yy:yy + 6, xx:xx + 6].sum())
-            if best is None or gain > best[0]:
-                best = (gain, yy, xx)
-    _, py, px = best
-    sl = (c0, slice(py, py + 6), slice(px, px + 6))
-    patch = {
-        "channel": c0, "y": int(py), "x": int(px), "gain_bits": round(best[0], 3),
-        "r": rh[sl].tolist(),
-        "base_sigma": scales64[0][sl].numpy().round(3).tolist(),
-        "prior_mu": dmu[0].double()[sl].numpy().round(3).tolist(),
-        "prior_sigma": psc[0].double()[sl].numpy().round(3).tolist(),
-        "bits_base": bb[sl].round(3).tolist(),
-        "bits_prior": bp[sl].round(3).tolist(),
-    }
-    cand = []
-    for i in range(6):
-        for j in range(6):
-            if (py + i + px + j) % 2 == 1 and patch["r"][i][j] != 0:
-                cand.append((patch["bits_base"][i][j] - patch["bits_prior"][i][j], i, j))
-    cand.sort(reverse=True)
-    patch["featured"] = [cand[0][1], cand[0][2]] if cand else [1, 2]
-    out["patch"] = patch
-    dump_json(NEU / "photo.json", out)
-    print("[neural] photo latent", json.dumps(out["latent"]), "patch", json.dumps(patch)[:700], flush=True)
-    return out
-
-
-def _rans_tables(sigma: float, L: int, scale_bits: int = 16):
-    """Cumulative integer counts for a zero-mean discretized Gaussian over symbols [-L, L] (every count >= 1)."""
-    n = 2 * L + 1
-    free = (1 << scale_bits) - n
-    lo = 0.5 * math.erfc((L + 0.5) / (sigma * math.sqrt(2.0)))
-    span = 1.0 - 2.0 * lo
-    cum = [0] * (n + 1)
-    for j in range(1, n):
-        f = (0.5 * math.erfc(-(-L - 0.5 + j) / (sigma * math.sqrt(2.0))) - lo) / span
-        cum[j] = j + int(math.floor(f * free))
-    cum[n] = 1 << scale_bits
-    return cum
-
-
-def _rans_encode(syms, sigmas, L):
-    """Textbook byte-wise rANS (32-bit state, 16-bit probabilities) driven by float-computed count tables."""
-    RANS_L = 1 << 23
-    x, out = RANS_L, bytearray()
-    cache = {}
-    for s, sg in zip(reversed(syms), reversed(sigmas)):
-        cum = cache.get(sg)
-        if cum is None:
-            cum = cache[sg] = _rans_tables(sg, L)
-        k = s + L
-        start, freq = cum[k], cum[k + 1] - cum[k]
-        x_max = ((RANS_L >> 16) << 8) * freq
-        while x >= x_max:
-            out.append(x & 0xFF)
-            x >>= 8
-        x = ((x // freq) << 16) + (x % freq) + start
-    for _ in range(4):
-        out.append(x & 0xFF)
-        x >>= 8
-    return bytes(reversed(out))
-
-
-def _rans_decode(data, sigmas, L):
-    import bisect
-    RANS_L = 1 << 23
-    pos = 0
-    x = 0
-    for _ in range(4):
-        x = (x << 8) | data[pos]
-        pos += 1
-    res = []
-    cache = {}
-    for sg in sigmas:
-        cum = cache.get(sg)
-        if cum is None:
-            cum = cache[sg] = _rans_tables(sg, L)
-        slot = x & 0xFFFF
-        k = bisect.bisect_right(cum, slot) - 1
-        res.append(k - L)
-        x = (cum[k + 1] - cum[k]) * (x >> 16) + slot - cum[k]
-        while x < RANS_L:
-            x = (x << 8) | (data[pos] if pos < len(data) else 0)
-            pos += 1
-    return res
-
-
-def neural_desync():
-    """Chapter 5: a real cross-device desync.  The hyperprior's sigma for every latent integer is computed twice --
-    once on the CPU and once on the GPU (Apple MPS), both float32 -- then turned into 16-bit integer counts with
-    float math and run through a textbook rANS coder.  Encode with the CPU's counts, decode with the GPU's."""
-    import copy
-    import numpy as np
-    import torch
-    from PIL import Image
-    from omnicodec.metrics import get_device
-    from omnicodec.neural.entropy import quantize_scales_deterministic
-    from omnicodec.neural.msillm import MAX_LATENT_SYM, OmniMSILLMCodec, find_or_download_msillm
-
-    out = {}
-    im = Image.open(NEU / "photo_orig.png").convert("RGB").resize((768, 512), Image.LANCZOS)
-    dev = get_device()
-    codec = OmniMSILLMCodec.from_checkpoint(find_or_download_msillm("0.3bpp"), device=dev, tier=None)
-    with torch.no_grad():
-        x = torch.from_numpy(np.asarray(im, dtype=np.float32) / 255.0).permute(2, 0, 1).unsqueeze(0).to(dev)
-        x_pad, oh, ow = codec._pad_to_64(x)
-        y = codec.encoder(x_pad).float().cpu()
-        z = codec.hyper_analysis(y.to(dev)).float().cpu()
-        _, z_hat = codec.hyper_bottleneck.compress(z)
-        means64, _ = codec._run_hyper_synth_fp64(z_hat)
-        s_cpu = codec._scale_cpu64(z_hat.float()).double().clamp(0.11, 25.0)               # machine A: CPU
-        gpu_mod = copy.deepcopy(codec.hyper_synthesis_scale).float().to(dev).eval()
-        s_gpu = gpu_mod(z_hat.float().to(dev)).cpu().double().clamp(0.11, 25.0)            # machine B: GPU
-        r_hat = torch.round(y.double() - means64).clamp(-MAX_LATENT_SYM, MAX_LATENT_SYM)
-    C, h, w = r_hat.shape[1:]
-    # spatial-major order (row by row, all channels of a position together) so a desync shows up as a boundary
-    order = lambda t: t[0].permute(1, 2, 0).reshape(-1)
-    syms = order(r_hat).numpy().astype(np.int64)
-    L = int(max(8, np.abs(syms).max()))
-    sa = [float(v) for v in order(s_cpu).numpy()]
-    sb = [float(v) for v in order(s_gpu).numpy()]
-    rel = np.abs(np.array(sa) - np.array(sb)) / np.array(sa)
-    out.update({"n_symbols": int(syms.size), "L": L, "latent_hw": [int(h), int(w)], "C": int(C),
-                "n_sigma_differ": int(np.sum(rel > 0)), "max_rel_diff": float(rel.max()),
-                "median_rel_diff": float(np.median(rel[rel > 0])) if np.any(rel > 0) else 0.0})
-    t0 = time.time()
-    blob = _rans_encode([int(v) for v in syms], sa, L)
-    dec_a = np.array(_rans_decode(blob, sa, L))
-    dec_b = np.array(_rans_decode(blob, sb, L))
-    out["rans_s"] = round(time.time() - t0, 1)
-    out["bytes"] = len(blob)
-    out["same_machine_exact"] = bool(np.array_equal(dec_a, syms))
-    wrong = np.nonzero(dec_b != syms)[0]
-    out["first_wrong"] = int(wrong[0]) if len(wrong) else -1
-    out["first_wrong_row"] = int(wrong[0] // (w * C)) if len(wrong) else -1
-    out["frac_wrong"] = float(len(wrong) / syms.size)
-    # tables differ?  count how many of the distinct sigmas produce different integer tables
-    diff_tables = sum(1 for a_, b_ in zip(sa[:20000], sb[:20000]) if a_ != b_ and _rans_tables(a_, L) != _rans_tables(b_, L))
-    out["tables_differ_in_first_20k"] = int(diff_tables)
-    # with the fixed 64-entry sigma table both machines snap to identical values
-    ta = quantize_scales_deterministic(s_cpu)
-    tb = quantize_scales_deterministic(s_gpu)
-    out["snapped_identical"] = bool(np.array_equal(ta, tb))
-    out["snapped_mismatch"] = int(np.sum(ta != tb))
-
-    def render(sym_spatial):
-        rr = torch.from_numpy(np.asarray(sym_spatial, dtype=np.float64).reshape(h, w, C)).permute(2, 0, 1).unsqueeze(0)
-        with torch.no_grad():
-            rec = codec.decoder((rr + means64).float().to(dev))[:, :, :oh, :ow].clamp(0, 1)
-        return (rec[0].permute(1, 2, 0).cpu().numpy() * 255).round().astype(np.uint8)
-
-    _save_png(render(dec_a), NEU / "desync_ok.png")
-    _save_png(render(dec_b), NEU / "desync_bad.png")
-
-    # A real float32 summation-order example: eight probabilities summed left-to-right vs as a GPU-style tree.
-    rng = np.random.default_rng(7)
-    found = None
-    for _ in range(50000):
-        v = np.round(rng.dirichlet(np.ones(8)), 3).astype(np.float32)
-        seq = np.float32(0)
-        for t in v:
-            seq = np.float32(seq + t)
-        tree = v.copy()
-        while len(tree) > 1:
-            tree = (tree[0::2] + tree[1::2]).astype(np.float32)
-        if seq != tree[0]:
-            found = (v, seq, tree[0])
-            break
-    v, seq, tree = found
-    out["fsum"] = {"values": [f"{t:.3f}" for t in v], "sequential": f"{seq:.9f}", "tree": f"{tree:.9f}",
-                   "seq_hex": hex(int(np.float32(seq).view(np.uint32))),
-                   "tree_hex": hex(int(np.float32(tree).view(np.uint32))),
-                   "ulps": int(abs(int(np.float32(seq).view(np.int32)) - int(np.float32(tree).view(np.int32))))}
-    dump_json(NEU / "desync.json", out)
-    print("[neural] desync", json.dumps(out), flush=True)
-    return out
-
-
-AUDIO_T0, AUDIO_T1 = 2.0, 16.0           # Figaro overture: pianissimo strings, then the forte tutti at ~8.7 s
-LISTEN_T0, LISTEN_T1 = 5.0, 10.6         # the "listen" clip (quiet strings into the tutti entrance)
-
-
-def _token_bits(prior, codes, chunk=512):
-    """Exact per-token cost (-log2 of the coder's dyadic probability) of a (Q, T) DAC token grid."""
-    import numpy as np
-    import torch
-    from omnicodec.neural.audio_prior_dac import STAGES
-    Q, T = codes.shape
-    bits = np.zeros((Q, T), dtype=np.float64)
-    dev = next(prior.parameters()).device
-    with torch.no_grad():
-        for c0 in range(0, T, chunk):
-            sub = codes[:, c0:c0 + chunk].astype(np.int64)
-            t = torch.from_numpy(sub).unsqueeze(0).to(dev)
-            tl = sub.shape[1]
-            for s_idx, (qs, qe, _tm, tr) in enumerate(STAGES):
-                if qs >= min(qe, Q) or tr >= tl:
-                    continue
-                known = prior.build_masked_input_for_stage(t, s_idx)
-                preds, t_idxs = prior.predict_stage_logits(known, s_idx, num_q=Q)
-                for q, logits in preds:
-                    probs = prior._quantize_probs_tensor(logits[0])
-                    pt = probs[np.arange(len(t_idxs)), sub[q, t_idxs]].astype(np.float64)
-                    bits[q, c0 + t_idxs] = -np.log2(pt)
-    return bits
-
-
-def neural_audio():
-    """Chapter 3 on a public-domain Musopen recording (Figaro overture): production .omni, the DAC token grid,
-    per-token bits under the shipping stage-1 prior and under the joint-trained v2 prototype."""
-    import numpy as np
-    import soundfile as sf
-    import torch
-    from omnicodec.codecs import audio as A
-    from omnicodec.engine import compress_file, decompress_file
-    from omnicodec.neural.audio_prior_dac import OmniAudioPriorDAC44k, find_dac44k_prior_checkpoint
-
-    out = {}
-    src = _src("audio_figaro")
-    info = sf.info(str(src))
-    x, sr = sf.read(str(src), start=int(AUDIO_T0 * info.samplerate), stop=int(AUDIO_T1 * info.samplerate),
-                    dtype="float32", always_2d=True)
-    ex_flac = NEU / "figaro_excerpt.flac"
-    sf.write(ex_flac, x, sr, subtype=info.subtype, format="FLAC")      # the "original file" (same format as source)
-    ex_wav16 = NEU / "figaro_excerpt_16bit.wav"
-    sf.write(ex_wav16, x, sr, subtype="PCM_16")                        # context: plain CD-style WAV
-    out.update({"src_sr": sr, "src_subtype": info.subtype, "t0": AUDIO_T0, "t1": AUDIO_T1,
-                "flac_bytes": ex_flac.stat().st_size, "wav16_bytes": ex_wav16.stat().st_size})
-    omni_p, dec_p = NEU / "figaro.omni", NEU / "figaro_omni.wav"
-    t0 = time.time()
-    r = compress_file(ex_flac, omni_p, quality=50)
-    out["enc_s"] = round(time.time() - t0, 2)
-    decompress_file(omni_p, dec_p)
-    dur = AUDIO_T1 - AUDIO_T0
-    out["omni_bytes"] = omni_p.stat().st_size
-    out["omni_kbps"] = out["omni_bytes"] * 8 / dur / 1000
-    out["ratio_vs_flac"] = out["flac_bytes"] / out["omni_bytes"]
-    out["ratio_vs_wav16"] = out["wav16_bytes"] / out["omni_bytes"]
-    out["route"] = str(getattr(r, "route", ""))
-    out["extra"] = {k: str(v)[:200] for k, v in (getattr(r, "extra", None) or {}).items()}
-    print("[neural] audio production", json.dumps(out), flush=True)
-
-    # listen clips (original vs .omni), 48 kHz stereo float wav for the final mix
-    def clip(path, t_a, t_b):
-        y, ysr = sf.read(str(path), dtype="float32", always_2d=True)
-        a0, b0 = int((t_a - AUDIO_T0) * ysr), int((t_b - AUDIO_T0) * ysr)
-        return y[a0:b0], ysr
-    for name, path in (("orig", ex_flac), ("omni", dec_p)):
-        y, ysr = clip(path, LISTEN_T0, LISTEN_T1)
-        if ysr != SR:
-            from scipy.signal import resample_poly
-            g = math.gcd(SR, ysr)
-            y = resample_poly(y, SR // g, ysr // g, axis=0).astype(np.float32)
-        if y.shape[1] == 1:
-            y = np.repeat(y, 2, axis=1)
-        sf.write(NEU / f"listen_{name}.wav", y, SR, subtype="FLOAT")
-
-    # ---- token anatomy on the mid channel, 44.1 kHz (exactly what the codec sees)
-    mono, _ = A.load_audio_file(ex_flac, target_sr=44100, preserve_stereo=False)
-    model, device = A._load_dac_44khz()                   # official DAC 44.1 kHz (v2 is gated off in production)
-    codes = A._dac_encode_channel(model, device, mono.astype(np.float32), num_q=18, target_sr=44100)
-    prior1 = OmniAudioPriorDAC44k.load_checkpoint(find_dac44k_prior_checkpoint(), device="cpu", use_fp64=True)
-    t0 = time.time()
-    bits1 = _token_bits(prior1, codes)
-    out["prior1_s"] = round(time.time() - t0, 1)
-    fps = 44100 / 512.0
-    out["frames"] = int(codes.shape[1])
-    out["frame_rate"] = fps
-    out["prior1_bits_per_token"] = float(bits1.mean())
-    out["prior1_kbps"] = float(bits1.sum() / (codes.shape[1] / fps) / 1000)
-    out["raw_kbps"] = 18 * 10 * fps / 1000
-    out["params_prior1_M"] = round(sum(p.numel() for p in prior1.parameters()) / 1e6, 2)
-    out["params_dac_M"] = round(sum(p.numel() for p in model.parameters()) / 1e6, 1)
-
-    # ---- v2 prototype: jointly fine-tuned DAC + prior (read straight from its checkpoint)
-    v2p = REPO / "models" / "omni_audio_v2_dac44k.pt"
-    raw_v2 = torch.load(str(v2p), map_location="cpu", weights_only=False)
-    model2 = A._load_dac_from_official_pth(A._find_or_download_dac_pth("44khz_16kbps"))
-    model2.load_state_dict({k: v.float() for k, v in raw_v2["dac_state_dict"].items()}, strict=True)
-    model2 = model2.to(device).eval()
-    codes2 = A._dac_encode_channel(model2, device, mono.astype(np.float32), num_q=18, target_sr=44100)
-    prior2 = OmniAudioPriorDAC44k(**raw_v2["prior_config"])
-    prior2.load_state_dict({k: v.float() for k, v in raw_v2["prior_state_dict"].items()}, strict=True)
-    prior2 = prior2.eval().double()
-    bits2 = _token_bits(prior2, codes2)
-    out["prior2_bits_per_token"] = float(bits2.mean())
-    out["prior2_kbps"] = float(bits2.sum() / (codes2.shape[1] / fps) / 1000)
-    out["params_prior2_M"] = round(sum(p.numel() for p in prior2.parameters()) / 1e6, 2)
-    out["v2_metrics"] = load_json(REPO / "models" / "omni_audio_v2_dac44k.metrics.json")
-
-    # per-frame bits (sum over 18 layers), smoothed for display, + loudness envelope
-    def per_frame(b):
-        f = b.sum(0)
-        k = 9
-        return np.convolve(f, np.ones(k) / k, mode="same")
-    np.save(NEU / "audio_bits1_frame.npy", per_frame(bits1))
-    np.save(NEU / "audio_bits2_frame.npy", per_frame(bits2))
-    hop = 512
-    env = np.array([np.sqrt(np.mean(mono[i * hop:(i + 1) * hop] ** 2)) for i in range(codes.shape[1])])
-    np.save(NEU / "audio_env.npy", env)
-    # a small real token window for the grid (first frames of the tutti)
-    f_tutti = int((8.75 - AUDIO_T0) * fps)
-    out["grid_f0"] = f_tutti - 12
-    np.save(NEU / "audio_codes_window.npy", codes[:, f_tutti - 12:f_tutti + 12])
-    np.save(NEU / "audio_bits1_window.npy", bits1[:, f_tutti - 12:f_tutti + 12])
-    # quiet vs loud kbps for both models
-    qa, qb = int((3.0 - AUDIO_T0) * fps), int((8.5 - AUDIO_T0) * fps)
-    la, lb = int((9.0 - AUDIO_T0) * fps), int((15.5 - AUDIO_T0) * fps)
-    for nm, b in (("prior1", bits1), ("prior2", bits2)):
-        out[f"{nm}_kbps_quiet"] = float(b[:, qa:qb].sum() / ((qb - qa) / fps) / 1000)
-        out[f"{nm}_kbps_loud"] = float(b[:, la:lb].sum() / ((lb - la) / fps) / 1000)
-    # waveform (min/max per pixel column) for drawing
-    n_cols = 700
-    seg = len(mono) // n_cols
-    wf = np.array([[mono[i * seg:(i + 1) * seg].min(), mono[i * seg:(i + 1) * seg].max()] for i in range(n_cols)])
-    np.save(NEU / "audio_waveform.npy", wf)
-    dump_json(NEU / "audio.json", out)
-    print("[neural] audio", json.dumps({k: v for k, v in out.items() if k != "extra"}), flush=True)
-    return out
-
-
-def _ff_frames(path, idxs, out_pattern):
-    """Decode specific frame indices to PNG."""
-    sel = "+".join(f"eq(n\\,{i})" for i in idxs)
-    run([FFMPEG, "-v", "error", "-y", "-i", path, "-vf", f"select='{sel}'", "-vsync", "0", out_pattern])
-
-
-def _ssim_psnr(ref, dist):
-    r = subprocess.run([FFMPEG, "-v", "info", "-i", str(dist), "-i", str(ref), "-lavfi",
-                        "[0:v]setpts=PTS-STARTPTS[a];[1:v]setpts=PTS-STARTPTS[b];[a][b]ssim;[0:v][1:v]psnr",
-                        "-f", "null", "-"], capture_output=True, text=True).stderr
-    import re
-    ss = re.findall(r"All:([0-9.]+)", r)
-    ps = re.findall(r"average:([0-9.inf]+)", r)
-    return (float(ss[-1]) if ss else None, float(ps[-1]) if ps and ps[-1] != "inf" else None)
-
-
-def _video_flow_figures(frames, out, vd):
-    """Motion compensation on the real frames with classical dense optical flow (DIS): the motion field, the
-    warped prediction, its residual, and an open-loop chain of 16 warps (prediction without correction)."""
-    import cv2
-    import numpy as np
-    from PIL import Image
-
-    gray = lambda f: cv2.cvtColor(f, cv2.COLOR_RGB2GRAY)
-    dis = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_MEDIUM)
-    hh, ww = frames[0].shape[:2]
-    gx, gy = np.meshgrid(np.arange(ww, dtype=np.float32), np.arange(hh, dtype=np.float32))
-
-    def back_flow(cur, prev):                       # for each pixel of cur: where it came from in prev
-        return dis.calc(gray(cur), gray(prev), None)
-
-    def warp(img, fl):
-        return cv2.remap(img, gx + fl[..., 0], gy + fl[..., 1], cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
-
-    f0, f1 = frames[0], frames[1]
-    fl = back_flow(f1, f0)
-    pred = warp(f0, fl)
-    Image.fromarray(pred).save(vd / "flow_pred.png")
-    res = np.abs(f1.astype(np.float32) - pred.astype(np.float32)).mean(2)
-    raw = np.abs(f1.astype(np.float32) - f0.astype(np.float32)).mean(2)
-    Image.fromarray(np.clip(res * 4, 0, 255).astype(np.uint8)).save(vd / "flow_residual.png")
-    step, k = 96, 24
-    arrows = []
-    for y in range(step // 2, hh, step):
-        for x in range(step // 2, ww, step):
-            arrows.append([x, y, -float(fl[y - k:y + k, x - k:x + k, 0].mean()), -float(fl[y - k:y + k, x - k:x + k, 1].mean())])
-    out["flow"] = {"arrows": arrows, "raw_mean": float(raw.mean()), "residual_mean": float(res.mean()),
-                   "raw_energy": float((raw ** 2).mean()), "residual_energy": float((res ** 2).mean()),
-                   "raw_lt4_pct": float(np.mean(raw < 4) * 100), "residual_lt4_pct": float(np.mean(res < 4) * 100),
-                   "max_motion_px": float(np.abs(fl).max())}
-    chain = f0.copy()
-    psnr = []
-    for i in range(1, len(frames)):
-        chain = warp(chain, back_flow(frames[i], frames[i - 1]))
-        mse = float(np.mean((chain.astype(np.float64) - frames[i].astype(np.float64)) ** 2))
-        psnr.append(10 * math.log10(255 ** 2 / max(mse, 1e-9)))
-    Image.fromarray(chain).save(vd / "flow_chain_open.png")
-    Image.fromarray(frames[-1]).save(vd / "flow_chain_true.png")
-    out["flow"]["chain_open_psnr"] = psnr
-    print("[neural] video flow", json.dumps({k_: v for k_, v in out["flow"].items() if k_ != "arrows"}), flush=True)
-
-
-def _video_net_pass(model, frames, fa, out, vd):
-    """The real OmniVideo network on real frames at the production encode size: its quantized motion field, its
-    motion-compensated prediction, one coded P-frame vs one neural keyframe, and open- vs closed-loop chains."""
-    import cv2
-    import numpy as np
-    import torch
-    import torch.nn.functional as F
-    from PIL import Image
-    from omnicodec.codecs.image_photo import encode_photo_image
-    from omnicodec.metrics import compute_psnr
-    from omnicodec.neural.video_n1 import MAX_SYM, warp_frame_or_feat
-
-    H0, W0 = frames[0].shape[:2]
-    ew = 640
-    eh = (int(round(H0 * ew / W0)) // 16) * 16
-    small = [cv2.resize(f, (ew, eh), interpolation=cv2.INTER_AREA) for f in frames]
-    dev = next(model.parameters()).device
-    tt = lambda im: torch.from_numpy(im.astype(np.float32) / 255.0).permute(2, 0, 1).unsqueeze(0).to(dev)
-    u8 = lambda t: (t[0].permute(1, 2, 0).clamp(0, 1).cpu().numpy() * 255).round().astype(np.uint8)
-
-    def motion(cur, ref):
-        """Decoded (quantized) backward flow in encode pixels, padded size, exactly what the decoder rebuilds."""
-        cur_p, oh, ow = model._pad64(cur)
-        ref_p, _, _ = model._pad64(ref)
-        fl = model.mv_dec(torch.round(model.mv_enc(model.flow_est(cur_p, ref_p))).clamp(-MAX_SYM, MAX_SYM))
-        if fl.shape[-2:] != ref_p.shape[-2:]:
-            sh, sw = ref_p.shape[-2] / fl.shape[-2], ref_p.shape[-1] / fl.shape[-1]
-            fl = F.interpolate(fl, size=ref_p.shape[-2:], mode="bilinear", align_corners=False)
-            fl = torch.stack([fl[:, 0] * sw, fl[:, 1] * sh], 1)
-        return fl, oh, ow
-
-    with torch.no_grad():
-        a, b = tt(small[0]), tt(small[1])
-        fl, oh, ow = motion(b, a)
-        pred = warp_frame_or_feat(model._pad64(a)[0], fl)[:, :, :oh, :ow]
-        pb, x_hat, _ = model.compress_p_frame(b, a, None)
-    pred_u8 = u8(pred)
-    Image.fromarray(pred_u8).save(vd / "net_pred.png")
-    Image.fromarray(small[0]).save(vd / "net_prev.png")
-    Image.fromarray(small[1]).save(vd / "net_cur.png")
-    res = np.abs(small[1].astype(np.float32) - pred_u8.astype(np.float32)).mean(2)
-    raw = np.abs(small[1].astype(np.float32) - small[0].astype(np.float32)).mean(2)
-    Image.fromarray(np.clip(res * 4, 0, 255).astype(np.uint8)).save(vd / "net_residual.png")
-    Image.fromarray(np.clip(raw * 4, 0, 255).astype(np.uint8)).save(vd / "net_diff.png")
-    ic, _ = encode_photo_image(Image.fromarray(small[1]), quality=50, enable_roi=False)
-    flow = fl[0, :, :oh, :ow].cpu().numpy()                       # (2, eh, ew): for each pixel of b, where in a
-    step, k = 32, 8
-    sx = W0 / ew
-    arrows = []
-    for y in range(step // 2, eh, step):
-        for x in range(step // 2, ew, step):
-            dx = -float(flow[0, y - k:y + k, x - k:x + k].mean())   # forward motion a -> b
-            dy = -float(flow[1, y - k:y + k, x - k:x + k].mean())
-            arrows.append([x * sx, y * sx, dx * sx, dy * sx])
-    out["net"] = {
-        "enc_size": [ew, eh], "params_M": round(sum(p.numel() for p in model.parameters()) / 1e6, 2),
-        "pframe_bytes": len(pb), "iframe_bytes": len(ic.to_bytes()),
-        "pframe_psnr": compute_psnr(small[1], u8(x_hat)),
-        "raw_diff_mean": float(raw.mean()), "residual_mean": float(res.mean()),
-        "raw_lt4_pct": float(np.mean(raw < 4) * 100), "residual_lt4_pct": float(np.mean(res < 4) * 100),
-        "max_motion_px": float(np.abs(flow).max() * sx), "arrows": arrows,
-    }
-
-    # Photocopies of photocopies: chain the motion alone (no correction) vs the real closed-loop codec.
-    chain = {"open": [], "closed": [], "true": []}
-    with torch.no_grad():
-        opened = tt(small[0])
-        closed, feat = tt(small[0]), None
-        for i in range(1, len(small)):
-            cur, prev = tt(small[i]), tt(small[i - 1])
-            fl_i, oh_i, ow_i = motion(cur, prev)
-            opened = warp_frame_or_feat(model._pad64(opened)[0], fl_i)[:, :, :oh_i, :ow_i]
-            _, closed, feat = model.compress_p_frame(cur, closed, feat)
-            chain["open"].append(compute_psnr(small[i], u8(opened)))
-            chain["closed"].append(compute_psnr(small[i], u8(closed)))
-        Image.fromarray(u8(opened)).save(vd / "chain_open.png")
-        Image.fromarray(u8(closed)).save(vd / "chain_closed.png")
-        Image.fromarray(small[-1]).save(vd / "chain_true.png")
-    out["chain"] = {"n": len(small) - 1, "open_psnr": chain["open"], "closed_psnr": chain["closed"]}
-    print("[neural] video net", json.dumps({k: v for k, v in out["net"].items() if k != "arrows"}),
-          json.dumps(out["chain"]), flush=True)
-
-
-def neural_video():
-    """Chapter 4 on CC0 footage (VW T2 on a causeway): frame difference, the real OmniVideo network's motion field,
-    prediction, residual and drift, then .omni (shipping pipeline and pure-neural path) vs H.264 / H.265."""
-    import numpy as np
-    from PIL import Image
-    from omnicodec.codecs.video import _get_video_n1_model
-    from omnicodec.engine import compress_file, decompress_file
-
-    out = {}
-    src = _src("video_vw")
-    vd = NEU / "video"
-    vd.mkdir(exist_ok=True)
-    # reference: lossless decode for metrics
-    ref = vd / "ref.mkv"
-    run([FFMPEG, "-v", "error", "-y", "-i", src, "-c:v", "ffv1", "-an", ref])
-    n_frames = int(subprocess.run([FFPROBE, "-v", "error", "-count_frames", "-select_streams", "v:0", "-show_entries",
-                                   "stream=nb_read_frames", "-of", "csv=p=0", str(ref)],
-                                  capture_output=True, text=True).stdout.strip())
-    out["frames"] = n_frames
-    out["src_bytes"] = src.stat().st_size
-    out["duration"] = ffprobe_duration(src)
-
-    # --- two consecutive full-resolution frames (the van mid-way) + 16 more for the drift chain
-    fa, n_chain = 120, 16
-    _ff_frames(ref, list(range(fa, fa + n_chain + 1)), str(vd / "seq_%02d.png"))
-    frames = [np.asarray(Image.open(vd / f"seq_{i + 1:02d}.png").convert("RGB")) for i in range(n_chain + 1)]
-    Image.fromarray(frames[0]).save(vd / "pair_1.png")
-    Image.fromarray(frames[1]).save(vd / "pair_2.png")
-    g0 = frames[0].astype(np.float32).mean(2)
-    g1 = frames[1].astype(np.float32).mean(2)
-    diff = np.abs(g1 - g0)
-    out["diff_lt4_pct"] = float(np.mean(diff < 4) * 100)
-    out["diff_mean"] = float(diff.mean())
-    Image.fromarray(np.clip(diff * 4, 0, 255).astype(np.uint8)).save(vd / "diff.png")
-    out["pair_index"] = fa
-    _video_flow_figures(frames, out, vd)
-    _video_net_pass(_get_video_n1_model(), frames, fa, out, vd)
-
-    # cv2 misreads this VP8 webm's frame rate (24000 fps), which the shipping AV1 path passes straight to
-    # ffmpeg; both .omni paths therefore read a near-lossless x264 mezzanine of the same frames at 24000/1001.
-    mezz = vd / "vw_mezz.mp4"
-    run([FFMPEG, "-v", "error", "-y", "-i", ref, "-c:v", "libx264", "-crf", "8", "-preset", "slow",
-         "-pix_fmt", "yuv420p", "-r", "24000/1001", "-an", mezz])
-
-    # --- pure-neural OmniVideo path (I-frames: neural image codec, P-frames: the network above)
-    n1_p = vd / "vw_n1.omni"
-    t0 = time.time()
-    r1 = compress_file(mezz, n1_p, quality=50, route_override="neural_n1")
-    out["n1_enc_s"] = round(time.time() - t0, 1)
-    out["n1_bytes"] = n1_p.stat().st_size
-    out["n1_extra"] = {k: str(v)[:200] for k, v in (getattr(r1, "extra", None) or {}).items()}
-    decompress_file(n1_p, vd / "vw_n1.mp4")
-    out["n1_ssim"], out["n1_psnr"] = _ssim_psnr(ref, vd / "vw_n1.mp4")
-
-    # --- shipping .omni encode of the clip + baselines (audit settings: H.264 CRF 23, H.265 CRF 28)
-    omni_p = vd / "vw.omni"
-    t0 = time.time()
-    r = compress_file(mezz, omni_p, quality=50)
-    out["omni_enc_s"] = round(time.time() - t0, 1)
-    out["omni_bytes"] = omni_p.stat().st_size
-    out["extra"] = {k: str(v)[:200] for k, v in (getattr(r, "extra", None) or {}).items()}
-    dec_p = vd / "vw_omni.mp4"
-    decompress_file(omni_p, dec_p)
-    out["omni_ssim"], out["omni_psnr"] = _ssim_psnr(ref, dec_p)
-    for name, args in (("h264_crf23", ["-c:v", "libx264", "-crf", "23", "-preset", "medium"]),
-                       ("h265_crf28", ["-c:v", "libx265", "-crf", "28", "-preset", "medium", "-x265-params", "log-level=error"])):
-        pth = vd / f"{name}.mp4"
-        run([FFMPEG, "-v", "error", "-y", "-i", ref, *args, "-pix_fmt", "yuv420p", "-an", pth])
-        out[f"{name}_bytes"] = pth.stat().st_size
-        out[f"{name}_ssim"], out[f"{name}_psnr"] = _ssim_psnr(ref, pth)
-    # H.264 squeezed to the .omni size (two-pass ABR) for the one-to-one frame comparison
-    kbps = max(20, int(out["omni_bytes"] * 8 / out["duration"] / 1000))
-    h264m = vd / "h264_matched.mp4"
-    for ps in (1, 2):
-        run([FFMPEG, "-v", "error", "-y", "-i", ref, "-c:v", "libx264", "-b:v", f"{kbps}k", "-preset", "medium",
-             "-pass", str(ps), "-passlogfile", str(vd / "x264pass"), "-pix_fmt", "yuv420p", "-an",
-             *(["-f", "mp4", "/dev/null"] if ps == 1 else [str(h264m)])])
-    out["h264_matched_bytes"] = h264m.stat().st_size
-    out["h264_matched_ssim"], out["h264_matched_psnr"] = _ssim_psnr(ref, h264m)
-    cmp_i = 150
-    out["cmp_index"] = cmp_i
-    _ff_frames(ref, [cmp_i], str(vd / "cmp_ref_%d.png"))
-    _ff_frames(dec_p, [cmp_i], str(vd / "cmp_omni_%d.png"))
-    _ff_frames(h264m, [cmp_i], str(vd / "cmp_h264_%d.png"))
-    _ff_frames(vd / "h265_crf28.mp4", [cmp_i], str(vd / "cmp_h265_%d.png"))
-    _ff_frames(vd / "vw_n1.mp4", [cmp_i], str(vd / "cmp_n1_%d.png"))
-    dump_json(NEU / "video.json", out)
-    print("[neural] video", json.dumps({k: v for k, v in out.items() if k not in ("net", "extra", "n1_extra")}),
-          out["extra"].get("model_id", ""), out["n1_extra"].get("router_reason", ""), flush=True)
-    return out
-
-
-def stage_neural_inner(parts):
-    _neural_setup()
-    if "photo" in parts:
-        neural_photo()
-    if "desync" in parts:
-        neural_desync()
-    if "audio" in parts:
-        neural_audio()
-    if "video" in parts:
-        neural_video()
-
-
-def stage_neural(parts):
-    """Re-exec this file with the repo .venv (torch + omnicodec), keeping the explainer venv torch-free."""
-    run([REPO_PY, Path(__file__).resolve(), "--stage", "neural-inner", "--parts", *parts], cwd=REPO)
-
-
-
-# =====================================================================================================
-# NARRATION -- one entry per sentence: (key, text[, extra pause after]).  Every animation is keyed to these
-# sentences and to individual spoken words (edge-tts word boundaries), so picture and voice stay locked.
-# =====================================================================================================
-INTRO_DUR = 2.4                    # chapter card before the first sentence
-SENT_GAP = 0.42                    # breath between sentences
-CLIP_LEAD, CLIP_TAIL = 0.35, 0.6   # silence around the chapter-3 listening clip
-TAIL_PAD = {1: 1.6, 2: 1.6, 3: 1.6, 4: 1.6, 5: 6.0}
-CH1_ROW = (217, 41, 41)            # latent channel, row, first column of the six real integers in chapter 1
-SCN = WORK / "scene"               # display-ready PNGs (1:1 at 1080p)
-PX = 135.0                         # 1080p pixels per Manim unit
-
-CHAPTERS = {
-    1: {"title": "Compression is prediction", "accent": SKY, "lines": [
-        ("png", "This photo is two megabytes, saved as a lossless PNG."),
-        ("omni", "As dot omni, it's seventeen kilobytes: a hundred and twenty-two times smaller. "
-                 "Side by side, they look the same."),
-        ("where", "So where did ninety-nine percent of the bytes go?", 0.8),
-        ("ints", "First, a network turns the image into small whole numbers. Here are six of them: "
-                 "five patches of sky, then the balloon's edge."),
-        ("blind", "Stored blindly, each could be any of five hundred and eleven values. Nine bits apiece."),
-        ("bet", "But a second network has seen a rough sketch of the image, and it places bets. "
-                "On the first number: ninety-four percent on zero."),
-        ("ruler", "Think of the file as a ruler. Each bet splits the ruler, and the true value keeps its slice. "
-                  "Zero keeps ninety-four percent, so the ruler barely shrinks."),
-        ("four", "Four more patches of sky, four more good bets."),
-        ("edge", "Then the edge. The true value, a two, got less than one percent, "
-                 "and the ruler collapses to a sliver.", 0.4),
-        ("cost", "That's arithmetic coding. A slice of width p costs minus log two of p bits, "
-                 "so this row costs about eight bits, not fifty-four."),
-        ("exact", "And nothing is lost. The decoder makes the same bets, and reads back the same numbers."),
-        ("idea", "That's the core of dot omni. Compression is prediction. "
-                 "A better predictor never blurs a pixel; it just spends fewer bits.", 0.3),
-    ]},
-    2: {"title": "Images", "accent": SKY, "lines": [
-        ("base", "So where do those numbers come from? Dot omni starts from Meta's open image model, M S I L L M."),
-        ("enc", "Its encoder turns each sixteen-by-sixteen patch of pixels into two hundred and twenty integers."),
-        ("dec", "Its decoder paints realistic texture back. JPEG, squeezed to the same size, breaks into blocks."),
-        ("zoom", "Zoom into one channel. Stock M S I L L M bets on each square alone. It never looks next door."),
-        ("stock", "This one: ninety-three percent on zero. It was a one. Five bits."),
-        ("checker", "Our fix is a checkerboard. Decode the light squares first, then let a small network "
-                    "read each dark square's four neighbors before it bets."),
-        ("prior", "Mostly ones, so the bet shifts toward one. Three quarters of a bit."),
-        ("lossless", "Same integers, same pixels, six percent smaller.", 0.4),
-        ("joint", "Then we unfroze everything, and trained the encoder, the bets and the decoder together, "
-                  "on photos, screenshots, documents and charts."),
-        ("ui", "After one pass, screenshots already take almost fifteen percent fewer bits, "
-               "at about the same quality."),
-        ("guards", "A few things get exact, rule-based guards instead: QR codes, transparency, "
-                   "pixel art and optical illusions."),
-        ("payoff", "The payoff: to match dot omni's quality on this photo, AVIF needs ninety-nine kilobytes, "
-                   "and JPEG about a hundred. Dot omni needs seventeen."),
-    ]},
-    3: {"title": "Audio", "accent": AMBER, "clip": NEU / "listen_orig.wav", "lines": [
-        ("dac", "For sound, dot omni builds on D A C, the open Descript Audio Codec."),
-        ("tokens", "Every eleven milliseconds of audio becomes a column of eighteen tokens: "
-                   "coarse sound at the bottom, finer and finer detail above."),
-        ("flat", "Each token is one of one thousand and twenty-four codes, so stock D A C spends a flat "
-                 "ten bits on every one. Listen: quiet strings, then the full orchestra."),
-        ("clip", None),
-        ("both", "Fifteen and a half kilobits per second, for both."),
-        ("prior", "Our first predictor bets on each token from its neighbors in time, and from the coarser "
-                  "layers below. It barely helps. D A C's codes look almost random."),
-        ("joint", "So we let the code itself change. We trained D A C and the predictor together, "
-                  "with file size in the loss."),
-        ("breathe", "The encoder learns tokens the predictor can guess, and the bitrate starts to breathe "
-                    "with the music."),
-        ("half", "On held-out audio: six point four kilobits per second. Less than half.", 0.4),
-        ("gate", "But clarity dropped by two point three decibels, so this version waits behind our quality "
-                 "gate. Today's files use stock D A C, plus the predictor."),
-    ]},
-    4: {"title": "Video", "accent": VIOLET, "lines": [
-        ("pair", "Neighboring video frames barely differ. Here are two in a row. Subtract one from the other."),
-        ("still", "Eighty-five percent of the pixels hardly change. Nothing appeared. Things moved."),
-        ("arrows", "So estimate the motion: one arrow per patch, showing where it went."),
-        ("warp", "Slide the previous frame along the arrows, and you've predicted this one. "
-                 "Only the residual is left, with eleven times less energy."),
-        ("net", "OmniVideo learns this loop from scratch, in seven million weights. It codes the arrows, "
-                "warps feature maps instead of pixels, and writes the residual with the same bets and ruler."),
-        ("drift", "But predictions of predictions drift, like photocopies of photocopies.", 0.3),
-        ("fix", "So it always predicts from what the decoder will actually see, restarts from a keyframe "
-                "every sixteen frames, and trains across several frames at once."),
-        ("status", "That network is still training. Shipping dot omni video uses an A V one stream, "
-                   "stores static backgrounds once as a neural still, and adds our neural audio."),
-        ("audit", "Across five everyday clips in our audit, that's one point nine times smaller than "
-                  "H two sixty-five, at about the same S S I M."),
-        ("fresh", "On this fresh clip, H two sixty-five is still slightly ahead. "
-                  "Closing that gap is the network's job."),
-    ]},
-    5: {"title": "Made exact", "accent": SKY, "lines": [
-        ("trap", "One last trap. The encoder and decoder must make exactly the same bets, often on different chips."),
-        ("float", "But floating-point addition depends on order. Added in a row, these eight probabilities "
-                  "sum to exactly one. Added as a tree, the way a GPU does, they fall one tiny step short."),
-        ("test", "We computed this photo's bets on a CPU and on a GPU, encoded with one, and decoded with the other."),
-        ("garbage", "Four thousand symbols in, the decoder took a wrong slice of the ruler, "
-                    "and everything after turned to garbage.", 0.3),
-        ("fix", "So dot omni computes its bets the same careful way everywhere, snaps them to a fixed grid, "
-                "and turns them into whole-number counts that always sum to sixty-five thousand, "
-                "five hundred and thirty-six."),
-        ("ints", "Integers add up the same way on every chip."),
-        ("table", "Here's where each part stands today, measured on an Apple M3."),
-        ("idea", "Images, audio and video. One idea: compression is prediction, made exact."),
-    ]},
+WORK = Path("/tmp/omnicodec_3b1b_v4")
+FPS, SR = 30, 48_000
+SAFE_X, SAFE_Y = 6.55, 3.55
+BG, IVORY, SKY = "#0A0D14", "#F4F1EA", "#4CC9F0"
+AMBER, VIOLET, CORAL = "#F5B74F", "#A78BFA", "#F27A7A"
+MUTED, RULE, PANEL = "#AFB9CD", "#384257", "#192234"
+GAINS = (0.60, 0.78, 1.00, 1.28, 1.65, 2.10, 2.75, 3.60)
+EDGE = "en-US-AndrewMultilingualNeural"
+RATE = "-4%"
+TITLES = {
+    1: ("Prediction", SKY),
+    2: ("Two systems", VIOLET),
+    3: ("Image, sound, motion", AMBER),
+    4: ("Learning what matters", CORAL),
+    5: ("Reading the numbers", SKY),
+}
+# Public domain, US National Park Service. File pages and credit information:
+# https://commons.wikimedia.org/wiki/File:Cape_Hatteras_Lighthouse_(50069015017).jpg
+# https://commons.wikimedia.org/wiki/File:Cape_Hatteras_Lighthouse_at_Night_(3c56b1cd-1dd8-b71c-0715-de082273b77a).jpg
+SOURCES = {
+    "day": ("9/9f/Cape_Hatteras_Lighthouse_(50069015017).jpg",
+            "36d46ce823e1debef43e5e008b89081e3a5801551c6a816a1c80a8faa8fc2414"),
+    "night": ("7/7d/Cape_Hatteras_Lighthouse_at_Night_(3c56b1cd-1dd8-b71c-0715-de082273b77a).jpg",
+              "4f193266ace776bdbef6d0556a04379427b14d40c8c86b0b55e02f73269d766e"),
 }
 
 
-def _norm_word(w: str) -> str:
-    return "".join(c for c in w.lower() if c.isalnum())
-
-
-def _pg(v: float, sigma: float, mu: float = 0.0) -> float:
-    """P(integer v) under a discretized Gaussian -- the bet a hyperprior / context model places."""
-    F = lambda t: 0.5 * (1.0 + math.erf((t - mu) / (sigma * math.sqrt(2.0))))
-    return F(v + 0.5) - F(v - 0.5)
-
-
-# =====================================================================================================
-# STAGE: TTS  (sentence by sentence, with word timestamps)
-# =====================================================================================================
-def _trim_silence(x, thresh=0.004, head_s=0.05, tail_s=0.12):
-    """Trim leading/trailing silence; returns (trimmed, index of the first kept sample)."""
-    import numpy as np
-    win = int(0.01 * SR)
-    env = np.convolve(np.abs(x), np.ones(win) / win, mode="same")
-    idx = np.where(env > thresh)[0]
-    if len(idx) == 0:
-        return x, 0
-    a = max(0, idx[0] - int(head_s * SR))
-    b = min(len(x), idx[-1] + int(tail_s * SR))
-    return x[a:b], a
-
-
-def _tts_line(text: str, mp3: Path) -> list:
-    """Synthesize one sentence to mp3; returns word boundaries [[word, t0, t1], ...] in seconds."""
-    import edge_tts
-
-    async def go():
-        comm = edge_tts.Communicate(text, TTS_VOICE, rate=TTS_RATE, boundary="WordBoundary")
-        words = []
-        with open(mp3, "wb") as f:
-            async for chunk in comm.stream():
-                if chunk["type"] == "audio":
-                    f.write(chunk["data"])
-                elif chunk["type"] == "WordBoundary":
-                    words.append([chunk["text"], chunk["offset"] / 1e7, (chunk["offset"] + chunk["duration"]) / 1e7])
-        return words
-
-    last = None
-    for attempt in range(6):
-        try:
-            return asyncio.run(go())
-        except Exception as e:          # network hiccups
-            last = e
-            time.sleep(2.0 + 3.0 * attempt)
-    raise RuntimeError(f"edge-tts failed for {text[:40]!r}: {last}")
-
-
-def stage_tts(chapters, force=False):
-    import numpy as np
-    import soundfile as sf
-
-    VOICE_DIR.mkdir(parents=True, exist_ok=True)
-    meta_p = WORK / "voice.json"
-    meta = load_json(meta_p) if meta_p.exists() else {}
-    for ch in chapters:
-        info = CHAPTERS[ch]
-        segs, lines, clips, n_s, prev_pause = [], [], [], 0, 0.0
-        for i, entry in enumerate(info["lines"]):
-            key, text = entry[0], entry[1]
-            if i:
-                gap = np.zeros(int(round((SENT_GAP + prev_pause) * SR)), np.float32)
-                segs.append(gap)
-                n_s += len(gap)
-            prev_pause = entry[2] if len(entry) > 2 else 0.0
-            t = n_s / SR
-            if text is None:            # listening slot: silence in the voice track, the clip is mixed in later
-                d = sf.info(str(info["clip"])).duration
-                clips.append({"key": key, "path": str(info["clip"]), "start": round(t + CLIP_LEAD, 4), "dur": round(d, 4)})
-                lines.append({"key": key, "text": "", "start": round(t + CLIP_LEAD, 4),
-                              "end": round(t + CLIP_LEAD + d, 4), "words": []})
-                seg = np.zeros(int(round((CLIP_LEAD + d + CLIP_TAIL) * SR)), np.float32)
-                segs.append(seg)
-                n_s += len(seg)
-                continue
-            mp3, wav, wj = (VOICE_DIR / f"ch{ch}_{key}.{e}" for e in ("mp3", "wav", "json"))
-            old = load_json(wj) if wj.exists() else {}
-            if force or not wav.exists() or old.get("text") != text or old.get("rate") != TTS_RATE:
-                words = _tts_line(text, mp3)
-                run([FFMPEG, "-y", "-loglevel", "error", "-i", mp3, "-ac", "1", "-ar", SR, wav])
-                dump_json(wj, {"text": text, "voice": TTS_VOICE, "rate": TTS_RATE, "words": words})
-            words = load_json(wj)["words"]
-            x, sr = sf.read(str(wav), dtype="float32")
-            assert sr == SR
-            x, a = _trim_silence(x)
-            lines.append({"key": key, "text": text, "start": round(t, 4), "end": round(t + len(x) / SR, 4),
-                          "words": [[w, round(s - a / SR, 4), round(e - a / SR, 4)] for w, s, e in words]})
-            segs.append(x.astype(np.float32))
-            n_s += len(x)
-        voice = np.concatenate(segs)
-        active = voice[np.abs(voice) > 0.002]
-        gain = min(0.145 / float(np.sqrt(np.mean(active ** 2))), 0.9 / float(np.max(np.abs(voice))))
-        out_wav = VOICE_DIR / f"ch{ch}_voice.wav"
-        sf.write(out_wav, (voice * gain).astype(np.float32), SR, subtype="FLOAT")
-        speech = len(voice) / SR
-        meta[str(ch)] = {"title": info["title"], "intro": INTRO_DUR, "lines": lines, "clips": clips,
-                         "speech_dur": round(speech, 4), "tail": TAIL_PAD[ch],
-                         "scene_dur": round(INTRO_DUR + speech + TAIL_PAD[ch], 4), "wav": str(out_wav)}
-        print(f"[tts] ch{ch}: {len(lines)} lines, speech {speech:.1f}s -> scene {meta[str(ch)]['scene_dur']:.1f}s", flush=True)
-    dump_json(meta_p, meta)
-    total = sum(m["scene_dur"] for m in meta.values())
-    print(f"[tts] total runtime {total:.1f}s ({total / 60:.2f} min)", flush=True)
-    with open(WORK / "voice_words.txt", "w") as f:      # handy when keying animations to words
-        for ch, m in sorted(meta.items()):
-            for ln in m["lines"]:
-                f.write(f"ch{ch} {ln['key']:9s} {ln['start']:7.2f}-{ln['end']:7.2f}  " +
-                        " ".join(f"{w}@{s:.2f}" for w, s, _ in ln["words"]) + "\n")
-    return meta
-
-
-# =====================================================================================================
-# STAGE: PREP  (display-ready crops / zooms, sized for 1:1 pixels at 1080p)
-# =====================================================================================================
-def stage_prep():
-    import numpy as np
-    from PIL import Image
-
-    SCN.mkdir(parents=True, exist_ok=True)
-    px = lambda u: int(round(u * PX))
-
-    def fit(im, w=None, h=None):
-        W, H = im.size
-        w = w if w is not None else round(W * h / H)
-        h = h if h is not None else round(H * w / W)
-        return im.resize((int(w), int(h)), Image.LANCZOS)
-
-    rgb = lambda p: Image.open(p).convert("RGB")
-    orig, omni = rgb(NEU / "photo_orig.png"), rgb(NEU / "photo_omni.png")
-    fit(orig, h=px(4.6)).save(SCN / "photo_orig_hero.png")
-    fit(omni, h=px(4.6)).save(SCN / "photo_omni_hero.png")
-    fit(orig, h=px(2.9)).save(SCN / "photo_small.png")
-    _, y, x = CH1_ROW
-    for k in range(6):                                  # the six 16x16 patches behind chapter 1's integers
-        orig.crop((16 * (x + k), 16 * y, 16 * (x + k + 1), 16 * (y + 1))).resize((160, 160), Image.NEAREST) \
-            .save(SCN / f"ch1_tile_{k}.png")
-    lat = np.load(NEU / "photo_latent_channels.npy")    # 4 strongest latent channels -> diverging heat maps
-    base, pos, neg = (np.array(c, float) for c in ((20, 25, 37), (245, 183, 79), (167, 139, 250)))
-    for i, a in enumerate(lat):
-        v = np.clip(a / (np.percentile(np.abs(a), 99.5) + 1e-6), -1, 1)[..., None]
-        img = np.where(v >= 0, base + (pos - base) * np.abs(v) ** 0.7, base + (neg - base) * np.abs(v) ** 0.7)
-        Image.fromarray(img.astype(np.uint8)).resize((a.shape[1] * 3, a.shape[0] * 3), Image.NEAREST) \
-            .save(SCN / f"latent_{i}.png")
-    for name in ("omni", "jpeg"):                       # matched-bytes crops, 2x nearest zoom
-        rgb(NEU / f"photo_{name}.png").crop((760, 600, 1060, 850)).resize((600, 500), Image.NEAREST) \
-            .save(SCN / f"crop_{name}.png")
-    vd = NEU / "video"
-    fit(rgb(vd / "pair_1.png"), w=px(4.0)).save(SCN / "pair_1.png")
-    fit(rgb(vd / "pair_2.png"), w=px(4.0)).save(SCN / "pair_2.png")
-    fit(rgb(vd / "pair_2.png"), w=px(9.4)).save(SCN / "frame_big.png")
-    fit(rgb(vd / "diff.png"), w=px(5.4)).save(SCN / "diff.png")
-    for name in ("flow_pred", "flow_residual", "flow_chain_open", "flow_chain_true"):
-        fit(rgb(vd / f"{name}.png"), w=px(5.6)).save(SCN / f"{name}.png")
-    for name in ("ref", "omni", "h265"):                # true 1:1 crops of frame 150
-        rgb(vd / f"cmp_{name}_1.png").crop((720, 690, 1200, 1050)).save(SCN / f"cmp_{name}.png")
-    for name in ("desync_ok", "desync_bad"):
-        fit(rgb(NEU / f"{name}.png"), h=px(3.3)).save(SCN / f"{name}.png")
-    print(f"[prep] wrote {len(list(SCN.glob('*.png')))} display images -> {SCN}", flush=True)
-
-
-
-# =====================================================================================================
-# MANIM SCENES  (only the explainer venv has Manim; the neural stage re-execs without it)
-# =====================================================================================================
-try:
-    import manim as _manim  # noqa: F401
-    HAVE_MANIM = True
-except ImportError:
-    HAVE_MANIM = False
-
-if HAVE_MANIM:
-    import numpy as np
-    from manim import *  # noqa: F401,F403
-    from manim.mobject.types.image_mobject import AbstractImageMobject
-
-    config.background_color = BG
-    TEXT_TYPES = (Text, MarkupText, MathTex, Tex, SingleStringMathTex, DecimalNumber, Integer, Paragraph)
-
-    def T(s, size=30, color=IVORY, weight=NORMAL):
-        return Text(s, font=SANS, font_size=size, color=color, weight=weight)
-
-    def Mo(s, size=24, color=MUTED):
-        return Text(s, font=MONO, font_size=size, color=color)
-
-    def Mx(s, size=48, color=IVORY):
-        return MathTex(s, font_size=size, color=color)
-
-    def Pic(name, height=None, width=None, nearest=False):
-        m = ImageMobject(str(SCN / name))            # default scale: 1 image pixel = 1 screen pixel at 1080p
-        if nearest:
-            m.set_resampling_algorithm(RESAMPLING_ALGORITHMS["nearest"])
-        if height is not None:
-            m.scale_to_fit_height(height)
-        elif width is not None:
-            m.scale_to_fit_width(width)
-        return m
-
-    def sv(v) -> str:
-        return str(int(v)).replace("-", "−")
-
-    def _opacity(m) -> float:
-        best = 0.0
-        for sm in m.family_members_with_points():
-            if isinstance(sm, AbstractImageMobject):
-                pa = sm.get_pixel_array()
-                best = max(best, float(pa[..., 3].max()) / 255.0 if pa.shape[-1] == 4 else 1.0)
-            elif isinstance(sm, VMobject):
-                o = sm.get_fill_opacity()
-                if sm.get_stroke_width() > 0:
-                    o = max(o, sm.get_stroke_opacity())
-                best = max(best, float(o))
-        return best
-
-    def _desc(m) -> str:
-        s = getattr(m, "text", None) or getattr(m, "tex_string", None) or ""
-        return f"{type(m).__name__}({str(s)[:44]!r})"
-
-    def _box(m):
-        return m.get_left()[0], m.get_right()[0], m.get_bottom()[1], m.get_top()[1]
-
-    def chip(label, size=26, color=MUTED, pad=0.28):
-        t = T(label, size, IVORY)
-        r = RoundedRectangle(corner_radius=0.14, width=t.width + 2 * pad, height=t.height + 2 * pad * 0.8,
-                             stroke_color=color, stroke_width=2, fill_color=color, fill_opacity=0.10)
-        return VGroup(r, t.move_to(r))
-
-    def mini_ruler(width=2.2, h=0.34, probs=(0.07, 0.16, 0.54, 0.16, 0.07), keep=2):
-        g, x = VGroup(), -width / 2
-        for i, p in enumerate(probs):
-            w = width * p
-            g.add(Rectangle(width=w, height=h, stroke_color=MUTED, stroke_width=1.2,
-                            fill_color=SKY if i == keep else RULE, fill_opacity=0.9 if i == keep else 1.0)
-                  .move_to([x + w / 2, 0, 0]))
-            x += w
-        return g
-
-    def loop_diagram(names, colors, loss_tex, y=0.95):
-        """encoder -> bets -> decoder, trained as one loop on L = D + lambda R (shared by chapters 2 and 3)."""
-        boxes, labels = VGroup(), VGroup()
-        for x, nm, col in zip((-3.7, 0.0, 3.7), names, colors):
-            b = RoundedRectangle(corner_radius=0.14, width=2.8, height=1.1, stroke_color=col, stroke_width=2.5,
-                                 fill_color=col, fill_opacity=0.10).move_to([x, y, 0])
-            boxes.add(b)
-            labels.add(T(nm, 26, IVORY).move_to(b))
-        arrows = VGroup(*[Arrow(boxes[i].get_right(), boxes[i + 1].get_left(), buff=0.08, color=MUTED, stroke_width=3,
-                                tip_length=0.16, max_tip_length_to_length_ratio=0.4) for i in range(2)])
-        back = CurvedArrow(boxes[2].get_bottom() + DOWN * 0.08, boxes[0].get_bottom() + DOWN * 0.08,
-                           angle=-1.0, color=AMBER, stroke_width=3, tip_length=0.18)
-        loss = Mx(loss_tex, 46, AMBER).move_to([0, y - 2.05, 0])
-        return boxes, labels, arrows, back, loss
-
-    def chip_icon(label, w=2.3, h=1.5, pins=6):
-        body = RoundedRectangle(corner_radius=0.14, width=w, height=h, stroke_color=MUTED, stroke_width=2.5,
-                                fill_color=RULE, fill_opacity=1)
-        legs = VGroup()
-        for i in range(pins):
-            x = -w / 2 + w * (i + 0.5) / pins
-            legs.add(Line([x, h / 2, 0], [x, h / 2 + 0.18, 0], color=FAINT, stroke_width=3),
-                     Line([x, -h / 2, 0], [x, -h / 2 - 0.18, 0], color=FAINT, stroke_width=3))
-        return VGroup(legs, body, T(label, 32, IVORY, MEDIUM))
-
-    class Base(Scene):
-        CH = 0
-
-        def setup(self):
-            meta = load_json(WORK / "voice.json")[str(self.CH)]
-            self.meta, self.intro_dur = meta, meta["intro"]
-            self.L = {ln["key"]: ln for ln in meta["lines"]}
-            self.info = CHAPTERS[self.CH]
-            self.cues, self.late, self.n_checks, self.n_frames = [], [], 0, 0
-            self.header = None
-
-        # ---------------------------------------------------------------- timing (voice-locked)
-        def now(self) -> float:
-            return float(self.renderer.time)
-
-        def t_of(self, key, word=None, frac=0.0, nth=1) -> float:
-            ln = self.L[key]
-            if word is None:
-                return self.intro_dur + ln["start"] + frac * (ln["end"] - ln["start"])
-            w0 = _norm_word(word)
-            hits = [w for w in ln["words"] if _norm_word(w[0]) == w0] or \
-                   [w for w in ln["words"] if _norm_word(w[0]).startswith(w0)]
-            if not hits:
-                raise KeyError(f"Chapter{self.CH}: {word!r} not spoken in {key!r}: {[w[0] for w in ln['words']]}")
-            return self.intro_dur + ln["start"] + hits[min(nth, len(hits)) - 1][1]
-
-        def wait_to(self, t: float, key=None, word=None):
-            rem = t - self.now()
-            if rem > 0.5 / FPS:
-                self.wait(rem)
-            elif rem < -1.5 / FPS and key is not None:
-                self.late.append([key, word, round(-rem, 3)])
-
-        def at(self, key, word=None, frac=0.0, nth=1, lead=0.0):
-            """Key beat: assert the layout, then hold until the narration reaches this sentence / word."""
-            self.check_layout(f"{key}/{word or frac}")
-            self.wait_to(self.t_of(key, word, frac, nth) - lead, key, word)
-
-        def cue(self, kind, dt=0.0, **kw):
-            self.cues.append({"t": round(self.now() + dt, 4), "kind": kind, **kw})
-
-        def go(self, *anims, rt=0.8, sfx=None, **kw):
-            if sfx:
-                self.cue(sfx)
-            self.play(*anims, run_time=rt, **kw)
-
-        # ---------------------------------------------------------------- the layout guard
-        def _scan(self, min_op, prune):
-            vis, texts = [], []
-
-            def visit(m):
-                if getattr(m, "is_bg", False):
-                    return
-                if prune and m.has_points() or prune and m.submobjects:
-                    l, r, b, t = _box(m)
-                    if l >= -SAFE_X and r <= SAFE_X and b >= -SAFE_Y and t <= SAFE_Y and \
-                            not any(isinstance(s, TEXT_TYPES) for s in m.get_family()):
-                        return                           # whole subtree inside the safe area, no text in it
-                if isinstance(m, TEXT_TYPES):
-                    if _opacity(m) > min_op:
-                        vis.append(m)
-                        texts.append(m)
-                    return
-                if isinstance(m, AbstractImageMobject):
-                    if _opacity(m) > min_op:
-                        vis.append(m)
-                    return
-                if isinstance(m, VMobject) and m.has_points():
-                    o = m.get_fill_opacity()
-                    if m.get_stroke_width() > 0:
-                        o = max(o, m.get_stroke_opacity())
-                    if o > min_op:
-                        vis.append(m)
-                for s in m.submobjects:
-                    visit(s)
-
-            for m in self.mobjects:
-                visit(m)
-            return vis, texts
-
-        def check_layout(self, tag="", strict=True):
-            """Every visible non-background mobject inside x in [-6.55, 6.55], y in [-3.55, 3.55]; no two
-            Text / MathTex bounding boxes overlap.  strict: at beats (any opacity); per frame: settled text."""
-            vis, texts = self._scan(0.01 if strict else 0.05, prune=not strict)
-            bad = []
-            for m in vis:
-                l, r, b, t = _box(m)
-                if l < -SAFE_X - 1e-3 or r > SAFE_X + 1e-3 or b < -SAFE_Y - 1e-3 or t > SAFE_Y + 1e-3:
-                    bad.append(f"OUTSIDE SAFE AREA {_desc(m)} x=[{l:.3f}, {r:.3f}] y=[{b:.3f}, {t:.3f}]")
-            if not strict:
-                texts = [m for m in texts if _opacity(m) >= 0.95]
-            boxes = [(m, *_box(m)) for m in texts]
-            for i in range(len(boxes)):
-                for j in range(i + 1, len(boxes)):
-                    a, c = boxes[i], boxes[j]
-                    ox = min(a[2], c[2]) - max(a[1], c[1])
-                    oy = min(a[4], c[4]) - max(a[3], c[3])
-                    if ox > 0.005 and oy > 0.005:
-                        bad.append(f"TEXT OVERLAP {_desc(a[0])} x {_desc(c[0])} ({ox:.3f} x {oy:.3f})")
-            if strict:
-                self.n_checks += 1
-            else:
-                self.n_frames += 1
-            if bad:
-                raise AssertionError(f"check_layout failed: Chapter{self.CH} t={self.now():.2f}s [{tag}]\n  "
-                                     + "\n  ".join(bad))
-
-        def update_to_time(self, t):
-            super().update_to_time(t)
-            self.check_layout("frame", strict=False)     # every rendered animation frame
-
-        # ---------------------------------------------------------------- recurring pieces
-        def intro(self):
-            k = Mo(f"CHAPTER {self.CH}", 24, self.info["accent"])
-            ttl = T(self.info["title"], 60, IVORY, MEDIUM)
-            card = VGroup(k, ttl).arrange(DOWN, buff=0.34).move_to(UP * 0.15)
-            self.cue("chime")
-            self.play(FadeIn(k, shift=DOWN * 0.1), FadeIn(ttl, shift=UP * 0.1), run_time=0.9)
-            self.wait_to(self.intro_dur - 0.6)
-            hdr = Mo(f"{self.CH}  {self.info['title']}", 22, FAINT)
-            hdr.move_to([-SAFE_X + 0.25 + hdr.width / 2, SAFE_Y - 0.32, 0])
-            self.play(FadeOut(card), FadeIn(hdr), run_time=0.5)
-            self.header = hdr
-
-        def clear(self, *keep, rt=0.45, sfx="swoosh"):
-            ids = {id(m) for m in keep} | {id(self.header)}
-            mobs = [m for m in self.mobjects if id(m) not in ids]
-            if mobs:
-                self.go(*[FadeOut(m) for m in mobs], rt=rt, sfx=sfx)
-
-        def finish(self):
-            self.check_layout("final")
-            self.wait_to(self.meta["scene_dur"])
-            q = f"{config.pixel_height}p"
-            over = round(self.now() - self.meta["scene_dur"], 3)
-            rep = {"chapter": self.CH, "quality": q, "passed": True, "beat_checks": self.n_checks,
-                   "frame_checks": self.n_frames, "late_beats": self.late,
-                   "max_late_s": max([x[2] for x in self.late], default=0.0), "overrun_s": max(0.0, over),
-                   "duration_s": round(self.now(), 3)}
-            dump_json(WORK / f"layout_ch{self.CH}_{q}.json", rep)
-            dump_json(WORK / f"cues_ch{self.CH}.json", self.cues)
-            print(f"[layout] Chapter{self.CH} {q}: PASS  beats={self.n_checks} frames={self.n_frames} "
-                  f"late={len(self.late)} (max {rep['max_late_s']:.2f}s) overrun={rep['overrun_s']:.2f}s", flush=True)
-
-    # ------------------------------------------------------------------------------------------ chapter 1
-    TX = [-3.875 + 1.55 * k for k in range(6)]       # six tiles / integers / bits, one column each
-    TILE, TY, VY, BY = 160 / PX, 2.05, 0.95, 0.38
-    CXS = [-2.7 + 0.9 * i for i in range(7)]          # bet chart, values -3..3
-    CB, CHH = -2.75, 2.3                              # chart baseline, height of probability 1
-    RX0, RX1, RY, RH = -5.2, 5.2, -1.15, 0.44         # the ruler
-
-    class Chapter1(Base):
-        CH = 1
-
-        def bars(self, probs, hi=None, color=SKY):
-            g = VGroup()
-            for i, v in enumerate(range(-3, 4)):
-                h = max(CHH * probs[v], 0.014)
-                g.add(Rectangle(width=0.62, height=h, stroke_width=0, fill_color=color if v == hi else MUTED,
-                                fill_opacity=0.95).move_to([CXS[i], CB + h / 2, 0]))
-            return g
-
-        def base_rect(self):
-            return Rectangle(width=RX1 - RX0, height=RH, stroke_color=MUTED, stroke_width=1.2, fill_color=RULE,
-                             fill_opacity=1).move_to([(RX0 + RX1) / 2, RY, 0])
-
-        def split(self, probs):
-            """The ruler cut into one slice per value, widths = the bets (values beyond +-3 are < 1e-6 wide)."""
-            tot = sum(probs.values())
-            x, sl, labs = RX0, {}, VGroup()
-            for v in range(-3, 4):
-                w = (RX1 - RX0) * probs[v] / tot
-                sl[v] = Rectangle(width=max(w, 0.006), height=RH, stroke_color=MUTED, stroke_width=1.0,
-                                  fill_color=RULE, fill_opacity=1).move_to([x + w / 2, RY, 0])
-                if w > 0.6:
-                    labs.add(Mo(sv(v), 22, MUTED).move_to([x + w / 2, RY - 0.5, 0]))
-                x += w
-            return sl, labs
-
-        def zoom(self, sl, labs, keep, rt=0.45, extra=()):
-            """The true value's slice becomes the whole ruler: the cost of this number is -log2(its width)."""
-            others = [r for v, r in sl.items() if v != keep]
-            self.play(Transform(sl[keep], self.base_rect()), *[FadeOut(r) for r in others], FadeOut(labs),
-                      *extra, run_time=rt)
-            return sl[keep]
-
-        def counter(self, total, color=AMBER):
-            return Mo(f"so far: {total:.2f} bits", 26, color).move_to([0, -2.45, 0])
-
-        def construct(self):
-            P = load_json(NEU / "photo.json")
-            rh = np.load(NEU / "photo_rhat.npy")
-            sg = np.load(NEU / "photo_sigma_base_full.npy")
-            c, y, x = CH1_ROW
-            vals = [int(v) for v in rh[c, y, x:x + 6]]
-            probs = [{v: _pg(v, float(s)) for v in range(-3, 4)} for s in sg[c, y, x:x + 6]]
-            bits = [-math.log2(probs[k][vals[k]]) for k in range(6)]
-            self.intro()
-
-            # -- the puzzle --------------------------------------------------------------------------
-            self.at("png")
-            hero = Pic("photo_orig_hero.png").move_to([0, 0.4, 0])
-            l_png = Mo(f"PNG  ·  {P['png_bytes'] / 1e6:.2f} MB", 28, IVORY).next_to(hero, DOWN, buff=0.3)
-            self.go(FadeIn(hero), FadeIn(l_png, shift=UP * 0.1), rt=1.0, sfx="pop")
-            self.at("omni", "omni")
-            self.go(hero.animate.scale_to_fit_height(3.6).move_to([-3.1, 0.5, 0]),
-                    l_png.animate.move_to([-3.1, -1.62, 0]), rt=0.8)
-            dec = Pic("photo_omni_hero.png", height=3.6).move_to([3.1, 0.5, 0])
-            l_omni = Mo(f".omni  ·  {P['omni_bytes'] / 1e3:.1f} KB", 28, SKY).move_to([3.1, -1.62, 0])
-            self.go(FadeIn(dec, shift=LEFT * 0.2), FadeIn(l_omni), rt=0.7, sfx="pop")
-            self.at("omni", "hundred")
-            ratio = T(f"{P['ratio_vs_png']:.0f}× smaller", 44, AMBER, MEDIUM).move_to([0, -2.72, 0])
-            self.go(FadeIn(ratio, scale=0.92), rt=0.6, sfx="chime")
-
-            self.at("where")
-            self.clear()
-            q = T("Where did 99% of the bytes go?", 44).move_to([0, 2.2, 0])
-            bw = 10.4
-            b_png = Rectangle(width=bw, height=0.5, stroke_width=0, fill_color=MUTED, fill_opacity=0.5)
-            b_png.move_to([0, 0.3, 0])
-            b_omni = Rectangle(width=bw * P["omni_bytes"] / P["png_bytes"], height=0.5, stroke_width=0,
-                               fill_color=SKY, fill_opacity=1)
-            b_omni.move_to([-bw / 2 + b_omni.width / 2, -1.05, 0])
-            t_png = Mo(f"PNG  {P['png_bytes'] / 1e3:,.0f} KB", 24, IVORY).next_to(b_png, UP, buff=0.2).align_to(b_png, LEFT)
-            t_omni = Mo(f".omni  {P['omni_bytes'] / 1e3:.0f} KB  ({100 * P['omni_bytes'] / P['png_bytes']:.1f}%)",
-                        24, SKY).next_to(b_omni, RIGHT, buff=0.25)
-            self.go(FadeIn(q, shift=DOWN * 0.1), rt=0.6)
-            self.go(GrowFromEdge(b_png, LEFT), FadeIn(t_png), rt=0.7, sfx="bar")
-            self.go(GrowFromEdge(b_omni, LEFT), FadeIn(t_omni), rt=0.5, sfx="pop")
-
-            # -- six real integers from the real latent -------------------------------------------------
-            self.at("ints")
-            self.clear()
-            ph = Pic("photo_orig_hero.png", height=4.4).move_to([0, -0.1, 0])
-            s = ph.width / P["w"]
-            px0, py0 = ph.get_left()[0] + 16 * x * s, ph.get_top()[1] - 16 * y * s
-            box = Rectangle(width=96 * s, height=16 * s, stroke_color=AMBER, stroke_width=3)
-            box.move_to([px0 + 48 * s, py0 - 8 * s, 0])
-            self.go(FadeIn(ph), rt=0.7)
-            self.at("ints", "Here")
-            self.go(Create(box), rt=0.4, sfx="tick")
-            tiles = [Pic(f"ch1_tile_{k}.png", nearest=True) for k in range(6)]
-            for k, tl in enumerate(tiles):
-                tl.scale_to_fit_width(16 * s).move_to([px0 + (16 * k + 8) * s, py0 - 8 * s, 0])
-            self.add(*tiles)
-            self.go(FadeOut(ph), FadeOut(box),
-                    *[tl.animate.scale_to_fit_width(TILE).move_to([TX[k], TY, 0]) for k, tl in enumerate(tiles)],
-                    rt=1.2, sfx="swoosh")
-            ints = [Mo(sv(v), 36, IVORY).move_to([TX[k], VY, 0]) for k, v in enumerate(vals)]
-            lab_v = Mo("value", 20, FAINT).move_to([-5.3, VY, 0])
-            self.go(FadeIn(lab_v), LaggedStart(*[FadeIn(m, shift=DOWN * 0.1) for m in ints], lag_ratio=0.12),
-                    rt=0.8, sfx="tick")
-
-            self.at("blind")
-            flat = self.bars({v: 1 / 511 for v in range(-3, 4)})
-            vlabs = VGroup(*[Mo(sv(v), 22, FAINT).move_to([CXS[i], CB - 0.3, 0]) for i, v in enumerate(range(-3, 4))])
-            dots = VGroup(Mo("…", 22, FAINT).move_to([CXS[0] - 0.85, CB - 0.3, 0]),
-                          Mo("…", 22, FAINT).move_to([CXS[-1] + 0.85, CB - 0.3, 0]))
-            cap = Mo("every value equally likely: 1 in 511", 22, MUTED).move_to([0, -1.55, 0])
-            self.go(FadeIn(flat), FadeIn(vlabs), FadeIn(dots), FadeIn(cap), rt=0.7, sfx="tick")
-            self.at("blind", "Nine")
-            lab_b = Mo("bits", 20, FAINT).move_to([-5.3, BY, 0])
-            nine = [Mo("9", 26, AMBER).move_to([TX[k], BY, 0]) for k in range(6)]
-            self.go(FadeIn(lab_b), LaggedStart(*[FadeIn(m) for m in nine], lag_ratio=0.1), rt=0.8, sfx="tick")
-
-            # -- a bet, then the ruler ------------------------------------------------------------------
-            self.at("bet", "bets")
-            spike = self.bars(probs[0], hi=0)
-            self.go(FadeOut(cap), *[Transform(flat[i], spike[i]) for i in range(7)], rt=0.8, sfx="draw")
-            self.at("bet", "first")
-            focus = Square(side_length=TILE + 0.14, stroke_color=AMBER, stroke_width=3).move_to([TX[0], TY, 0])
-            self.go(Create(focus), rt=0.4, sfx="tick")
-            self.at("bet", "ninety")
-            pct = Mo(f"{100 * probs[0][0]:.0f}%", 26, SKY).next_to(flat[3], UP, buff=0.15)
-            self.go(FadeIn(pct, shift=UP * 0.1), rt=0.4, sfx="pop")
-
-            self.at("ruler", "ruler")
-            sl, labs = self.split(probs[0])
-            self.go(*[Transform(flat[i], sl[v]) for i, v in enumerate(range(-3, 4))],
-                    FadeOut(vlabs), FadeOut(dots), FadeOut(pct), rt=1.0, sfx="swoosh")
-            self.remove(flat)
-            self.add(*sl.values())
-            self.go(FadeIn(labs), rt=0.3)
-            self.at("ruler", "keeps")
-            self.go(sl[0].animate.set_fill(SKY, 0.9), rt=0.4, sfx="pop")
-            self.at("ruler", "barely")
-            nb = [None] * 6
-            nb[0] = Mo(f"{bits[0]:.2f}", 26, AMBER).move_to([TX[0], BY, 0])
-            cnt = self.counter(bits[0])
-            rbase = self.zoom(sl, labs, 0, rt=0.6, extra=[FadeOut(nine[0]), FadeIn(nb[0]), FadeIn(cnt)])
-
-            self.at("four")
-            for k in range(1, 5):
-                self.go(focus.animate.move_to([TX[k], TY, 0]), rt=0.2)
-                sl, labs = self.split(probs[k])
-                sl[vals[k]].set_fill(SKY, 0.9)
-                self.go(*[FadeIn(r) for r in sl.values()], FadeIn(labs), rt=0.25, sfx="tick")
-                self.remove(rbase)
-                nb[k] = Mo(f"{bits[k]:.2f}", 26, AMBER).move_to([TX[k], BY, 0])
-                new_cnt = self.counter(sum(bits[:k + 1]))
-                rbase = self.zoom(sl, labs, vals[k], rt=0.35,
-                                  extra=[FadeOut(nine[k]), FadeIn(nb[k]), FadeOut(cnt), FadeIn(new_cnt)])
-                cnt = new_cnt
-
-            self.at("edge", "edge")
-            self.go(focus.animate.move_to([TX[5], TY, 0]), rt=0.3, sfx="tick")
-            sl, labs = self.split(probs[5])
-            self.go(*[FadeIn(r) for r in sl.values()], FadeIn(labs), rt=0.4)
-            self.remove(rbase)
-            self.at("edge", "two")
-            tip = sl[vals[5]].get_top()
-            ptr = Arrow(tip + UP * 0.75, tip + UP * 0.06, buff=0, color=ROSE, stroke_width=3, tip_length=0.14)
-            plab = Mo(f"{100 * probs[5][vals[5]]:.2f}%", 22, ROSE).next_to(ptr, UP, buff=0.1)
-            self.go(sl[vals[5]].animate.set_fill(ROSE, 1.0), GrowArrow(ptr), FadeIn(plab), rt=0.5, sfx="pop")
-            self.at("edge", "collapses")
-            nb[5] = Mo(f"{bits[5]:.2f}", 26, ROSE).move_to([TX[5], BY, 0])
-            new_cnt = self.counter(sum(bits))
-            rbase = self.zoom(sl, labs, vals[5], rt=1.0, extra=[FadeOut(nine[5]), FadeIn(nb[5]), FadeOut(ptr),
-                                                                FadeOut(plab), FadeOut(cnt), FadeIn(new_cnt)])
-            cnt = new_cnt
-
-            # -- name it, then the one formula ---------------------------------------------------------
-            self.at("cost")
-            self.go(FadeOut(rbase), FadeOut(cnt), FadeOut(focus), rt=0.4)
-            name = T("Arithmetic coding", 40, IVORY, MEDIUM).move_to([0, -0.85, 0])
-            self.go(FadeIn(name, shift=UP * 0.1), rt=0.6, sfx="pop")
-            self.at("cost", "slice")
-            f = Mx(r"\text{bits} = -\log_2 p", 54).move_to([0, -1.9, 0])
-            self.go(Write(f), rt=1.0, sfx="draw")
-            self.at("cost", "eight")
-            tot = Mo(f"this row: {sum(bits):.1f} bits     blind: {6 * 9} bits", 28, AMBER).move_to([0, -2.95, 0])
-            self.go(FadeIn(tot), rt=0.5, sfx="chime")
-
-            self.at("exact")
-            self.go(FadeOut(name), FadeOut(f), FadeOut(tot), rt=0.4)
-            self.at("exact", "decoder")
-            dl = Mo("decoded", 20, FAINT).move_to([-5.3, -1.0, 0])
-            dints = [Mo(sv(v), 36, SKY).move_to([TX[k], -1.0, 0]) for k, v in enumerate(vals)]
-            self.go(FadeIn(dl), LaggedStart(*[FadeIn(m, shift=DOWN * 0.15) for m in dints], lag_ratio=0.12),
-                    rt=1.0, sfx="swoosh")
-            self.at("exact", "reads")
-            ok = T("identical  ✓", 30, SKY).move_to([0, -2.1, 0])
-            self.go(FadeIn(ok, scale=0.9), rt=0.5, sfx="chime")
-
-            self.at("idea")
-            self.clear(rt=0.6)
-            self.at("idea", "Compression")
-            big = T("Compression = Prediction", 64, IVORY, MEDIUM).move_to([0, 0.45, 0])
-            self.go(FadeIn(big, shift=UP * 0.15), rt=0.9, sfx="chime")
-            self.at("idea", "predictor")
-            self.go(FadeIn(Mx(r"\text{bits} = -\log_2 p", 48, SKY).move_to([0, -0.85, 0])), rt=0.6)
-            self.finish()
-
-
-    # ------------------------------------------------------------------------------------------ shared charts
-    def hbar(name, w, label, color, y, x0, size=26, h=0.46):
-        """One horizontal bar: name right-aligned left of x0, value label right of the bar."""
-        bar = Rectangle(width=max(w, 0.02), height=h, stroke_width=0, fill_color=color, fill_opacity=0.9)
-        bar.move_to([x0 + bar.width / 2, y, 0])
-        nm = T(name, size, IVORY).move_to([x0 - 0.3, y, 0], aligned_edge=RIGHT)
-        val = Mo(label, size - 4, color).next_to(bar, RIGHT, buff=0.25)
-        return nm, bar, val
-
-    def show_bar(scene, row, rt=0.7, sfx="bar"):
-        nm, bar, val = row
-        scene.go(FadeIn(nm), GrowFromEdge(bar, LEFT), FadeIn(val, shift=RIGHT * 0.1), rt=rt, sfx=sfx)
-
-    def wave_poly(wf, X0, X1, yc, amp, color=AMBER, op=0.8):
-        c = lambda v: np.sign(v) * np.abs(v) ** 0.6           # gentle compression so the strings stay visible
-        k = amp / float(np.max(np.abs(c(wf))))
-        xs = np.linspace(X0, X1, len(wf))
-        top = [[x, yc + k * c(v), 0] for x, v in zip(xs, wf[:, 1])]
-        bot = [[x, yc + k * c(v), 0] for x, v in zip(xs[::-1], wf[::-1, 0])]
-        return Polygon(*top, *bot, stroke_width=0, fill_color=color, fill_opacity=op)
-
-    # ------------------------------------------------------------------------------------------ chapter 2
-    GX, GY, GP = -2.85, 0.0, 0.68                       # 6x6 latent squares
-    BX, BB, BH = [1.4 + k for k in range(4)], -1.7, 2.6  # bet chart for one square, values -1..2
-    FEAT = (4, 1)                                        # the square narrated in chapter 2 (row, col)
-
-    class Chapter2(Base):
-        CH = 2
-
-        def bets(self, mu, sigma, hi, color):
-            g = VGroup()
-            for k, v in enumerate(range(-1, 3)):
-                h = max(BH * _pg(v, sigma, mu), 0.014)
-                g.add(Rectangle(width=0.62, height=h, stroke_width=0, fill_color=color if v == hi else MUTED,
-                                fill_opacity=0.95).move_to([BX[k], BB + h / 2, 0]))
-            return g
-
-        def construct(self):
-            P = load_json(NEU / "photo.json")
-            pa, lt, mq = P["patch"], P["latent"], P["matched_quality"]
-            fi, fj = FEAT
-            r_true = pa["r"][fi][fj]
-            self.intro()
-
-            # -- the base model -----------------------------------------------------------------------
-            self.at("base", "Meta")
-            name = T("MS-ILLM", 64, IVORY, MEDIUM).move_to([0, 0.55, 0])
-            sub = Mo(f"Meta AI  ·  open weights  ·  {lt['params_msillm_M']:.1f} M weights", 24, MUTED)
-            sub.move_to([0, -0.45, 0])
-            self.go(FadeIn(name, shift=UP * 0.1), FadeIn(sub), rt=0.8, sfx="pop")
-
-            self.at("enc")
-            self.clear()
-            img = Pic("photo_small.png").move_to([-4.15, 0.3, 0])
-            enc = Polygon([-1.5, 1.5, 0], [0.3, 0.8, 0], [0.3, -0.2, 0], [-1.5, -0.9, 0], stroke_color=VIOLET,
-                          stroke_width=2.5, fill_color=VIOLET, fill_opacity=0.12)
-            enc_t = T("encoder", 24, IVORY).move_to(enc.get_center() + LEFT * 0.12)
-            self.go(FadeIn(img), FadeIn(enc), FadeIn(enc_t), rt=0.7)
-            self.at("enc", "patch")
-            stack = Group(*[Pic(f"latent_{k}.png", nearest=True).move_to([3.3 + 0.18 * k, 0.05 + 0.18 * k, 0])
-                            for k in range(3, -1, -1)])
-            a1 = Arrow(img.get_right(), enc.get_left() + DOWN * 0.0, buff=0.08, color=MUTED, stroke_width=3,
-                       tip_length=0.14)
-            a2 = Arrow([0.3, 0.3, 0], [1.95, 0.3, 0], buff=0.08, color=MUTED, stroke_width=3, tip_length=0.14)
-            self.go(GrowArrow(a1), GrowArrow(a2), LaggedStart(*[FadeIn(m) for m in stack], lag_ratio=0.25),
-                    rt=1.0, sfx="swoosh")
-            self.at("enc", "integers")
-            lab = Mo("220 integers per 16 × 16 patch", 24, IVORY).move_to([3.0, -1.45, 0])
-            self.go(FadeIn(lab, shift=UP * 0.1), rt=0.5, sfx="tick")
-
-            self.at("dec", "decoder")
-            self.clear()
-            c_omni = Pic("crop_omni.png", nearest=True).move_to([-2.45, 0.4, 0])
-            l_omni = Mo(f".omni  ·  {P['omni_bytes'] / 1e3:.1f} KB", 24, SKY).next_to(c_omni, DOWN, buff=0.25)
-            self.go(FadeIn(c_omni), FadeIn(l_omni), rt=0.7, sfx="pop")
-            self.at("dec", "JPEG")
-            c_jpg = Pic("crop_jpeg.png", nearest=True).move_to([2.45, 0.4, 0])
-            l_jpg = Mo(f"JPEG  ·  {P['matched_bytes']['JPEG']['bytes'] / 1e3:.1f} KB", 24, ROSE)
-            l_jpg.next_to(c_jpg, DOWN, buff=0.25)
-            self.go(FadeIn(c_jpg), FadeIn(l_jpg), rt=0.7, sfx="pop")
-            self.at("dec", "blocks")
-            note = Mo("same file size  ·  2× zoom", 20, FAINT).move_to([0, -2.75, 0])
-            self.go(FadeIn(note), rt=0.4)
-
-            # -- one channel, 6 x 6 squares: stock bets look at each square alone ---------------------------
-            self.at("zoom")
-            self.clear()
-            cells, nums = VGroup(), VGroup()
-            for i in range(6):
-                for j in range(6):
-                    c = Square(side_length=0.62, stroke_color=FAINT, stroke_width=1.5, fill_color=RULE, fill_opacity=1)
-                    c.move_to([GX + (j - 2.5) * GP, GY - (i - 2.5) * GP, 0])
-                    cells.add(c)
-                    nums.add(Mo(sv(pa["r"][i][j]), 24, IVORY).move_to(c))
-            cap = Mo(f"one latent channel  ·  6 × 6 squares", 22, MUTED).move_to([GX, 2.5, 0])
-            self.go(FadeIn(cells), FadeIn(nums), FadeIn(cap), rt=0.9, sfx="swoosh")
-            k0 = 6 * fi + fj
-            feat = Square(side_length=0.7, stroke_color=AMBER, stroke_width=4).move_to(cells[k0])
-            self.at("zoom", "alone")
-            others = [m for k in range(36) if k != k0 for m in (cells[k], nums[k])]
-            self.go(Create(feat), *[m.animate.set_opacity(0.18) for m in others], rt=0.7, sfx="tick")
-
-            self.at("stock")
-            sig0 = pa["base_sigma"][fi][fj]
-            bars = self.bets(0.0, sig0, None, MUTED)
-            vl = VGroup(*[Mo(sv(v), 22, FAINT).move_to([BX[k], BB - 0.3, 0]) for k, v in enumerate(range(-1, 3))])
-            ttl = Mo("stock bet for this square", 22, MUTED).move_to([2.9, 1.75, 0])
-            self.go(FadeIn(bars), FadeIn(vl), FadeIn(ttl), rt=0.7, sfx="draw")
-            self.at("stock", "ninety")
-            p0 = Mo(f"{100 * _pg(0, sig0):.0f}%", 24, MUTED).next_to(bars[1], UP, buff=0.12)
-            self.go(FadeIn(p0, shift=UP * 0.1), rt=0.4, sfx="tick")
-            self.at("stock", "was")
-            self.go(bars[r_true + 1].animate.set_fill(ROSE, 1.0), nums[k0].animate.set_color(ROSE), rt=0.5, sfx="pop")
-            self.at("stock", "Five")
-            cost = Mo(f"{pa['bits_base'][fi][fj]:.1f} bits", 30, ROSE).move_to([2.9, -2.75, 0])
-            self.go(FadeIn(cost, scale=0.9), rt=0.5, sfx="tick")
-
-            # -- the checkerboard ---------------------------------------------------------------------------
-            self.at("checker", "checkerboard")
-            light = [6 * i + j for i in range(6) for j in range(6) if (i + j) % 2 == 0]
-            dark = [k for k in range(36) if k not in light]
-            self.go(*[cells[k].animate.set_opacity(1).set_fill(SKY, 0.32) for k in light],
-                    *[nums[k].animate.set_opacity(1) for k in light],
-                    *[cells[k].animate.set_opacity(1) for k in dark if k != k0],
-                    *[nums[k].animate.set_opacity(0.22) for k in dark if k != k0], rt=0.9, sfx="swoosh")
-            self.at("checker", "four")
-            nbr = [6 * (fi - 1) + fj, 6 * (fi + 1) + fj, 6 * fi + fj - 1, 6 * fi + fj + 1]
-            rings = VGroup(*[Square(side_length=0.66, stroke_color=SKY, stroke_width=4).move_to(cells[k]) for k in nbr])
-            self.go(Create(rings), rt=0.6, sfx="tick")
-
-            self.at("prior", "Mostly")
-            self.go(*[Indicate(nums[k], color=SKY, scale_factor=1.25) for k in nbr], rt=0.8)
-            self.at("prior", "shifts")
-            mu, sg = pa["prior_mu"][fi][fj], pa["prior_sigma"][fi][fj]
-            nb = self.bets(mu, sg, r_true, SKY)
-            ttl2 = Mo("bet after reading the neighbors", 22, SKY).move_to(ttl)
-            self.go(*[Transform(bars[k], nb[k]) for k in range(4)], FadeOut(p0), FadeOut(ttl), FadeIn(ttl2),
-                    rt=0.9, sfx="draw")
-            self.at("prior", "Three")
-            cost2 = Mo(f"{pa['bits_prior'][fi][fj]:.2f} bits", 30, SKY).move_to(cost)
-            self.go(FadeOut(cost), FadeIn(cost2), rt=0.5, sfx="chime")
-
-            self.at("lossless")
-            self.clear()
-            x0, mx = -1.6, 5.0
-            s_b, p_b = lt["stock_bytes"], lt["prior_bytes"]
-            r1 = hbar("stock MS-ILLM", mx, f"{s_b:,} B", MUTED, 0.55, x0)
-            r2 = hbar("+ checkerboard", mx * p_b / s_b, f"{p_b:,} B  −{lt['real_savings_pct']:.1f}%", SKY, -0.45, x0)
-            t3 = Mo("this photo's integers, entropy-coded", 22, FAINT).move_to([0, 1.7, 0])
-            self.go(FadeIn(t3), rt=0.4)
-            show_bar(self, r1)
-            self.at("lossless", "six")
-            show_bar(self, r2, sfx="pop")
-            foot = Mo(f"checkerboard prior  ·  {lt['params_prior_M']:.1f} M weights  ·  24 MB  ·  bit-exact", 20, FAINT)
-            self.go(FadeIn(foot.move_to([0, -1.75, 0])), rt=0.4)
-
-            # -- train it all together ----------------------------------------------------------------------
-            self.at("joint", "unfroze")
-            self.clear()
-            boxes, labels, arrows, back, loss = loop_diagram(("encoder", "bets", "decoder"), (VIOLET, SKY, VIOLET),
-                                                             r"\mathcal{L} = D + \lambda R")
-            self.go(FadeIn(boxes), FadeIn(labels), rt=0.7, sfx="pop")
-            self.at("joint", "together")
-            self.go(*[GrowArrow(a) for a in arrows], Create(back), rt=0.8, sfx="draw")
-            self.go(Write(loss), rt=0.7)
-            lcap = Mo("quality loss + λ · file size", 22, MUTED).next_to(loss, DOWN, buff=0.2)
-            self.go(FadeIn(lcap), rt=0.4)
-            self.at("joint", "photos")
-            data = Mo("photos  ·  screenshots  ·  documents  ·  charts", 24, IVORY).move_to([0, -2.75, 0])
-            self.go(FadeIn(data, shift=UP * 0.1), rt=0.6, sfx="tick")
-
-            self.at("ui")
-            self.clear()
-            U0, U1 = load_json(REPO / "models" / "omni_photo_v2_0.14bpp.metrics.json")["ui_baseline"], \
-                load_json(REPO / "models" / "omni_photo_v2_0.14bpp.metrics.json")["ui_metrics"]
-            b0, b1 = U0["prior_rans_bpp"], U1["prior_rans_bpp"]
-            t4 = Mo("screenshots & UI  ·  held out", 22, FAINT).move_to([0, 1.7, 0])
-            u_a = hbar("before", 5.0, f"{b0:.3f} bpp", MUTED, 0.55, -1.6)
-            u_b = hbar("after one pass", 5.0 * b1 / b0, f"{b1:.3f} bpp  −{100 * (1 - b1 / b0):.1f}%", SKY, -0.45, -1.6)
-            self.go(FadeIn(t4), rt=0.4)
-            show_bar(self, u_a)
-            self.at("ui", "fifteen")
-            show_bar(self, u_b, sfx="pop")
-            self.at("ui", "quality")
-            q = Mo(f"SSIM {U0['ssim']:.3f} → {U1['ssim']:.3f}   ·   PSNR {U0['psnr_db']:.1f} → {U1['psnr_db']:.1f} dB",
-                   22, MUTED).move_to([0, -1.75, 0])
-            self.go(FadeIn(q), rt=0.5)
-
-            self.at("guards")
-            self.clear()
-            g_t = T("exact, rule-based guards", 36, IVORY).move_to([0, 1.55, 0])
-            self.go(FadeIn(g_t, shift=UP * 0.1), rt=0.6)
-            chips = [chip(s, 28, AMBER) for s in ("QR codes", "transparency", "pixel art", "optical illusions")]
-            for c, p in zip(chips, ([-2.4, 0.1], [2.4, 0.1], [-2.4, -1.25], [2.4, -1.25])):
-                c.move_to([p[0], p[1], 0])
-            for c, w in zip(chips, ("QR", "transparency", "pixel", "optical")):
-                self.at("guards", w)
-                self.go(FadeIn(c, scale=0.9), rt=0.4, sfx="pop")
-
-            self.at("payoff")
-            self.clear()
-            ttl3 = Mo("bytes needed to match .omni's quality on this photo", 22, MUTED).move_to([0, 2.35, 0])
-            self.go(FadeIn(ttl3), rt=0.5)
-            kb = lambda b: f"{b / 1e3:.1f} KB"
-            x0, mx, top = -2.6, 5.6, mq["WEBP"]["bytes"]
-            rows = {f: hbar(f if f != "WEBP" else "WebP", mx * mq[f]["bytes"] / top,
-                            f"{kb(mq[f]['bytes'])}   {mq[f]['x_omni']:.1f}×", MUTED, y, x0)
-                    for f, y in (("AVIF", 0.3), ("JPEG", -0.6), ("WEBP", -1.5))}
-            r_o = hbar(".omni", mx * P["omni_bytes"] / top, kb(P["omni_bytes"]), SKY, 1.2, x0)
-            self.at("payoff", "AVIF")
-            show_bar(self, rows["AVIF"])
-            self.at("payoff", "JPEG")
-            show_bar(self, rows["JPEG"])
-            show_bar(self, rows["WEBP"], rt=0.5)
-            self.at("payoff", "seventeen")
-            show_bar(self, r_o, sfx="chime")
-            foot2 = Mo(f"every bar: LPIPS ≤ {P['omni']['lpips']:.4f}", 20, FAINT).move_to([0, -2.55, 0])
-            self.go(FadeIn(foot2), rt=0.4)
-            self.finish()
-
-    # ------------------------------------------------------------------------------------------ chapter 3
-    WX0, WX1, WYC, WAMP = -5.5, 5.5, 1.75, 0.62          # waveform of the 14 s excerpt
-    KB0, KBH = -2.85, 2.1                                # kbps chart: baseline, height of 20 kbps
-
-    class Chapter3(Base):
-        CH = 3
-
-        def tx(self, t):
-            return WX0 + (WX1 - WX0) * t / (AUDIO_T1 - AUDIO_T0)
-
-        def ky(self, kbps):
-            return KB0 + KBH * kbps / 20.0
-
-        def grid(self, codes, cx, cy, side, pitch):
-            g = VGroup()
-            R, C = codes.shape
-            lo, hi = ManimColor("#1B2232"), ManimColor(AMBER)
-            for q in range(R):                              # q = 0 (coarsest) at the bottom
-                for t in range(C):
-                    g.add(Square(side_length=side, stroke_width=0, fill_opacity=1,
-                                 fill_color=interpolate_color(lo, hi, 0.2 + 0.8 * codes[q, t] / 1023.0))
-                          .move_to([cx + (t - (C - 1) / 2) * pitch, cy + (q - (R - 1) / 2) * pitch, 0]))
-            return g
-
-        def construct(self):
-            A = load_json(NEU / "audio.json")
-            wf = np.load(NEU / "audio_waveform.npy")
-            codes = np.load(NEU / "audio_codes_window.npy")
-            fps = A["frame_rate"]
-            self.intro()
-
-            self.at("dac", "Descript")
-            name = T("DAC", 64, IVORY, MEDIUM).move_to([0, 0.55, 0])
-            sub = Mo(f"Descript Audio Codec  ·  44.1 kHz  ·  {A['params_dac_M']:.1f} M weights", 24, MUTED)
-            self.go(FadeIn(name, shift=UP * 0.1), FadeIn(sub.move_to([0, -0.45, 0])), rt=0.8, sfx="pop")
-
-            # -- audio -> columns of 18 tokens ------------------------------------------------------------
-            self.at("tokens")
-            self.clear()
-            wave = wave_poly(wf, WX0, WX1, WYC, WAMP)
-            self.go(FadeIn(wave, shift=RIGHT * 0.1), rt=0.8)
-            self.at("tokens", "eleven")
-            f0 = A["grid_f0"]
-            wa, wb = self.tx(f0 / fps), self.tx((f0 + codes.shape[1]) / fps)
-            win = Rectangle(width=wb - wa, height=1.55, stroke_color=IVORY, stroke_width=2.5).move_to([(wa + wb) / 2, WYC, 0])
-            self.go(Create(win), rt=0.4, sfx="tick")
-            self.at("tokens", "column")
-            S, PT, CX, CY = 0.13, 0.155, -2.4, -1.45
-            grid = self.grid(codes, CX, CY, S, PT)
-            gl, gr, gt = grid.get_left()[0], grid.get_right()[0], grid.get_top()[1]
-            zl = VGroup(DashedLine(win.get_corner(DL), [gl, gt + 0.05, 0], color=FAINT, stroke_width=1.5),
-                        DashedLine(win.get_corner(DR), [gr, gt + 0.05, 0], color=FAINT, stroke_width=1.5))
-            self.go(Create(zl), LaggedStart(*[FadeIn(grid[q * 24 + t]) for t in range(24) for q in range(18)],
-                                            lag_ratio=0.002), rt=1.0, sfx="swoosh")
-            self.at("tokens", "eighteen")
-            ccx = CX + (12 - 11.5) * PT
-            col = Rectangle(width=PT + 0.04, height=18 * PT + 0.06, stroke_color=IVORY, stroke_width=2.5).move_to([ccx, CY, 0])
-            ms = Mo(f"{1000 / fps:.1f} ms", 20, IVORY).move_to([ccx, CY - 9 * PT - 0.3, 0])
-            self.go(Create(col), FadeIn(ms), rt=0.5, sfx="tick")
-            self.at("tokens", "coarse")
-            l_c = Mo("coarse", 20, MUTED).move_to([gl - 0.2, CY - 8 * PT, 0], aligned_edge=RIGHT)
-            self.go(FadeIn(l_c), rt=0.4)
-            self.at("tokens", "finer")
-            l_f = Mo("fine", 20, MUTED).move_to([gl - 0.2, CY + 8 * PT, 0], aligned_edge=RIGHT)
-            self.go(FadeIn(l_f), rt=0.4)
-
-            self.at("flat", "thousand")
-            c1 = Mo("1,024 possible codes", 26, IVORY).move_to([3.3, -0.95, 0])
-            self.go(FadeIn(c1, shift=LEFT * 0.1), rt=0.5, sfx="tick")
-            self.at("flat", "ten")
-            c2 = Mo("→ 10 bits each, every time", 26, AMBER).move_to([3.3, -1.7, 0])
-            self.go(FadeIn(c2, shift=LEFT * 0.1), rt=0.5, sfx="tick")
-
-            self.at("flat", "Listen")
-            self.clear(wave)
-            axis = Line([WX0, KB0, 0], [WX1, KB0, 0], color=FAINT, stroke_width=2)
-            flat = Line([WX0, self.ky(A["raw_kbps"]), 0], [WX1, self.ky(A["raw_kbps"]), 0], color=AMBER, stroke_width=3)
-            fl_t = Mo(f"stock DAC  ·  {A['raw_kbps']:.1f} kbps per channel", 22, AMBER)
-            fl_t.move_to([WX1, self.ky(A["raw_kbps"]) + 0.35, 0], aligned_edge=RIGHT)
-            self.go(Create(axis), Create(flat), FadeIn(fl_t), rt=0.8, sfx="draw")
-            self.at("flat", "quiet")
-            q_t = Mo("quiet strings", 22, MUTED).move_to([self.tx(3.75), 2.78, 0])
-            self.go(FadeIn(q_t), rt=0.4)
-            self.at("flat", "orchestra")
-            o_t = Mo("full orchestra", 22, MUTED).move_to([self.tx(10.25), 2.78, 0])
-            self.go(FadeIn(o_t), rt=0.4)
-
-            self.at("clip")                            # the listening clip plays here (mixed in by `assemble`)
-            clip = self.meta["clips"][0]
-            ph = Line([0, KB0, 0], [0, 2.55, 0], color=IVORY, stroke_width=2.5).move_to(
-                [self.tx(LISTEN_T0 - AUDIO_T0), (KB0 + 2.55) / 2, 0])
-            self.add(ph)
-            self.play(ph.animate.set_x(self.tx(LISTEN_T1 - AUDIO_T0)), run_time=clip["dur"], rate_func=linear)
-
-            self.at("both", "Fifteen")
-            self.play(FadeOut(ph), flat.animate.set_stroke(width=7), run_time=0.5)
-            self.at("both", "both")
-            self.play(flat.animate.set_stroke(width=3), run_time=0.5)
-
-            # -- a predictor over the tokens -------------------------------------------------------------
-            self.at("prior")
-            self.clear()
-            S2, P2, CX2, CY2 = 0.17, 0.2, -2.7, -0.1
-            g2 = self.grid(codes, CX2, CY2, S2, P2)
-            cell = lambda q, t: g2[q * 24 + t]
-            self.go(FadeIn(g2), rt=0.7, sfx="swoosh")
-            tq, tt = 9, 12
-            ring = lambda q, t, c: Square(side_length=P2, stroke_color=c, stroke_width=3.5).move_to(cell(q, t))
-            tgt = ring(tq, tt, IVORY)
-            self.go(Create(tgt), rt=0.4, sfx="tick")
-            self.at("prior", "time")
-            r_time = VGroup(*[ring(tq, t, SKY) for t in range(tt - 4, tt)])
-            self.go(Create(r_time), rt=0.5, sfx="tick")
-            self.at("prior", "coarser")
-            r_low = VGroup(*[ring(q, tt, VIOLET) for q in range(tq)])
-            self.go(Create(r_low), rt=0.6, sfx="tick")
-            self.at("prior", "barely")
-            b1 = Mo(f"{A['prior1_bits_per_token']:.2f} bits per token", 30, AMBER).move_to([3.4, 0.55, 0])
-            b0 = Mo(f"stock: {float(A['token_bits'] if 'token_bits' in A else A['extra'].get('token_bits', 10.0)):.2f}", 22, MUTED)
-            b0.move_to([3.4, -0.1, 0])
-            self.go(FadeIn(b1), FadeIn(b0), rt=0.6, sfx="tick")
-            self.at("prior", "random")
-            rnd = Mo("the codes look almost random", 22, MUTED).move_to([3.4, -1.3, 0])
-            self.go(FadeIn(rnd), rt=0.5)
-
-            self.at("joint")
-            self.clear()
-            boxes, labels, arrows, back, loss = loop_diagram(("DAC encoder", "predictor", "DAC decoder"),
-                                                             (VIOLET, SKY, VIOLET), r"\mathcal{L} = D + \lambda R")
-            self.go(FadeIn(boxes), FadeIn(labels), rt=0.7, sfx="pop")
-            self.at("joint", "together")
-            self.go(*[GrowArrow(a) for a in arrows], Create(back), rt=0.8, sfx="draw")
-            self.at("joint", "file")
-            lcap = Mo("quality loss + λ · file size", 22, MUTED)
-            self.go(Write(loss), rt=0.7)
-            self.go(FadeIn(lcap.next_to(loss, DOWN, buff=0.2)), rt=0.4)
-
-            self.at("breathe")
-            self.clear()
-            wave2 = wave_poly(wf, WX0, WX1, WYC, WAMP)
-            axis2 = Line([WX0, KB0, 0], [WX1, KB0, 0], color=FAINT, stroke_width=2)
-            flat2 = DashedLine([WX0, self.ky(A["raw_kbps"]), 0], [WX1, self.ky(A["raw_kbps"]), 0], color=MUTED,
-                               stroke_width=2)
-            fl2 = Mo(f"stock DAC  {A['raw_kbps']:.1f}", 20, MUTED)
-            fl2.move_to([WX1, self.ky(A["raw_kbps"]) + 0.3, 0], aligned_edge=RIGHT)
-            self.go(FadeIn(wave2), Create(axis2), Create(flat2), FadeIn(fl2), rt=0.8)
-            self.at("breathe", "breathe")
-            b2 = np.load(NEU / "audio_bits2_frame.npy")
-            fr = list(range(5, len(b2) - 5, 3))
-            curve = VMobject(color=SKY, stroke_width=3).set_points_smoothly(
-                [[self.tx(f / fps), self.ky(b2[f] * fps / 1000.0), 0] for f in fr])
-            self.go(Create(curve), rt=1.8, rate_func=linear, sfx="draw")
-            cq = Mo(f"quiet  {A['prior2_kbps_quiet']:.1f} kbps", 20, SKY).move_to([self.tx(3.75), KB0 + 0.3, 0])
-            cl = Mo(f"loud  {A['prior2_kbps_loud']:.1f} kbps", 20, SKY).move_to([self.tx(10.25), KB0 + 0.3, 0])
-            self.go(FadeIn(cq), FadeIn(cl), rt=0.5)
-
-            self.at("half")
-            self.clear()
-            v2 = A["v2_metrics"]
-            k0, k1 = v2["baseline"]["real_rans_kbps"], v2["real_rans_kbps"]
-            t5 = Mo("held-out audio  ·  per channel", 22, FAINT).move_to([0, 1.7, 0])
-            h_a = hbar("stock DAC + predictor", 5.0, f"{k0:.2f} kbps", MUTED, 0.55, -1.6)
-            h_b = hbar("trained together", 5.0 * k1 / k0, f"{k1:.2f} kbps", SKY, -0.45, -1.6)
-            self.go(FadeIn(t5), rt=0.4)
-            show_bar(self, h_a)
-            self.at("half", "six")
-            show_bar(self, h_b, sfx="pop")
-            self.at("half", "Less")
-            pct = Mo(f"−{100 * (1 - k1 / k0):.0f}%", 26, AMBER).next_to(h_b[2], RIGHT, buff=0.35)
-            self.go(FadeIn(pct, scale=0.9), rt=0.4, sfx="chime")
-
-            self.at("gate", "clarity")
-            self.clear()
-            sd0, sd1 = v2["baseline"]["si_sdr_db"], v2["si_sdr_db"]
-            g1 = Mo(f"clarity (SI-SDR)   {sd0:.2f} → {sd1:.2f} dB", 28, IVORY).move_to([0, 1.3, 0])
-            self.go(FadeIn(g1), rt=0.6, sfx="tick")
-            self.at("gate", "gate")
-            g2t = Mo("quality gate allows at most −0.6 dB", 26, AMBER).move_to([0, 0.35, 0])
-            g3 = Mo("→ not shipped yet", 26, ROSE).move_to([0, -0.35, 0])
-            self.go(FadeIn(g2t), rt=0.5)
-            self.go(FadeIn(g3), rt=0.4, sfx="pop")
-            self.at("gate", "Today")
-            today = chip("today: stock DAC + predictor", 28, SKY).move_to([0, -1.75, 0])
-            self.go(FadeIn(today, scale=0.95), rt=0.6, sfx="chime")
-            self.finish()
-
-    # ------------------------------------------------------------------------------------------ chapter 4
-    class Chapter4(Base):
-        CH = 4
-
-        def construct(self):
-            V = load_json(NEU / "video.json")
-            fl = V["flow"]
-            audit = [r for r in load_json(REPO / "benchmark_results" / "full_audit_57.json")["video"]
-                     if r["file"][:2].isdigit()]            # the five everyday clips (adv_* are stress tests)
-            mean = lambda k: sum(r[k] for r in audit) / len(audit)
-            self.intro()
-
-            # -- two frames, their difference -----------------------------------------------------------
-            self.at("pair")
-            f1 = Pic("pair_1.png").move_to([-2.6, 1.75, 0])
-            f2 = Pic("pair_2.png").move_to([2.6, 1.75, 0])
-            self.go(FadeIn(f1), FadeIn(f2), rt=0.8)
-            self.at("pair", "Here")
-            i0 = V["pair_index"]
-            l1 = Mo(f"frame {i0}", 22, MUTED).next_to(f1, DOWN, buff=0.18)
-            l2 = Mo(f"frame {i0 + 1}", 22, MUTED).next_to(f2, DOWN, buff=0.18)
-            self.go(FadeIn(l1), FadeIn(l2), rt=0.5, sfx="tick")
-            self.at("pair", "Subtract")
-            minus = T("−", 48, MUTED).move_to([0, 1.75, 0])
-            diff = Pic("diff.png").move_to([0, -1.55, 0])
-            dl = VGroup(Mo("difference", 20, MUTED), Mo("(4× brighter)", 20, FAINT)).arrange(DOWN, buff=0.12)
-            dl.move_to([diff.get_left()[0] - 0.3, -1.55, 0], aligned_edge=RIGHT)
-            self.go(FadeIn(minus), rt=0.3)
-            self.go(FadeIn(diff), FadeIn(dl), rt=0.8, sfx="swoosh")
-
-            self.at("still", "Eighty")
-            big = T(f"{V['diff_lt4_pct']:.0f}%", 60, AMBER, MEDIUM).move_to([4.55, -1.0, 0])
-            s1 = VGroup(Mo("of pixels change", 20, IVORY), Mo("by less than 4/255", 20, IVORY)).arrange(DOWN, buff=0.12)
-            s1.next_to(big, DOWN, buff=0.2)
-            self.go(FadeIn(big, scale=0.9), FadeIn(s1), rt=0.6, sfx="pop")
-
-            # -- motion arrows ----------------------------------------------------------------------------
-            self.at("arrows", "motion")
-            self.clear()
-            frame = Pic("frame_big.png").move_to([0, -0.15, 0])
-            self.go(FadeIn(frame), rt=0.6)
-            self.at("arrows", "arrow")
-            s = frame.width / 1920.0
-            X0, Y0, K = frame.get_left()[0], frame.get_top()[1], 12.0
-            dots, arrs = VGroup(), VGroup()
-            for x, y, dx, dy in fl["arrows"]:
-                p = np.array([X0 + x * s, Y0 - y * s, 0])
-                dots.add(Dot(p, radius=0.022, color=SKY, fill_opacity=0.8))
-                if math.hypot(dx, dy) >= 1.0:
-                    arrs.add(Arrow(p, p + np.array([dx * s * K, -dy * s * K, 0]), buff=0, color=SKY, stroke_width=3,
-                                   tip_length=0.1, max_tip_length_to_length_ratio=0.45))
-            self.go(FadeIn(dots), rt=0.5, sfx="tick")
-            self.go(LaggedStart(*[GrowArrow(a) for a in arrs], lag_ratio=0.04), rt=1.0, sfx="flow")
-            cap = Mo(f"one arrow per patch  ·  drawn {K:.0f}× longer", 20, FAINT).move_to([0, -3.15, 0])
-            self.go(FadeIn(cap), rt=0.4)
-
-            self.at("warp", "Slide")
-            self.clear()
-            pred = Pic("flow_pred.png").move_to([-3.0, 0.75, 0])
-            lp = Mo(f"frame {i0}, slid along the arrows", 20, MUTED).next_to(pred, DOWN, buff=0.2)
-            self.go(FadeIn(pred), FadeIn(lp), rt=0.8, sfx="swoosh")
-            self.at("warp", "residual")
-            res = Pic("flow_residual.png").move_to([3.0, 0.75, 0])
-            lr = Mo("what's left (4× brighter)", 20, MUTED).next_to(res, DOWN, buff=0.2)
-            self.go(FadeIn(res), FadeIn(lr), rt=0.7, sfx="pop")
-            self.at("warp", "eleven")
-            e1 = T(f"{fl['raw_energy'] / fl['residual_energy']:.0f}× less energy", 36, AMBER, MEDIUM).move_to([3.0, -1.85, 0])
-            e2 = Mo(f"mean squared error  {fl['raw_energy']:.0f} → {fl['residual_energy']:.1f}", 20, FAINT)
-            e2.next_to(e1, DOWN, buff=0.2)
-            self.go(FadeIn(e1, scale=0.9), FadeIn(e2), rt=0.6, sfx="chime")
-
-            # -- the network ------------------------------------------------------------------------------
-            self.at("net", "OmniVideo")
-            self.clear()
-            n_t = Mo(f"OmniVideo  ·  {V['net']['params_M']:.2f} M weights  ·  trained from scratch", 24, IVORY)
-            self.go(FadeIn(n_t.move_to([0, 2.1, 0])), rt=0.6, sfx="pop")
-            bx = []
-            for x, s_ in zip((-4.75, -1.75, 1.25), ("code the\narrows", "warp\nfeatures", "code the\nresidual")):
-                b = RoundedRectangle(corner_radius=0.14, width=2.4, height=1.25, stroke_color=VIOLET, stroke_width=2.5,
-                                     fill_color=VIOLET, fill_opacity=0.10).move_to([x, 0.35, 0])
-                bx.append(VGroup(b, T(s_, 24, IVORY).move_to(b)))
-            ar = [Arrow(bx[i][0].get_right(), bx[i + 1][0].get_left(), buff=0.06, color=MUTED, stroke_width=3,
-                        tip_length=0.14) for i in range(2)]
-            mr = mini_ruler().move_to([4.6, 0.35, 0])
-            ar.append(Arrow(bx[2][0].get_right(), mr.get_left(), buff=0.12, color=MUTED, stroke_width=3, tip_length=0.14))
-            mr_t = Mo("same bets + ruler", 20, SKY).next_to(mr, DOWN, buff=0.35)
-            for i, w in enumerate(("codes", "warps", "writes")):
-                self.at("net", w)
-                self.go(FadeIn(bx[i], shift=UP * 0.1), *([GrowArrow(ar[i - 1])] if i else []), rt=0.5, sfx="tick")
-            self.at("net", "ruler")
-            self.go(GrowArrow(ar[2]), FadeIn(mr), FadeIn(mr_t), rt=0.6, sfx="pop")
-
-            self.at("drift")
-            self.clear()
-            tr = Pic("flow_chain_true.png").move_to([-3.0, 0.55, 0])
-            op = Pic("flow_chain_open.png").move_to([3.0, 0.55, 0])
-            n = len(fl["chain_open_psnr"])
-            lt_ = Mo(f"the real frame, {n} frames later", 20, IVORY).next_to(tr, DOWN, buff=0.2)
-            lo_ = Mo(f"{n} predictions of predictions", 20, ROSE).next_to(op, DOWN, buff=0.2)
-            self.go(FadeIn(tr), FadeIn(lt_), rt=0.6)
-            self.at("drift", "drift")
-            self.go(FadeIn(op), FadeIn(lo_), rt=0.7, sfx="swoosh")
-            self.at("drift", "photocopies")
-            ps = Mo(f"PSNR after 1 step: {fl['chain_open_psnr'][0]:.0f} dB    after {n}: {fl['chain_open_psnr'][-1]:.0f} dB",
-                    22, AMBER).move_to([0, -2.45, 0])
-            self.go(FadeIn(ps), rt=0.5, sfx="tick")
-
-            self.at("fix")
-            self.clear()
-            sq = VGroup()
-            for i in range(33):
-                key = i % 16 == 0
-                sq.add(Square(side_length=0.28, stroke_width=1.2, stroke_color=AMBER if key else VIOLET,
-                              fill_color=AMBER if key else VIOLET, fill_opacity=0.85 if key else 0.22)
-                       .move_to([(i - 16) * 0.355, 1.6, 0]))
-            self.go(LaggedStart(*[FadeIn(m) for m in sq], lag_ratio=0.04), rt=0.9, sfx="swoosh")
-            caps = [Mo(s_, 22, IVORY) for s_ in ("1  predict from the decoded frame, not the original",
-                                                 "2  restart from a keyframe every 16 frames",
-                                                 "3  train through several frames at once")]
-            for c, y in zip(caps, (0.25, -0.55, -1.35)):
-                c.move_to([-5.6, y, 0], aligned_edge=LEFT)
-            self.at("fix", "decoder")
-            self.go(FadeIn(caps[0], shift=RIGHT * 0.1), rt=0.5, sfx="tick")
-            self.at("fix", "keyframe")
-            kl = VGroup(*[Mo("K", 18, AMBER).next_to(sq[i], UP, buff=0.12) for i in (0, 16, 32)])
-            self.go(FadeIn(caps[1], shift=RIGHT * 0.1), FadeIn(kl), rt=0.5, sfx="tick")
-            self.at("fix", "trains")
-            br = Brace(VGroup(*sq[1:5]), DOWN, color=SKY, buff=0.08)
-            self.go(FadeIn(caps[2], shift=RIGHT * 0.1), FadeIn(br), rt=0.5, sfx="tick")
-
-            # -- where it stands ----------------------------------------------------------------------------
-            self.at("status")
-            self.clear()
-            VM = load_json(REPO / "models" / "omni_video_n1.metrics.json")
-            s_t = T("The OmniVideo network is still training", 34, IVORY).move_to([0, 2.0, 0])
-            s_m = Mo(f"epoch {VM['epoch']}  ·  P-frames {VM['p_frame_rans_bpp']:.3f} bpp  ·  SSIM {VM['ssim']:.3f}",
-                     22, MUTED).move_to([0, 1.35, 0])
-            self.go(FadeIn(s_t), FadeIn(s_m), rt=0.7)
-            self.at("status", "Shipping")
-            sh = Mo("shipping .omni video today", 22, FAINT).move_to([0, 0.25, 0])
-            self.go(FadeIn(sh), rt=0.4)
-            cps = [chip(s_, 26, c_) for s_, c_ in (("AV1 stream", MUTED), ("+ static background as a neural still", SKY),
-                                                   ("+ neural audio", AMBER))]
-            for c, y, w in zip(cps, (-0.6, -1.45, -2.3), ("stream", "static", "audio")):
-                self.at("status", w)
-                self.go(FadeIn(c.move_to([0, y, 0]), scale=0.95), rt=0.4, sfx="pop")
-
-            self.at("audit")
-            self.clear()
-            a_t = Mo(f"{len(audit)} everyday clips  ·  our audit", 22, FAINT).move_to([0, 2.0, 0])
-            self.go(FadeIn(a_t), rt=0.4)
-            r65, r64 = mean("ratio_vs_h265"), mean("ratio_vs_h264")
-            u = 1.3
-            row65 = hbar("vs H.265 (CRF 28)", u * r65, f"{r65:.1f}× smaller", SKY, 0.8, -1.4)
-            row64 = hbar("vs H.264 (CRF 23)", u * r64, f"{r64:.1f}× smaller", MUTED, -0.2, -1.4)
-            self.at("audit", "nine")
-            show_bar(self, row65, sfx="pop")
-            show_bar(self, row64, rt=0.5)
-            self.at("audit", "same")
-            f_a = Mo(f"mean SSIM   .omni {mean('ssim'):.3f}  ·  H.265 {mean('h265_ssim'):.3f}  ·  H.264 {mean('h264_ssim'):.3f}",
-                     20, MUTED).move_to([0, -1.45, 0])
-            f_b = Mo(f"mean of per-clip ratios  ·  vs the original files: {mean('ratio_vs_orig'):.1f}× smaller", 20, FAINT)
-            self.go(FadeIn(f_a), rt=0.5)
-            self.go(FadeIn(f_b.move_to([0, -2.0, 0])), rt=0.4)
-
-            self.at("fresh", "fresh")
-            self.clear()
-            f_t = Mo(f"fresh clip  ·  frame {V['cmp_index']}  ·  1:1 pixels", 22, FAINT).move_to([0, 2.45, 0])
-            cols = (("cmp_ref.png", "original", f"{V['src_bytes'] / 1e6:.2f} MB file", IVORY),
-                    ("cmp_omni.png", ".omni", f"{V['omni_bytes'] / 1e6:.2f} MB  ·  SSIM {V['omni_ssim']:.3f}", SKY),
-                    ("cmp_h265.png", "H.265", f"{V['h265_crf28_bytes'] / 1e6:.2f} MB  ·  SSIM {V['h265_crf28_ssim']:.3f}",
-                     MUTED))
-            stats = []
-            self.go(FadeIn(f_t), rt=0.4)
-            for x, (img_, nm, st, c_) in zip((-4.0, 0.0, 4.0), cols):
-                im = Pic(img_).move_to([x, 0.6, 0])
-                a_ = T(nm, 26, c_).next_to(im, DOWN, buff=0.2)
-                b_ = Mo(st, 20, MUTED).next_to(a_, DOWN, buff=0.15)
-                stats.append(b_)
-                self.go(FadeIn(im), FadeIn(a_), FadeIn(b_), rt=0.45, sfx="tick")
-            self.at("fresh", "ahead")
-            self.go(stats[2].animate.set_color(AMBER), rt=0.4)
-            self.finish()
-
-    # ------------------------------------------------------------------------------------------ chapter 5
-    class Chapter5(Base):
-        CH = 5
-
-        def construct(self):
-            D = load_json(NEU / "desync.json")
-            P, A, V = load_json(NEU / "photo.json"), load_json(NEU / "audio.json"), load_json(NEU / "video.json")
-            audit = [r for r in load_json(REPO / "benchmark_results" / "full_audit_57.json")["video"]
-                     if r["file"][:2].isdigit()]
-            self.intro()
-
-            # -- same bets on both sides ------------------------------------------------------------------
-            self.at("trap", "encoder")
-            gpu = chip_icon("GPU").move_to([-3.6, -0.75, 0])
-            cpu = chip_icon("CPU").move_to([3.6, -0.75, 0])
-            r_e = T("encoder", 28, MUTED).next_to(gpu, DOWN, buff=0.35)
-            r_d = T("decoder", 28, MUTED).next_to(cpu, DOWN, buff=0.35)
-            self.go(FadeIn(gpu), FadeIn(r_e), rt=0.5, sfx="pop")
-            self.at("trap", "decoder")
-            self.go(FadeIn(cpu), FadeIn(r_d), rt=0.5, sfx="pop")
-            self.at("trap", "same")
-            m1, m2 = mini_ruler().move_to([-3.6, 1.45, 0]), mini_ruler().move_to([3.6, 1.45, 0])
-            eq = Mx("=", 72, AMBER).move_to([0, 1.45, 0])
-            self.go(FadeIn(m1), FadeIn(m2), FadeIn(eq), rt=0.6, sfx="tick")
-
-            # -- float addition depends on order ----------------------------------------------------------
-            self.at("float")
-            self.clear()
-            fs = D["fsum"]
-            xs = [-5.25 + 1.5 * i for i in range(8)]
-            vals = VGroup(*[Mo(v, 28, IVORY).move_to([x, 2.05, 0]) for v, x in zip(fs["values"], xs)])
-            self.at("float", "Added")
-            self.go(LaggedStart(*[FadeIn(v, shift=DOWN * 0.1) for v in vals], lag_ratio=0.1), rt=0.8, sfx="tick")
-            self.at("float", "row")
-            sweep = Arrow([-5.9, 2.6, 0], [5.9, 2.6, 0], buff=0, color=SKY, stroke_width=3, tip_length=0.16)
-            self.go(GrowArrow(sweep), rt=1.0, rate_func=linear, sfx="draw")
-            self.at("float", "exactly")
-            res1 = Mo(f"in a row   = {fs['sequential']}", 30, SKY).move_to([0, -1.3, 0])
-            self.go(FadeIn(res1), rt=0.5, sfx="pop")
-            self.at("float", "tree")
-            lv, ys = [xs], [1.72, 1.2, 0.68, 0.16]
-            lines = VGroup()
-            for d in range(3):
-                nxt = [(lv[d][2 * i] + lv[d][2 * i + 1]) / 2 for i in range(len(lv[d]) // 2)]
-                for i, x in enumerate(nxt):
-                    for c_ in (lv[d][2 * i], lv[d][2 * i + 1]):
-                        lines.add(Line([c_, ys[d], 0], [x, ys[d + 1], 0], color=VIOLET, stroke_width=3))
-                lv.append(nxt)
-            self.go(Create(lines), rt=1.2, sfx="draw")
-            self.at("float", "short")
-            res2 = Mo(f"as a tree  = {fs['tree']}", 30, ROSE).move_to([0, -2.0, 0])
-            ulp = Mo(f"{fs['ulps']} step (1 ULP) short", 24, AMBER).move_to([0, -2.75, 0])
-            self.go(FadeIn(res2), rt=0.5, sfx="pop")
-            self.go(FadeIn(ulp), rt=0.4)
-
-            self.at("test", "photo")
-            self.clear()
-            ok = Pic("desync_ok.png").move_to([-2.85, 0.45, 0])
-            bad = Pic("desync_bad.png").move_to([2.85, 0.45, 0])
-            lo = Mo("decoded with the same bets", 20, SKY).next_to(ok, DOWN, buff=0.2)
-            lb = Mo("the other chip's bets", 20, ROSE).next_to(bad, DOWN, buff=0.2)
-            self.go(FadeIn(ok), FadeIn(lo), rt=0.6, sfx="pop")
-            self.at("test", "other")
-            self.go(FadeIn(bad), FadeIn(lb), rt=0.6, sfx="pop")
-            self.at("garbage", "Four")
-            fw = Mo(f"first wrong symbol: #{D['first_wrong']:,} of {D['n_symbols']:,}", 22, AMBER)
-            self.go(FadeIn(fw.next_to(lb, DOWN, buff=0.25)), rt=0.5, sfx="tick")
-            self.at("garbage", "garbage")
-            box = SurroundingRectangle(bad, color=ROSE, buff=0.06, stroke_width=3)
-            self.go(Create(box), rt=0.5)
-
-            # -- the fix: a fixed grid and integer counts --------------------------------------------------
-            self.at("fix", "careful")
-            self.clear()
-            same = Mo("same math, same order, on every chip", 22, MUTED).move_to([0, 2.6, 0])
-            self.go(FadeIn(same), rt=0.5)
-            self.at("fix", "snaps")
-            tx = [-5.0 + 10.0 * k / 63 for k in range(64)]
-            axis = Line([-5.0, 1.75, 0], [5.0, 1.75, 0], color=FAINT, stroke_width=2)
-            ticks = VGroup(*[Line([x, 1.66, 0], [x, 1.84, 0], color=MUTED, stroke_width=1.5) for x in tx])
-            g_l = Mo("64 fixed levels", 20, FAINT).move_to([-5.0, 2.1, 0], aligned_edge=LEFT)
-            d_c = Dot([0.02, 1.75, 0], radius=0.07, color=SKY)
-            d_g = Dot([0.06, 1.75, 0], radius=0.07, color=ROSE)
-            self.go(Create(axis), Create(ticks), FadeIn(g_l), FadeIn(d_c), FadeIn(d_g), rt=0.7, sfx="draw")
-            snap = min(tx, key=lambda x: abs(x - 0.04))
-            self.go(d_c.animate.move_to([snap, 1.75, 0]), d_g.animate.move_to([snap, 1.75, 0]), rt=0.5, sfx="tick")
-            self.at("fix", "whole")
-            cum = _rans_tables(0.2649, 10)
-            cnt = [cum[i + 1] - cum[i] for i in range(21)]
-            x, segs, labs = RX0, VGroup(), VGroup()
-            for i, n in enumerate(cnt):
-                w = (RX1 - RX0) * n / 65536
-                segs.add(Rectangle(width=max(w, 0.004), height=RH, stroke_color=MUTED, stroke_width=1.0,
-                                   fill_color=SKY if i == 10 else RULE, fill_opacity=0.9 if i == 10 else 1)
-                         .move_to([x + w / 2, 0.35, 0]))
-                if n > 1000:
-                    labs.add(Mo(f"{n:,}", 20, IVORY).next_to(segs[-1], DOWN, buff=0.22))
-                x += w
-            self.go(FadeIn(segs), rt=0.6, sfx="swoosh")
-            self.go(FadeIn(labs), rt=0.4)
-            self.at("fix", "sixty")
-            tot = Mo("Σ n = 65,536", 30, AMBER).move_to([0, -1.15, 0])
-            pf = Mx(r"p = \frac{n}{65536}", 48, IVORY).move_to([0, -2.3, 0])
-            self.go(FadeIn(tot), rt=0.5, sfx="chime")
-            self.go(Write(pf), rt=0.7)
-
-            self.at("ints")
-            self.clear()
-            for x_, nm in zip((-4.2, 0.0, 4.2), ("GPU", "CPU", "phone")):
-                c = chip_icon(nm).move_to([x_, 0.45, 0])
-                s_ = Mo("Σ n = 65,536  ✓", 22, SKY).next_to(c, DOWN, buff=0.45)
-                self.go(FadeIn(c), FadeIn(s_), rt=0.4, sfx="tick")
-
-            # -- where each part stands ---------------------------------------------------------------------
-            self.at("table")
-            self.clear()
-            r65 = sum(r["ratio_vs_h265"] for r in audit) / len(audit)
-            L = P["latent"]
-            rows = [("Image", SKY, ("MS-ILLM + checkerboard prior", f"{L['params_msillm_M'] + L['params_prior_M']:.0f} M weights"),
-                     (f"{P['enc_s']:.1f} s", f"per {P['w'] * P['h'] / 1e6:.1f} MP photo"),
-                     (f"{P['ratio_vs_png']:.0f}× smaller than PNG",
-                      f"AVIF: {P['matched_quality']['AVIF']['x_omni']:.1f}× the bytes")),
-                    ("Audio", AMBER, ("DAC 44.1 kHz + token predictor", f"{A['params_dac_M'] + A['params_prior1_M']:.0f} M weights"),
-                     (f"{A['enc_s']:.1f} s", f"per {A['t1'] - A['t0']:.0f} s clip"),
-                     (f"{A['ratio_vs_flac']:.0f}× smaller than FLAC", f"v2 {A['v2_metrics']['real_rans_kbps']:.1f} kbps: gated")),
-                    ("Video", VIOLET, ("AV1 + neural stills & audio", f"OmniVideo {V['net']['params_M']:.2f} M: training"),
-                     (f"{V['omni_enc_s']:.1f} s", f"per {V['duration']:.1f} s 1080p clip"),
-                     (f"{r65:.1f}× smaller than H.265", "same SSIM  ·  5-clip audit"))]
-            cells = []
-            for nm, c_, *cs in rows:
-                row = [T(nm, 26, c_, MEDIUM)]
-                for k, (a_, b_) in enumerate(cs):
-                    row.append(VGroup(T(a_, 22 if k == 1 else 19, IVORY), Mo(b_, 16, MUTED))
-                               .arrange(DOWN, aligned_edge=LEFT, buff=0.12))
-                cells.append(row)
-            heads = [Mo(h, 16, FAINT) for h in ("", "model", "encode on Apple M3", "result")]
-            widths = [max(r[k].width for r in cells + [heads]) for k in range(4)]
-            gap = (2 * 6.3 - sum(widths)) / 3
-            assert gap >= 0.35, f"table too wide: gap {gap:.2f}"
-            xs_, x = [], -6.3
-            for w in widths:
-                xs_.append(x)
-                x += w + gap
-            for r, y in zip(cells + [heads], (1.2, -0.05, -1.3, 2.3)):
-                for k, m in enumerate(r):
-                    m.move_to([xs_[k], y, 0], aligned_edge=LEFT)
-            seps = VGroup(*[Line([-6.3, y, 0], [6.3, y, 0], color=RULE, stroke_width=1.5) for y in (1.9, 0.58, -0.68)])
-            self.go(FadeIn(VGroup(*heads[1:])), Create(seps), rt=0.6)
-            for r in cells:
-                self.go(*[FadeIn(m, shift=UP * 0.08) for m in r], rt=0.5, sfx="tick")
-
-            self.at("idea", "One")
-            self.clear(rt=0.6)
-            self.at("idea", "compression")
-            big = T("Compression = Prediction", 60, IVORY, MEDIUM).move_to([0, 0.45, 0])
-            self.go(FadeIn(big, shift=UP * 0.12), rt=0.8, sfx="chime")
-            self.at("idea", "exact")
-            me = T("made exact", 36, SKY).move_to([0, -0.6, 0])
-            self.go(FadeIn(me), rt=0.6)
-            self.wait_to(self.t_of("idea", frac=1.0) + 0.9)
-            self.clear(rt=0.6, sfx=None)
-            card = VGroup(T(".omni", 110, IVORY, MEDIUM),
-                          T("Open-Source Universal Neural Media Format", 34, MUTED),
-                          Mo("github.com/evan1liu/omnicodec", 30, SKY)).arrange(DOWN, buff=0.45).move_to([0, 0.1, 0])
-            self.cue("chime")
-            self.play(FadeOut(self.header), FadeIn(card[0], shift=UP * 0.1), run_time=0.9)
-            self.play(FadeIn(card[1]), FadeIn(card[2]), run_time=0.8)
-            self.finish()
-
-
-# =====================================================================================================
-# STAGE: RENDER, ASSEMBLE & VERIFY
-# =====================================================================================================
-def _chapter_mp4(ch: int, quality: str) -> Path:
-    h_map = {"l": "480", "m": "720", "h": "1080"}
-    base = WORK / "media" / "videos" / "render_3b1b_explainer"
-    cand = base / f"{h_map[quality]}p{FPS}" / f"Chapter{ch}.mp4"
-    if cand.exists():
-        return cand
-    # fallback if manim wrote default fps folder
-    for p in sorted(base.glob(f"{h_map[quality]}p*/Chapter{ch}.mp4")):
-        return p
-    return cand
-
-
-def stage_render(chapters, quality="h"):
-    if not (SCN / "photo_orig_hero.png").exists():
-        stage_prep()
-    manim_bin = VENV_BIN / "manim"
-    for ch in chapters:
-        t0 = time.time()
-        cmd = [
-            manim_bin, f"-q{quality}", "--fps", str(FPS),
-            "--media_dir", str(WORK / "media"),
-            str(Path(__file__).resolve()), f"Chapter{ch}",
-        ]
-        print(f"[render] Chapter{ch} (-q{quality}, {FPS}fps)...", flush=True)
-        run(cmd)
-        print(f"[render] Chapter{ch} done in {time.time() - t0:.1f}s -> {_chapter_mp4(ch, quality)}", flush=True)
-
-
-def _synth_sfx(kind: str, idx: int = 0):
-    import numpy as np
-    from scipy import signal as sps
-
-    if kind == "chime":
-        t = np.linspace(0, 0.55, int(0.55 * SR), dtype=np.float32)
-        s = (
-            0.55 * np.sin(2 * np.pi * 523.25 * t)
-            + 0.35 * np.sin(2 * np.pi * 783.99 * t)
-            + 0.25 * np.sin(2 * np.pi * 1046.5 * t)
-        ) * np.exp(-t * 6.5)
-        return (s / (np.max(np.abs(s)) + 1e-6) * 0.14).astype(np.float32)
-    if kind == "swoosh":
-        n = int(0.32 * SR)
-        t = np.linspace(0, 0.32, n, dtype=np.float32)
-        rng = np.random.default_rng(77 + idx)
-        b, a = sps.butter(2, [400 / (SR / 2), 2600 / (SR / 2)], btype="band")
-        s = sps.lfilter(b, a, rng.normal(0, 1, n)).astype(np.float32) * (
-            np.maximum(0.0, np.sin(np.pi * t / 0.32)) ** 1.5
+def run(*args, **kw):
+    return subprocess.run([str(v) for v in args], check=True, **kw)
+
+
+def dump(path, obj):
+    path.write_text(json.dumps(obj, indent=2, allow_nan=False) + "\n")
+
+
+def STATS_LOADER(root=REPO):
+    """One read per run. Keep reference specs, validation and file audits separate.
+
+    live_snapshot file totals and medians are frozen aggregates from the 38
+    public-stock runs logged in demo_stocks/viral_media/work/results.json
+    (grouped by decoded extension, wall seconds). No source names or media.
+    The reference budgets are the design brief, not measurements of those runs.
+    """
+    live_snapshot = {
+        # files, original bytes, .omni bytes, median encode and decode seconds
+        "images": (21, 69_725_629, 8_230_164, 8.6, 10.7),
+        "audio": (7, 153_259_000, 3_338_042, 50.6, 79.9),
+        "video": (10, 174_537_037, 38_780_953, 20.2, 8.15),
+    }
+    specs = {
+        # New names first, then the filenames the current trainers write.
+        "images": (("omni_image_v3_dual",), "Image S1", 206.9, 391, "rans_bpp", "bpp"),
+        "audio": (("omni_audio_v3_dac44k", "omni_audio_v3", "omni_audio_v2_dac44k"),
+                  "Audio", 93.2, 186, "real_rans_kbps", "kb/s mono"),
+        "video": (("omni_video_n2", "omni_video_n1"), "Motion", 27.8, 54, "p_frame_rans_bpp", "bpp / P"),
+    }
+
+    def read(path):
+        if not path.exists():
+            return {}
+        data = json.loads(path.read_text())
+        if not isinstance(data, dict):
+            raise ValueError(f"Invalid report {path}")
+        return data
+
+    def valid(v):
+        return type(v) in (int, float) and math.isfinite(v) and v >= 0
+
+    def median(items, key):
+        return statistics.median(r[key] for r in items) if items and all(valid(r.get(key)) for r in items) else None
+
+    def byte_pair(r):
+        for a, b, scale in (("orig_bytes", "omni_bytes", 1), ("original_bytes", "omni_bytes", 1),
+                            ("orig_kb", "omni_kb", 1024)):
+            if all(valid(r.get(k)) and r[k] > 0 for k in (a, b)):
+                return r[a] * scale, r[b] * scale
+        return None
+
+    audit = read(root / "benchmark_results/stress_audit_1000.json")
+    result = {"models": {}, "audit": {}, "source": "stress_audit_1000" if audit else "live_snapshot"}
+    for kind, (names, label, params, mb, field, unit) in specs.items():
+        base = root / "models"
+        name = next((n for n in names if (base / f"{n}.metrics.json").is_file()), names[0])
+        data = read(base / f"{name}.metrics.json")
+        metrics = data.get("kodak24", data.get("metrics", data))
+        weights = base / f"{name}.pt"
+        nbytes = data.get("checkpoint_bytes")
+        if not valid(nbytes):
+            nbytes = weights.stat().st_size if weights.is_file() else None
+        nparams = data.get("params_m")
+        if not valid(nparams) and valid(data.get("num_params")):
+            nparams = data["num_params"] / 1e6
+        rate = metrics.get(field)
+        result["models"][kind] = dict(
+            label=label, name=name if data else "pending", epoch=data.get("epoch"),
+            params_m=nparams if valid(nparams) else None, checkpoint_bytes=nbytes,
+            reference_m=params, reference_mb=mb, rate=rate if valid(rate) else None, unit=unit,
+            quality=metrics.get("si_sdr_db" if kind == "audio" else "ssim"),
+            active=metrics.get("res8_active_pct"), zoom=metrics.get("cvvdp_jod_zoom"),
+            standard=metrics.get("cvvdp_jod_std"),
         )
-        return (s / (np.max(np.abs(s)) + 1e-6) * 0.09).astype(np.float32)
-    if kind in ("draw", "flow"):
-        n = int(0.18 * SR)
-        t = np.linspace(0, 0.18, n, dtype=np.float32)
-        f = 420.0 + 180.0 * (t / 0.18)
-        s = np.sin(2 * np.pi * np.cumsum(f) / SR) * np.maximum(0.0, np.sin(np.pi * t / 0.18))
-        return (s * 0.055).astype(np.float32)
-    if kind == "bar":
-        n = int(0.12 * SR)
-        t = np.linspace(0, 0.12, n, dtype=np.float32)
-        f = 340.0 * (1.06 ** (idx % 8))
-        s = np.sin(2 * np.pi * f * t) * np.exp(-t * 28.0)
-        return (s * 0.09).astype(np.float32)
-    if kind == "pop":
-        n = int(0.10 * SR)
-        t = np.linspace(0, 0.10, n, dtype=np.float32)
-        s = np.sin(2 * np.pi * (560.0 * np.exp(-t * 16.0) + 220.0) * t) * np.exp(-t * 36.0)
-        return (s * 0.095).astype(np.float32)
-    # tick
-    n = int(0.06 * SR)
-    t = np.linspace(0, 0.06, n, dtype=np.float32)
-    s = np.sin(2 * np.pi * 1180.0 * t) * np.exp(-t * 65.0)
-    return (s * 0.07).astype(np.float32)
+        if not audit:
+            n, original, compressed, enc, dec = live_snapshot[kind]
+            errors = 0
+        else:
+            section = audit.get(kind, {})
+            rows = section.get("items", []) if isinstance(section, dict) else section
+            pairs = [(r, byte_pair(r)) for r in rows if isinstance(r, dict) and not r.get("error")]
+            items = [r for r, pair in pairs if pair]
+            n, errors = len(items), len(rows) - len(items)
+            original = sum(pair[0] for _, pair in pairs if pair)
+            compressed = sum(pair[1] for _, pair in pairs if pair)
+            # The current Colab audio audit omits dec_s. Never borrow a time from a different run.
+            enc, dec = median(items, "enc_s"), median(items, "dec_s")
+        result["audit"][kind] = dict(
+            n=n, excluded=errors, original_bytes=original, omni_bytes=compressed,
+            ratio=original / compressed if compressed else None, enc_s=enc, dec_s=dec,
+        )
+    return result
 
 
-def _synth_ambient_bed(n_samples: int):
-    """Warm, unobtrusive 3b1b / Welch-Labs ambient synth pad in D minor / F major (48 kHz stereo)."""
-    import numpy as np
-
-    t = np.arange(n_samples, dtype=np.float32) / float(SR)
-    chords = [
-        (146.83, 220.00, 261.63, 329.63),  # Dm9
-        (116.54, 174.61, 220.00, 293.66),  # Bbmaj7
-        (174.61, 220.00, 261.63, 349.23),  # Fmaj7
-        (130.81, 196.00, 246.94, 329.63),  # Cmaj9
-    ]
-    bar_s = 8.0
-    out_l = np.zeros(n_samples, dtype=np.float32)
-    out_r = np.zeros(n_samples, dtype=np.float32)
-    seg_n = int(bar_s * SR)
-    xf = int(1.5 * SR)
-    for start in range(0, n_samples, seg_n):
-        end = min(n_samples, start + seg_n)
-        L = end - start
-        ci = (start // seg_n) % len(chords)
-        ts = t[start:end]
-        pad_l = np.zeros(L, dtype=np.float32)
-        pad_r = np.zeros(L, dtype=np.float32)
-        for fi, freq in enumerate(chords[ci]):
-            det = 1.0 + (fi - 1.5) * 0.0014
-            pad_l += 0.25 * np.sin(2 * np.pi * freq * ts) + 0.08 * np.sin(2 * np.pi * freq * 2.0 * ts)
-            pad_r += 0.25 * np.sin(2 * np.pi * freq * det * ts + 0.4) + 0.08 * np.sin(
-                2 * np.pi * freq * 2.0 * ts + 0.2
-            )
-        env = np.ones(L, dtype=np.float32)
-        fl = min(L // 2, xf)
-        if fl > 4:
-            env[:fl] *= np.linspace(0.25, 1.0, fl, dtype=np.float32)
-            env[-fl:] *= np.linspace(1.0, 0.25, fl, dtype=np.float32)
-        out_l[start:end] += pad_l * env
-        out_r[start:end] += pad_r * env
-    stereo = np.stack([out_l, out_r], axis=1)
-    peak = float(np.max(np.abs(stereo))) + 1e-6
-    return (stereo / peak * 0.048).astype(np.float32)
-
-
-def stage_assemble(chapters, quality="h"):
-    import numpy as np
-    import soundfile as sf
-
-    meta = load_json(WORK / "voice.json")
-    part_mp4s = []
-    for ch in chapters:
-        vid_p = _chapter_mp4(ch, quality)
-        if not vid_p.exists():
-            raise FileNotFoundError(f"Missing rendered video for Chapter {ch}: {vid_p}")
-        ch_meta = meta[str(ch)]
-        dur = ffprobe_duration(vid_p)
-        n_tot = int(round(dur * SR))
-        mix = _synth_ambient_bed(n_tot)
-
-        # Overlay voiceover starting at intro with gentle bed ducking
-        v_wav, sr = sf.read(ch_meta["wav"], dtype="float32")
-        assert sr == SR
-        v0 = int(round(ch_meta["intro"] * SR))
-        vn = min(len(v_wav), n_tot - v0)
-        if vn > 0:
-            mix[v0 : v0 + vn] *= 0.45
-            mix[v0 : v0 + vn, 0] += v_wav[:vn] * 0.94
-            mix[v0 : v0 + vn, 1] += v_wav[:vn] * 0.94
-
-        # Overlay listening clips (e.g. Chapter 3 Figaro excerpt) with clean bed mute + fade
-        for clip in ch_meta.get("clips", []):
-            c_wav, csr = sf.read(clip["path"], dtype="float32")
-            assert csr == SR
-            if c_wav.ndim == 1:
-                c_wav = np.stack([c_wav, c_wav], axis=1)
-            c0 = int(round((ch_meta["intro"] + float(clip["start"])) * SR))
-            cn = min(len(c_wav), n_tot - c0)
-            if c0 >= 0 and cn > 0:
-                fade = min(int(0.08 * SR), cn // 4)
-                c_env = np.ones((cn, 1), dtype=np.float32)
-                if fade > 2:
-                    c_env[:fade, 0] = np.linspace(0.0, 1.0, fade, dtype=np.float32)
-                    c_env[-fade:, 0] = np.linspace(1.0, 0.0, fade, dtype=np.float32)
-                # Duck ambient bed silently under listening clip
-                pad_f = min(int(0.25 * SR), c0)
-                mix[c0 : c0 + cn] *= 0.0
-                if pad_f > 2:
-                    mix[c0 - pad_f : c0] *= np.linspace(1.0, 0.0, pad_f, dtype=np.float32)[:, None]
-                    end_f = min(int(0.25 * SR), n_tot - (c0 + cn))
-                    if end_f > 2:
-                        mix[c0 + cn : c0 + cn + end_f] *= np.linspace(0.0, 1.0, end_f, dtype=np.float32)[:, None]
-                mix[c0 : c0 + cn] += c_wav[:cn, :2] * c_env * 0.85
-
-        # Overlay tactile SFX cues at exact Manim animation timestamps
-        cues_p = WORK / f"cues_ch{ch}.json"
-        if cues_p.exists():
-            for ci, c in enumerate(load_json(cues_p)):
-                s = _synth_sfx(c.get("kind", "tick"), idx=ci)
-                i0 = int(round(float(c["t"]) * SR))
-                n = min(len(s), n_tot - i0)
-                if 0 <= i0 < n_tot and n > 0:
-                    mix[i0 : i0 + n, 0] += s[:n]
-                    mix[i0 : i0 + n, 1] += s[:n]
-
-        peak = float(np.max(np.abs(mix)))
-        if peak > 0.88:
-            mix = mix * (0.88 / peak)
-        ch_wav = WORK / f"ch{ch}_final.wav"
-        sf.write(ch_wav, np.clip(mix, -0.95, 0.95).astype(np.float32), SR, subtype="PCM_16")
-        ch_mp4 = WORK / f"ch{ch}_muxed.mp4"
-        run([
-            FFMPEG, "-y", "-loglevel", "error", "-i", vid_p, "-i", ch_wav,
-            "-map", "0:v:0", "-map", "1:a:0",
-            "-c:v", "libx264", "-preset", "medium", "-crf", "17", "-pix_fmt", "yuv420p",
-            "-c:a", "aac", "-b:a", "192k", "-ar", str(SR), "-ac", "2",
-            "-shortest", str(ch_mp4),
-        ])
-        part_mp4s.append(ch_mp4)
-
-    concat_txt = WORK / "concat.txt"
-    concat_txt.write_text("\n".join(f"file '{p}'" for p in part_mp4s) + "\n")
-    OUT_MP4.parent.mkdir(parents=True, exist_ok=True)
-    run([
-        FFMPEG, "-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", concat_txt,
-        "-c", "copy", "-movflags", "+faststart", str(OUT_MP4),
-    ])
-    print(f"[assemble] WROTE {OUT_MP4} ({ffprobe_duration(OUT_MP4):.2f}s, {OUT_MP4.stat().st_size/1e6:.2f} MB)", flush=True)
+# A cue starts only when the preceding animation AND spoken phrase have finished.
+# Technical names are spelled for the voice. On-screen copy uses the exact identifiers.
+NARRATION = {
+    1: {
+        "question": "Cover the next little square of this photograph. What color would you guess?",
+        "stripe": "Blue feels safe. Move over to that spiral, though, and I want my guess back. How many bits should that surprise cost?",
+        "symbols": "Imagine a network describing each patch by a number. Here, zero means the prediction was right. Plus one means a small change.",
+        "ruler": "Lay the possibilities along a ruler from zero to one. Give each outcome a width equal to its probability. Zero gets half. Plus one gets an eighth.",
+        "halve": "A single yes or no question picks a half. An eighth takes three halvings. That's where the logarithm comes from. It counts halvings.",
+        "nest": "Suppose we see zero, then plus one. Keep the first half, and divide it in the same proportions. Now the eighth lives inside the half.",
+        "prefix": "We're down to one sixteenth. The four binary digits, zero one one zero, pick out that whole interval. The two costs added.",
+        "stack": "That ruler explains the price. OmniCodec pays it with an integer machine called R A N S. Watch it work with just eight slots.",
+        "push": "Start at eight. Plus one owns just slot six. Eight groups of eight, plus six, gives seventy.",
+        "groups": "Zero owns four slots. Divide seventy by four. That's seventeen groups, with two left over. Use slot two in group seventeen. The state only doubled, roughly one extra bit.",
+        "pop": "Read the last three bits. Slot two means zero. Undo that step, and slot six means plus one. That's why we put the symbols in backwards.",
+        "spill": "As the integer grows, the coder spills bits into the file. The decoder pulls them back as needed. But the two sides have to agree on every boundary.",
+        "exact": "Move a boundary by one slot and the reader can get the wrong answer. The image codec runs its probability networks on the C P U and snaps their predictions to a shared grid.",
+        "rust": "With the same symbols and exactly matching tables, the Rust coder writes identical bytes, whether the front end runs on a Mac, a Linux server, a C P U, or a G P U.",
+        "choice": "We get the integers back exactly. But which details of the photograph were worth turning into integers in the first place?",
+    },
+    2: {
+        "eight": "Put a tiny eight on a sky map. Take away just one stroke, and the eight becomes a zero. Hardly any pixels changed. The meaning did.",
+        "uniform": "Use fine precision everywhere and you pay to describe tiny fluctuations in the sky. Round everything more aggressively and the middle stroke can disappear.",
+        "planner": "Borrow an idea from robotics. A vision language action system can pair a planner that sees the whole scene with a fast controller that acts on its decisions.",
+        "tower": "Here the planner is a frozen vision model called Sig Lip Two, Na Flex. Its ninety three million weights give each patch a sense of its surroundings.",
+        "controller": "System One combines that context with local contrast and the image encoder's features. Its controller chooses one of eight precision levels for each sixteen by sixteen patch.",
+        "step": "Think of rounding a number to the nearest tick. Turn up the gain before rounding, then divide it back out. The ticks get closer together.",
+        "map": "Now the sky and the digit can use different rulers. The file carries a small index for each patch. That's enough to recover its tick spacing.",
+        "parcel": "Watch what crosses to the reader. The gain map, a sketch and the base symbols, plus a mask and any fine corrections.",
+        "gone": "We can switch off the entire vision tower. The decoder never loads System Two. System One can rebuild the picture from the decisions already in the file.",
+    },
+    3: {
+        "image": "Let's open that file. Omni Image version three starts with Meta's M S I L L M model, trained for about point one four bits per pixel.",
+        "slices": "Every sixteen pixels across and down, the encoder gives us two hundred and twenty features. To predict their rounded values, we divide them into five groups.",
+        "checker": "Start with a rough sketch of the image. Read every other square, like the light squares on a chessboard. Those are our anchors.",
+        "context": "Now the dark square can see a diagonal stripe coming. Its most likely value gets a wider slice. Both sides know the anchors, so both can make that prediction.",
+        "prior": "The eleven point nine million weight probability model repeats those two passes for each group. Every completed group becomes a clue for the next.",
+        "subtract": "Here's a second trick. The writer actually decodes the base image. Subtract it from the original. Where would you spend the next bit?",
+        "detail": "A second network works on a grid with eight pixel spacing. That's four places to put a correction where we had one before.",
+        "skip": "Each site has thirty two numbers. If they all round to zero, the mask says skip it. If the entire mask is empty, a single byte says we're done.",
+        "add": "Otherwise, System One decodes the active values into a correction and adds it to the base. Watch the thin railings return in this illustration.",
+        "open": "The training plan draws roughly eighty one thousand samples from open world images, from landscapes to web pages. Entire writing systems can be held out to test what transfers.",
+        "stereo": "Now listen to a bell near the lighthouse. There's a lower note in the center, and a higher one off to one side.",
+        "listen": "",
+        "cancel": "Add left and right and divide by two. That's the mid. Subtract instead, and the centered note cancels out. Listen to the side alone.",
+        "solo": "",
+        "recover": "Add the side back for the left ear. Subtract it for the right. The stereo information survives this change of coordinates.",
+        "rvq": "In the Omni Audio version three design, Descript's audio codec learns a vocabulary of sound at forty four point one kilohertz. Pick the closest entry, then describe the error with the next book.",
+        "tokens": "Those nine choices make one column. Can we predict a missing note from the notes on either side? First reveal widely spaced times, then fill the gaps.",
+        "audio_prior": "The design calls for an eleven stage Transformer. Each stage sees only choices the reader already knows. The wider the slice for the actual token, the fewer bits it costs.",
+        "joint": "The encoder, codebooks, decoder and predictor learn together. The plan uses forty thousand uncompressed training clips, including music, speech, and environmental sound.",
+        "video": "Now look at the lighthouse through a moving camera. When the tower slides to the right, a subtraction lights up both edges of every stripe.",
+        "arrows": "Pick a point in the new frame. Where was it in the previous one? Give every point an arrow back to its source. That's optical flow.",
+        "warp": "Line up the old frame using those arrows. Most of the stripes cancel. But a strip of sky just entered on the left. No arrow can tell us what was outside the frame.",
+        "features": "Omni Video N two learns the motion from scratch. It packs the arrows, then decodes them and moves the previous frame's learned features along with the pixels.",
+        "pyramid": "Fine maps keep track of edges. Coarser maps carry the big shapes. Together they predict what comes next, and the file pays for motion and the remaining information.",
+        "feedback": "There's a catch. If I predict from my pristine original, and you predict from your reconstruction, the gap can grow with every frame.",
+        "loop": "So the encoder feeds its own reconstruction back in. The two sides now start the next prediction with the same picture and the same features.",
+        "unroll": "During training, we let the network live with its decisions for three frames, then four, then seven. A late mistake sends a learning signal all the way back.",
+        "tracks": "That motion network learns from video clips. For a fresh starting frame we reuse the image codec. Underneath runs the audio track.",
+    },
+    4: {
+        "target": "Remember how little it took to change an eight into a zero? If we average the error across the whole sky, we could almost miss it.",
+        "loss": "Training puts a price on bits and a price on damage. We need the second price to reflect what people actually notice.",
+        "zoom": "Color Video V D P models human vision. We compare the reconstruction twice, once at a normal distance, then as if we'd zoomed in two and a half times.",
+        "ratings": "What if a network invents convincing detail? Top I Q compares the image with its reference, drawing on over a million human ratings in the PIPAL dataset.",
+        "gaze": "Deep Gaze learns where people look from eye tracking. A smaller model learns to imitate its fixation maps, giving likely points of attention extra weight.",
+        "worst": "We also score the worst five percent of patches separately. A small, costly mistake can finally compete with a whole sky of easy pixels.",
+        "ears": "For sound, C D PAM learns from listeners judging barely audible differences. Wav L M compares learned speech features. Short time windows help catch a softened attack.",
+        "temporal": "In a movie, the brightness of a lamp might be almost right in every frame and still flicker. The video judge watches the sequence together.",
+        "judges": "These judges shape the weights during training. At playback we can remove every one of them.",
+        "dial": "After training, the image encoder still has a dial, a bit like temperature. Fifty leaves the learned decisions alone.",
+        "shift": "Turn it up to eighty five. Move two rungs toward finer precision, and amplify the detail signal before rounding. A correction that used to vanish can now survive.",
+        "test": "Ninety nine percent human indistinguishable is the target. To substantiate it, we'd need blinded tests with people, on unseen material, under stated viewing and listening conditions.",
+        "tune": "Among settings that clear the quality target, choose the smallest files. Changing this dial needs no retraining, and the very same decoder reads every setting.",
+    },
+    5: {
+        "models": "Let's separate three different costs. First, the weights. The image system is shared with video. The motion network is the extra part. You don't put these weights in every file.",
+        "rates": "Next, the saved checkpoints. The image rate counts bits per pixel. Sound is measured per second for one channel. The video rate here covers predicted frames alone.",
+        "files": "For whole files, add up the original sizes and divide by the total dot omni size. A ratio of two would mean keeping half the bytes.",
+        "time": "Finally, how long does it take? These are median seconds per file. A clip can take longer to write than to read, or the other way around.",
+        "return": "Back at the lighthouse, a patch of sky, a ringing note, and a moving stripe all give the reader clues.",
+        "close": "Predict what you can. Spend the bits on the surprises that matter.",
+    },
+}
 
 
-def stage_verify():
-    VERIFY_DIR.mkdir(parents=True, exist_ok=True)
-    dur = ffprobe_duration(OUT_MP4)
-    vol = subprocess.run(
-        [FFMPEG, "-i", str(OUT_MP4), "-af", "volumedetect", "-f", "null", "-"],
-        capture_output=True, text=True,
-    ).stderr
-    peaks = [ln.strip() for ln in vol.splitlines() if "max_volume" in ln or "mean_volume" in ln]
-    print(f"[verify] {OUT_MP4.name}: {dur:.2f}s | {OUT_MP4.stat().st_size/1e6:.2f} MB | {' | '.join(peaks)}", flush=True)
-    sheet = VERIFY_DIR / "welch_labs_sheet.png"
-    run([
-        FFMPEG, "-y", "-loglevel", "error", "-i", str(OUT_MP4),
-        "-vf", f"fps=20/{max(1.0, dur):.2f},scale=480:270,tile=5x4",
-        "-frames:v", "1", str(sheet),
-    ])
-    print(f"[verify] saved contact sheet -> {sheet}", flush=True)
+def voice_file(key, voice):
+    line = next(lines[key] for lines in NARRATION.values() if key in lines)
+    sig = hashlib.sha256(f"{voice}|{RATE}|{line}".encode()).hexdigest()[:12]
+    return WORK / "voice" / f"{key}_{sig}.flac"
+
+
+async def synthesize(chapters, voice):
+    """Cache trimmed phrases. The sample count, not a TTS estimate, drives every cue."""
+    (WORK / "voice").mkdir(exist_ok=True)
+    gate = asyncio.Semaphore(3)
+
+    async def phrase(key, line):
+        if not line:
+            return
+        dest = voice_file(key, voice)
+        if dest.exists():
+            return
+        raw = dest.with_suffix(".aiff" if voice == "local" else ".mp3")
+        async with gate:
+            if voice == "local":
+                run("say", "-v", "Samantha", "-r", "161", "-o", raw, line)
+            else:
+                import edge_tts
+                for attempt in range(4):
+                    try:
+                        await edge_tts.Communicate(line, voice, rate=RATE).save(str(raw))
+                        break
+                    except Exception:
+                        if attempt == 3:
+                            raise
+                        await asyncio.sleep(2 ** attempt)
+            tmp = dest.with_suffix(".part.flac")
+            trim = "silenceremove=start_periods=1:start_threshold=-52dB:start_silence=0.07"
+            run("ffmpeg", "-nostdin", "-v", "error", "-y", "-i", raw, "-af",
+                f"{trim},areverse,{trim},areverse", "-ar", SR, "-ac", 1, "-sample_fmt", "s16", tmp)
+            if tmp.stat().st_size < 9000:
+                raise ValueError(f"Empty TTS clip for {key}")
+            tmp.replace(dest)
+            raw.unlink()
+            print(f"Voice  {key}", flush=True)
+
+    await asyncio.gather(*(phrase(key, line) for ch in chapters for key, line in NARRATION[ch].items()))
+
+
+# The renderer never imports the training environment. The one Rust example runs
+# in its own process with just NumPy and constriction, on two public toy symbols.
+def rust_example():
+    code = """
+import constriction as c
+import numpy as np
+model = c.stream.model.Categorical(np.array([.5, .25, .125, .125]), perfect=False)
+symbols = np.array([0, 2], dtype=np.int32)
+coder = c.stream.stack.AnsCoder()
+coder.encode_reverse(symbols, model)
+words = coder.get_compressed()
+reader = c.stream.stack.AnsCoder(words)
+if not np.array_equal(reader.decode(model, 2), symbols):
+    raise ValueError('rANS round trip failed')
+print(words.astype('<u4').tobytes().hex(' ').upper())
+"""
+    py = REPO / ".venv/bin/python"
+    return run(py if py.exists() else sys.executable, "-B", "-c", code, capture_output=True, text=True).stdout.strip()
+
+
+def fetch_photos():
+    for key, (path, expected) in SOURCES.items():
+        pic = WORK / f"{key}.jpg"
+        if not pic.exists() or hashlib.sha256(pic.read_bytes()).hexdigest() != expected:
+            tmp = pic.with_suffix(".part")
+            run("curl", "-fsSL", "--retry", "3", "--max-filesize", "5000000",
+                "-A", "OmniCodecExplainer/4.0 (github.com/evan1liu/omnicodec)",
+                "https://upload.wikimedia.org/wikipedia/commons/" + path, "-o", tmp)
+            if hashlib.sha256(tmp.read_bytes()).hexdigest() != expected:
+                raise ValueError(f"Unexpected NPS source for {key}")
+            tmp.replace(pic)
+
+
+if __name__ == "__main__":
+    sys.dont_write_bytecode = True
+    WORK.mkdir(parents=True, exist_ok=True)
+    os.environ.update(TMPDIR=str(WORK), PYTHONDONTWRITEBYTECODE="1", HF_HUB_OFFLINE="1",
+                      TRANSFORMERS_OFFLINE="1", MPLCONFIGDIR=str(WORK / "mpl"),
+                      PATH="/Library/TeX/texbin:/opt/homebrew/bin:" + os.environ.get("PATH", ""))
+    os.chdir(WORK)
+    # Allow the system python entry point without pip, uv or a network install.
+    venv = Path("/tmp/explainer_venv")
+    if (venv / "bin/manim").is_file() and Path(sys.prefix).resolve() != venv.resolve():
+        os.execv(venv / "bin/python", [str(venv / "bin/python"), "-B", str(Path(__file__).resolve()), *sys.argv[1:]])
+
+import manim as m
+import numpy as np
+import soundfile as sf
+from PIL import Image, ImageFilter
+
+
+def pos(x, y):
+    return np.array([x, y, 0.])
+
+
+def fit(obj, x, y, limit):
+    if obj.width > limit:
+        obj.scale_to_fit_width(limit)
+    return obj.move_to(pos(x, y))
+
+
+def label(s, x, y, size=28, color=IVORY, limit=12.4, font="Avenir Next"):
+    return fit(m.Text(str(s), font=font, font_size=size, color=color), x, y, limit)
+
+
+def mono(s, x, y, size=22, color=MUTED, limit=12.4):
+    return label(s, x, y, size, color, limit, "Menlo")
+
+
+def mathtex(s, x, y, size=48, color=IVORY, limit=12.4):
+    return fit(m.MathTex(s, font_size=size, color=color), x, y, limit)
+
+
+def box(x, y, w, h, color=RULE, fill=0, stroke=2):
+    return m.Rectangle(width=w, height=h, color=color, stroke_width=stroke,
+                       fill_color=color, fill_opacity=fill).move_to(pos(x, y))
+
+
+def line(x, y, u, v, color=RULE, width=2):
+    return m.Line(pos(x, y), pos(u, v), color=color, stroke_width=width)
+
+
+def arrow(x, y, u, v, color=SKY):
+    return m.Arrow(pos(x, y), pos(u, v), buff=0, color=color, stroke_width=3, tip_length=.13)
+
+
+def dot(x, y, color=SKY, r=.067):
+    return m.Dot(pos(x, y), radius=r, color=color)
+
+
+def ruler(x, y, width, h=.5, probs=(.5, .25, .125, .125)):
+    colors = (SKY, VIOLET, AMBER, CORAL)
+    g = m.VGroup()
+    left = x - width / 2
+    for p, c in zip(probs, colors):
+        if p == 0:
+            continue
+        w = width * p
+        g.add(box(left + w / 2, y, w, h, c, .88, 0).set_stroke(BG, width=1.8))
+        left += w
+    return g
+
+
+def chain(*items, lag=.18):
+    return m.LaggedStart(*(m.FadeIn(obj, shift=.07 * m.UP) for obj in items), lag_ratio=lag)
+
+
+@lru_cache(maxsize=2)
+def photo(key="day"):
+    with Image.open(WORK / f"{key}.jpg") as src:
+        return src.convert("RGB")
+
+
+def picture(data, x, y, w, nearest=False):
+    im = m.ImageMobject(np.array(data, dtype=np.uint8)).scale_to_fit_width(w).move_to(pos(x, y))
+    if nearest:
+        im.set_resampling_algorithm(m.RESAMPLING_ALGORITHMS["nearest"])
+    return im
+
+
+def tower(x, y, w, key="day"):
+    im = photo(key)
+    return picture(im.resize((720, round(720 * im.height / im.width)), Image.Resampling.LANCZOS), x, y, w)
+
+
+def signal(x, y, w, amp, values, color):
+    points = np.column_stack((np.linspace(x - w / 2, x + w / 2, len(values)),
+                              y + amp * values, np.zeros(len(values))))
+    return m.VMobject(stroke_color=color, stroke_width=2.8).set_points_as_corners(points)
+
+
+def bell(t):
+    """Original stereo bell. Shared fundamental cancels exactly in the difference."""
+    low = np.sin(2 * np.pi * 330 * t) + .25 * np.sin(2 * np.pi * 662 * t)
+    high = .54 * np.sin(2 * np.pi * 883 * t)
+    env = (1 - np.exp(-t * 380)) * np.exp(-t * 1.85)
+    return (low + high) * env, (low - .55 * high) * env
+
+
+def soundtrack(key, voice):
+    if key in ("listen", "solo"):
+        t = np.arange(3 * SR) / SR
+        left, right = bell(t % 1.5)
+        if key == "solo":
+            left = right = (left - right) / 2
+        clip = np.column_stack([left, right])
+        clip *= np.clip((1.5 - t % 1.5) * 12, 0, 1)[:, None]
+        return clip * (.36 / np.abs(clip).max())
+    wave, sr = sf.read(voice_file(key, voice), dtype="float32")
+    if sr != SR or wave.ndim != 1 or len(wave) < SR // 2:
+        raise ValueError(f"Invalid audio for {key}")
+    active = wave[np.abs(wave) > .008]
+    if not len(active):
+        raise ValueError(f"Silent narration for {key}")
+    gain = min(.86 / np.abs(wave).max(), .135 / np.sqrt(np.mean(active ** 2)))
+    return (wave * gain)[:, None]
+
+
+TEXT_TYPES = (m.Text, m.MarkupText, m.MathTex, m.Tex, m.SingleStringMathTex, m.DecimalNumber, m.Paragraph)
+
+
+def geometry(roots):
+    """All paths, including stroke padding. Treat each complete text as one box.
+
+    Our transitions never replace text in place by simultaneous crossfades.
+    Even fully transparent endpoints are included. No opacity or size epsilon.
+    """
+    texts, extents = [], []
+    seen = set()
+
+    def visit(obj):
+        if id(obj) in seen:
+            return
+        seen.add(id(obj))
+        is_text = isinstance(obj, TEXT_TYPES)
+        if is_text or obj.has_points():
+            pts = obj.get_all_points() if is_text else obj.points
+            if pts.size:
+                pad = 0.
+                if isinstance(obj, m.VMobject):
+                    pad = .5 * m.config.frame_height / m.config.pixel_height * obj.get_stroke_width()
+                bounds = (float(pts[:, 0].min()) - pad, float(pts[:, 0].max()) + pad,
+                          float(pts[:, 1].min()) - pad, float(pts[:, 1].max()) + pad)
+                name = getattr(obj, "text", None) or getattr(obj, "tex_string", None) or type(obj).__name__
+                extents.append((name, *bounds))
+                if is_text:
+                    texts.append((name, *bounds))
+        if not is_text:
+            for child in obj.submobjects:
+                visit(child)
+
+    for root in roots:
+        visit(root)
+    return extents, texts
+
+
+def check_layout(boxes, tag):
+    extents, texts = boxes
+    for name, x0, x1, y0, y1 in extents:
+        if not (-SAFE_X <= x0 <= x1 <= SAFE_X and -SAFE_Y <= y0 <= y1 <= SAFE_Y):
+            raise AssertionError(f"{tag} SAFE AREA {name!r} x={x0,x1} y={y0,y1}")
+    for i, (name, x0, x1, y0, y1) in enumerate(texts):
+        for other, l, r, b, t in texts[i+1:]:
+            if min(x1, r) > max(x0, l) and min(y1, t) > max(y0, b):
+                raise AssertionError(f"{tag} TEXT OVERLAP {name!r} and {other!r}")
+
+
+class CheckedRenderer(m.CairoRenderer):
+    """Check the exact geometry emitted to Cairo's movie writer, including waits."""
+
+    def init_scene(self, scene, *args, **kwargs):
+        self.scene = scene
+        self.checked = 0
+        super().init_scene(scene, *args, **kwargs)
+
+    def add_frame(self, frame, num_frames=1):
+        if self.skip_animations:
+            raise RuntimeError("Cannot verify a skipped animation")
+        # A frozen hold passes a single immutable frame with a repeat count.
+        boxes = geometry(self.scene.mobjects)
+        for _ in range(num_frames):
+            check_layout(boxes, f"Ch{self.scene.CH} {self.scene.key} frame {self.checked}")
+            self.checked += 1
+        super().add_frame(frame, num_frames)
+
+
+class Chapter(m.Scene):
+    def setup(self):
+        self.key = "start"
+        self.track = []
+        self.end = 0
+        self.accent = TITLES[self.CH][1]
+        self.header = m.VGroup(
+            mono(f"0{self.CH}   /   {TITLES[self.CH][0].upper()}", 0, 3.22, 18, self.accent)
+            .align_to(pos(-6.22, 0), m.LEFT),
+            *(line(4.15 + i * .44, 3.22, 4.47 + i * .44, 3.22,
+                   TITLES[i+1][1] if i < self.CH else RULE, 4) for i in range(5)),
+        )
+
+    @property
+    def frame(self):
+        return self.renderer.checked
+
+    def go(self, *animations, sec=.78, **kwargs):
+        self.play(*animations, run_time=sec, **kwargs)
+
+    def show(self, *objects, sec=.68, lag=.18):
+        self.go(chain(*objects, lag=lag), sec=sec)
+
+    def until(self, frame):
+        left = frame - self.frame
+        if left > 0:
+            self.wait((left + .01) / FPS, frozen_frame=True)
+
+    def at(self, fraction):
+        self.until(self.start + round(self.length * fraction))
+
+    def wipe(self):
+        old = [ob for ob in self.mobjects if ob is not self.header]
+        if old:
+            self.go(m.FadeOut(m.Group(*old)), sec=.36)
+        self.clear()
+        self.add(self.header)
+
+    def cue(self, key, title=None):
+        self.until(self.end)
+        if title is not None:
+            self.wipe()
+        self.key = key
+        self.start = self.frame
+        self.length = math.ceil(len(soundtrack(key, self.voice)) * FPS / SR)
+        self.end = self.start + self.length + 11
+        self.track.append({"key": key, "frame": self.start, "speech_frames": self.length})
+        if title:
+            self.show(label(title, 0, 2.43, 41, font="Georgia"), sec=.55)
+
+    def takeaway(self, text, color=IVORY, y=-2.96):
+        self.show(label(text, 0, y, 29, color, 12.15))
+
+    def finish(self, tail=1.0):
+        self.until(self.end + round(tail * FPS))
+        if [a["key"] for a in self.track] != list(NARRATION[self.CH]):
+            raise ValueError(f"Missing or out of order narration in act {self.CH}")
+        self.go(m.FadeOut(m.Group(*self.mobjects)), sec=.58)
+        self.clear()
+
+    def table(self, headings, rows, widths, colors):
+        left = -sum(widths) / 2
+        xs = [left + sum(widths[:i]) + w/2 for i, w in enumerate(widths)]
+        self.show(*(mono(s, x, 1.4, 19, MUTED, w-.17) for s, x, w in zip(headings, xs, widths)))
+        for i, (row, c) in enumerate(zip(rows, colors)):
+            self.at(.12 + .17*i)
+            y = .61 - i * 1.22
+            self.go(m.Create(line(left, y+.53, -left, y+.53)),
+                    chain(*(label(v, x, y, 26, c if j == 0 else IVORY, w-.18)
+                            for j, (v, x, w) in enumerate(zip(row, xs, widths)))), sec=.6)
+
+
+class Chapter1(Chapter):
+    CH = 1
+
+    def construct(self):
+        self.cue("question", "")
+        im = tower(-3.66, 0, 3.93)
+        sample = photo().resize((480, 640), Image.Resampling.LANCZOS)
+        self.show(im, label("What comes next?", 2.12, 1.55, 43, font="Georgia"),
+                  mono("CAPE HATTERAS   /   NPS", -3.66, -2.98, 17), sec=1.1)
+        rect = box(-3.66 + (159-240)*3.93/480, .245, .4, .10, AMBER, 0, 3)
+        self.go(m.Create(rect))
+
+        def tile(k):
+            x = 139 + 8*k
+            return picture(sample.crop((x-4, 286, x+4, 294)), -.32 + .94*k, .2, .87, True)
+
+        self.go(chain(*(tile(i) for i in range(4)), box(3.44, .2, .87, .87, AMBER),
+                      label("?", 3.44, .2, 35, AMBER)), sec=1.2)
+        self.cue("stripe")
+        # The question and the next samples occupy different rows.
+        self.show(*(tile(i).shift(1.33*m.DOWN) for i in range(7)), sec=1.65, lag=.38)
+        self.go(rect.animate.shift(.15*m.RIGHT), m.Create(box(5.32, -1.13, .93, .93, CORAL, 0, 3)))
+        self.show(label("How many bits for that edge?", 2.42, -2.25, 29, AMBER, 6.85))
+        self.cue("symbols", "Compression = Prediction")
+        names = ("0", "−1", "+1", "other")
+        cols = (SKY, VIOLET, AMBER, CORAL)
+        ps = (.5, .25, .125, .125)
+        xs = (-3.9, -1.3, 1.3, 3.9)
+        bars = ruler(0, .12, 10.4, .62)
+        hist = m.VGroup(*(box(x, -.9+2.35*p, 1.42, 4.7*p, c, .86, 0)
+                          for x, p, c in zip(xs, ps, cols)))
+        keys = m.VGroup(*(mono(n, x, -1.39, 25, c) for n, x, c in zip(names, xs, cols)))
+        fractions = m.VGroup(*(mathtex(fr"\frac{{1}}{{{d}}}", x, 4.7*p-.47, 31)
+                               for x, d, p in zip(xs, (2, 4, 8, 8), ps)))
+        self.show(keys, mono("ILLUSTRATION   /   prediction error", 0, -2.38))
+        self.at(.42)
+        self.go(m.LaggedStart(*(m.GrowFromEdge(b, m.DOWN) for b in hist), lag_ratio=.28),
+                m.FadeIn(fractions), sec=1.35)
+        self.cue("ruler")
+        self.go(m.FadeOut(fractions), m.FadeOut(keys))
+        self.go(m.Transform(hist, bars), sec=1.36)
+        self.show(mono("0", -5.2, -.65), mono("1", 5.2, -.65),
+                  *(mono(n, b.get_x(), .94, 23, c) for n, b, c in zip(names, bars, cols)))
+        self.at(.68)
+        self.show(mathtex(r"p(0)=1/2", -2.6, -1.26, 38, SKY),
+                  mathtex(r"p(+1)=1/8", 3.25, -1.26, 38, AMBER))
+        self.cue("halve", "How many halvings?")
+        for j in range(4):
+            y = 1.38 - .82*j
+            self.at(.16*j)
+            self.go(chain(*(box(-4.9 + (k+.5)*8/(2**j), y, 8/(2**j)-.036, .48,
+                                AMBER if k == 0 else RULE, .88, 0) for k in range(2**j))),
+                    m.FadeIn(mono(("1", "1/2", "1/4", "1/8")[j], -5.69, y)),
+                    m.FadeIn(mono(f"{j} bit" + ("" if j == 1 else "s"), 4.6, y, 24, AMBER)), sec=.73)
+        self.at(.65)
+        self.go(m.Write(mathtex(r"\text{ideal bits}=-\log_2 p", 0, -2.38, 52)), sec=1.26)
+        self.cue("nest", "Two surprises, one interval")
+        first = ruler(0, 1.27, 10.4)
+        child = ruler(-2.6, -.06, 5.2)
+        self.show(first, mono("0", -5.2, 1.8), mono("1", 5.2, 1.8))
+        self.go(m.Create(box(-2.6, 1.27, 5.28, .59, IVORY)),
+                m.FadeIn(mathtex(r"0\quad p=1/2", 3.55, .48, 35, SKY)))
+        self.at(.43)
+        self.go(m.TransformFromCopy(first, child), m.Create(line(-5.2, 1, -5.2, .24)),
+                m.Create(line(0, 1, 0, .24)), sec=1.17)
+        self.show(box(-.975, -.06, .7, .58, IVORY), mathtex(r"+1\quad p=1/8", 3.55, -.43, 35, AMBER))
+        self.cue("prefix")
+        self.go(m.Create(line(-1.3, -.35, -1.3, -1.26, AMBER)),
+                m.Create(line(-.65, -.35, -.65, -1.26, AMBER)))
+        self.show(*(box(-5.2 + (i+.5)*.65, -1.49, .614, .4, AMBER if i == 6 else RULE, .9, 0)
+                    for i in range(16)), sec=1.1, lag=.1)
+        self.at(.35)
+        self.show(mono("0110", -.975, -2.07, 27, AMBER))
+        self.at(.69)
+        self.show(mathtex(r"\tfrac12\cdot\tfrac18=\tfrac1{16}\qquad 1+3=4\ \text{bits}",
+                          0, -2.94, 38))
+        self.cue("stack", "rANS   /   the ruler becomes a stack")
+        slots = [(-4.55+1.3*i) for i in range(8)]
+        palette = [SKY]*4 + [VIOLET]*2 + [AMBER, CORAL]
+        self.show(ruler(0, 1.26, 10.4), sec=.86)
+        self.at(.54)
+        self.show(*(m.VGroup(box(x, .37, 1.23, .69, c, .16),
+                             mono(str(i), x, .37, 25, c)) for i, (x, c) in enumerate(zip(slots, palette))),
+                  sec=1.15)
+        self.show(*(mono(n, b.get_x(), 1.8, 22, c) for b, n, c in zip(first, names, cols)))
+        self.cue("push")
+        self.show(mono("push", -5.33, -.97), mono("8", -3.55, -.97, 31, IVORY))
+        mark = box(slots[6], .37, 1.3, .8, IVORY, 0, 3)
+        self.go(m.Create(mark), m.GrowArrow(arrow(-3.03, -.97, -.86, -.97, AMBER)))
+        self.show(mono("+1", -1.95, -.57, 20, AMBER), mono("70", 0, -.97, 31, AMBER))
+        self.at(.56)
+        self.show(mathtex(r"8\cdot8+6=70", -2.25, -2.04, 36, AMBER))
+        self.cue("groups")
+        self.go(m.Transform(mark, box(-2.6, .37, 5.19, .78, IVORY, 0, 3)))
+        self.at(.28)
+        self.show(mono("70 = 17 groups of four + 2", 0, -2.88, 21))
+        self.at(.53)
+        self.go(m.Transform(mark, box(slots[2], .37, 1.3, .8, IVORY, 0, 3)),
+                m.GrowArrow(arrow(.83, -.97, 2.95, -.97)))
+        self.show(mono("0", 1.9, -.57, 20, SKY), mono("138", 3.8, -.97, 31, SKY))
+        self.show(mathtex(r"17\cdot8+2=138", 2.25, -2.04, 36, SKY))
+        self.cue("pop", "Read the low three bits")
+        self.show(*(m.VGroup(box(x, 1.16, 1.21, .65, c, .14),
+                             mono(str(i), x, 1.16, 24, c)) for i, (x, c) in enumerate(zip(slots, palette))))
+        mark = box(slots[2], 1.16, 1.28, .75, IVORY)
+        self.go(m.Create(mark))
+        self.show(mono("138   =   10001  010", -2.36, .05, 28, SKY),
+                  mathtex(r"\longrightarrow\ 0\quad (17\cdot4+2=70)", 3.08, .05, 34))
+        self.at(.41)
+        self.go(mark.animate.set_x(slots[6]))
+        self.show(mono(" 70   =    1000  110", -2.36, -1.06, 28, AMBER),
+                  mathtex(r"\longrightarrow\ +1\quad (8\cdot1+0=8)", 3.08, -1.06, 34))
+        self.takeaway("Read forward     0, +1         •         Write backward     +1, 0", SKY, -2.55)
+        self.cue("spill", "How can a fixed-size state hold a whole file?")
+        self.show(mono("integer state", -3.15, 1.42, 22, SKY), mono("file", 3.15, 1.42, 22, AMBER))
+        word = [mono(c, -5.42+i*.42, .32, 25, SKY if i < 4 else AMBER)
+                for i, c in enumerate("101110010110")]
+        self.show(*word)
+        self.go(*(g.animate.shift(5.42*m.RIGHT) for g in word[4:]), sec=1.16)
+        self.at(.43)
+        self.go(*(g.animate.shift(5.42*m.LEFT) for g in word[4:]), sec=1.16)
+        self.at(.68)
+        self.show(ruler(-3.1, -1.29, 5), ruler(3.1, -1.29, 5), mathtex("=", 0, -1.29, 40))
+        self.takeaway("The encoder and decoder must agree on every slot.", SKY, -2.53)
+        self.cue("exact", "One slot can change the message")
+        self.show(ruler(0, 1.26, 10.4), ruler(0, .08, 10.4, probs=(.5, .375, 0, .125)),
+                  box(3.25, .66, 1.28, 2.05, CORAL, 0, 3))
+        self.at(.33)
+        self.show(mono("slot 6", 3.25, -.73, 21, CORAL))
+        self.at(.55)
+        self.show(mono("CPU prior", -4.45, -1.57, 23, VIOLET), arrow(-3.1, -1.57, -2.2, -1.57),
+                  mono("mean in 1/64 steps", 0, -1.57), arrow(2.2, -1.57, 3.1, -1.57),
+                  mono("64 scales", 4.5, -1.57, 23, SKY))
+        self.takeaway("0 ULP   ·   the probability tables must agree to the last bit", AMBER)
+        self.cue("rust", "The same symbols and tables give the same bytes")
+        self.show(mono("Mac    /    CPU", -3.19, 1.45, 24), mono("Linux    /    GPU", 3.19, 1.45, 24))
+        for x in (-3.19, 3.19):
+            self.show(ruler(x, .64, 4.74), mono("0   +1", x, -.15, 25, IVORY))
+        self.at(.42)
+        self.show(*(mono(self.hex_word, x, -1.12, 31, AMBER) for x in (-3.19, 3.19)),
+                  mathtex("=", 0, -1.12, 38))
+        self.show(mono("Rust  /  constriction    •    local example, 1 word including state", 0, -2.43, 20))
+        self.cue("choice", "")
+        self.show(tower(-3.73, 0, 4.1), label("Exact symbols.", 2.31, .77, 46, SKY, 6.8, "Georgia"))
+        self.at(.45)
+        self.show(label("Which details survive?", 2.31, -.42, 42, IVORY, 7.35, "Georgia"))
+        self.finish()
+
+
+def probe(path):
+    info = json.loads(run("ffprobe", "-v", "error", "-count_frames", "-select_streams", "v:0",
+                          "-show_entries", "stream=nb_read_frames,width,height,r_frame_rate", "-of", "json",
+                          path, capture_output=True, text=True).stdout)
+    v = info["streams"][0]
+    if v["r_frame_rate"] != f"{FPS}/1":
+        raise ValueError(f"Unexpected frame rate {v}")
+    return int(v["nb_read_frames"]), v["width"], v["height"]
+
+
+def render_chapter(cls, folder, dims, voice, stats, word):
+    # Keep per-animation movie fragments only until this chapter is combined.
+    import tempfile
+
+    with tempfile.TemporaryDirectory(dir=WORK, prefix="cairo-") as media:
+        with m.tempconfig(dict(pixel_width=dims[0], pixel_height=dims[1], frame_rate=FPS,
+                               background_color=BG, media_dir=media, text_dir=str(WORK / "text"),
+                               tex_dir=str(WORK / "tex"), write_to_movie=True, format="mp4",
+                               progress_bar="none", disable_caching=True, verbosity="ERROR")):
+            scene = cls(renderer=CheckedRenderer())
+            scene.voice, scene.stats, scene.hex_word = voice, stats, word
+            scene.render()
+            path = Path(scene.renderer.file_writer.movie_file_path)
+            n, w, h = probe(path)
+            if (w, h) != dims or n != scene.frame or not n:
+                raise RuntimeError(f"Video {w}x{h} has {n} frames, checked {scene.frame}")
+            path.replace(folder / f"act{scene.CH}.mp4")
+            report = dict(chapter=scene.CH, width=w, height=h, fps=FPS, frame_checks=n,
+                          decoded_frames=n, passed=True, cues=scene.track)
+            dump(folder / f"layout_ch{scene.CH}.json", report)
+            print(f"PASS   Act {scene.CH}   {n:,} checked / {n:,} decoded   {w}×{h}", flush=True)
+            return report
+
+
+def assemble(folder, reports, voice, output):
+    import tempfile
+
+    samples = SR // FPS
+    with tempfile.TemporaryDirectory(dir=WORK, prefix="mix-") as scratch:
+        tmp = Path(scratch)
+        concat = tmp / "concat.txt"
+        concat.write_text("".join(f"file '{folder}/act{r['chapter']}.mp4'\n" for r in reports))
+        with sf.SoundFile(tmp / "mix.flac", "w", SR, 2, subtype="PCM_16") as out:
+            for report in reports:
+                # Stream one phrase at a time. During the bell, nothing else is mixed in.
+                cursor = 0
+                for cue in report["cues"]:
+                    gap = samples*cue["frame"] - cursor
+                    out.write(np.zeros((gap, 2), dtype=np.float32))
+                    clip = soundtrack(cue["key"], voice)
+                    out.write(np.broadcast_to(clip, (len(clip), 2)).copy())
+                    cursor += gap + len(clip)
+                out.write(np.zeros((samples*report["decoded_frames"] - cursor, 2), dtype=np.float32))
+        movie = tmp / "film.mp4"
+        # Manim rounds the lengths of its many tiny MP4 fragments. Clock the
+        # packets by frame number, preserving B-frame order without re-encoding.
+        tick = f"(TB*{FPS})"
+        clock = (f"setts=pts=STARTDTS+(N+round((PTS-DTS)*{tick}))/{tick}"
+                 f":dts=STARTDTS+N/{tick}:duration=1/{tick}")
+        run("ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", concat,
+            "-i", tmp / "mix.flac", "-map", "0:v", "-map", "1:a", "-c:v", "copy", "-bsf:v", clock, "-c:a", "aac",
+            "-b:a", "192k", "-movflags", "+faststart", movie)
+        n, w, h = probe(movie)
+        if n != sum(r["decoded_frames"] for r in reports):
+            raise RuntimeError("Assembly changed frame count")
+        streams = json.loads(run("ffprobe", "-v", "error", "-show_entries", "stream=codec_type,duration",
+                                 "-of", "json", movie, capture_output=True, text=True).stdout)["streams"]
+        durations = {s["codec_type"]: float(s["duration"]) for s in streams}
+        if any(abs(durations[k] - n/FPS) >= 1/FPS for k in ("audio", "video")):
+            raise RuntimeError(f"Expected {n/FPS} seconds, got {durations}")
+        movie.replace(output)
+        print(f"{output}  •  {w}×{h}, {n:,} frames, {n/FPS:.2f} s", flush=True)
+
+
+def digit(x, y, pitch=.38):
+    """Original 5 by 8 pixel teaching diagram, with the decisive stroke isolated."""
+    cells, stroke = m.VGroup(), m.VGroup()
+    for i in range(8):
+        for j in range(5):
+            middle = i == 3 and j in (1, 2, 3)
+            ink = i in (0, 7) or j in (0, 4)
+            c = AMBER if middle else (IVORY if ink else PANEL)
+            (stroke if middle else cells).add(
+                box(x+(j-2)*pitch, y+(3.5-i)*pitch, pitch*.94, pitch*.94, c, 1, 0))
+    return cells, stroke
+
+
+def network(x, y, layers=(3, 5, 4, 2), color=VIOLET, step=.62):
+    nodes, wires = m.VGroup(), m.VGroup()
+    prev = []
+    for i, n in enumerate(layers):
+        col = [pos(x + step*(i-(len(layers)-1)/2), y + .35*(j-(n-1)/2)) for j in range(n)]
+        for p in col:
+            for q in prev:
+                wires.add(m.Line(q, p, stroke_width=1.3, color=color, stroke_opacity=.43))
+            nodes.add(m.Dot(p, radius=.075, color=color))
+        prev = col
+    return m.VGroup(wires, nodes)
+
+
+def tick_line(x, y, gain, color):
+    return m.VGroup(line(x-3.5, y, x+3.5, y, MUTED),
+                    *(line(x+1.9*i/gain, y-.15, x+1.9*i/gain, y+.15, color, 3)
+                      for i in range(-math.floor(3.5*gain/1.9), math.floor(3.5*gain/1.9)+1)))
+
+
+class Chapter2(Chapter):
+    CH = 2
+
+    def construct(self):
+        self.cue("eight", "Three pixels can change the answer")
+        sky = photo().crop((100, 650, 756, 1306))
+        sky_im = picture(sky, -3.35, -.05, 3.78)
+        glyph, bar = digit(2.95, -.05, .43)
+        self.show(sky_im, glyph, bar, mono("sky", -3.35, -2.43), mono("8 pixels tall", 2.95, -2.43))
+        self.at(.38)
+        self.go(m.Indicate(bar, color=CORAL, scale_factor=1.08))
+        self.go(m.FadeOut(bar))
+        self.at(.8)
+        self.show(bar)
+        self.cue("uniform")
+        sky_grid = m.VGroup(*(line(-5.24+.27*i, -1.94, -5.24+.27*i, 1.84, SKY, 1) for i in range(15)),
+                            *(line(-5.24, -1.94+.27*i, -1.46, -1.94+.27*i, SKY, 1) for i in range(15)))
+        self.go(m.Create(sky_grid), sec=1.35)
+        self.show(mono("fine everywhere", -3.35, -3.08, 22, AMBER))
+        self.at(.56)
+        self.go(m.FadeOut(sky_grid), m.FadeOut(bar))
+        self.show(mono("coarse everywhere", 2.95, -3.08, 22, CORAL))
+        self.cue("planner", "Seeing the scene and acting on it")
+        planner = network(-3.45, .26, (4, 6, 8, 6, 4))
+        action = network(3.45, .26, (3, 4, 2), SKY)
+        self.go(m.Create(planner), sec=1.45)
+        self.show(label("System 2", -3.45, -1.6, 35, VIOLET), mono("scene context", -3.45, -2.2))
+        self.at(.52)
+        self.go(m.GrowArrow(arrow(-1.67, .25, 2.18, .25)), m.Create(action), sec=1.16)
+        self.show(label("System 1", 3.45, -1.6, 35, SKY), mono("local decisions", 3.45, -2.2))
+        self.takeaway("Inspired by vision–language–action models in robotics", MUTED, -3.02)
+        self.cue("tower", "System 2 sees beyond the patch")
+        im = tower(-4.18, -.32, 3.48)
+        net = network(-.21, -.21, (4, 6, 7, 5), VIOLET)
+        self.show(im, arrow(-2.26, -.24, -1.49, -.24), net, sec=1.45)
+        self.show(label("SigLIP-2 NaFlex", -.1, 1.52, 31, VIOLET, 3.9), mono("92.9M  /  frozen", -.18, -1.92, 20))
+        features = m.VGroup(*(box(3.68+(j-3.5)*.39, -.16+(4.5-i)*.39, .35, .35, VIOLET,
+                                  .22+.7*math.exp(-((j-3.3)/1.55)**2), 0)
+                              for i in range(10) for j in range(8)))
+        self.at(.58)
+        self.go(m.GrowArrow(arrow(1.16, -.24, 1.88, -.24)), chain(*features, lag=.017), sec=1.4)
+        self.show(mono("context grid", 3.68, -2.42, 20))
+        self.takeaway("The vision tower runs only while encoding.", AMBER, -3.08)
+        self.cue("controller", "SpatialImportanceController")
+        inputs = ("Vision context", "Local contrast", "Base features")
+        for j, (text, c) in enumerate(zip(inputs, (VIOLET, AMBER, SKY))):
+            y = 1.21 - 1.05*j
+            self.show(label(text, -4.41, y, 28, c, 3.35), arrow(-2.69, y, -1.5, .16+.33*(1-j), c), sec=.58)
+        self.go(m.Create(network(-.29, .16, color=SKY)), sec=.93)
+        self.show(arrow(1.07, .16, 2.02, .16), box(3.93, .16, 1.84, 1.84, SKY, .12),
+                  mono("16 × 16", 3.93, .16, 22, IVORY))
+        self.at(.57)
+        self.show(*(m.VGroup(box(-4.9+1.4*i, -1.88, 1.28, .15+.45*g/3.6,
+                                 AMBER if i == 2 else SKY, .75, 0),
+                             mono(f"{g:.2f}×", -4.9+1.4*i, -2.65, 20, AMBER if i == 2 else IVORY))
+                    for i, g in enumerate(GAINS)), sec=1.56, lag=.16)
+        self.cue("step", "Gain changes the spacing of the ticks")
+        # Residual 0.42 rounds to 0 at gain 1 and to 2/3.60 at gain 3.60.
+        x0, v = -.52, .42
+        for i, (g, c) in enumerate(((1., SKY), (3.6, AMBER))):
+            y = 1.02 - 1.9*i
+            self.at(i*.44)
+            nearest = round(g*v)/g
+            a, b = x0 + v*1.9, x0 + nearest*1.9
+            marker = dot(a, y+.34, IVORY, .09)
+            self.show(tick_line(x0, y, g, c), mono(f"{g:.2f}×", -5.24, y, 23, c),
+                      marker, mono("0.42", a, y+.72, 19, IVORY))
+            self.go(marker.animate.move_to(pos(b, y)), m.Create(line(a, y+.34, b, y, c)))
+            self.show(mono(f"→ {nearest:.3f}", 4.6, y, 24, c))
+        self.at(.78)
+        self.show(mathtex(r"\widehat r=\frac{\operatorname{round}(g\,r)}g\qquad\text{step}=1/g", 0, -2.44, 43))
+        self.cue("map", "The decisions fit on a map")
+        self.show(picture(sky, -3.45, -.05, 3.42), *digit(3.45, -.05))
+        self.at(.39)
+        for x, ix, c in ((-3.45, 0, SKY), (3.45, 7, AMBER)):
+            self.show(box(x, -.05, 3.55, 3.55, c), mono(f"index {ix}    →    {GAINS[ix]:.2f}×", x, -2.23, 24, c))
+        self.takeaway("Illustrative choices   ·   the reader shares the eight gains", MUTED, -3.03)
+        self.cue("parcel", "What actually crosses the wire?")
+        guide = m.Group(network(-4.22, .54, (4, 6, 5, 3)), label("System 2", -4.22, 1.76, 28, VIOLET),
+                        arrow(-4.22, -.35, -4.22, -.96, VIOLET))
+        writer = m.Group(label("System 1", -4.22, -1.43, 30, SKY),
+                         mono("encode", -4.22, -2.06), arrow(-3.08, -1.43, -1.69, -1.43))
+        reader = m.Group(network(4.22, -.2, color=SKY), label("System 1", 4.22, -1.43, 30, SKY),
+                         mono("decode", 4.22, -2.06), arrow(1.69, -1.43, 3.08, -1.43))
+        self.show(guide, writer, reader, sec=1.35)
+        self.at(.27)
+        parts = [m.VGroup(box(0, 1.21-i*.74, 2.8, .64, c, .14), mono(n, 0, 1.21-i*.74, 20, c))
+                 for i, (n, c) in enumerate(zip(("gains", "sketch", "base", "mask", "detail"),
+                                                 (AMBER, SKY, SKY, CORAL, CORAL)))]
+        parts.append(mono(".omni", 0, -2.4, 23, IVORY))
+        self.show(*parts, sec=3.05, lag=.63)
+        self.cue("gone")
+        self.go(m.FadeOut(guide), m.FadeOut(writer), sec=1.18)
+        self.go(*(part.animate.shift(3.65*m.LEFT) for part in parts), sec=1.1)
+        self.show(label("0", .39, .76, 94, AMBER), mono("vision weights", .39, -.35, 19),
+                  mono("loaded", .39, -.79, 19))
+        self.at(.56)
+        self.takeaway("The decoder never loads System 2.", SKY)
+        self.finish()
+
+
+def railings():
+    # A transparent teaching model. Never substitute its pixels for a codec measurement.
+    original = photo().crop((904, 104, 1384, 404))
+    base = original.filter(ImageFilter.GaussianBlur(4.5))
+    delta = np.asarray(original, float) - np.asarray(base, float)
+    return original, base, delta
+
+
+def magnitude(delta, gain=3):
+    v = np.clip(np.abs(delta).mean(axis=2, keepdims=True)*gain/255, 0., 1.)
+    return (np.array([10, 13, 20]) + v * np.array([235, 170, 59])).astype(np.uint8)
+
+
+def movie_data():
+    """Two windows on a real photo, with analytically known backward flow."""
+    pano = np.array(photo().resize((1224, 1632), Image.Resampling.LANCZOS))[524:860, 226:950]
+    a, b = pano[:, 84:], pano[:, :-84]
+    pred = a[:, np.maximum(0, np.arange(a.shape[1])-84)]
+    return pano, a, b, pred
+
+
+def schedule(q, t):
+    """The masked 11-stage order, visualized on nine RVQ rows."""
+    if q == 0:
+        return next(k for k, step in enumerate((16, 8, 4, 2, 1)) if t % step == 0)
+    return (5 if q < 3 else 7 if q < 8 else 9) + t % 2
+
+
+class Chapter3(Chapter):
+    CH = 3
+
+    def construct(self):
+        self.images()
+        self.audio()
+        self.video()
+        self.finish()
+
+    def images(self):
+        self.cue("image", "OmniImage-V3")
+        self.show(tower(-4.57, -.17, 3.18))
+        self.go(m.Create(network(-.4, -.07, (7, 6, 4, 3), SKY)), m.GrowArrow(arrow(-2.76, 0, -1.65, 0)))
+        self.show(label("Meta MS-ILLM", -.47, -1.89, 27, SKY), mono("0.14 bpp start", -.47, -2.48, 19))
+        self.at(.63)
+        maps = m.Group()
+        # Simple pedagogical feature views, explicitly identified on screen.
+        luma = np.asarray(photo().resize((28, 38)).convert("L"), dtype=float)
+        for j, v in enumerate((luma, abs(np.gradient(luma, axis=0))*3, abs(np.gradient(luma, axis=1))*3)):
+            rgb = np.clip(np.array([15, 23, 40]) + v[..., None]*np.array([.24, .69, .82]), 0, 255)
+            maps.add(picture(rgb, 3.32+j*.58, .25-.29*j, 2.27, True))
+        self.show(arrow(1.1, 0, 1.91, 0), *maps, mono("feature illustration", 3.82, -2.37, 19), sec=1.28)
+        self.cue("slices", "220 channels at each grid point")
+        self.show(mono("16 × 16 pixels", -4.47, 1.42), box(-4.47, .24, 1.61, 1.61, SKY, .16),
+                  arrow(-3.28, .24, -2.15, .24))
+        counts = (16, 24, 40, 60, 80)
+        x, stacks = -1.77, []
+        for i, n in enumerate(counts):
+            w = n*.032
+            stacks.append(m.VGroup(*(line(x+k*.032, -.58, x+k*.032, 1.08, SKY if i%2 else VIOLET, 1.9)
+                                     for k in range(n)), mono(str(n), x+w/2, -1.1, 22, IVORY)))
+            x += w+.14
+        self.at(.32)
+        self.go(chain(*stacks, lag=.42), sec=2.26)
+        self.at(.7)
+        self.takeaway("Five groups   ·   each can use all the earlier groups", SKY, -2.43)
+
+        self.cue("checker", "What can the decoder already see?")
+        cells, anchors, missing, near = m.VGroup(), m.VGroup(), m.VGroup(), m.VGroup()
+        for i in range(7):
+            for j in range(7):
+                x, y = -3.37+(j-3)*.59, -.29+(3-i)*.59
+                cells.add(box(x, y, .545, .545, RULE, .23, 1))
+                c = IVORY if 5 <= i+j <= 7 else SKY
+                square = box(x, y, .51, .51, c, .93 if c == IVORY else .33, 0)
+                (anchors if (i+j)%2 == 0 else missing).add(square)
+                if abs(i-3)+abs(j-2) == 1:
+                    near.add(box(x, y, .56, .56, AMBER, 0, 3))
+        self.show(cells, label("A   /   decode anchors", 2.87, 1.27, 30, SKY))
+        self.at(.35)
+        self.go(chain(*anchors, lag=.08), sec=1.8)
+        self.show(mono("sketch + earlier groups", 2.89, .59, 21))
+        self.cue("context")
+        mark = box(-3.96, -.29, .53, .53, CORAL, .51, 3)
+        self.go(m.Create(near), m.Create(mark), sec=1.02)
+        self.show(label("B   /   use the neighbors", 2.87, -.37, 30, AMBER))
+        prior = ruler(2.88, -1.27, 5.16, probs=(.4, .25, .125, .225))
+        self.show(prior)
+        self.at(.43)
+        self.go(m.Transform(prior, ruler(2.88, -1.27, 5.16, probs=(.12, .1, .7, .08))),
+                m.FadeOut(mark), chain(*missing, lag=.06), sec=1.47)
+        self.show(mono("illustrative probabilities", 2.88, -1.93, 18))
+        self.takeaway("A more likely symbol takes fewer bits.", AMBER)
+        self.cue("prior", "One checkerboard per group")
+        for j, n in enumerate(counts):
+            x = (j-2)*2.42
+            self.at(.14*j)
+            even, odd = m.VGroup(), m.VGroup()
+            for i in range(16):
+                row, col = divmod(i, 4)
+                anchor = (row+col)%2 == 0
+                (even if anchor else odd).add(box(x+(col-1.5)*.42, .23+(1.5-row)*.42,
+                                                   .39, .39, SKY if anchor else VIOLET, .85, 0))
+            self.show(even, odd, mono(f"{n} ch", x, -1.25), sec=.9, lag=.55)
+        self.takeaway("11.9M weights   ·   5 groups   ·   2 passes each", SKY, -2.47)
+
+        original, base, delta = railings()
+        self.cue("subtract", "What did the base leave out?")
+        w = 480/135
+        for j, (data, name) in enumerate(zip((original, base, magnitude(delta)),
+                                             ("Original", "Illustrative base", "Absolute error ×3"))):
+            x = (j-1)*4.35
+            self.at(.25*j)
+            if j:
+                self.show(mathtex(("-", r"\to")[j-1], x-2.175, .17, 39), sec=.3)
+            self.show(picture(data, x, .17, w), mono(name, x, -1.46, 21, AMBER if j == 2 else IVORY, 3.93))
+        self.takeaway("Lighthouse crop   ·   1:1 at 1080p   ·   illustrative blur", MUTED, -2.53)
+        self.cue("detail", "Sparse8xDetailResidual")
+        error = picture(magnitude(delta[65:145, 176:304]), -3.29, -.03, 5.76, True)
+        grid = m.VGroup(*(box(-3.29+(j-3.5)*.72, -.03+(2-i)*.72, .72, .72, MUTED, 0, 1)
+                          for i in range(5) for j in range(8)))
+        self.show(error, grid, box(-3.65, -.03, .72, .72, AMBER, 0, 4))
+        self.at(.27)
+        area = box(3.15, -.03, 2.82, 2.82, SKY, .07, 3)
+        self.go(m.TransformFromCopy(grid[19], area), m.Create(line(-3.29, .33, 1.74, 1.38, AMBER)),
+                m.Create(line(-3.29, -.39, 1.74, -1.44, AMBER)))
+        self.at(.57)
+        self.go(m.Create(line(3.15, -1.44, 3.15, 1.38, SKY)), m.Create(line(1.74, -.03, 4.56, -.03, SKY)))
+        self.show(*(dot(3.15+u*.705, -.03+v*.705, AMBER, .104) for u in (-1, 1) for v in (-1, 1)))
+        self.show(mono("16 px stride", -3.29, -2.35, 22), mono("8 px stride", 3.15, -2.35, 22, SKY))
+        self.cue("skip", "Only active sites send values")
+        for i, active in enumerate((False, True)):
+            y = 1.09 - 1.53*i
+            self.at(.29*i)
+            self.show(*(box(-5.8+.236*k, y, .19, .53, AMBER if active and k in {3, 8, 21} else RULE,
+                            .97, 0) for k in range(32)), sec=.89, lag=.03)
+            self.show(arrow(1.94, y, 2.64, y), mono("1   send 32" if active else "0   skip", 4.33, y, 24,
+                                                    AMBER if active else MUTED))
+        self.at(.67)
+        self.show(mono("all sites zero", -3.12, -2.07), arrow(-1.3, -2.07, -.41, -2.07),
+                  label("1 mask byte  +  0 detail bytes", 2.64, -2.07, 29, SKY, 5.4))
+        self.cue("add", "Reconstruction = base + correction")
+        self.show(picture(base, -4.35, .05, w), mathtex("+", -2.18, .05),
+                  picture(magnitude(delta), 0, .05, w), mathtex("=", 2.18, .05))
+        corrected = picture(base, 4.35, .05, w)
+        self.show(corrected, mono("base", -4.35, -1.64), mono("correction |Δ| ×3", 0, -1.64, 20, AMBER),
+                  mono("sum", 4.35, -1.64, 22, SKY))
+        self.at(.5)
+
+        def reveal(obj, a):
+            n = round(a*480)
+            obj.pixel_array[:, :n, :3] = np.asarray(original)[:, :n]
+
+        self.go(m.UpdateFromAlphaFunc(corrected, reveal), sec=1.78)
+        self.takeaway("Illustration with the full error   ·   the codec learns a sparse approximation", MUTED, -2.65)
+        self.cue("open", "Learning across the open world")
+        self.show(label("≈ 81,000", 0, .98, 66, SKY), mono("planned image samples", 0, .02))
+        self.at(.4)
+        self.show(*(label(n, x, -1.21, 30, IVORY) for x, n in zip((-4.55, -1.51, 1.51, 4.55),
+                                                                  ("DIV2K", "Flickr2K", "COCO", "FineVision"))),
+                  sec=1.3)
+        self.takeaway("Unseen scripts stay in the zero-shot evaluation.", AMBER, -2.55)
+
+    def audio(self):
+        self.cue("stereo", "OmniAudio-V3   /   one bell, two ears")
+        t = np.linspace(.009, .023, 512)
+        left, right = bell(t)
+        mid, side = (left+right)/2, (left-right)/2
+        for i, (name, wave, c) in enumerate((("L", left, SKY), ("R", right, AMBER))):
+            y = 1.01-1.93*i
+            self.go(m.Create(signal(.41, y, 10.55, .46, wave, c)), m.FadeIn(mono(name, -5.6, y, 27, c)), sec=1.18)
+        self.takeaway("Original stereo example   ·   330 Hz center   +   883 Hz off center", MUTED, -2.54)
+        self.cue("listen", "")
+        self.playhead()
+        self.cue("cancel", "Mid / side stereo")
+        traces = []
+        for i, (expr, wave, c) in enumerate(((r"M=(L+R)/2", mid, IVORY), (r"S=(L-R)/2", side, AMBER))):
+            y = 1.01-1.93*i
+            self.at(.38*i)
+            trace = signal(1.93, y, 7.72, .61, wave, c)
+            traces.append(trace)
+            self.go(m.Write(mathtex(expr, -4.06, y, 37, c)), m.Create(trace), sec=1.13)
+        self.at(.68)
+        self.takeaway("Shared sounds cancel in the side channel.", AMBER, -2.54)
+        self.cue("solo", "")
+        self.playhead(True)
+        self.cue("recover", "Recovering the stereo pair")
+        for i, (expr, a, b, c) in enumerate(((r"L=M+S", mid, left, SKY), (r"R=M-S", mid, right, AMBER))):
+            y = 1.01-1.93*i
+            self.at(.34*i)
+            trace = signal(1.93, y, 7.72, .46, a, IVORY)
+            self.show(mathtex(expr, -4.06, y, 45, c), trace)
+            self.go(m.Transform(trace, signal(1.93, y, 7.72, .46, b, c)))
+        self.takeaway("V3 design   ·   mid and side each get a sequence of codes", MUTED, -2.54)
+        self.cue("rvq", "Descript DAC   /   44.1 kHz")
+        point = pos(-2.35, 1.02)
+        self.show(dot(*point[:2], IVORY, .1), mono("target", -2.35, 1.54, 21, IVORY))
+        self.at(.3)
+        origin = pos(-5.57, -1.74)
+        candidates = [pos(-4.38, .95), pos(-3.37, .81), pos(-.64, 1.1), pos(-1.76, -.65), pos(-4.31, -1.2)]
+        self.show(*(dot(*p[:2], VIOLET, .09) for p in candidates),
+                  line(*origin[:2], *point[:2], MUTED), mono("one entry per book", 3.03, 1.15))
+        self.at(.54)
+        self.go(m.GrowArrow(arrow(*origin[:2], *candidates[1][:2])), m.FadeIn(label("1   coarse match", 3.03, .31, 30, SKY)))
+        self.at(.76)
+        self.go(m.GrowArrow(arrow(*candidates[1][:2], *point[:2], AMBER)),
+                m.FadeIn(label("2   encode the error", 3.03, -.59, 30, AMBER)))
+        self.takeaway("Residual vector quantization   /   RVQ", VIOLET, -2.64)
+        self.cue("tokens", "Predict the missing entries")
+        stages = [m.VGroup() for _ in range(11)]
+        outlines = m.VGroup()
+        for q in range(9):
+            for t in range(17):
+                x, y = -2.88+(t-8)*.37, -.19+(q-4)*.37
+                outlines.add(box(x, y, .317, .317, RULE, .26, 1))
+                s = schedule(q, t)
+                stages[s].add(box(x, y, .308, .308, SKY if q == 0 else VIOLET if q < 3 else AMBER,
+                                  .5 + .43*((q*17+t*7)%11)/10, 0))
+        self.show(outlines, mono("time  →", -2.88, -2.41, 20), label("V3 design", 3.32, 1.35, 32, SKY),
+                  mono("9 RVQ codebooks", 3.32, .66))
+        focus = box(-2.88, -.19, .4, 3.41, IVORY, 0, 2)
+        self.go(m.Create(focus))
+        self.at(.45)
+        self.go(m.FadeOut(focus))
+        self.show(*stages[:5], sec=2.38, lag=.65)
+        self.cue("audio_prior")
+        self.show(label("11-stage Transformer", 3.32, -.35, 29, VIOLET, 5.22),
+                  mono("16.5M weights", 3.32, -1.03))
+        self.at(.23)
+        self.show(*stages[5:], sec=3.14, lag=.62)
+        self.at(.67)
+        self.show(ruler(3.32, -2.04, 4.9, .38), mathtex(r"-\log_2 p", 3.32, -2.84, 35, SKY))
+        self.cue("joint", "Joint fine-tuning")
+        for i, (text, c) in enumerate(zip(("Encoder", "Codebooks", "Decoder"), (VIOLET, AMBER, SKY))):
+            x = 3.95*(i-1)
+            self.show(label(text, x, 1.22, 32, c), sec=.44)
+            if i < 2:
+                self.go(m.GrowArrow(arrow(x+1.39, 1.22, x+2.52, 1.22)), sec=.29)
+        self.show(arrow(0, .8, 0, .25, AMBER), label("Probability model", 0, -.15, 30))
+        self.at(.5)
+        self.show(label("40,000 uncompressed clips   ·   44.1 kHz training target", 0, -1.53, 30, SKY))
+        self.takeaway("MUSDB18-HQ   /   JamendoMaxCaps   /   LibriSpeech   /   ESC-50", MUTED, -2.58)
+
+    def playhead(self, solo=False):
+        # One column per 2.5 ms of actual PCM. Both strikes use the same envelope.
+        pcm = soundtrack(self.key, self.voice)[:int(SR*1.5)]
+        self.add(label("Side alone" if solo else "Stereo bell", 0, 2.43, 41, font="Georgia"))
+        for i in range(1 if solo else 2):
+            peaks = np.abs(pcm[:, i]).reshape(600, -1).max(axis=1)
+            y = 0 if solo else .84-i*1.88
+            c = AMBER if solo or i else SKY
+            xs = np.linspace(-4.87, 5.68, len(peaks))
+            points = [pos(x, y+sign*2.12*a) for sign in (1, -1)
+                      for x, a in zip(xs[::sign], peaks[::sign])]
+            self.add(m.Polygon(*points, fill_color=c, fill_opacity=.85, stroke_width=0),
+                     mono("S" if solo else "LR"[i], -5.55, y, 27, c))
+        self.add(mono("0 s", -4.87, -2.24, 19), mono("1.5 s", 5.42, -2.24, 19))
+        x = -4.87
+        marker = line(x, -1.87, x, 1.7, IVORY, 3)
+        for _ in range(2):
+            marker.set_x(x)
+            self.add(marker)
+            self.go(marker.animate.set_x(5.68), rate_func=m.linear, sec=1.5)
+            self.remove(marker)
+
+
+    def video(self):
+        pano, before, after, warped = movie_data()
+        self.cue("video", "OmniVideo-N2   /   a moving camera")
+        moving = picture(before, 0, -.36, 8.64)
+        self.show(moving, mono("Controlled pan   ·   84 pixels", 0, -3.03, 20))
+
+        def pan(obj, alpha):
+            offset = round(84*(1-alpha))
+            obj.pixel_array[:, :, :3] = pano[:, offset:offset+640]
+
+        self.go(m.UpdateFromAlphaFunc(moving, pan), sec=2.44)
+        self.at(.47)
+        self.wipe()
+        self.show(label("Subtract the frames", 0, 2.43, 41, font="Georgia"))
+        for k, (arr, name) in enumerate(((after, "New frame"), (before, "Previous"), (
+                magnitude(after.astype(float)-before), "Difference ×3"))):
+            x = (k-1)*4.28
+            self.show(picture(arr, x, .01, 3.69), mono(name, x, -1.45, 21),
+                      *([mathtex("-" if k == 1 else "=", x-2.14, .01, 38)] if k else []))
+        self.takeaway("One moving edge leaves two traces.", AMBER, -2.59)
+        self.cue("arrows", "Optical flow points back in time")
+        self.show(picture(after, 0, -.3, 8.4))
+        # A backward vector gives a source coordinate, not the direction of playback.
+        dx = -84*8.4/640
+        field = []
+        for y in (1.21, .45, -.31, -1.07, -1.83):
+            for x in (-2.82, -1.26, .3, 1.86, 3.42):
+                field.append(m.VGroup(dot(x, y, AMBER, .045), arrow(x, y, x+dx, y, AMBER)))
+        self.go(m.Create(field[12]))
+        self.at(.47)
+        self.go(chain(*(a for i, a in enumerate(field) if i != 12), lag=.1), sec=1.65)
+        self.show(mono("Known motion in the pan    •    source x = current x − 84", 0, -3.04, 20))
+        self.cue("warp", "Which pixels can motion explain?")
+        a = picture(before, -3.12, .31, 5.84)
+        b = picture(magnitude(after.astype(float)-before), 3.12, .31, 5.84)
+        self.show(a, b, mono("Warped prediction", -3.12, -1.72, 21),
+                  mono("Remaining error ×3", 3.12, -1.72, 21, AMBER))
+
+        def align(_obj, alpha):
+            shift = round(84*alpha)
+            pred = before[:, np.maximum(0, np.arange(640)-shift)]
+            a.pixel_array[:, :, :3] = pred
+            b.pixel_array[:, :, :3] = magnitude(after.astype(float)-pred)
+
+        # Updating the pair as one moving group keeps both outside Cairo's static cache.
+        self.go(m.UpdateFromAlphaFunc(m.Group(a, b), align), sec=2.1)
+        self.at(.5)
+        self.go(m.Create(box(3.12-2.92+42*5.84/640, .31, 84*5.84/640, 5.84*336/640, CORAL, 0, 3)))
+        self.takeaway("Newly revealed sky needs new information.", CORAL, -2.68)
+        self.cue("features", "Learning motion from scratch")
+        self.show(label("DCVC-DC style", 0, 1.29, 32, VIOLET),
+                  mono("27.8M motion weights   ·   100% trained from scratch", 0, .66, 20))
+        thumb = picture(before, -4.47, -.71, 3.25)
+        output = picture(warped, 4.47, -.71, 3.25)
+        self.show(thumb, arrow(-2.62, -.71, -1.71, -.71), network(0, -.71, (4, 3, 2, 3, 4), SKY))
+        self.at(.58)
+        self.show(arrow(1.71, -.71, 2.62, -.71), output)
+        self.show(*(mono(n, x, -2.12, 20, c) for n, x, c in
+                    (("reference", -4.47, IVORY), ("coded flow", 0, SKY), ("warp", 4.47, AMBER))))
+        self.takeaway("Both sides use the decoded motion.", IVORY, -2.99)
+        self.cue("pyramid", "One prediction at several scales")
+        # Edge energy at several resolutions illustrates context, not neural activations.
+        gray = np.asarray(Image.fromarray(warped).convert("L"), float)
+        feat = np.clip(np.abs(np.gradient(gray, axis=1))*7 + .24*gray, 0, 255)
+        for j, scale in enumerate((1, 2, 4, 16)):
+            x = -4.67 + 3.11*j
+            small = Image.fromarray(feat.astype(np.uint8)).resize((640//scale, 336//scale))
+            rgb = np.array([12, 17, 29]) + np.asarray(small)[..., None]*np.array([.23, .69, .82])
+            self.at(j*.115)
+            self.show(picture(rgb, x, .68, 2.86, True), mono(f"1 / {scale}" if j else "full", x, -.54, 20))
+        self.at(.51)
+        self.show(mono("Illustrative feature maps", 0, -1.18, 18, MUTED))
+        self.go(m.GrowFromEdge(ruler(0, -2, 6.3, .41), m.LEFT))
+        self.takeaway("Code the motion and the remaining surprise.", SKY, -2.92)
+        self.cue("feedback", "When predictions drift apart")
+        self.show(mono("encoder", -5.22, 1.26, 20, IVORY), mono("decoder", -5.22, -1.33, 20, SKY))
+        # A simple biased predictor, illustrated in the positions of successive markers.
+        for j in range(7):
+            x = -3.72+j*1.51
+            y = 1.26-.385*j
+            self.at(.09*j)
+            self.show(dot(x, 1.26, IVORY, .098), dot(x, y, SKY, .069),
+                      *( [line(x-1.51, 1.26, x, 1.26, MUTED), line(x-1.51, y+.385, x, y, SKY)]
+                         if j else [] ), sec=.52)
+        self.go(m.Create(line(5.7, 1.26, 5.7, -1.05, CORAL, 4)))
+        self.takeaway("Illustration   ·   a small mismatch can accumulate", CORAL, -2.47)
+        self.cue("loop", "Start from the same reconstruction")
+        self.show(picture(before, -4.31, .28, 3.5), mono("decoded reference", -4.31, -1.05, 19),
+                  arrow(-2.26, .28, -1.46, .28), network(0, .28, color=SKY), mono("predict + correct", 0, -1.05, 19))
+        self.at(.28)
+        self.show(arrow(1.46, .28, 2.26, .28), picture(after, 4.31, .28, 3.5),
+                  mono("reconstruction", 4.31, -1.05, 19))
+        self.at(.52)
+        self.go(m.Create(line(4.31, -1.46, 4.31, -2.04, AMBER)),
+                m.GrowArrow(arrow(4.31, -2.04, -4.31, -2.04, AMBER)), sec=.95)
+        self.go(m.GrowArrow(arrow(-4.31, -2.04, -4.31, -1.46, AMBER)))
+        self.takeaway("Feed back pixels and learned features.", AMBER)
+        self.cue("unroll", "Learning from a chain of predictions")
+        for j, n in enumerate((3, 4, 7)):
+            self.at(.19*j)
+            y = 1.25-1.37*j
+            self.show(mono(f"{n} frames", -5.13, y, 22, (SKY, AMBER, VIOLET)[j]),
+                      *(picture(pano[:, 84-14*i:724-14*i], -3.24+i*1.46, y, 1.32) for i in range(n)),
+                      sec=1.26, lag=.38)
+        self.at(.72)
+        self.go(m.GrowArrow(arrow(5.54, -2.26, -3.24, -2.26, CORAL)), sec=1.13)
+        self.takeaway("Backpropagation through time", CORAL)
+        self.cue("tracks", "The three streams meet")
+        self.show(mono("Open-Sora Pexels   /   Pexels-Videos   /   Vimeo-90k", 0, 1.55, 22, VIOLET))
+        self.at(.22)
+        self.show(*(picture(pano[:, 84-14*i:724-14*i], -4.92+i*1.64, .29, 1.49) for i in range(7)), sec=1.1)
+        self.show(box(-4.92, .29, 1.58, .89, SKY, 0, 3), mono("image", -4.92, -.67, 20, SKY),
+                  mono("motion + corrections", .85, -.67, 20, VIOLET))
+        self.at(.67)
+        vals = np.sin(np.linspace(0, 138, 550))*np.exp(-(np.linspace(0, 9, 550)%3))
+        self.go(m.Create(signal(0, -1.65, 11.25, .49, vals, AMBER)), sec=1.21)
+        self.takeaway("Shared image keyframes   +   motion   +   audio", AMBER, -2.7)
+
+
+class Chapter4(Chapter):
+    CH = 4
+
+    def construct(self):
+        self.cue("target", "Would an average catch this?")
+        self.show(*digit(-3.02, -.15), digit(3.02, -.15)[0])
+        self.go(m.GrowArrow(arrow(-1.35, -.15, 1.35, -.15, CORAL)))
+        self.at(.48)
+        self.show(mathtex(r"\frac{3}{1920\,\times\,1080}\approx 0.000145\%", 0, -2.62, 40, AMBER))
+        self.cue("loss", "What should training minimize?")
+        self.go(m.Write(mathtex(r"\mathcal{L}=D+\lambda R", 0, 1.06, 68)), sec=1.34)
+        self.show(ruler(3.05, -.36, 4.3), mono("R   /   estimated bits", 3.05, -1.27, 21, AMBER))
+        self.at(.4)
+        self.show(picture(magnitude(railings()[2]), -3.05, -.36, 2.58),
+                  mono("D   /   perceptual damage", -3.05, -1.62, 21, CORAL))
+        self.takeaway("A smaller file helps only if the damage stays hard to notice.", IVORY, -2.85)
+        self.cue("zoom", "ColorVideoVDP   /   two viewing distances")
+        original = railings()[0]
+        normal = picture(original, -3.18, .15, 5.4)
+        focus = box(-3.18, .15, 5.4/2.5, 3.375/2.5, AMBER, 0, 3)
+        self.show(normal, mono("normal   ·   ≈60 px / degree", -3.18, -2.01, 20))
+        self.go(m.Create(focus))
+        self.at(.48)
+        self.go(m.Create(line(-2.1, .825, .48, 1.8375, AMBER)),
+                m.Create(line(-2.1, -.525, .48, -1.5375, AMBER)))
+        self.show(picture(original.crop((144, 90, 336, 210)), 3.18, .15, 5.4, True),
+                  mono("2.5×   ·   24 px / degree", 3.18, -2.01, 20, AMBER))
+        self.takeaway("The same error occupies more of your field of view.", MUTED, -2.91)
+        self.cue("ratings", "Would a person prefer this reconstruction?")
+        original, base, delta = railings()
+        self.show(picture(original, -3.11, .72, 3.22), picture(base, 3.11, .72, 3.22),
+                  mono("reference", -3.11, -.65, 20), mono("illustrative blur", 3.11, -.65, 20))
+        self.at(.33)
+        self.go(m.GrowArrow(arrow(-2.81, -.99, -1.91, -1.53)),
+                m.GrowArrow(arrow(2.81, -.99, 1.91, -1.53)))
+        self.show(label("TOPIQ-FR-PIPAL", 0, -1.66, 31, SKY))
+        self.takeaway("PIPAL   ·   1.13 million human ratings", AMBER, -2.74)
+        self.cue("gaze", "Where would you look first?")
+        self.show(tower(-3.43, -.25, 3.42))
+        rings = m.VGroup(*(m.Circle(radius=.16+.09*k, stroke_width=2, color=AMBER,
+                                     fill_color=AMBER, fill_opacity=.074).move_to(pos(-3.54, 1.44))
+                           for k in range(5)))
+        self.go(m.Create(rings), sec=1.3)
+        self.show(label("DeepGazeIIE", 2.35, 1.44, 36, AMBER), mono("human eye tracking", 2.35, .87, 21))
+        self.at(.45)
+        self.show(arrow(2.35, .53, 2.35, -.05, AMBER), label("Distilled fixation map", 2.35, -.5, 30, SKY))
+        self.show(*(box(.11+j*.5, -1.43, .43, .43, SKY, .2+.8*math.exp(-((j-4)/1.4)**2), 0)
+                    for j in range(10)), sec=1.14)
+        self.show(mono("illustrative weights", 2.35, -2.16, 19))
+        self.cue("worst", "Give the worst patches their own score")
+        tiles = m.VGroup(*(box(-5.44+(i%5)*.87, 1.21-(i//5)*.87, .8, .8,
+                               CORAL if i == 8 else SKY, .93 if i == 8 else .16+.08*(i%3), 0)
+                           for i in range(20)))
+        self.show(*tiles, sec=.94, lag=.05)
+        self.go(m.TransformFromCopy(tiles[8], box(3.03, -.13, 2.71, 2.71, CORAL, .1, 3)))
+        self.show(*digit(3.03, -.13, .285))
+        self.at(.55)
+        self.show(mono("20 patches", -3.7, -2.24, 22), mono("worst 1 of 20   /   5%", 3.03, -2.24, 22, CORAL))
+        self.takeaway("Each training patch here covers 32 × 32 pixels.", MUTED, -3.03)
+        self.cue("ears", "Can you hear the difference?")
+        t = np.linspace(0, .055, 580)
+        a = np.sin(2*np.pi*330*t)*np.exp(-46*t)
+        b = a * np.minimum(1, t/.012)
+        for i, (v, c) in enumerate(((a, SKY), (b, CORAL))):
+            y = .83 - i*1.82
+            self.go(m.Create(signal(-3.24, y, 5.38, .7, v, c)))
+        self.show(label("CDPAM", 3.06, 1.26, 34, SKY),
+                  mono("just-noticeable differences", 3.06, .59, 20, MUTED, 5.77))
+        self.at(.48)
+        self.show(label("WavLM-Base+", 3.06, -.66, 34, VIOLET), mono("speech features", 3.06, -1.32))
+        self.at(.74)
+        self.go(m.Create(box(-5.34, -.08, 1.18, 3.32, AMBER, 0, 3)))
+        self.takeaway("Short windows expose the attack of a note.", AMBER, -2.42)
+        self.cue("temporal", "Flicker lives between frames")
+        night = photo("night").crop((454, 96, 1422, 826))
+        self.show(picture(night, -3.42, -.09, 5.23))
+        self.show(mono("lamp brightness over time", 3.01, 1.58, 20))
+        t = np.linspace(0, 1, 281)
+        self.go(m.Create(line(.36, -.14, 5.66, -.14, SKY, 3)),
+                m.Create(signal(3.01, -.14, 5.3, .38, np.sin(2*np.pi*5*t), CORAL)), sec=1.98)
+        self.show(mono("steady", 1.68, -1.34, 20, SKY), mono("flicker", 4.31, -1.34, 20, CORAL))
+        self.at(.67)
+        self.takeaway("ColorVideoVDP scores sequences at 30 frames per second.", IVORY, -2.66)
+        self.cue("judges", "Where do the judges go?")
+        judges = m.VGroup(*(label(n, 0, 1.44-.68*i, 28, c) for i, (n, c) in enumerate(
+            zip(("ColorVideoVDP", "TOPIQ-FR-PIPAL", "DeepGazeIIE", "CDPAM", "WavLM-Base+"),
+                (SKY, AMBER, VIOLET, CORAL, SKY)))))
+        self.show(judges)
+        self.at(.46)
+        self.go(m.FadeOut(judges, scale=.55))
+        self.show(label("0", 0, .49, 105, SKY), label("perceptual judges at decode time", 0, -.88, 34))
+        self.cue("dial", "An image quality dial, like temperature")
+        self.show(line(-4.72, 1.26, 4.72, 1.26, RULE, 5),
+                  *(mono(str(q), -4.72+9.44*(q-1)/99, 1.78, 19) for q in (1, 15, 50, 85, 100)))
+        handle = dot(-4.72+9.44*49/99, 1.26, AMBER, .14)
+        self.show(handle, *(mono(f"{g:.2f}×", -4.9+1.4*i, -.27, 20, IVORY) for i, g in enumerate(GAINS)))
+        active = box(-2.1, -.27, 1.29, .67, AMBER, .14, 2)
+        status = mono("Q 50     gain shift 0     detail ×1.00", 0, -1.42, 22, AMBER)
+        zero = mathtex(r"\operatorname{round}(0.36)=0", 0, -2.51, 42)
+        self.show(active, status, zero)
+        self.cue("shift")
+        self.go(handle.animate.set_x(-4.72+9.44*84/99), m.FadeOut(status), sec=.96)
+        self.go(active.animate.shift(2.8*m.RIGHT), m.FadeOut(zero))
+        shift = round((85-50)/18)
+        mult = 1+(85-50)/55
+        self.show(mono(f"Q 85     gain shift +{shift}     detail ×{mult:.2f}", 0, -1.42, 22, AMBER))
+        self.at(.58)
+        self.show(mathtex(r"\operatorname{round}(0.36\times1.64)=1", 0, -2.51, 42, SKY))
+        self.cue("test", "")
+        self.show(label("99%", 0, 1.43, 100, AMBER, font="Georgia"),
+                  label("human-indistinguishable", 0, .24, 37))
+        self.show(mono("QUALITY TARGET", 0, -.61, 23, CORAL))
+        self.at(.45)
+        self.show(*(label(s, x, -1.86, 27, IVORY, 3.89) for x, s in zip(
+            (-4.11, 0, 4.11), ("Blinded trials", "Unseen media", "Defined conditions"))), sec=1.48)
+        self.takeaway("Only human testing can establish the detection rate.", MUTED, -2.99)
+        self.cue("tune", "Choose the smallest file that clears the target")
+        self.show(mono("quality passes", -4.76, .8, 21, SKY), mono("quality fails", -4.76, -.98, 21, CORAL))
+        for i, (w, c) in enumerate(((1.37, CORAL), (3.33, SKY), (5.26, SKY))):
+            y = (-.98, .33, 1.28)[i]
+            self.go(m.GrowFromEdge(box(-2.27+w/2, y, w, .47, c, .8, 0), m.LEFT), sec=.61)
+        self.go(m.Create(box(-.615, .33, 3.56, .72, AMBER)), m.FadeIn(mono("choose", 2.26, .33, 22, AMBER)))
+        self.show(mono("Illustration   ·   file size →", .36, -1.88, 19))
+        self.takeaway("No retraining. The decoder stays the same.", SKY)
+        self.finish()
+
+
+class Chapter5(Chapter):
+    CH = 5
+
+    def construct(self):
+        models = list(self.stats["models"].values())
+        colors = (SKY, AMBER, VIOLET)
+        self.cue("models", "How large are the networks?")
+        rows = []
+        for net in models:
+            # Exact file sizes and counts stay distinct from the design's rounded budgets.
+            size = net["checkpoint_bytes"]
+            rows.append((net["label"], f"≈{net['reference_m']:g}M", f"≈{net['reference_mb']} MB",
+                         f"{size:,} B" if size is not None else "pending"))
+        self.table(("Component", "Design weights", "Budget", "Saved checkpoint"),
+                   rows, (2.4, 3.2, 2.38, 4.36), colors)
+        counts = [f"{net['label']} {net['params_m']:g}M" for net in models if net["params_m"] is not None]
+        self.takeaway(("Reported counts   ·   " + "   /   ".join(counts)) if counts else
+                      "Design budgets   ·   saved files can come from smaller training runs", MUTED)
+        self.cue("rates", "Validation at each saved checkpoint")
+        rows = []
+        for net in models:
+            rate, quality = net["rate"], net["quality"]
+            score = "—"
+            if quality is not None:
+                score = f"{quality:g} dB SI-SDR" if net["label"] == "Audio" else f"SSIM {quality:g}"
+            rows.append((net["name"], str(net["epoch"] or "—"),
+                         score,
+                         f"{rate:g} {net['unit']}" if rate is not None else "pending"))
+        self.table(("Metrics file", "Epoch", "Quality metric", "Measured rate"),
+                   rows, (4.67, 1.38, 3.16, 3.45), colors)
+        self.takeaway("Image on Kodak   ·   audio per channel   ·   P-frames exclude keyframes", MUTED)
+        samples = list(self.stats["audit"].values())
+        source = self.stats["source"]
+        fallback = source == "live_snapshot"
+        count = sum(rec["n"] for rec in samples)
+        omitted = sum(rec["excluded"] for rec in samples)
+        provenance = (f"live_snapshot   /   {count} stock files   /   separate from Option-B results" if fallback
+                      else f"stress_audit_1000   /   {count} valid files   /   {omitted} rows excluded")
+        self.cue("files", "Ratio vs original file")
+        rows = []
+        for name, rec in zip(("Images", "Audio", "Video"), samples):
+            rows.append((f"{name}  ({rec['n']})",
+                         f"{rec['original_bytes']/1e6:.2f} MB" if rec["n"] else "—",
+                         f"{rec['omni_bytes']/1e6:.2f} MB" if rec["n"] else "—",
+                         f"{rec['ratio']:.2f}×" if rec["n"] else "unreported"))
+        self.table(("Files", "Σ original", "Σ .omni", "Original / .omni"),
+                   rows, (2.87, 3.05, 3.05, 3.58), colors)
+        self.show(mono(provenance, 0, -2.96, 20, AMBER if fallback else MUTED))
+        self.cue("time", "Median wall time per file")
+        seconds = lambda t: f"{t:.2f} s" if t is not None else "unreported"
+        rows = [(f"{name}  ({rec['n']})", seconds(rec["enc_s"]), seconds(rec["dec_s"]))
+                for name, rec in zip(("Images", "Audio", "Video"), samples)]
+        self.table(("Files", "Encode", "Decode"), rows, (3.94, 3.94, 3.94), colors)
+        self.show(mono(provenance, 0, -2.96, 20, AMBER if fallback else MUTED))
+        self.cue("return", "")
+        self.show(tower(-4.39, .19, 3.43), sec=.92)
+        self.at(.34)
+        t = np.linspace(0, .03, 384)
+        self.go(m.Create(signal(0, .21, 3.84, .82, bell(t)[0], AMBER)), sec=1.18)
+        self.at(.54)
+        self.show(tower(4.16, .19, 4.04, "night"), sec=1.01)
+        self.show(mono("Cape Hatteras   /   U.S. National Park Service   /   public domain", 0, -2.78, 18))
+        self.cue("close", "")
+        r = ruler(0, 1.53, 6.5, .22)
+        self.show(r)
+        self.show(label("Compression = Prediction", 0, .43, 55, font="Georgia"))
+        self.at(.49)
+        self.show(label("Spend bits on what matters.", 0, -.65, 33, SKY))
+        self.at(.83)
+        self.show(mono("OmniCodec    /    github.com/evan1liu/omnicodec", 0, -2.42, 21))
+        self.finish(3.4)
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument(
-        "--stage",
-        choices=["neural", "neural-inner", "tts", "prep", "render", "assemble", "verify", "all"],
-        default="all",
-    )
-    ap.add_argument("--parts", nargs="*", default=["photo", "audio", "video", "desync"])
-    ap.add_argument("--chapters", type=int, nargs="*", default=[1, 2, 3, 4, 5])
-    ap.add_argument("-q", "--quality", choices=["l", "m", "h"], default="h")
-    ap.add_argument("--force", action="store_true")
-    args = ap.parse_args()
-
-    if args.stage == "neural-inner":
-        stage_neural_inner(args.parts)
+    chapters = {cls.CH: cls for cls in (Chapter1, Chapter2, Chapter3, Chapter4, Chapter5)}
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("-q", "--quality", choices="lmh", default="h")
+    parser.add_argument("--stage", choices=("tts", "render", "all"), default="all",
+                        help="render checks individual chapters, all also mixes and verifies the movie")
+    parser.add_argument("--chapters", nargs="+", type=int, choices=chapters, default=list(chapters))
+    parser.add_argument("--voice", choices=("edge", "local"), default="edge")
+    args = parser.parse_args()
+    voice = EDGE if args.voice == "edge" else "local"
+    dims = {"l": (854, 480), "m": (1280, 720), "h": (1920, 1080)}[args.quality]
+    folder = WORK / f"{dims[1]}p"
+    folder.mkdir(exist_ok=True)
+    asyncio.run(synthesize(args.chapters, voice))
+    if args.stage == "tts":
         return
-    if args.stage in ("neural", "all"):
-        stage_neural(args.parts)
-    if args.stage in ("tts", "all"):
-        stage_tts(args.chapters, force=args.force)
-    if args.stage in ("prep", "all"):
-        stage_prep()
-    if args.stage in ("render", "all"):
-        stage_render(args.chapters, quality=args.quality)
-    if args.stage in ("assemble", "all"):
-        stage_assemble(args.chapters, quality=args.quality)
-    if args.stage in ("verify", "all"):
-        stage_verify()
+    fetch_photos()
+    stats = STATS_LOADER()
+    word = rust_example()
+    dump(folder / "stats.json", stats)
+    report = folder / "layout.json"
+    report.unlink(missing_ok=True)
+    reports = []
+    for ch in args.chapters:
+        reports.append(render_chapter(chapters[ch], folder, dims, voice, stats, word))
+    total = sum(r["frame_checks"] for r in reports)
+    dump(report, dict(passed=True, chapters=reports, frame_checks=total,
+                      safe_x=SAFE_X, safe_y=SAFE_Y, overlaps=0, clips=0))
+    print(f"PASS   {total:,} frames   0 text overlaps   0 border clips   {report}", flush=True)
+    if args.stage == "all":
+        suffix = "" if args.chapters == list(chapters) else "_acts_" + "_".join(map(str, args.chapters))
+        output = folder / f"04_how_omnicodec_works_3b1b{suffix}.mp4"
+        assemble(folder, reports, voice, output)
 
 
 if __name__ == "__main__":
