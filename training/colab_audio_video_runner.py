@@ -34,12 +34,12 @@ def main() -> None:
 
     stages = [
         (
-            "Stage 1C: OmniAudio-V3 Option B (40k studio clips + CDPAM Human JND + WavLM + Bark STFT, 18 ep)",
+            "Stage 1C: OmniAudio-V3 Option B (40k everyday clips + SI-SDR + CDPAM Human JND + WavLM, 14 ep)",
             Path("models/omni_audio_v3_done.marker"),
             [
                 sys.executable, "-u", "training/train_audio_v2_e2e.py",
-                "--epochs", "18", "--max-clips", "40000", "--lambda-rate", "0.22",
-                "--batch-size", "8", "--grad-accum", "1",
+                "--epochs", "14", "--max-clips", "40000", "--lambda-rate", "0.16",
+                "--batch-size", "12", "--grad-accum", "1",
             ],
         ),
         (
