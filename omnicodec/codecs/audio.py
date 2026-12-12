@@ -898,7 +898,20 @@ def _encode_dac_44khz(
 
     max_cb = int(getattr(model.config, "n_codebooks", 18))
     q = max(1, min(100, int(quality)))
-    num_q = (14 if q <= 25 else 18) if max_cb >= 18 else (6 if q <= 25 else 9)
+    if max_cb >= 18:
+        # Smooth human-calibratable quality ladder (Rule R192): default q=50 preserves full 18-codebook studio fidelity.
+        if q <= 15:
+            num_q = 8
+        elif q <= 25:
+            num_q = 12
+        elif q <= 38:
+            num_q = 14
+        elif q <= 46:
+            num_q = 16
+        else:
+            num_q = 18
+    else:
+        num_q = 6 if q <= 25 else 9
 
     codec_tag = "dac_44khz_16k" if max_cb >= 18 else "dac_44khz"
     prior_info = _get_dac44k_prior() if max_cb >= 18 else None
