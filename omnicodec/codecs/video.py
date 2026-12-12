@@ -42,7 +42,7 @@ def encode_video_neural_n1(
     video_path: str | Path,
     quality: int = 50,
     gop_size: int = 16,
-    max_dim: int = 640,
+    max_dim: int = 1920,
 ) -> tuple[OmniContainer, RouteDecision]:
     """Pure End-to-End Neural Video Codec (I-frames via Unified Neural Image + P-frames via OmniVideo-N1 DCVC rANS)."""
     model = _get_video_n1_model()
@@ -65,10 +65,13 @@ def encode_video_neural_n1(
     if not frames_rgb:
         raise ValueError(f"Empty video file: {orig_p}")
 
-    # Align encoded resolution to multiples of 16 for neural flow & context pyramids
-    scale = min(1.0, float(max_dim) / float(max(width, height)))
-    ew = max(64, (int(round(width * scale)) // 16) * 16)
-    eh = max(64, (int(round(height * scale)) // 16) * 16)
+    # Preserve exact 1:1 native pixel resolution up to 1080p (OmniVideoN1 pads internally with _pad64!)
+    if max(width, height) <= max_dim:
+        ew, eh = width, height
+    else:
+        scale = float(max_dim) / float(max(width, height))
+        ew = max(64, (int(round(width * scale)) // 2) * 2)
+        eh = max(64, (int(round(height * scale)) // 2) * 2)
     duration_ms = int(round((len(frames_rgb) / max(1.0, fps)) * 1000.0))
 
     dev = next(model.parameters()).device
