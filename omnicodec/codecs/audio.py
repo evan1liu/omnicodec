@@ -628,15 +628,21 @@ def _cuda_dac_batch_size(device: torch.device, is_decode: bool = False) -> int:
     if device.type != "cuda":
         return 2 if device.type == "mps" else 1
     try:
-        vram_gb = torch.cuda.get_device_properties(device).total_memory / (1024**3)
+        free_b, total_b = torch.cuda.mem_get_info(device)
+        vram_gb = min(free_b, total_b) / (1024**3)
     except Exception:
-        vram_gb = 16.0
-    # Sized safely for 5s chunks (~220k samples/chunk) so 24GB L4 stays fast with ZERO OOM/thrash!
-    if vram_gb >= 70:
-        return 40 if is_decode else 64
-    if vram_gb >= 20:
+        try:
+            vram_gb = torch.cuda.get_device_properties(device).total_memory / (1024**3)
+        except Exception:
+            vram_gb = 8.0
+    # Sized safely for 5s chunks (~220k samples/chunk) based on LIVE free VRAM so shared training GPUs never OOM!
+    if vram_gb >= 40:
+        return 32 if is_decode else 48
+    if vram_gb >= 18:
         return 14 if is_decode else 20
-    return 8 if is_decode else 12
+    if vram_gb >= 8:
+        return 6 if is_decode else 10
+    return 4 if is_decode else 6
 
 
 @lru_cache(maxsize=1)

@@ -115,15 +115,19 @@ def _optimal_gop_batch(dev: torch.device, ew: int, eh: int) -> int:
     if dev.type != "cuda":
         return 1
     try:
-        vram_gb = torch.cuda.get_device_properties(dev).total_memory / (1024**3)
+        free_b, total_b = torch.cuda.mem_get_info(dev)
+        vram_gb = min(free_b, total_b) / (1024**3)
     except Exception:
-        vram_gb = 16.0
+        try:
+            vram_gb = torch.cuda.get_device_properties(dev).total_memory / (1024**3)
+        except Exception:
+            vram_gb = 8.0
     mp = (ew * eh) / 1_000_000.0
-    if vram_gb >= 64.0:
+    if vram_gb >= 40.0:
         return 8 if mp <= 2.2 else 4
-    if vram_gb >= 44.0:
-        return 6 if mp <= 2.2 else 3
-    if vram_gb >= 20.0:
+    if vram_gb >= 22.0:
+        return 4 if mp <= 2.2 else 2
+    if vram_gb >= 12.0:
         return 2 if mp <= 2.2 else 1
     return 1
 
