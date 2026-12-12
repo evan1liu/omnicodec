@@ -30,7 +30,8 @@ REPO = Path(__file__).resolve().parents[1]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
-from omnicodec.metrics import compute_lpips, compute_psnr, compute_ssim, make_standard_default_baseline
+from omnicodec.engine import make_standard_default_baseline
+from omnicodec.metrics import compute_lpips, compute_psnr, compute_ssim
 from omnicodec.neural.omni_image_v3 import OmniImageV3Codec
 from training.train_image_v3_dual import OUT_CKPT, _worst_tile_psnr_pil, ensure_open_world_datasets
 
