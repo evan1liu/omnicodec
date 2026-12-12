@@ -81,7 +81,7 @@ def encode_video_neural_n1(
     for idx, fr in enumerate(frames_rgb):
         fr_r = cv2.resize(fr, (ew, eh), interpolation=cv2.INTER_AREA) if (fr.shape[1] != ew or fr.shape[0] != eh) else fr
         if idx % gop_size == 0 or ref_t is None:
-            ic, _ = encode_photo_image(Image.fromarray(fr_r, mode="RGB"), quality=max(50, quality), enable_roi=False)
+            ic, _ = encode_photo_image(Image.fromarray(fr_r, mode="RGB"), quality=quality, enable_roi=False)
             ib = ic.to_bytes()
             i_frames.append(ib)
             frame_types.append("I")
