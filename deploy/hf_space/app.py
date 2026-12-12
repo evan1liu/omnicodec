@@ -34,7 +34,11 @@ HF_WEIGHTS_REPO = os.environ.get("OMNI_HF_WEIGHTS_REPO", "evan1liu/omnicodec-wei
 
 def _ensure_weights() -> None:
     models_dir = Path("models")
-    if (models_dir / "omni_image_v3_dual.pt").exists() and (models_dir / "omni_audio_v2_dac44k.pt").exists():
+    if (
+        (models_dir / "omni_image_v3_dual.pt").exists()
+        and (models_dir / "omni_audio_v2_dac44k.pt").exists()
+        and (models_dir / "omni_video_dcvc_uf.pt").exists()
+    ):
         return
     try:
         from huggingface_hub import snapshot_download

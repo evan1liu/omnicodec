@@ -36,8 +36,8 @@ Official trained checkpoints for **OmniCodec (`.omni`)**:
    - Trained on pure open-world real media (`DIV2K` + `COCO` + `FineVision`) with `ColorVideoVDP` (normal & zoomed), distilled `DeepGazeIIE` human eye-tracking, and `TOPIQ-FR-PIPAL` (1.13M human ratings).
 2. **Option-B 44.1 kHz Studio Audio Codec (`omni_audio_v2_dac44k.pt`, `omni_audio_prior_dac44k.pt`)**:
    - `16.5M`-param 11-stage bi-directional Gated Dilated 1D ConvNet hierarchical prior (`int64` fixed-point `65,536` CDF, zero-ULP cross-platform `rANS`) + end-to-end variable-bitrate 44.1 kHz 18-codebook stereo DAC trained with `CDPAM` human audio JND + `WavLM-Base+`.
-3. **Option-B From-Scratch Neural Video Codec (`omni_video_n1.pt`)**:
-   - From-scratch `27.8M`-param DCVC-DC neural motion-compensation and multi-scale feature-warping codec trained with `ColorVideoVDP` spatiotemporal flicker/blur loss + `SigLIP-2` + 3→4→7 frame BPTT.
+3. **Option-B Pretrained MIT Neural Video Codec (`omni_video_dcvc_uf.pt`)**:
+   - Pretrained MIT-licensed Microsoft `DCVC-UF (HT-S)` (CVPR 2026, `81.2M` weights, `~162 MB` fp16, 8-frame joint spatiotemporal chunks, native 64-level continuous QP quality knob, pure PyTorch + bit-exact Rust `rANS`) paired directly with `OmniImage-V3` keyframes and `OmniAudio-V3` soundtracks, fine-tuned end-to-end with 30 fps `ColorVideoVDP` spatiotemporal flicker/blur loss + `SigLIP-2` + worst-patch detail minimax on everyday developed-country video (YouTube/tutorials/gaming, handheld phone, real Chrome/mobile screen recordings, Pexels, Vimeo).
 
 - **Codebase & Interactive Studio:** https://github.com/evan1liu/omnicodec
 """
