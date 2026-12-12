@@ -57,11 +57,29 @@ _GPU_STATE: dict[str, Any] = {
 }
 _TUNNEL_PROC: subprocess.Popen | None = None
 _TUNNEL_STOP_EVENT = threading.Event()
-_HTTP_CLIENT: httpx.AsyncClient | None = None
-_CF_CLIENT: httpx.AsyncClient | None = None
+_HTTP_CLIENTS: dict[int, httpx.AsyncClient] = {}
+_CF_CLIENTS: dict[int, httpx.AsyncClient] = {}
 _CF_URL: str | None = None
 _CF_CHECKED_AT: float = 0.0
 _CF_LOCK = threading.Lock()
+
+
+def _get_http_client() -> httpx.AsyncClient:
+    lid = id(asyncio.get_running_loop())
+    c = _HTTP_CLIENTS.get(lid)
+    if c is None:
+        c = httpx.AsyncClient(base_url=UPSTREAM, timeout=None, limits=httpx.Limits(max_connections=32, max_keepalive_connections=16))
+        _HTTP_CLIENTS[lid] = c
+    return c
+
+
+def _get_cf_client() -> httpx.AsyncClient:
+    lid = id(asyncio.get_running_loop())
+    c = _CF_CLIENTS.get(lid)
+    if c is None:
+        c = httpx.AsyncClient(timeout=None, limits=httpx.Limits(max_connections=32, max_keepalive_connections=16))
+        _CF_CLIENTS[lid] = c
+    return c
 
 
 def _discover_cf_url_sync(force: bool = False) -> str | None:
@@ -430,10 +448,8 @@ def _stop_gpu_worker() -> None:
 
 @app.on_event("startup")
 async def _startup() -> None:
-    global _HTTP_CLIENT, _CF_CLIENT
-    limits = httpx.Limits(max_connections=32, max_keepalive_connections=16)
-    _HTTP_CLIENT = httpx.AsyncClient(base_url=UPSTREAM, timeout=None, limits=limits)
-    _CF_CLIENT = httpx.AsyncClient(timeout=None, limits=limits)
+    _get_http_client()
+    _get_cf_client()
     # Check if omni-studio is already up or needs auto-attach on boot
     def _init_check() -> None:
         up = _probe_upstream_sync(timeout=1.5)
@@ -451,10 +467,11 @@ async def _startup() -> None:
 
 @app.on_event("shutdown")
 async def _shutdown() -> None:
-    if _HTTP_CLIENT is not None:
-        await _HTTP_CLIENT.aclose()
-    if _CF_CLIENT is not None:
-        await _CF_CLIENT.aclose()
+    lid = id(asyncio.get_running_loop())
+    if lid in _HTTP_CLIENTS:
+        await _HTTP_CLIENTS.pop(lid).aclose()
+    if lid in _CF_CLIENTS:
+        await _CF_CLIENTS.pop(lid).aclose()
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -493,8 +510,7 @@ async def health() -> JSONResponse:
         })
     # Live probe upstream — NEVER flip to 'stopped' on a busy timeout! Only after 5 hard ConnectErrors.
     try:
-        assert _HTTP_CLIENT is not None
-        r = await _HTTP_CLIENT.get("/api/health", timeout=10.0)
+        r = await _get_http_client().get("/api/health", timeout=10.0)
         if r.status_code == 200:
             j = r.json()
             j["gpu_state"] = "online"
@@ -545,9 +561,9 @@ async def models_status() -> dict[str, Any]:
     with _STATE_LOCK:
         st = _GPU_STATE["state"]
         user_stopped = _USER_STOPPED
-    if not user_stopped and st == "online" and _HTTP_CLIENT is not None:
+    if not user_stopped and st == "online":
         try:
-            r = await _HTTP_CLIENT.get("/api/models_status", timeout=8.0)
+            r = await _get_http_client().get("/api/models_status", timeout=8.0)
             if r.status_code == 200:
                 data = r.json()
                 # Merge local live training_status.json (fed by sync daemon across BOTH Blackwell GPUs)
@@ -594,7 +610,8 @@ async def proxy_compress_async_fast(
     prompt: str = Form(""),
 ) -> Response:
     """High-speed 8-stream parallel chunked upload over direct cloudflared HTTP/2 (bypasses 2.3 MB/s SSH WebSocket!)."""
-    assert _HTTP_CLIENT is not None and _CF_CLIENT is not None
+    http_client = _get_http_client()
+    cf_client = _get_cf_client()
     with _STATE_LOCK:
         user_stopped = _USER_STOPPED
         st = _GPU_STATE["state"]
@@ -617,7 +634,7 @@ async def proxy_compress_async_fast(
             async with sem:
                 for attempt in range(3):
                     try:
-                        r = await _CF_CLIENT.post(
+                        r = await cf_client.post(
                             f"{cf_url}/api/internal/chunk_upload/{upload_id}?offset={off}",
                             content=data,
                             headers={"Content-Type": "application/octet-stream"},
@@ -642,7 +659,7 @@ async def proxy_compress_async_fast(
                 await asyncio.gather(*tasks)
             dt_up = max(0.01, time.perf_counter() - t0)
             print(f"[gpu_proxy] Fast parallel upload {file.filename}: {offset/1e6:.1f} MB in {dt_up:.2f}s ({offset/1e6/dt_up:.1f} MB/s)", flush=True)
-            r_go = await _CF_CLIENT.post(
+            r_go = await cf_client.post(
                 f"{cf_url}/api/internal/compress_uploaded",
                 json={
                     "upload_id": upload_id,
@@ -666,13 +683,14 @@ async def proxy_compress_async_fast(
     data_arg: dict[str, Any] = {"quality": str(quality), "route": route, "engine": engine, "prompt": prompt}
     if target_kb is not None:
         data_arg["target_kb"] = str(target_kb)
-    r_fb = await _HTTP_CLIENT.post("/api/compress_async", files=files_arg, data=data_arg, timeout=None)
+    r_fb = await http_client.post("/api/compress_async", files=files_arg, data=data_arg, timeout=None)
     return Response(content=r_fb.content, status_code=r_fb.status_code, media_type=r_fb.headers.get("content-type", "application/json"))
 
 
 @app.api_route("/api/{path:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD"])
 async def proxy_api(path: str, request: Request) -> Response:
-    assert _HTTP_CLIENT is not None and _CF_CLIENT is not None
+    http_client = _get_http_client()
+    cf_client = _get_cf_client()
     # ONLY block requests when explicitly stopped by user — NEVER reject image/audio loads during busy inference!
     with _STATE_LOCK:
         user_stopped = _USER_STOPPED
@@ -695,14 +713,14 @@ async def proxy_api(path: str, request: Request) -> Response:
         cf_url = _CF_URL or await asyncio.to_thread(_discover_cf_url_sync)
         targets: list[tuple[httpx.AsyncClient, str]] = []
         if cf_url:
-            targets.append((_CF_CLIENT, f"{cf_url}{url}"))
-        targets.append((_HTTP_CLIENT, url))
+            targets.append((cf_client, f"{cf_url}{url}"))
+        targets.append((http_client, url))
         last_exc: Exception | None = None
         for client, target_url in targets:
             try:
                 req = client.build_request(request.method, target_url, headers=headers)
                 resp = await client.send(req, stream=True)
-                if resp.status_code >= 500 and client is _CF_CLIENT:
+                if resp.status_code >= 500 and client is cf_client:
                     await resp.aclose()
                     continue
                 resp_headers = {
@@ -731,7 +749,7 @@ async def proxy_api(path: str, request: Request) -> Response:
         last_exc = None
         for attempt in range(3):
             try:
-                r = await _HTTP_CLIENT.request(request.method, url, headers=headers)
+                r = await http_client.request(request.method, url, headers=headers)
                 resp_headers = {
                     k: v for k, v in r.headers.items()
                     if k.lower() not in {"content-encoding", "transfer-encoding", "connection", "content-length"}
@@ -753,8 +771,8 @@ async def proxy_api(path: str, request: Request) -> Response:
             yield chunk
 
     try:
-        req = _HTTP_CLIENT.build_request(request.method, url, headers=headers, content=_req_body())
-        resp = await _HTTP_CLIENT.send(req, stream=True)
+        req = http_client.build_request(request.method, url, headers=headers, content=_req_body())
+        resp = await http_client.send(req, stream=True)
     except Exception as exc:
         return JSONResponse(status_code=502, content={"detail": f"Cloud GPU connection interrupted: {exc}"})
 
