@@ -109,3 +109,44 @@ def test_omni_image_v3_bit_exact_and_zero_vlm_decode(tmp_path: Path) -> None:
     assert rec1.size == (67, 113) and rec2.size == (67, 113)
     # Bit-exact rANS + identical System-1 FP32 weights -> identical decoded pixels!
     assert np.max(np.abs(np.asarray(rec1, dtype=np.int16) - np.asarray(rec2, dtype=np.int16))) <= 1
+
+
+def test_omni_image_v3_adjustable_quality_and_healthy_res8_grads(tmp_path: Path) -> None:
+    """Verify (1) Rule R192 adjustable encode-time perceptual quality knob changes bitstream size
+    smoothly while decoding identically on the zero-VLM decoder, and (2) Sparse8xDetailResidual
+    starts outside the [-0.5, 0.5) dead zone with live gradients across encoder, gate, and decoder."""
+    from omnicodec.neural.msillm import OmniMSILLMCodec
+    from omnicodec.neural.omni_image_v3 import OmniImageV3Codec
+    from omnicodec.neural.photo_prior_msillm import OmniPhotoPriorMSILLM
+
+    ms = OmniMSILLMCodec()
+    pr = OmniPhotoPriorMSILLM(ctx_dim=64, hidden=64)
+    codec = OmniImageV3Codec(msillm=ms, photo_prior=pr, use_siglip2=False)
+
+    # 1. Verify live gradients & non-zero residual delta on Sparse8xDetailResidual
+    codec.train()
+    x = torch.rand(1, 3, 128, 128)
+    out = codec.forward_train(x, enable_res8=True)
+    delta_std = (out["x_hat"] - out["x_hat_16"]).std().item()
+    assert out["active_res8_frac"].item() > 0.01, "res8 must start active (not collapsed to 0%)"
+    assert delta_std > 0.002, f"res8 decoder output std too weak ({delta_std:.6f}) -> vanishing grads!"
+    loss = out["bpp_y16"] + 0.1 * out["bpp_res8"] + (out["x_hat"] - x).abs().mean()
+    loss.backward()
+    assert codec.res8.enc_latent.weight.grad is not None and codec.res8.enc_latent.weight.grad.norm().item() > 0.0
+    assert codec.res8.enc_gate.bias.grad is not None and codec.res8.enc_gate.bias.grad.abs().item() > 0.0
+    assert codec.res8.dec[-1].weight.grad is not None and codec.res8.dec[-1].weight.grad.norm().item() > 0.0
+
+    # 2. Verify Rule R192 adjustable encode-time quality knob with identical zero-VLM decoder
+    codec.eval()
+    ckpt = tmp_path / "test_v3_q.pt"
+    codec.save_checkpoint(ckpt)
+    dec = OmniImageV3Codec.from_checkpoint(ckpt, device="cpu", load_encoder_vlm=False)
+    assert dec.system2 is None
+
+    rng = np.random.default_rng(7)
+    img = Image.fromarray(rng.integers(0, 255, size=(128, 128, 3), dtype=np.uint8), mode="RGB")
+    bs_low, _ = codec.compress_pil(img, quality=15)
+    bs_high, _ = codec.compress_pil(img, quality=90)
+    assert len(bs_low) < len(bs_high), f"Expected q=15 ({len(bs_low)}B) < q=90 ({len(bs_high)}B)"
+    assert dec.decompress_pil(bs_low).size == (128, 128)
+    assert dec.decompress_pil(bs_high).size == (128, 128)

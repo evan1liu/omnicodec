@@ -22,15 +22,20 @@ import torch
 from PIL import Image
 
 
-CRITIC_PROMPT = """You are a strict human visual quality inspector comparing an ORIGINAL image (left) against a COMPRESSED-AND-DECODED image (right) in a side-by-side 1:1 zoomed crop.
-Ignore the 3rd panel on the far right if present (amplified error heatmap).
-Focus ONLY on whether an observant human zooming in on the left vs middle/right image can tell ANY visible difference:
-1. Are ALL small characters/text (including Chinese, Japanese, Korean, numbers, UI labels) 100% sharp and legible?
-2. Are thin lines, faces, edges, patterns, and textures free of blur, ringing, smear, or hallucinated strokes?
-3. Are colors and brightness identical with no tint shift or banding?
+CRITIC_PROMPT = """You are an unforgiving forensic image-quality inspector comparing an ORIGINAL 1:1 crop (LEFT half) against a COMPRESSED-AND-DECODED 1:1 crop (RIGHT half).
+Ignore the top text header bar. Hunt aggressively for ANY difference between LEFT and RIGHT:
+1. TINY TEXT / GLYPHS (including Chinese/Japanese/Korean/Latin 8px-14px labels): Are ANY individual strokes blurred, smudged, merged, missing, or distorted on the RIGHT compared to LEFT?
+2. THIN LINES, MOIRE PATTERNS & PIXEL EDGES: Are ANY 1px-2px stripes phase-shifted, aliased, ringing, or softened on the RIGHT?
+3. COLOR & TEXTURE: Is there ANY tint shift, contrast loss, or micro-texture smoothing?
+
+Scoring rubric (BE STRICT — do NOT default to 9.8!):
+- 9.5 - 10.0: Truly indistinguishable even under 2x pixel inspection; every 8px character stroke & 1px line matches LEFT.
+- 8.5 - 9.4: Sharp overall, tiny barely noticeable softening on extreme sub-pixel noise only.
+- 6.5 - 8.4: Visible slight smudge/blur on smallest text or thin lines (FAILS 99% indistinguishable!).
+- 1.0 - 6.4: Clear blur, illegible characters, moire phase shift, or color/artifact distortion (HARD FAIL).
 
 Respond ONLY with compact valid JSON:
-{"indistinguishable": true/false, "score_1_to_10": <float 1.0-10.0 where >=9.0 means 99% human-indistinguishable>, "failure_modes": ["short_tag", ...], "notes": "one concise sentence"}"""
+{"indistinguishable": true/false, "score_1_to_10": <float>, "failure_modes": ["tiny_text_blur"|"line_ringing"|"moire_phase_shift"|"color_shift"|"texture_smoothing", ...], "notes": "one concise forensic sentence citing the worst visible flaw or confirming exact match"}"""
 
 
 class Qwen3VLPerceptualCritic:

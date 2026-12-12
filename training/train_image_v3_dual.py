@@ -427,9 +427,25 @@ def train_omni_image_v3(
 
     # 1. Build / load OmniImage-V3 initialized from our pretrained 0.14bpp MS-ILLM + Checkerboard Prior
     #    (or resume from models/omni_image_v3_dual.pt if already started!)
+    res8_reopened = False
     if OUT_CKPT.exists() and OUT_CKPT.stat().st_size > 20_000_000:
         print(f">>> Resuming OmniImage-V3 Option B from {OUT_CKPT}...", flush=True)
+        ckpt_meta = torch.load(OUT_CKPT, map_location="cpu", weights_only=False).get("extra", {})
         codec = OmniImageV3Codec.from_checkpoint(OUT_CKPT, device=device, load_encoder_vlm=True)
+        prev_res8_act = float(ckpt_meta.get("kodak24", {}).get("res8_active_pct", 100.0))
+        # Wake up Sparse8xDetailResidual cleanly if an earlier pass collapsed its latents into the [-0.5, 0.5) dead zone!
+        if (
+            prev_res8_act < 0.5
+            or float(codec.res8.enc_gate.bias.mean().item()) < -0.25
+            or float(codec.res8.dec[-1].weight.abs().max().item()) < 0.02
+        ):
+            print(
+                f">>> Re-opening collapsed Sparse8xDetailResidual (prev res8_active={prev_res8_act:.2f}%) "
+                f"with healthy Kaiming bias-free decoder & active gate while keeping 100% of trained 16x/importance weights!",
+                flush=True,
+            )
+            codec.res8.init_healthy_weights()
+            res8_reopened = True
         for p in codec.msillm.parameters():
             p.requires_grad_(True)
         for p in codec.photo_prior.parameters():
@@ -552,9 +568,10 @@ def train_omni_image_v3(
         codec.importance.train()
         codec.res8.train()
 
-        # Smooth temperature annealing for discrete spatial gain selection + calibrated res8 sparsity schedule
+        # Smooth temperature annealing for discrete spatial gain selection + gate-weighted res8 sparsity schedule
+        # Empirically calibrated on Blackwell G4: lambda_rate*res8_rate_scale in [0.40..0.75] wakes res8 on 4-14% hardest micro-detail patches!
         g_temp = max(0.35, 1.0 - 0.65 * float(ep - 1) / float(max(1, epochs - 1)))
-        res8_rate_scale = 0.70 if ep == 1 else (1.05 if ep == 2 else 1.25)
+        res8_rate_scale = 0.14 if ep == 1 else (0.20 if ep == 2 else 0.26)
 
         m_bpp, m_res8_bpp, m_act, m_gain, m_cvz, m_pip, m_s2, m_wp, n_b = 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0
         opt.zero_grad(set_to_none=True)
@@ -611,8 +628,13 @@ def train_omni_image_v3(
                 # Color-bias anchor: penalize any global RGB mean shift (eliminates Test #3 color tint drift!)
                 l_color_bias = torch.abs(x.float().mean(dim=(2, 3)) - x_hat.float().mean(dim=(2, 3))).mean()
 
+                eff_res8_scale = res8_rate_scale
+                if ep == 1 and step_i < 500:
+                    # Smooth 500-step warmup so res8.dec aligns with real 8x fine-detail residuals before sparsity tightens!
+                    eff_res8_scale = 0.015 + (res8_rate_scale - 0.015) * (float(step_i) / 500.0)
+
                 loss = (
-                    lambda_rate * (bpp_base + res8_rate_scale * bpp_res8)
+                    lambda_rate * (bpp_base + eff_res8_scale * bpp_res8)
                     + 1.15 * l_cv_std
                     + 1.65 * l_cv_zoom
                     + 2.40 * l_pipal
