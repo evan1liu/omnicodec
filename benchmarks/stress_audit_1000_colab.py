@@ -98,9 +98,30 @@ from omnicodec.metrics import (
 OUT_DIR = Path("benchmark_results")
 WORST_DIR = OUT_DIR / "worst_cases"
 CACHE_DIR = Path("audit_2500_cache")
+EVAL_STOCKS_DIR = Path("eval_stocks")
 OUT_DIR.mkdir(parents=True, exist_ok=True)
 WORST_DIR.mkdir(parents=True, exist_ok=True)
 CACHE_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def _ensure_hf_eval_stocks() -> Path:
+    """Download our 1,180-file held-out open-world eval suite from evan1liu/omnicodec-datasets if missing."""
+    img_cnt = len(list((EVAL_STOCKS_DIR / "images").glob("*"))) if (EVAL_STOCKS_DIR / "images").exists() else 0
+    vid_cnt = len(list((EVAL_STOCKS_DIR / "video").glob("*.mp4"))) if (EVAL_STOCKS_DIR / "video").exists() else 0
+    if img_cnt >= 200 and vid_cnt >= 50:
+        return EVAL_STOCKS_DIR
+    try:
+        from huggingface_hub import snapshot_download
+        print(">>> Syncing 1,180-file held-out eval_stocks/ suite from evan1liu/omnicodec-datasets...", flush=True)
+        snapshot_download(
+            repo_id="evan1liu/omnicodec-datasets",
+            repo_type="dataset",
+            local_dir=".",
+            allow_patterns=["eval_stocks/**"],
+        )
+    except Exception as exc:
+        print(f"  [eval_stocks sync note] {exc}", flush=True)
+    return EVAL_STOCKS_DIR
 
 
 def _edge_retention_ratio(orig: Image.Image, dec: Image.Image) -> float:
@@ -320,10 +341,15 @@ def _generate_extreme_everyday_images(out_dir: Path, n_samples: int = 240) -> li
 def run_image_audit() -> dict[str, Any]:
     """Audit 1,650+ diverse real & extreme images with full pixel, color, ICC, and edge checks."""
     print("\n=== [1/3] RUNNING 1,650+ IMAGE RIGOROUS MULTI-DOMAIN AUDIT ===", flush=True)
+    _ensure_hf_eval_stocks()
     pool: list[tuple[str, Path]] = []
     for p in sorted(Path("demo_stocks/images").glob("*")):
         if p.is_file() and not p.name.startswith("._"):
             pool.append(("stock_img", p))
+    if (EVAL_STOCKS_DIR / "images").exists():
+        es_imgs = sorted(p for p in (EVAL_STOCKS_DIR / "images").iterdir() if p.is_file() and not p.name.startswith("._"))
+        for p in es_imgs[:772]:
+            pool.append(("eval_stocks_img", p))
 
     # Pull from all cached real multi-domain corpora (already on A100 SSD!)
     for cat, glob_dir, lim in [
@@ -480,7 +506,10 @@ def run_image_audit() -> dict[str, Any]:
                     with torch.no_grad():
                         cvvdp_jod_zoom = round(float(cv_zoom_fn.predict(td_t, to, dim_order="BCHW")[0].item()), 3)
                         if topiq_fn is not None:
-                            topiq_pipal = round(float(topiq_fn(td_t, to).item()), 4)
+                            import torch.nn.functional as _F
+                            tr1 = _F.interpolate(to, size=(384, 384), mode="bilinear", align_corners=False) if max(to.shape[-2:]) > 512 else to
+                            tr2 = _F.interpolate(td_t, size=(384, 384), mode="bilinear", align_corners=False) if max(td_t.shape[-2:]) > 512 else td_t
+                            topiq_pipal = round(float(topiq_fn(tr2, tr1).item()), 4)
                 except Exception:
                     pass
 
@@ -639,11 +668,16 @@ def _audio_band_and_stereo_analysis(ref: np.ndarray, est: np.ndarray, sr: int) -
 def run_audio_audit(target_clips: int = 600) -> dict[str, Any]:
     """Audit 600+ diverse real & extreme audio clips (4-band STFT, stereo corr, transient corr, SI-SDR)."""
     print(f"\n=== [2/3] RUNNING {target_clips}+ AUDIO RIGOROUS SPECTRAL & STEREO AUDIT ===", flush=True)
+    _ensure_hf_eval_stocks()
     td = Path(tempfile.mkdtemp(prefix="omni_audit2500_aud_"))
     pool: list[tuple[str, Path]] = []
     for p in sorted(Path("demo_stocks/audio").glob("*")):
         if p.is_file() and not p.name.startswith("._"):
             pool.append(("stock_audio", p))
+    if (EVAL_STOCKS_DIR / "audio").exists():
+        es_auds = sorted(p for p in (EVAL_STOCKS_DIR / "audio").iterdir() if p.is_file() and not p.name.startswith("._"))
+        for p in es_auds[:260]:
+            pool.append(("eval_stocks_audio", p))
 
     def _unpack_hf_audio(au: Any) -> tuple[np.ndarray, int] | None:
         if isinstance(au, dict):
@@ -863,11 +897,16 @@ def run_audio_audit(target_clips: int = 600) -> dict[str, Any]:
 def run_video_audit(target_videos: int = 250) -> dict[str, Any]:
     """Audit 250+ diverse real & extreme videos FRAME-BY-FRAME (PSNR, SSIM, CIELAB Delta-E, worst-frame drop)."""
     print(f"\n=== [3/3] RUNNING {target_videos}+ VIDEO FRAME-BY-FRAME RIGOROUS AUDIT ===", flush=True)
+    _ensure_hf_eval_stocks()
     td = Path(tempfile.mkdtemp(prefix="omni_audit2500_vid_"))
     pool: list[tuple[str, Path]] = []
     for p in sorted(Path("demo_stocks/video").glob("*")):
         if p.is_file() and not p.name.startswith("._"):
             pool.append(("stock_vid", p))
+    if (EVAL_STOCKS_DIR / "video").exists():
+        es_vids = sorted(p for p in (EVAL_STOCKS_DIR / "video").glob("*.mp4") if p.is_file() and not p.name.startswith("._"))
+        for p in es_vids[:180]:
+            pool.append(("eval_stocks_vid", p))
 
     # Pull real cinema clips cached by Stage 3 video training (.mp4 or 7-frame .npz sequences)
     vid_cache = Path("train_cache_video_v2") if Path("train_cache_video_v2").exists() else Path("train_cache_video")

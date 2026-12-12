@@ -428,6 +428,7 @@ def train_omni_image_v3(
     # 1. Build / load OmniImage-V3 initialized from our pretrained 0.14bpp MS-ILLM + Checkerboard Prior
     #    (or resume from models/omni_image_v3_dual.pt if already started!)
     res8_reopened = False
+    resumed_healthy = False
     if OUT_CKPT.exists() and OUT_CKPT.stat().st_size > 20_000_000:
         print(f">>> Resuming OmniImage-V3 from {OUT_CKPT}...", flush=True)
         ckpt_meta = torch.load(OUT_CKPT, map_location="cpu", weights_only=False).get("extra", {})
@@ -446,6 +447,8 @@ def train_omni_image_v3(
             )
             codec.res8.init_healthy_weights()
             res8_reopened = True
+        else:
+            resumed_healthy = True
         for p in codec.msillm.parameters():
             p.requires_grad_(True)
         for p in codec.photo_prior.parameters():
@@ -551,7 +554,10 @@ def train_omni_image_v3(
         qual_floor = max(0.0, 8.6 - jod_k) * 1.5 + max(0.0, 9.0 - jod_u) * 1.5
         return 1.0 * jod_avg + 1.0 * pipal_pen + 2.20 * bpp_avg + qual_floor
 
-    best_score = float("inf")
+    best_score = _val_score(base_k, base_u, base_m) if resumed_healthy else float("inf")
+    if resumed_healthy and not OUT_CKPT.with_suffix(".best.pt").exists():
+        import shutil as _shutil
+        _shutil.copy2(OUT_CKPT, OUT_CKPT.with_suffix(".best.pt"))
     step_global = 0
     t_start = time.perf_counter()
 
@@ -629,8 +635,8 @@ def train_omni_image_v3(
                 l_color_bias = torch.abs(x.float().mean(dim=(2, 3)) - x_hat.float().mean(dim=(2, 3))).mean()
 
                 eff_res8_scale = res8_rate_scale
-                if ep == 1 and step_i < 500:
-                    # Smooth 500-step warmup so res8.dec aligns with real 8x fine-detail residuals before sparsity tightens!
+                if ep == 1 and step_i < 500 and not resumed_healthy:
+                    # Smooth 500-step warmup only on fresh/reopened res8 so converged Round-2 resumes don't spike bpp!
                     eff_res8_scale = 0.015 + (res8_rate_scale - 0.015) * (float(step_i) / 500.0)
 
                 loss = (
@@ -708,7 +714,7 @@ def train_omni_image_v3(
             )
 
         sc = _val_score(vk, vu, vm)
-        is_best = (sc < best_score) or (ep == 1)
+        is_best = (sc < best_score) or (ep == 1 and not resumed_healthy)
         if is_best:
             best_score = min(best_score, sc)
         extra_m = {
