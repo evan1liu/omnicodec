@@ -852,7 +852,13 @@ def run_video_audit(target_videos: int = 250) -> dict[str, Any]:
         for p in real_mp4s[:150]:
             pool.append(("real_cinema_vid", p))
         if len(pool) < 120:
-            real_npzs = sorted(list((vid_cache / "opensora_pexels").glob("*.npz")) + list((vid_cache / "pexels_videos").glob("*.npz")))
+            real_npzs = sorted(
+                list((vid_cache / "real_screen_recordings").glob("*.npz"))
+                + list((vid_cache / "llava_youtube_everyday").glob("*.npz"))
+                + list((vid_cache / "llava_handheld_everyday").glob("*.npz"))
+                + list((vid_cache / "opensora_pexels").glob("*.npz"))
+                + list((vid_cache / "pexels_videos").glob("*.npz"))
+            )
             random.Random(2026).shuffle(real_npzs)
             for idx_z, zp in enumerate(real_npzs[: max(0, 140 - len(pool))]):
                 try:
