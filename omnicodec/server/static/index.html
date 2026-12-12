@@ -491,7 +491,7 @@ function estimateCompressSec(f, dim) {
     return Math.max(2.0, 1.5 + 0.85 * mp);
   }
   if (k === 'Audio') return Math.max(2.0, 1.5 + (f.size / 500000));
-  if (k === 'Video') return Math.max(4.0, 2.5 + (f.size / 350000));
+  if (k === 'Video') return Math.max(3.0, 2.5 + (f.size / 7000000));
   return Math.max(2.0, 1.8 + (f.size / 600000));
 }
 let estTimer = 0;
@@ -533,10 +533,17 @@ async function readErr(r) {
 function xhrPost(url, formData, responseType, onProgress, onUploaded) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
+    let uploadFinished = false;
     xhr.open('POST', url, true);
     xhr.responseType = responseType;
-    xhr.upload.onprogress = e => { if (e.lengthComputable && onProgress) onProgress(e.loaded, e.total); };
-    xhr.upload.onload = () => { if (onUploaded) onUploaded(); };
+    xhr.upload.onprogress = e => {
+      if (!uploadFinished && e.lengthComputable && onProgress) onProgress(e.loaded, e.total);
+    };
+    xhr.upload.onload = () => {
+      if (uploadFinished) return;
+      uploadFinished = true;
+      if (onUploaded) onUploaded();
+    };
     xhr.onerror = () => reject(new Error('Network error — check the connection to the server.'));
     xhr.onabort = () => reject(new Error('Upload cancelled'));
     xhr.onload = () => {
@@ -694,20 +701,38 @@ async function runCompress(f) {
   let serverState = { estimated_seconds: estSec, has_exact_pct: false, pct: 0, message: '' };
   prog('Uploading (Step 1 of 3)', `0 B of ${fmtB(f.size)}`, 0);
   try {
+    if (S.supportsAsync === undefined) {
+      try {
+        const hr = await fetch('/api/health', { cache: 'no-store' });
+        if (hr.ok) {
+          const hj = await hr.json();
+          S.supportsAsync = hj.supports_async !== false;
+        }
+      } catch {}
+    }
     let payload = null;
     let jobId = null;
-    try {
-      const start = await xhrPost('/api/compress_async', compressForm(f), 'json', uploadProgress(f, estSec),
-        () => startCompressEta(estSec, () => serverState));
-      if (start.response && Number(start.response.estimated_seconds) > 0) {
-        estSec = Number(start.response.estimated_seconds);
-        serverState.estimated_seconds = estSec;
+    if (S.supportsAsync !== false) {
+      try {
+        const start = await xhrPost('/api/compress_async', compressForm(f), 'json', uploadProgress(f, estSec),
+          () => startCompressEta(estSec, () => serverState));
+        if (start.response && Number(start.response.estimated_seconds) > 0) {
+          estSec = Number(start.response.estimated_seconds);
+          serverState.estimated_seconds = estSec;
+        }
+        jobId = start.response && start.response.job_id;
+        if (!jobId) throw httpError(500, 'The server did not return a job.');
+      } catch (e) {
+        stopEstTimer();
+        if (e.status !== 404 && e.status !== 405) throw e;
+        S.supportsAsync = false;
+        if (run !== S.run) return;
+        prog('Uploading (Step 1 of 3)', `0 B of ${fmtB(f.size)}`, 0);
+        const res = await xhrPost('/api/compress', compressForm(f, { include_preview: 'false' }), 'json', uploadProgress(f, estSec),
+          () => startCompressEta(estSec, () => serverState));
+        payload = res.response;
       }
-      jobId = start.response && start.response.job_id;
-      if (!jobId) throw httpError(500, 'The server did not return a job.');
-    } catch (e) {
-      if (e.status !== 404 && e.status !== 405) throw e;
-      if (run !== S.run) return;
+    } else {
       const res = await xhrPost('/api/compress', compressForm(f, { include_preview: 'false' }), 'json', uploadProgress(f, estSec),
         () => startCompressEta(estSec, () => serverState));
       payload = res.response;
@@ -1392,7 +1417,7 @@ function renderAudio(d) {
    VIDEO — one unified player with synced format switching
    ===================================================== */
 const vBox = $('vBox');
-const VP = { tracks: [], els: [], active: 0, playing: false, raf: 0, scrub: null };
+const VP = { tracks: [], els: [], active: 0, playing: false, raf: 0, scrub: null, objUrls: [] };
 const vMaster = () => VP.els[VP.active];
 function vpPill() {
   const t = VP.tracks[VP.active];
@@ -1408,18 +1433,26 @@ function vpLoad(tracks) {
   VP.tracks = tracks; VP.active = 0;
   VP.els = tracks.map((t, i) => {
     const v = document.createElement('video');
-    v.playsInline = true; v.preload = 'auto'; v.muted = i !== 0; v.src = t.url;
+    v.playsInline = true; v.preload = 'metadata'; v.muted = i !== 0; v.src = t.url;
     if (i === 0) v.classList.add('on');
-    v.addEventListener('loadedmetadata', () => {
+    const onReady = () => {
       if (i === 0 && v.videoWidth && v.videoHeight) vBox.style.aspectRatio = `${v.videoWidth} / ${v.videoHeight}`;
       vpTick();
-    });
+    };
+    v.addEventListener('loadedmetadata', onReady);
+    v.addEventListener('durationchange', vpTick);
+    v.addEventListener('canplay', onReady);
     v.addEventListener('ended', () => { if (v === vMaster()) { vpPause(); } });
     v.addEventListener('error', () => {
+      // If local ObjectURL failed for an unsupported format, fall back to server URL if provided
+      if (t.fallbackUrl && v.src !== t.fallbackUrl) {
+        v.src = t.fallbackUrl; v.load(); return;
+      }
       const b = $('vSeg').querySelector(`[data-i="${i}"]`);
       if (b) { b.disabled = true; b.title = "This format can't play in your browser"; }
     });
     vBox.appendChild(v);
+    try { v.load(); } catch {}
     return v;
   });
   renderTrackSeg($('vSeg'), $('vSingle'), tracks, 0);
@@ -1428,7 +1461,8 @@ function vpLoad(tracks) {
 function vpUnload() {
   cancelAnimationFrame(VP.raf); VP.raf = 0;
   VP.els.forEach(v => { v.pause(); v.removeAttribute('src'); try { v.load(); } catch {} v.remove(); });
-  VP.els = []; VP.tracks = []; VP.playing = false; VP.scrub = null;
+  VP.objUrls.forEach(u => { try { URL.revokeObjectURL(u); } catch {} });
+  VP.els = []; VP.tracks = []; VP.objUrls = []; VP.playing = false; VP.scrub = null;
   vBox.style.aspectRatio = '';
 }
 function vpPlay() {
@@ -1485,8 +1519,16 @@ vScrub.addEventListener('pointerup', scrubUp); vScrub.addEventListener('pointerc
 
 function renderVideo(d) {
   $('vidView').classList.remove('hidden');
+  let origUrl = d.original_media_url;
+  let origFallback = null;
+  const localObjUrls = [];
+  if (S.source && S.source.type && S.source.type.startsWith('video/') && !S.source.name.toLowerCase().endsWith('.gif')) {
+    origUrl = URL.createObjectURL(S.source);
+    origFallback = d.original_media_url;
+    localObjUrls.push(origUrl);
+  }
   const tracks = [
-    { label: 'Original', url: d.original_media_url, bytes: d.original_bytes },
+    { label: 'Original', url: origUrl, fallbackUrl: origFallback, bytes: d.original_bytes },
     { label: '.omni', url: d.decoded_media_url, bytes: d.omni_bytes, omni: true },
     ...collectBaselines(d),
   ];
@@ -1498,6 +1540,7 @@ function renderVideo(d) {
     ['Restore time', fmtSec(d.decode_seconds)],
   ]);
   vpLoad(tracks);
+  VP.objUrls.push(...localObjUrls);
 }
 
 /* Space bar plays / pauses whichever player is on screen */

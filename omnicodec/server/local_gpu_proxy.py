@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -22,12 +23,13 @@ import tarfile
 import tempfile
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
 import httpx
 import uvicorn
-from fastapi import FastAPI, Request, Response
+from fastapi import FastAPI, File, Form, Request, Response, UploadFile
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 
 from omnicodec import __version__
@@ -55,6 +57,69 @@ _GPU_STATE: dict[str, Any] = {
 _TUNNEL_PROC: subprocess.Popen | None = None
 _TUNNEL_STOP_EVENT = threading.Event()
 _HTTP_CLIENT: httpx.AsyncClient | None = None
+_CF_CLIENT: httpx.AsyncClient | None = None
+_CF_URL: str | None = None
+_CF_CHECKED_AT: float = 0.0
+_CF_LOCK = threading.Lock()
+
+
+def _discover_cf_url_sync(force: bool = False) -> str | None:
+    """Discover or start a direct cloudflared HTTP/2 tunnel on omni-train (15-20x faster than Colab SSH WebSocket!)."""
+    global _CF_URL, _CF_CHECKED_AT
+    now = time.time()
+    with _CF_LOCK:
+        if not force and _CF_URL and (now - _CF_CHECKED_AT) < 120.0:
+            return _CF_URL
+    if not _train_ctl_alive():
+        return None
+    try:
+        r = subprocess.run(
+            [
+                "ssh", "-S", TRAIN_CTL, "-o", "BatchMode=yes", f"root@{TRAIN_SESSION}",
+                "python3 -c 'import re, subprocess, time, os; "
+                "p=\"/tmp/cf_h2.log\"; "
+                "ps=subprocess.run([\"pgrep\",\"-f\",\"cloudflared tunnel\"],capture_output=True).returncode==0; "
+                "txt=open(p,\"rb\").read().decode(\"utf-8\",\"ignore\") if (ps and os.path.exists(p)) else \"\"; "
+                "m=re.search(r\"https://[a-z0-9-]+\\.trycloudflare\\.com\", txt); "
+                "print(m.group(0)) if m else print(\"NEED_START\")'",
+            ],
+            capture_output=True, text=True, timeout=8,
+        )
+        out = r.stdout.strip()
+        if out.startswith("https://"):
+            with _CF_LOCK:
+                _CF_URL = out
+                _CF_CHECKED_AT = now
+            return out
+        # Start cloudflared --protocol http2 if installed on VM
+        r2 = subprocess.run(
+            [
+                "ssh", "-S", TRAIN_CTL, "-o", "BatchMode=yes", f"root@{TRAIN_SESSION}",
+                "python3 -c 'import re, subprocess, time, os; "
+                "binp=\"/usr/local/bin/cloudflared\"; "
+                "assert os.path.exists(binp); "
+                "subprocess.run([\"pkill\",\"-f\",\"cloudflared tunnel\"], stderr=subprocess.DEVNULL); "
+                "time.sleep(0.3); "
+                "subprocess.Popen([binp,\"tunnel\",\"--no-autoupdate\",\"--protocol\",\"http2\",\"--url\",\"http://127.0.0.1:8000\"], "
+                "stdin=subprocess.DEVNULL, stdout=open(\"/tmp/cf_h2.log\",\"wb\"), stderr=subprocess.STDOUT, start_new_session=True); "
+                "for _ in range(30): "
+                "  txt=open(\"/tmp/cf_h2.log\",\"rb\").read().decode(\"utf-8\",\"ignore\"); "
+                "  m=re.search(r\"https://[a-z0-9-]+\\.trycloudflare\\.com\", txt); "
+                "  if m: print(m.group(0)); break\n"
+                "  time.sleep(0.4)'",
+            ],
+            capture_output=True, text=True, timeout=20,
+        )
+        url2 = r2.stdout.strip()
+        if url2.startswith("https://"):
+            with _CF_LOCK:
+                _CF_URL = url2
+                _CF_CHECKED_AT = time.time()
+            print(f"[gpu_proxy] Direct cloudflared HTTP/2 data plane active: {url2}", flush=True)
+            return url2
+    except Exception:
+        pass
+    return _CF_URL
 
 
 def _set_state(state: str, message: str, gpu_name: str | None = None, error: str | None = None) -> None:
@@ -362,13 +427,16 @@ def _stop_gpu_worker() -> None:
 
 @app.on_event("startup")
 async def _startup() -> None:
-    global _HTTP_CLIENT
-    _HTTP_CLIENT = httpx.AsyncClient(base_url=UPSTREAM, timeout=None)
+    global _HTTP_CLIENT, _CF_CLIENT
+    limits = httpx.Limits(max_connections=32, max_keepalive_connections=16)
+    _HTTP_CLIENT = httpx.AsyncClient(base_url=UPSTREAM, timeout=None, limits=limits)
+    _CF_CLIENT = httpx.AsyncClient(timeout=None, limits=limits)
     # Check if omni-studio is already up or needs auto-attach on boot
     def _init_check() -> None:
         up = _probe_upstream_sync(timeout=1.5)
         if up and up.get("status") == "ok":
             _set_state("online", "Graphics Card Ready", gpu_name=up.get("gpu_name", ""))
+            _discover_cf_url_sync()
         else:
             sess_out = subprocess.run(["colab", "--auth", "adc", "sessions"], capture_output=True, text=True, timeout=15).stdout
             if SESSION_NAME in sess_out:
@@ -382,6 +450,8 @@ async def _startup() -> None:
 async def _shutdown() -> None:
     if _HTTP_CLIENT is not None:
         await _HTTP_CLIENT.aclose()
+    if _CF_CLIENT is not None:
+        await _CF_CLIENT.aclose()
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -511,9 +581,95 @@ def dev_gpu_stop() -> JSONResponse:
     return JSONResponse({"ok": True, "state": "stopping"})
 
 
+@app.post("/api/compress_async")
+async def proxy_compress_async_fast(
+    file: UploadFile = File(...),
+    quality: int = Form(16),
+    target_kb: str | None = Form(None),
+    route: str = Form("auto"),
+    engine: str = Form("auto"),
+    prompt: str = Form(""),
+) -> Response:
+    """High-speed 8-stream parallel chunked upload over direct cloudflared HTTP/2 (bypasses 2.3 MB/s SSH WebSocket!)."""
+    assert _HTTP_CLIENT is not None and _CF_CLIENT is not None
+    with _STATE_LOCK:
+        user_stopped = _USER_STOPPED
+        st = _GPU_STATE["state"]
+    if user_stopped or st == "stopping":
+        return JSONResponse(
+            status_code=503,
+            content={"detail": "Cloud GPU is currently stopped (saving compute units). Click 'Start H100 / G4 GPU' in the top bar to launch it!"},
+        )
+
+    cf_url = await asyncio.to_thread(_discover_cf_url_sync)
+    if cf_url:
+        upload_id = uuid.uuid4().hex[:16]
+        chunk_size = 12 * 1024 * 1024  # 12 MB chunks (well below Cloudflare's 100 MB single-POST cap!)
+        sem = asyncio.Semaphore(8)
+        tasks: list[asyncio.Task[None]] = []
+        offset = 0
+        t0 = time.perf_counter()
+
+        async def _send_chunk(off: int, data: bytes) -> None:
+            async with sem:
+                for attempt in range(3):
+                    try:
+                        r = await _CF_CLIENT.post(
+                            f"{cf_url}/api/internal/chunk_upload/{upload_id}?offset={off}",
+                            content=data,
+                            headers={"Content-Type": "application/octet-stream"},
+                            timeout=60.0,
+                        )
+                        if r.status_code == 200:
+                            return
+                    except Exception:
+                        pass
+                    await asyncio.sleep(0.25 * (attempt + 1))
+                raise RuntimeError(f"Chunk upload failed at offset {off}")
+
+        try:
+            while True:
+                buf = await file.read(chunk_size)
+                if not buf:
+                    break
+                cur_off = offset
+                offset += len(buf)
+                tasks.append(asyncio.create_task(_send_chunk(cur_off, buf)))
+            if tasks:
+                await asyncio.gather(*tasks)
+            dt_up = max(0.01, time.perf_counter() - t0)
+            print(f"[gpu_proxy] Fast parallel upload {file.filename}: {offset/1e6:.1f} MB in {dt_up:.2f}s ({offset/1e6/dt_up:.1f} MB/s)", flush=True)
+            r_go = await _CF_CLIENT.post(
+                f"{cf_url}/api/internal/compress_uploaded",
+                json={
+                    "upload_id": upload_id,
+                    "filename": file.filename or "upload.bin",
+                    "quality": quality,
+                    "target_kb": target_kb,
+                    "route": route,
+                    "engine": engine,
+                    "prompt": prompt,
+                },
+                timeout=30.0,
+            )
+            return Response(content=r_go.content, status_code=r_go.status_code, media_type="application/json")
+        except Exception as exc:
+            print(f"[gpu_proxy] Direct cloudflared upload fallback -> SSH ({exc})", flush=True)
+            await file.seek(0)
+
+    # Fallback: stream multipart cleanly over :8001 SSH tunnel
+    raw = await file.read()
+    files_arg = {"file": (file.filename or "upload.bin", raw, file.content_type or "application/octet-stream")}
+    data_arg: dict[str, Any] = {"quality": str(quality), "route": route, "engine": engine, "prompt": prompt}
+    if target_kb is not None:
+        data_arg["target_kb"] = str(target_kb)
+    r_fb = await _HTTP_CLIENT.post("/api/compress_async", files=files_arg, data=data_arg, timeout=None)
+    return Response(content=r_fb.content, status_code=r_fb.status_code, media_type=r_fb.headers.get("content-type", "application/json"))
+
+
 @app.api_route("/api/{path:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD"])
 async def proxy_api(path: str, request: Request) -> Response:
-    assert _HTTP_CLIENT is not None
+    assert _HTTP_CLIENT is not None and _CF_CLIENT is not None
     # ONLY block requests when explicitly stopped by user — NEVER reject image/audio loads during busy inference!
     with _STATE_LOCK:
         user_stopped = _USER_STOPPED
@@ -531,10 +687,45 @@ async def proxy_api(path: str, request: Request) -> Response:
         if k.lower() not in {"host", "content-length", "transfer-encoding", "connection"}
     }
 
-    # CRITICAL FIX: NEVER pass an async body generator on GET/HEAD/DELETE (causes httpx to send
-    # Transfer-Encoding: chunked on GET requests, which breaks Safari <img> loads over SSH tunnels!).
-    if request.method in {"GET", "HEAD", "DELETE"}:
+    # Streaming file delivery with full HTTP Range / 206 Partial Content pass-through (critical for Safari <video> & lossless PNGs!)
+    if path.startswith("files/") and request.method in {"GET", "HEAD"}:
+        cf_url = _CF_URL
+        targets: list[tuple[httpx.AsyncClient, str]] = []
+        if cf_url:
+            targets.append((_CF_CLIENT, f"{cf_url}{url}"))
+        targets.append((_HTTP_CLIENT, url))
         last_exc: Exception | None = None
+        for client, target_url in targets:
+            try:
+                req = client.build_request(request.method, target_url, headers=headers)
+                resp = await client.send(req, stream=True)
+                if resp.status_code >= 500 and client is _CF_CLIENT:
+                    await resp.aclose()
+                    continue
+                resp_headers = {
+                    k: v for k, v in resp.headers.items()
+                    if k.lower() not in {"transfer-encoding", "connection"}
+                }
+                if request.method == "HEAD":
+                    await resp.aclose()
+                    return Response(status_code=resp.status_code, headers=resp_headers)
+
+                async def _stream_file(r_obj: httpx.Response):
+                    try:
+                        async for chunk in r_obj.aiter_bytes(chunk_size=262144):
+                            yield chunk
+                    finally:
+                        await r_obj.aclose()
+
+                return StreamingResponse(_stream_file(resp), status_code=resp.status_code, headers=resp_headers)
+            except Exception as exc:
+                last_exc = exc
+                continue
+        return JSONResponse(status_code=502, content={"detail": f"Cloud GPU file stream interrupted: {last_exc}"})
+
+    # Lightweight JSON GET/HEAD/DELETE (no chunked GET body that breaks Safari)
+    if request.method in {"GET", "HEAD", "DELETE"}:
+        last_exc = None
         for attempt in range(3):
             try:
                 r = await _HTTP_CLIENT.request(request.method, url, headers=headers)

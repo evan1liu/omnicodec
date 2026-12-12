@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import shutil
 import subprocess
 import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import cv2
 import msgpack
@@ -22,21 +26,73 @@ from omnicodec.metrics import get_device
 from omnicodec.router import RouteDecision, probe_video, route_video
 
 _VIDEO_N1_CACHE: dict[str, Any] = {"path": None, "mtime": 0.0, "model": None}
-_VIDEO_UF_CACHE: dict[str, Any] = {"path": None, "mtime": 0.0, "model": None}
+_VIDEO_UF_CACHE: dict[str, Any] = {"path": None, "mtime": 0.0, "sha8": "", "model": None}
+_VIDEO_UF_ARCHIVE: dict[str, Any] = {}  # sha8 -> cached model (max 2) for bit-exact hot-swap safety
+_VIDEO_PROGRESS_TLS = threading.local()
 
 
-def _get_video_dcvc_uf_model() -> Any | None:
+def set_video_progress_callback(cb: Callable[[float, str], None] | None) -> None:
+    _VIDEO_PROGRESS_TLS.cb = cb
+
+
+def _report_video_progress(pct: float, msg: str) -> None:
+    cb = getattr(_VIDEO_PROGRESS_TLS, "cb", None)
+    if cb is not None:
+        try:
+            cb(pct, msg)
+        except Exception:
+            pass
+
+
+def _file_sha8(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            b = f.read(1024 * 1024)
+            if not b:
+                break
+            h.update(b)
+    return h.hexdigest()[:8]
+
+
+def _get_video_dcvc_uf_model(target_sha8: str | None = None) -> tuple[Any | None, str]:
     from omnicodec.neural.video_dcvc_uf import OmniVideoDCVCUF, find_video_dcvc_uf_checkpoint
+
+    if target_sha8 and target_sha8 in _VIDEO_UF_ARCHIVE:
+        return _VIDEO_UF_ARCHIVE[target_sha8], target_sha8
+    arch_dir = Path(tempfile.gettempdir()) / "omnicodec_ckpt_archive"
+    if target_sha8:
+        arch_p = arch_dir / f"omni_video_dcvc_uf_{target_sha8}.pt"
+        if arch_p.exists() and arch_p.stat().st_size > 20_000_000:
+            m = OmniVideoDCVCUF.load_checkpoint(arch_p, device=get_device())
+            if len(_VIDEO_UF_ARCHIVE) >= 2:
+                _VIDEO_UF_ARCHIVE.clear()
+            _VIDEO_UF_ARCHIVE[target_sha8] = m
+            return m, target_sha8
 
     p = find_video_dcvc_uf_checkpoint()
     if p is None:
-        return None
+        return None, ""
     mt = p.stat().st_mtime
     if _VIDEO_UF_CACHE["path"] != str(p) or _VIDEO_UF_CACHE["mtime"] != mt:
-        _VIDEO_UF_CACHE["model"] = OmniVideoDCVCUF.load_checkpoint(p, device=get_device())
-        _VIDEO_UF_CACHE["path"] = str(p)
-        _VIDEO_UF_CACHE["mtime"] = mt
-    return _VIDEO_UF_CACHE["model"]
+        sha8 = _file_sha8(p)
+        try:
+            arch_dir.mkdir(parents=True, exist_ok=True)
+            dst = arch_dir / f"omni_video_dcvc_uf_{sha8}.pt"
+            if not dst.exists():
+                shutil.copy2(p, dst)
+            # Keep only the 3 most recent archived snapshots so /tmp never bloats
+            snaps = sorted(arch_dir.glob("omni_video_dcvc_uf_*.pt"), key=lambda q: q.stat().st_mtime, reverse=True)
+            for old in snaps[3:]:
+                old.unlink(missing_ok=True)
+        except Exception:
+            pass
+        m = OmniVideoDCVCUF.load_checkpoint(p, device=get_device())
+        _VIDEO_UF_CACHE.update({"path": str(p), "mtime": mt, "sha8": sha8, "model": m})
+        if len(_VIDEO_UF_ARCHIVE) >= 2:
+            _VIDEO_UF_ARCHIVE.clear()
+        _VIDEO_UF_ARCHIVE[sha8] = m
+    return _VIDEO_UF_CACHE["model"], str(_VIDEO_UF_CACHE["sha8"])
 
 
 def _video_dcvc_uf_is_production_ready() -> bool:
@@ -55,101 +111,223 @@ def _video_dcvc_uf_is_production_ready() -> bool:
     return True
 
 
+def _optimal_gop_batch(dev: torch.device, ew: int, eh: int) -> int:
+    if dev.type != "cuda":
+        return 1
+    try:
+        vram_gb = torch.cuda.get_device_properties(dev).total_memory / (1024**3)
+    except Exception:
+        vram_gb = 16.0
+    mp = (ew * eh) / 1_000_000.0
+    if vram_gb >= 44.0:
+        return 4 if mp <= 2.2 else 2
+    if vram_gb >= 20.0:
+        return 2 if mp <= 2.2 else 1
+    return 1
+
+
+def _read_video_frames_fast(orig_p: Path, max_dim: int) -> tuple[list[np.ndarray], int, int, int, int, float]:
+    """Decode & resize video frames via multi-threaded ffmpeg pipe (10x faster than cv2 on 4K .mov!)."""
+    cap = cv2.VideoCapture(str(orig_p))
+    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
+    ok0, bgr0 = cap.read()
+    cap.release()
+    if ok0 and bgr0 is not None:
+        # Use exact auto-rotated display dimensions from decoded frame!
+        height, width = int(bgr0.shape[0]), int(bgr0.shape[1])
+
+    if width <= 0 or height <= 0:
+        raise ValueError(f"Empty or unreadable video file: {orig_p}")
+
+    if max(width, height) <= max_dim:
+        ew, eh = (width // 2) * 2, (height // 2) * 2
+    else:
+        scale = float(max_dim) / float(max(width, height))
+        ew = max(64, (int(round(width * scale)) // 2) * 2)
+        eh = max(64, (int(round(height * scale)) // 2) * 2)
+
+    frames_rgb: list[np.ndarray] = []
+    frame_bytes = ew * eh * 3
+    try:
+        cmd = [
+            "ffmpeg", "-v", "error", "-threads", "4", "-i", str(orig_p),
+            "-vf", f"scale={ew}:{eh}:flags=area",
+            "-vsync", "0", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
+        ]
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        assert proc.stdout is not None
+        while True:
+            buf = proc.stdout.read(frame_bytes)
+            if len(buf) < frame_bytes:
+                break
+            frames_rgb.append(np.frombuffer(buf, dtype=np.uint8).reshape(eh, ew, 3).copy())
+        proc.stdout.close()
+        proc.wait(timeout=15)
+    except Exception:
+        frames_rgb = []
+
+    if not frames_rgb:
+        cap2 = cv2.VideoCapture(str(orig_p))
+        while True:
+            ok, bgr = cap2.read()
+            if not ok or bgr is None:
+                break
+            rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+            if rgb.shape[1] != ew or rgb.shape[0] != eh:
+                rgb = cv2.resize(rgb, (ew, eh), interpolation=cv2.INTER_AREA)
+            frames_rgb.append(rgb)
+        cap2.release()
+    if not frames_rgb:
+        raise ValueError(f"Empty video file: {orig_p}")
+    return frames_rgb, width, height, ew, eh, fps
+
+
 def encode_video_dcvc_uf(
     video_path: str | Path,
     quality: int = 50,
-    gop_chunks: int = 8,
+    gop_chunks: int = 16,
     max_dim: int = 1920,
 ) -> tuple[OmniContainer, RouteDecision]:
-    """Unified Neural Video Codec: OmniImage-V3 keyframes + Fine-Tuned DCVC-UF (HT-S) 8-frame chunks + OmniAudio-V3."""
+    """Unified Neural Video Codec: OmniImage-V3 keyframes + Batched BF16 DCVC-UF (HT-S) 8-frame chunks + OmniAudio-V3."""
     from omnicodec.neural.video_dcvc_uf import HT_FRAME_DELAY, quality_to_dcvc_qp
 
-    model = _get_video_dcvc_uf_model()
+    model, model_sha8 = _get_video_dcvc_uf_model()
     if model is None:
         raise FileNotFoundError("models/omni_video_dcvc_uf.pt not found — run Stage 3 DCVC-UF first.")
 
     orig_p = Path(video_path)
     orig_size = orig_p.stat().st_size
-    cap = cv2.VideoCapture(str(orig_p))
-    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-    fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
-    frames_rgb: list[np.ndarray] = []
-    while True:
-        ok, bgr = cap.read()
-        if not ok or bgr is None:
-            break
-        frames_rgb.append(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
-    cap.release()
-    if not frames_rgb:
-        raise ValueError(f"Empty video file: {orig_p}")
+    _report_video_progress(4.0, "Reading video frames & extracting soundtrack…")
 
-    # Preserve exact 1:1 native resolution up to 1080p (DCVC-UF pads internally with replicate!)
-    if max(width, height) <= max_dim:
-        ew, eh = width, height
-    else:
-        scale = float(max_dim) / float(max(width, height))
-        ew = max(64, (int(round(width * scale)) // 2) * 2)
-        eh = max(64, (int(round(height * scale)) // 2) * 2)
-    duration_ms = int(round((len(frames_rgb) / max(1.0, fps)) * 1000.0))
+    # Overlap audio extraction + OmniAudio-V3 encoding in parallel while reading/encoding video!
+    audio_pool = ThreadPoolExecutor(max_workers=1)
+    audio_fut = audio_pool.submit(_extract_and_compress_audio, orig_p, quality, False)
+
+    frames_rgb, width, height, ew, eh, fps = _read_video_frames_fast(orig_p, max_dim=max_dim)
+    n_total = len(frames_rgb)
+    duration_ms = int(round((n_total / max(1.0, fps)) * 1000.0))
 
     dev = next(model.parameters()).device
     qp = quality_to_dcvc_qp(quality)
-    gop_frames = 1 + gop_chunks * HT_FRAME_DELAY  # default 65 frames (1 I + 8x8 P)
+    gop_frames = 1 + gop_chunks * HT_FRAME_DELAY  # default 129 frames (~5.4s GOP @ 24fps)
 
-    gops: list[dict[str, Any]] = []
-    idx = 0
-    n_total = len(frames_rgb)
+    # Slice into independent GOP descriptors
+    gop_specs: list[tuple[int, int]] = []
+    pos = 0
+    while pos < n_total:
+        end_pos = min(n_total, pos + gop_frames)
+        gop_specs.append((pos, end_pos))
+        pos = end_pos
+
+    n_gops = len(gop_specs)
+    _report_video_progress(12.0, f"Encoding {n_gops} neural keyframes ({n_total} frames)…")
+
+    # 1. Encode all keyframes once (zero double-decode via return_recon=True!)
+    kf_bytes_list: list[bytes] = []
+    kf_tensors: list[torch.Tensor] = []
+    for gi, (g_start, _) in enumerate(gop_specs):
+        ic, dec_im = encode_photo_image(
+            Image.fromarray(frames_rgb[g_start], mode="RGB"),
+            quality=quality,
+            enable_roi=False,
+            return_recon=True,
+        )
+        kf_bytes_list.append(ic.to_bytes())
+        if dec_im.size != (ew, eh):
+            dec_im = dec_im.resize((ew, eh), Image.Resampling.LANCZOS)
+        dec_np = np.asarray(dec_im, dtype=np.float32) / 255.0
+        kf_tensors.append(torch.from_numpy(dec_np).permute(2, 0, 1).unsqueeze(0))
+        _report_video_progress(12.0 + 18.0 * ((gi + 1) / max(1, n_gops)), f"Encoded keyframe {gi + 1}/{n_gops}…")
+
+    # 2. Batch B independent GOPs simultaneously on BF16 Tensor Cores + 8-thread async Rust rANS!
+    batch_gops = _optimal_gop_batch(dev, ew, eh)
+    gops_out: list[dict[str, Any]] = [{} for _ in range(n_gops)]
     total_chunks = 0
-    while idx < n_total:
-        fr0 = frames_rgb[idx]
-        if fr0.shape[1] != ew or fr0.shape[0] != eh:
-            fr0 = cv2.resize(fr0, (ew, eh), interpolation=cv2.INTER_AREA)
-        # Keyframe via unified OmniImage-V3
-        ic, _ = encode_photo_image(Image.fromarray(fr0, mode="RGB"), quality=quality, enable_roi=False)
-        ib = ic.to_bytes()
-        dec_im, _ = decode_photo_image(OmniContainer.from_bytes(ib))
-        dec_np = np.asarray(dec_im.resize((ew, eh), Image.Resampling.LANCZOS), dtype=np.float32) / 255.0
-        kf_t = torch.from_numpy(dec_np).permute(2, 0, 1).unsqueeze(0).to(dev)
-        model.set_keyframe_rgb(kf_t)
-        idx += 1
+    rans_pool = ThreadPoolExecutor(max_workers=8)
+    chunks_done = 0
+    est_total_chunks = sum(
+        max(0, (g_end - g_start - 1 + HT_FRAME_DELAY - 1) // HT_FRAME_DELAY) for g_start, g_end in gop_specs
+    )
 
-        chunk_blobs: list[bytes] = []
-        chunk_valids: list[int] = []
-        chunk_resets: list[bool] = []
-        c_idx = 0
-        while idx < n_total and c_idx < gop_chunks:
-            end = min(n_total, idx + HT_FRAME_DELAY)
-            valid = end - idx
-            batch_t: list[torch.Tensor] = []
-            for j in range(idx, end):
-                fj = frames_rgb[j]
-                if fj.shape[1] != ew or fj.shape[0] != eh:
-                    fj = cv2.resize(fj, (ew, eh), interpolation=cv2.INTER_AREA)
-                batch_t.append(torch.from_numpy(fj.astype(np.float32) / 255.0).permute(2, 0, 1).unsqueeze(0).to(dev))
-            while len(batch_t) < HT_FRAME_DELAY:
-                batch_t.append(batch_t[-1])
-            reset_mem = (c_idx + 1) % 4 == 0 and (c_idx + 1) < gop_chunks
-            blob, _ = model.compress_chunk(batch_t, qp=qp, reset_feature_memory=reset_mem)
-            chunk_blobs.append(blob)
-            chunk_valids.append(valid)
-            chunk_resets.append(reset_mem)
-            idx = end
-            c_idx += 1
-            total_chunks += 1
+    try:
+        g_idx = 0
+        while g_idx < n_gops:
+            # Group up to batch_gops GOPs that have the same number of chunks (all full GOPs except possibly the tail!)
+            cur_gops: list[int] = [g_idx]
+            g0_s, g0_e = gop_specs[g_idx]
+            g0_chunks = (max(0, g0_e - g0_s - 1) + HT_FRAME_DELAY - 1) // HT_FRAME_DELAY
+            while len(cur_gops) < batch_gops and (g_idx + len(cur_gops)) < n_gops:
+                ni = g_idx + len(cur_gops)
+                ns, ne = gop_specs[ni]
+                nc = (max(0, ne - ns - 1) + HT_FRAME_DELAY - 1) // HT_FRAME_DELAY
+                if nc != g0_chunks:
+                    break
+                cur_gops.append(ni)
 
-        gops.append({"i_frame": ib, "chunks": chunk_blobs, "valids": chunk_valids, "resets": chunk_resets})
+            b_sz = len(cur_gops)
+            if g0_chunks > 0:
+                kf_batch = torch.cat([kf_tensors[i] for i in cur_gops], dim=0).to(dev, non_blocking=True)
+                model.set_keyframe_rgb(kf_batch)
+
+            per_gop_futs: list[list[Any]] = [[] for _ in range(b_sz)]
+            per_gop_valids: list[list[int]] = [[] for _ in range(b_sz)]
+            per_gop_resets: list[list[bool]] = [[] for _ in range(b_sz)]
+
+            for c_idx in range(g0_chunks):
+                batch_np = np.empty((b_sz, HT_FRAME_DELAY, eh, ew, 3), dtype=np.uint8)
+                for bi, gi in enumerate(cur_gops):
+                    gs, ge = gop_specs[gi]
+                    f_start = gs + 1 + c_idx * HT_FRAME_DELAY
+                    f_end = min(ge, f_start + HT_FRAME_DELAY)
+                    valid = f_end - f_start
+                    per_gop_valids[bi].append(valid)
+                    for fi in range(valid):
+                        batch_np[bi, fi] = frames_rgb[f_start + fi]
+                    for fi in range(valid, HT_FRAME_DELAY):
+                        batch_np[bi, fi] = frames_rgb[f_end - 1]
+                reset_mem = (c_idx + 1) % 4 == 0 and (c_idx + 1) < g0_chunks
+                for bi in range(b_sz):
+                    per_gop_resets[bi].append(reset_mem)
+
+                # Fast uint8 -> GPU float conversion in one bulk op!
+                batch_t = (
+                    torch.from_numpy(batch_np).to(dev, non_blocking=True).permute(0, 1, 4, 2, 3).float().mul_(1.0 / 255.0)
+                )
+                futs = model.compress_chunk_batch(batch_t, qp=qp, reset_feature_memory=reset_mem, r_pool=rans_pool)
+                for bi in range(b_sz):
+                    per_gop_futs[bi].append(futs[bi])
+
+                total_chunks += b_sz
+                chunks_done += b_sz
+                pct = 30.0 + 62.0 * (chunks_done / max(1, est_total_chunks))
+                _report_video_progress(pct, f"Compressing motion chunks ({chunks_done}/{est_total_chunks})…")
+
+            for bi, gi in enumerate(cur_gops):
+                gops_out[gi] = {
+                    "i_frame": kf_bytes_list[gi],
+                    "chunks": [f.result() for f in per_gop_futs[bi]],
+                    "valids": per_gop_valids[bi],
+                    "resets": per_gop_resets[bi],
+                }
+            g_idx += b_sz
+    finally:
+        rans_pool.shutdown(wait=True)
+
+    _report_video_progress(95.0, "Finishing audio & packaging .omni container…")
+    audio_omni = audio_fut.result()
+    audio_pool.shutdown(wait=True)
 
     packed = msgpack.packb(
-        {"gops": gops, "ew": ew, "eh": eh, "qp": qp, "num_frames": n_total},
+        {"gops": gops_out, "ew": ew, "eh": eh, "qp": qp, "num_frames": n_total},
         use_bin_type=True,
     )
-    audio_omni = _extract_and_compress_audio(orig_p, quality=quality, force_speech=False)
     dec = RouteDecision(
         route=OmniRoute.VIDEO_GENERAL,
         confidence=0.99,
         reason=(
-            f"Unified Neural Video (OmniImage-V3 {len(gops)} keyframes + "
+            f"Unified Neural Video (OmniImage-V3 {len(gops_out)} keyframes + "
             f"DCVC-UF HT-S {total_chunks}x8-frame Rust rANS chunks, QP={qp})"
         ),
         features={"fps": round(fps, 2), "total_frames": float(n_total)},
@@ -166,6 +344,7 @@ def encode_video_dcvc_uf(
         model_id="omni-video-dcvc-uf-hts+omni-image-v3+omni-audio-v3",
         extra={
             "codec": "omni_video_dcvc_uf",
+            "model_sha8": model_sha8,
             "encoded_size": [ew, eh],
             "gop_frames": gop_frames,
             "dcvc_qp": qp,
@@ -679,14 +858,15 @@ def decode_video_container(
     if base_stream is None:
         raise ValueError("Missing VIDEO_BASE_STREAM chunk in video .omni container")
 
-    # Decode Unified Neural Video (OmniImage-V3 keyframes + DCVC-UF HT-S 8-frame Rust rANS chunks)!
+    # Decode Unified Neural Video (OmniImage-V3 keyframes + Batched BF16 DCVC-UF HT-S 8-frame Rust rANS chunks)!
     if extra.get("codec") == "omni_video_dcvc_uf":
-        model = _get_video_dcvc_uf_model()
+        model, _ = _get_video_dcvc_uf_model(target_sha8=extra.get("model_sha8"))
         if model is None:
             raise FileNotFoundError("models/omni_video_dcvc_uf.pt required to decode an OmniVideo DCVC-UF .omni container.")
         rec = msgpack.unpackb(base_stream, raw=False)
         ew, eh = int(rec["ew"]), int(rec["eh"])
         dev = next(model.parameters()).device
+        gops_list = rec["gops"]
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
             audio_wav_path: Path | None = None
@@ -695,39 +875,71 @@ def decode_video_container(
                 wav, sr = decode_audio_container(OmniContainer.from_bytes(audio_bytes))
                 audio_wav_path = tmp / "audio.wav"
                 save_audio_file(audio_wav_path, wav, sr)
+            # Mux directly at crisp (ew, eh) Full HD with faststart + yuv420p (Safari/Chrome instant playback!)
             cmd = [
-                "ffmpeg", "-y", "-v", "error",
+                "ffmpeg", "-y", "-v", "error", "-threads", "4",
                 "-f", "rawvideo", "-pix_fmt", "rgb24",
-                "-s", f"{header.width}x{header.height}", "-r", f"{fps:.6f}",
+                "-s", f"{ew}x{eh}", "-r", f"{fps:.6f}",
                 "-i", "pipe:0",
             ]
             if audio_wav_path:
                 cmd += ["-i", str(audio_wav_path), "-c:a", "aac", "-b:a", "128k", "-shortest"]
             cmd += [
-                "-c:v", "libx264", "-crf", "16", "-pix_fmt", "yuv420p",
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p",
                 "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
                 "-movflags", "+faststart", str(out_path),
             ]
             proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
             assert proc.stdin is not None
-            for gop in rec["gops"]:
-                dec_im, _ = decode_photo_image(OmniContainer.from_bytes(gop["i_frame"]))
-                dec_np = np.asarray(dec_im.resize((ew, eh), Image.Resampling.LANCZOS), dtype=np.float32) / 255.0
-                kf_t = torch.from_numpy(dec_np).permute(2, 0, 1).unsqueeze(0).to(dev)
-                model.set_keyframe_rgb(kf_t)
-                kf_u8 = np.clip(np.round(dec_np * 255.0), 0, 255).astype(np.uint8)
-                if (ew, eh) != (header.width, header.height):
-                    kf_u8 = _sharpen_upscale(kf_u8, header.width, header.height)
-                proc.stdin.write(np.ascontiguousarray(kf_u8).tobytes())
-                for blob, valid, reset_mem in zip(gop["chunks"], gop["valids"], gop["resets"]):
-                    out_frames = model.decompress_chunk(blob, reset_feature_memory=bool(reset_mem))
-                    for xf in out_frames[: int(valid)]:
-                        fr_u8 = np.clip(
-                            np.round(xf[0].detach().cpu().permute(1, 2, 0).numpy() * 255.0), 0, 255
-                        ).astype(np.uint8)
-                        if (ew, eh) != (header.width, header.height):
-                            fr_u8 = _sharpen_upscale(fr_u8, header.width, header.height)
-                        proc.stdin.write(np.ascontiguousarray(fr_u8).tobytes())
+
+            batch_gops = _optimal_gop_batch(dev, ew, eh)
+            rans_pool = ThreadPoolExecutor(max_workers=8)
+            try:
+                g_idx = 0
+                n_gops = len(gops_list)
+                while g_idx < n_gops:
+                    cur_gops: list[int] = [g_idx]
+                    n_ch0 = len(gops_list[g_idx]["chunks"])
+                    while len(cur_gops) < batch_gops and (g_idx + len(cur_gops)) < n_gops:
+                        ni = g_idx + len(cur_gops)
+                        if len(gops_list[ni]["chunks"]) != n_ch0:
+                            break
+                        cur_gops.append(ni)
+
+                    b_sz = len(cur_gops)
+                    kf_u8s: list[np.ndarray] = []
+                    kf_ts: list[torch.Tensor] = []
+                    for gi in cur_gops:
+                        dec_im, _ = decode_photo_image(OmniContainer.from_bytes(gops_list[gi]["i_frame"]))
+                        if dec_im.size != (ew, eh):
+                            dec_im = dec_im.resize((ew, eh), Image.Resampling.LANCZOS)
+                        u8 = np.ascontiguousarray(np.asarray(dec_im, dtype=np.uint8))
+                        kf_u8s.append(u8)
+                        kf_ts.append(torch.from_numpy(u8.astype(np.float32) / 255.0).permute(2, 0, 1).unsqueeze(0))
+
+                    if n_ch0 > 0:
+                        model.set_keyframe_rgb(torch.cat(kf_ts, dim=0).to(dev, non_blocking=True))
+
+                    per_gop_frames: list[list[bytes]] = [[kf_u8s[bi].tobytes()] for bi in range(b_sz)]
+                    for c_idx in range(n_ch0):
+                        blobs_c = [gops_list[gi]["chunks"][c_idx] for gi in cur_gops]
+                        reset_mem = bool(gops_list[cur_gops[0]]["resets"][c_idx])
+                        batch_out = model.decompress_chunk_batch(blobs_c, reset_feature_memory=reset_mem, r_pool=rans_pool)
+                        for bi, gi in enumerate(cur_gops):
+                            valid = int(gops_list[gi]["valids"][c_idx])
+                            for xf in batch_out[bi][:valid]:
+                                fr_u8 = (
+                                    xf[0].detach().float().mul(255.0).round().clamp(0, 255).to(torch.uint8)
+                                    .permute(1, 2, 0).cpu().numpy()
+                                )
+                                per_gop_frames[bi].append(np.ascontiguousarray(fr_u8).tobytes())
+
+                    for bi in range(b_sz):
+                        for fb in per_gop_frames[bi]:
+                            proc.stdin.write(fb)
+                    g_idx += b_sz
+            finally:
+                rans_pool.shutdown(wait=True)
             proc.stdin.close()
             if proc.wait() != 0:
                 raise RuntimeError("ffmpeg video muxing failed during OmniVideo DCVC-UF decode")

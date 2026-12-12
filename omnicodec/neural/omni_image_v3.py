@@ -521,7 +521,7 @@ class OmniImageV3Codec(nn.Module):
         }
 
     @torch.no_grad()
-    def compress_pil(self, img: Image.Image, quality: int = 50) -> tuple[bytes, dict[str, Any]]:
+    def compress_pil(self, img: Image.Image, quality: int = 50, return_recon: bool = False) -> tuple[bytes, dict[str, Any]]:
         """Encode any PIL RGB image into a 100% cross-platform bit-exact V3 Rust rANS bitstream.
 
         `quality` (1..100, default 50 = calibrated 99% human-indistinguishable threshold) smoothly
@@ -608,11 +608,23 @@ class OmniImageV3Codec(nn.Module):
         mean_gain = float(lut_np[gain_idx_np].mean())
         active_pct = round(100.0 * float(n_active) / float(max(1, mask_np.size)), 2)
 
+        recon_pil: Image.Image | None = None
+        if return_recon:
+            x_rec = x_hat_16
+            if n_active > 0:
+                y8_t = torch.from_numpy(y8_int.astype(np.float32)).unsqueeze(0).to(self.device_obj)
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+                    x_rec = (x_rec + self.res8.decode_residual(y8_t)).clamp(0.0, 1.0)
+            rec_np = (
+                x_rec[0, :, :oh, :ow].detach().float().cpu().permute(1, 2, 0).numpy() * 255.0
+            ).round().clip(0, 255).astype(np.uint8)
+            recon_pil = Image.fromarray(rec_np, mode="RGB")
+
         del x, x_pad, s2_grid, y_dev, z_dev, x_hat_16, y8_raw
         if self.device_obj.type == "cuda" and (oh * ow) >= 3_000_000:
             torch.cuda.empty_cache()
 
-        return bitstream, {
+        meta_out: dict[str, Any] = {
             "orig_h": oh,
             "orig_w": ow,
             "gain_bytes": len(g_bytes),
@@ -626,6 +638,9 @@ class OmniImageV3Codec(nn.Module):
             "used_v3_dual_system": True,
             "bpp": round((len(bitstream) * 8.0) / float(oh * ow), 4),
         }
+        if recon_pil is not None:
+            meta_out["recon_pil"] = recon_pil
+        return bitstream, meta_out
 
     @torch.no_grad()
     def decompress_pil(self, bitstream: bytes) -> Image.Image:

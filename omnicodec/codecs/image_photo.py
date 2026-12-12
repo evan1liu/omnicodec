@@ -98,12 +98,14 @@ def _encode_neural_tiled(
 
     def _compress_one(im_tile: Image.Image) -> tuple[bytes, dict[str, Any]]:
         if isinstance(codec, OmniImageV3Codec):
-            return codec.compress_pil(im_tile, quality=quality)
+            return codec.compress_pil(im_tile, quality=quality, return_recon=need_rec)
         return codec.compress_pil(im_tile)
 
     if max(w, h) <= max_tile:
         bs, meta = _compress_one(rgb)
-        rec = codec.decompress_pil(bs) if need_rec else None
+        rec = meta.pop("recon_pil", None)
+        if need_rec and rec is None:
+            rec = codec.decompress_pil(bs)
         return bs, rec, {**meta, "tiled": False}
 
     nx = max(1, math.ceil(w / float(max_tile)))
@@ -125,9 +127,10 @@ def _encode_neural_tiled(
             x0 = max(0, x0_base - ov) if i > 0 else 0
             x1 = min(w, x1_base + ov) if i < nx - 1 else w
             crop = rgb.crop((x0, y0, x1, y1))
-            tb, _ = _compress_one(crop)
+            tb, tm = _compress_one(crop)
             if acc is not None and wgt is not None:
-                tarr = np.asarray(codec.decompress_pil(tb), dtype=np.float32)
+                rec_tile = tm.pop("recon_pil", None) or codec.decompress_pil(tb)
+                tarr = np.asarray(rec_tile, dtype=np.float32)
                 th, tw = tarr.shape[:2]
                 wy = np.ones((th, 1), dtype=np.float32)
                 wx = np.ones((1, tw), dtype=np.float32)
@@ -217,6 +220,7 @@ def encode_photo_image(
     original_size_bytes: int = 0,
     original_format: str = "",
     edge_flags: dict[str, Any] | None = None,
+    return_recon: bool = False,
 ) -> tuple[OmniContainer, Image.Image]:
     """Encode ANY image through ONE generalized End-to-End Neural Image Codec (zero edge-case short-fixes!)."""
     _ = (target_kb, engine, prompt, enable_roi)
@@ -228,7 +232,7 @@ def encode_photo_image(
     # 1. Primary Dual-System OmniImage-V3 (System 2 SigLIP-2 NaFlex + System 1 Spatially-Adaptive + Sparse 8x)
     v3 = _load_v3_codec(for_encode=True)
     if v3 is not None:
-        bitstream, rec, neural_meta = _encode_neural_tiled(v3, rgb, need_rec=False, quality=q)
+        bitstream, rec, neural_meta = _encode_neural_tiled(v3, rgb, need_rec=return_recon, quality=q)
         header = OmniHeader(
             route=OmniRoute.IMAGE_PHOTO,
             quality=q,

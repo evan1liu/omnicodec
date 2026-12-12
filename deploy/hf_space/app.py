@@ -75,9 +75,9 @@ def _compress_duration(spec_json: str) -> int:
         spec = json.loads(spec_json)
         ext = Path(spec["in_path"]).suffix.lower()
         if ext in VIDEO_EXTS:
-            return 45
+            return 120
         if ext in AUDIO_EXTS:
-            return 20
+            return 25
     except Exception:
         pass
     return 15
@@ -177,9 +177,16 @@ def _call_local_gradio_zero(api_name: str, spec: dict[str, Any], req_headers: di
                 if cur_event == "error":
                     try:
                         parsed = json.loads(data_str)
-                        err_msg = str(parsed.get("message") or parsed) if isinstance(parsed, dict) else str(parsed)
+                        if isinstance(parsed, dict):
+                            err_msg = str(parsed.get("message") or parsed.get("error") or "")
+                        elif parsed is not None:
+                            err_msg = str(parsed)
+                        else:
+                            err_msg = ""
                     except Exception:
-                        err_msg = data_str or "ZeroGPU execution failed"
+                        err_msg = data_str or ""
+                    if not err_msg or err_msg.lower() in {"none", "null"}:
+                        err_msg = "ZeroGPU timed out or reclaimed the GPU worker while processing this file. Try again or use a shorter clip."
                     raise RuntimeError(err_msg)
     raise RuntimeError(err_msg or "ZeroGPU worker closed without returning a result")
 

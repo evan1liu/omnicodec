@@ -101,7 +101,7 @@ def pad_to_multiple_replicate(x: torch.Tensor, mult: int = 64) -> tuple[torch.Te
 
 def quantize_dcvc_scales_deterministic(scales: torch.Tensor) -> np.ndarray:
     """Map continuous Gaussian scales onto Microsoft DCVC-UF's fixed 128-level log grid (0-ULP safe)."""
-    arr = scales.detach().cpu().numpy().astype(np.float64).ravel()
+    arr = scales.detach().float().cpu().numpy().astype(np.float64).ravel()
     arr = np.clip(arr, DCVC_SCALE_MIN, DCVC_SCALE_MAX)
     log_min = math.log(DCVC_SCALE_MIN)
     log_span = math.log(DCVC_SCALE_MAX) - log_min
@@ -646,9 +646,24 @@ class OmniVideoDCVCUF(nn.Module):
 
         self._prob_to_bits = -1.0 / math.log(2.0)
         self._masks: dict[str, list[torch.Tensor]] = {}
+        self._cat_models_cache: dict[int, list[Any]] = {}
+        self._qg_model = constriction.stream.model.QuantizedGaussian(-DCVC_MAX_Y_SYM, DCVC_MAX_Y_SYM)
         self.ref_feature: torch.Tensor | None = None
         self.memory: torch.Tensor | None = None
         self.ctx: torch.Tensor | None = None
+
+    def _get_cat_models(self, qp: int) -> list[Any]:
+        q = int(qp)
+        if q not in self._cat_models_cache:
+            pmfs = self.bit_estimator_z.get_deterministic_pmfs(q)
+            self._cat_models_cache[q] = [
+                constriction.stream.model.Categorical(pmfs[c], perfect=False) for c in range(pmfs.shape[0])
+            ]
+        return self._cat_models_cache[q]
+
+    @staticmethod
+    def _use_bf16(dev: torch.device) -> bool:
+        return dev.type == "cuda" and torch.cuda.is_bf16_supported()
 
     def set_use_ckpt(self, use_ckpt: bool = True) -> None:
         for mod in (
@@ -837,90 +852,199 @@ class OmniVideoDCVCUF(nn.Module):
     # Bit-Exact Cross-Platform Rust `constriction` rANS Encode / Decode
     # -----------------------------------------------------------------------
 
+    @staticmethod
+    def _encode_rans_chunk_cpu(
+        oh: int,
+        ow: int,
+        qp: int,
+        z_np: np.ndarray,
+        syms_all: np.ndarray,
+        stds_all: np.ndarray,
+        cat_models: list[Any],
+        qg_model: Any,
+    ) -> bytes:
+        """Pure-Rust GIL-releasing rANS encode for one 8-frame chunk (runs in parallel worker pool!)."""
+        zc = z_np.shape[0]
+        coder_z = constriction.stream.stack.AnsCoder()
+        for c in range(zc - 1, -1, -1):
+            coder_z.encode_reverse(z_np[c].ravel(), cat_models[c])
+        z_bytes = coder_z.get_compressed().tobytes()
+
+        coder_y = constriction.stream.stack.AnsCoder()
+        coder_y.encode_reverse(syms_all, qg_model, np.zeros_like(stds_all), stds_all)
+        y_bytes = coder_y.get_compressed().tobytes()
+        hdr = struct.pack(">HHBII", oh, ow, int(qp), len(z_bytes), len(y_bytes))
+        return hdr + z_bytes + y_bytes
+
     @torch.no_grad()
     def compress_chunk(
         self,
         frames_rgb: list[torch.Tensor],
         qp: int,
         reset_feature_memory: bool = False,
+        return_recon: bool = True,
     ) -> tuple[bytes, list[torch.Tensor]]:
-        """Encode 8 RGB frames -> bit-exact Rust rANS bytes + reconstructed 8 RGB frames."""
+        """Encode 8 RGB frames -> bit-exact Rust rANS bytes + optional reconstructed 8 RGB frames."""
         assert len(frames_rgb) == HT_FRAME_DELAY
         self.eval()
         dev = next(self.parameters()).device
+        use_bf16 = self._use_bf16(dev)
         ycbcr_list = [rgb_to_ycbcr(pad_to_multiple_replicate(f.to(dev).float(), 64)[0]) - 0.5 for f in frames_rgb]
         oh, ow = frames_rgb[0].shape[-2:]
         x = torch.cat(ycbcr_list, dim=1)
-        _, _, ph, pw = x.shape
 
         q_enc_p = self._idx_qp(self.q_encoder, qp)
         q_dec_p = self._idx_qp(self.q_decoder, qp)
         q_feat_p = self._idx_qp(self.q_feature, qp)
-        self._apply_feature_adaptor()
-        assert self.ctx is not None
 
-        y = self.encoder(x, self.ctx, q_enc_p)
-        z = self.hyper_encoder(y)
-        z_hat_int = torch.round(z).clamp(-DCVC_MAX_Z_SYM, DCVC_MAX_Z_SYM)
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+            self._apply_feature_adaptor()
+            assert self.ctx is not None
+            y = self.encoder(x, self.ctx, q_enc_p)
+            z = self.hyper_encoder(y)
+            z_hat_int = torch.round(z.float()).clamp(-DCVC_MAX_Z_SYM, DCVC_MAX_Z_SYM)
 
-        # 1. Encode z_hat via deterministic per-channel Categorical rANS
-        pmfs = self.bit_estimator_z.get_deterministic_pmfs(qp)  # (C, 2*MAX_Z+1)
-        z_np = (z_hat_int[0].cpu().numpy().astype(np.int32) + DCVC_MAX_Z_SYM)  # (C, zh, zw)
-        zc, zh, zw = z_np.shape
-        cat_models = [constriction.stream.model.Categorical(pmfs[c], perfect=False) for c in range(zc)]
-        coder_z = constriction.stream.stack.AnsCoder()
-        for c in range(zc - 1, -1, -1):
-            coder_z.encode_reverse(z_np[c].ravel(), cat_models[c])
-        z_bytes = coder_z.get_compressed().tobytes()
+            common_params = self._res_prior_params(z_hat_int, q_feat_p)
+            q_enc, q_dec, scales, means = self._separate_prior_video(common_params)
+            cp_red = self.y_spatial_prior_reduction(common_params)
 
-        # 2. Decode-consistent 4-pass spatial prior + QuantizedGaussian rANS
-        common_params = self._res_prior_params(z_hat_int, q_feat_p)
-        q_enc, q_dec, scales, means = self._separate_prior_video(common_params)
-        y_scaled = y * q_enc
-        cp_red = self.y_spatial_prior_reduction(common_params)
-        _, yc, yh, yw = y_scaled.shape
-        masks = self._get_masks_4x(1, yc, yh, yw, dev)
+            y_scaled = y.float() * q_enc.float()
+            scales_f, means_f = scales.float(), means.float()
+            _, yc, yh, yw = y_scaled.shape
+            masks = self._get_masks_4x(1, yc, yh, yw, dev)
 
-        syms_parts: list[np.ndarray] = []
-        stds_parts: list[np.ndarray] = []
+            m0 = masks[0]
+            r0 = torch.round((y_scaled - means_f) * m0).clamp(-DCVC_MAX_Y_SYM, DCVC_MAX_Y_SYM) * m0
+            y_so_far = (r0 + means_f) * m0
+            syms_t: list[torch.Tensor] = [r0[m0]]
+            stds_t: list[torch.Tensor] = [scales_f[m0]]
 
-        # Step 0
-        m0 = masks[0]
-        r0 = torch.round((y_scaled - means) * m0).clamp(-DCVC_MAX_Y_SYM, DCVC_MAX_Y_SYM) * m0
-        y_so_far = (r0 + means) * m0
-        syms_parts.append(r0[m0].cpu().numpy().astype(np.int32))
-        stds_parts.append(quantize_dcvc_scales_deterministic(scales[m0]))
+            adaptors = (self.y_spatial_prior_adaptor_1, self.y_spatial_prior_adaptor_2, self.y_spatial_prior_adaptor_3)
+            for step_idx, adaptor in enumerate(adaptors, start=1):
+                mk = masks[step_idx]
+                if self.is_hts:
+                    means_k = self.y_spatial_prior(adaptor(y_so_far, cp_red)).float()
+                    scales_k = scales_f
+                else:
+                    sk, mk_t = self.y_spatial_prior(adaptor(torch.cat((y_so_far, cp_red), dim=1))).chunk(2, dim=1)
+                    scales_k, means_k = sk.float(), mk_t.float()
+                rk = torch.round((y_scaled - means_k) * mk).clamp(-DCVC_MAX_Y_SYM, DCVC_MAX_Y_SYM) * mk
+                y_so_far = y_so_far + (rk + means_k) * mk
+                syms_t.append(rk[mk])
+                stds_t.append(scales_k[mk])
 
-        # Steps 1..3
-        adaptors = (self.y_spatial_prior_adaptor_1, self.y_spatial_prior_adaptor_2, self.y_spatial_prior_adaptor_3)
-        for step_idx, adaptor in enumerate(adaptors, start=1):
-            mk = masks[step_idx]
-            if self.is_hts:
-                means_k = self.y_spatial_prior(adaptor(y_so_far, cp_red))
-                scales_k = scales
+            y_hat = y_so_far * q_dec.float()
+            feature = self.decoder(y_hat, self.ctx, q_dec_p)
+            x_hat_ycbcr_list = self.recon_head(feature) if return_recon else []
+            self._set_ref_feature(feature, reset_feature_memory)
+
+        z_np = (z_hat_int[0].cpu().numpy().astype(np.int32) + DCVC_MAX_Z_SYM)
+        syms_all = torch.cat(syms_t, dim=0).cpu().numpy().astype(np.int32)
+        stds_all = quantize_dcvc_scales_deterministic(torch.cat(stds_t, dim=0))
+        blob = self._encode_rans_chunk_cpu(
+            oh, ow, qp, z_np, syms_all, stds_all, self._get_cat_models(qp), self._qg_model
+        )
+        x_hat_rgb_list = [ycbcr_to_rgb(xf.float() + 0.5, clamp=True)[:, :, :oh, :ow] for xf in x_hat_ycbcr_list]
+        return blob, x_hat_rgb_list
+
+    @torch.no_grad()
+    def compress_chunk_batch(
+        self,
+        frames_rgb_batch: torch.Tensor,
+        qp: int,
+        reset_feature_memory: bool = False,
+        r_pool: Any | None = None,
+    ) -> list[Any]:
+        """Encode B independent GOP chunks simultaneously on BF16 Tensor Cores + async Rust rANS pool.
+
+        frames_rgb_batch: (B, 8, 3, H, W) float tensor in [0, 1] on device.
+        Returns list[Future[bytes]] when r_pool is provided, else list[bytes].
+        """
+        self.eval()
+        dev = next(self.parameters()).device
+        use_bf16 = self._use_bf16(dev)
+        b, n_f, _, oh, ow = frames_rgb_batch.shape
+        assert n_f == HT_FRAME_DELAY
+
+        # Vectorized pad + BT.709 RGB->YCbCr across all B*8 frames in one GPU op!
+        flat = frames_rgb_batch.reshape(b * n_f, 3, oh, ow).to(dev, non_blocking=True).float()
+        flat_p, _, _ = pad_to_multiple_replicate(flat, 64)
+        _, _, ph, pw = flat_p.shape
+        ycbcr = (rgb_to_ycbcr(flat_p) - 0.5).reshape(b, n_f * 3, ph, pw)
+
+        q_enc_p = self._idx_qp(self.q_encoder, qp)
+        q_dec_p = self._idx_qp(self.q_decoder, qp)
+        q_feat_p = self._idx_qp(self.q_feature, qp)
+
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+            self._apply_feature_adaptor()
+            assert self.ctx is not None
+            y = self.encoder(ycbcr, self.ctx, q_enc_p)
+            z = self.hyper_encoder(y)
+            z_hat_int = torch.round(z.float()).clamp(-DCVC_MAX_Z_SYM, DCVC_MAX_Z_SYM)
+
+            common_params = self._res_prior_params(z_hat_int, q_feat_p)
+            q_enc, q_dec, scales, means = self._separate_prior_video(common_params)
+            cp_red = self.y_spatial_prior_reduction(common_params)
+
+            y_scaled = y.float() * q_enc.float()
+            scales_f, means_f = scales.float(), means.float()
+            _, yc, yh, yw = y_scaled.shape
+            masks = self._get_masks_4x(b, yc, yh, yw, dev)
+
+            m0 = masks[0]
+            r0 = torch.round((y_scaled - means_f) * m0).clamp(-DCVC_MAX_Y_SYM, DCVC_MAX_Y_SYM) * m0
+            y_so_far = (r0 + means_f) * m0
+            r_steps: list[torch.Tensor] = [r0]
+            s_steps: list[torch.Tensor] = [scales_f]
+
+            adaptors = (self.y_spatial_prior_adaptor_1, self.y_spatial_prior_adaptor_2, self.y_spatial_prior_adaptor_3)
+            for step_idx, adaptor in enumerate(adaptors, start=1):
+                mk = masks[step_idx]
+                if self.is_hts:
+                    means_k = self.y_spatial_prior(adaptor(y_so_far, cp_red)).float()
+                    scales_k = scales_f
+                else:
+                    sk, mk_t = self.y_spatial_prior(adaptor(torch.cat((y_so_far, cp_red), dim=1))).chunk(2, dim=1)
+                    scales_k, means_k = sk.float(), mk_t.float()
+                rk = torch.round((y_scaled - means_k) * mk).clamp(-DCVC_MAX_Y_SYM, DCVC_MAX_Y_SYM) * mk
+                y_so_far = y_so_far + (rk + means_k) * mk
+                r_steps.append(rk)
+                s_steps.append(scales_k)
+
+            y_hat = y_so_far * q_dec.float()
+            feature = self.decoder(y_hat, self.ctx, q_dec_p)
+            self._set_ref_feature(feature, reset_feature_memory)
+
+        # Single bulk GPU->CPU transfer per batch, then fan out GIL-free Rust rANS across threads!
+        z_all_np = (z_hat_int.cpu().numpy().astype(np.int32) + DCVC_MAX_Z_SYM)
+        cat_models = self._get_cat_models(qp)
+        masks_1 = self._get_masks_4x(1, yc, yh, yw, dev)
+        # Extract per-batch flat symbols & scales cleanly on GPU then transfer once
+        per_b_syms: list[np.ndarray] = []
+        per_b_stds: list[np.ndarray] = []
+        for bi in range(b):
+            sym_b = torch.cat([r_steps[s][bi : bi + 1][masks_1[s]] for s in range(4)], dim=0)
+            std_b = torch.cat([s_steps[s][bi : bi + 1][masks_1[s]] for s in range(4)], dim=0)
+            per_b_syms.append(sym_b.cpu().numpy().astype(np.int32))
+            per_b_stds.append(quantize_dcvc_scales_deterministic(std_b))
+
+        out: list[Any] = []
+        for bi in range(b):
+            if r_pool is not None:
+                out.append(
+                    r_pool.submit(
+                        self._encode_rans_chunk_cpu,
+                        oh, ow, qp, z_all_np[bi], per_b_syms[bi], per_b_stds[bi], cat_models, self._qg_model,
+                    )
+                )
             else:
-                scales_k, means_k = self.y_spatial_prior(adaptor(torch.cat((y_so_far, cp_red), dim=1))).chunk(2, dim=1)
-            rk = torch.round((y_scaled - means_k) * mk).clamp(-DCVC_MAX_Y_SYM, DCVC_MAX_Y_SYM) * mk
-            y_so_far = y_so_far + (rk + means_k) * mk
-            syms_parts.append(rk[mk].cpu().numpy().astype(np.int32))
-            stds_parts.append(quantize_dcvc_scales_deterministic(scales_k[mk]))
-
-        qg = constriction.stream.model.QuantizedGaussian(-DCVC_MAX_Y_SYM, DCVC_MAX_Y_SYM)
-        syms_all = np.concatenate(syms_parts, axis=0)
-        stds_all = np.concatenate(stds_parts, axis=0)
-        coder_y = constriction.stream.stack.AnsCoder()
-        coder_y.encode_reverse(syms_all, qg, np.zeros_like(stds_all), stds_all)
-        y_bytes = coder_y.get_compressed().tobytes()
-
-        # Reconstruct exact decoder state
-        y_hat = y_so_far * q_dec
-        feature = self.decoder(y_hat, self.ctx, q_dec_p)
-        x_hat_ycbcr_list = self.recon_head(feature)
-        self._set_ref_feature(feature, reset_feature_memory)
-
-        x_hat_rgb_list = [ycbcr_to_rgb(xf + 0.5, clamp=True)[:, :, :oh, :ow] for xf in x_hat_ycbcr_list]
-        hdr = struct.pack(">HHBII", oh, ow, int(qp), len(z_bytes), len(y_bytes))
-        return hdr + z_bytes + y_bytes, x_hat_rgb_list
+                out.append(
+                    self._encode_rans_chunk_cpu(
+                        oh, ow, qp, z_all_np[bi], per_b_syms[bi], per_b_stds[bi], cat_models, self._qg_model,
+                    )
+                )
+        return out
 
     @torch.no_grad()
     def decompress_chunk(
@@ -931,6 +1055,7 @@ class OmniVideoDCVCUF(nn.Module):
         """Bit-exact decode 8 RGB frames from Rust rANS bytes."""
         self.eval()
         dev = next(self.parameters()).device
+        use_bf16 = self._use_bf16(dev)
         oh, ow, qp, z_len, y_len = struct.unpack(">HHBII", blob[:13])
         z_bytes = blob[13 : 13 + z_len]
         y_bytes = blob[13 + z_len : 13 + z_len + y_len]
@@ -942,54 +1067,149 @@ class OmniVideoDCVCUF(nn.Module):
 
         q_dec_p = self._idx_qp(self.q_decoder, qp)
         q_feat_p = self._idx_qp(self.q_feature, qp)
-        self._apply_feature_adaptor()
-        assert self.ctx is not None
 
         # 1. Decode z_hat
-        pmfs = self.bit_estimator_z.get_deterministic_pmfs(qp)
+        cat_models = self._get_cat_models(qp)
         dec_z = constriction.stream.stack.AnsCoder(np.frombuffer(z_bytes, dtype=np.uint32).copy())
         z_arr = np.empty((HT_CH_Z, zh * zw), dtype=np.int32)
         for c in range(HT_CH_Z):
-            cat = constriction.stream.model.Categorical(pmfs[c], perfect=False)
-            z_arr[c] = dec_z.decode(cat, zh * zw) - DCVC_MAX_Z_SYM
+            z_arr[c] = dec_z.decode(cat_models[c], zh * zw) - DCVC_MAX_Z_SYM
         z_hat_int = torch.from_numpy(z_arr.reshape(1, HT_CH_Z, zh, zw).astype(np.float32)).to(dev)
 
-        # 2. Decode 4-pass y_q
-        common_params = self._res_prior_params(z_hat_int, q_feat_p)
-        _, q_dec, scales, means = self._separate_prior_video(common_params)
-        cp_red = self.y_spatial_prior_reduction(common_params)
-        masks = self._get_masks_4x(1, HT_CH_Y, yh, yw, dev)
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+            self._apply_feature_adaptor()
+            assert self.ctx is not None
+            # 2. Decode 4-pass y_q
+            common_params = self._res_prior_params(z_hat_int, q_feat_p)
+            _, q_dec, scales, means = self._separate_prior_video(common_params)
+            cp_red = self.y_spatial_prior_reduction(common_params)
+            scales_f, means_f = scales.float(), means.float()
+            masks = self._get_masks_4x(1, HT_CH_Y, yh, yw, dev)
 
-        qg = constriction.stream.model.QuantizedGaussian(-DCVC_MAX_Y_SYM, DCVC_MAX_Y_SYM)
-        dec_y = constriction.stream.stack.AnsCoder(np.frombuffer(y_bytes, dtype=np.uint32).copy())
+            dec_y = constriction.stream.stack.AnsCoder(np.frombuffer(y_bytes, dtype=np.uint32).copy())
 
-        m0 = masks[0]
-        stds_0 = quantize_dcvc_scales_deterministic(scales[m0])
-        syms_0 = dec_y.decode(qg, np.zeros_like(stds_0), stds_0).astype(np.float32)
-        r0 = torch.zeros((1, HT_CH_Y, yh, yw), dtype=torch.float32, device=dev)
-        r0[m0] = torch.from_numpy(syms_0).to(dev)
-        y_so_far = (r0 + means) * m0
+            m0 = masks[0]
+            stds_0 = quantize_dcvc_scales_deterministic(scales_f[m0])
+            syms_0 = dec_y.decode(self._qg_model, np.zeros_like(stds_0), stds_0).astype(np.float32)
+            r0 = torch.zeros((1, HT_CH_Y, yh, yw), dtype=torch.float32, device=dev)
+            r0[m0] = torch.from_numpy(syms_0).to(dev)
+            y_so_far = (r0 + means_f) * m0
 
-        adaptors = (self.y_spatial_prior_adaptor_1, self.y_spatial_prior_adaptor_2, self.y_spatial_prior_adaptor_3)
-        for step_idx, adaptor in enumerate(adaptors, start=1):
-            mk = masks[step_idx]
-            if self.is_hts:
-                means_k = self.y_spatial_prior(adaptor(y_so_far, cp_red))
-                scales_k = scales
-            else:
-                scales_k, means_k = self.y_spatial_prior(adaptor(torch.cat((y_so_far, cp_red), dim=1))).chunk(2, dim=1)
-            stds_k = quantize_dcvc_scales_deterministic(scales_k[mk])
-            syms_k = dec_y.decode(qg, np.zeros_like(stds_k), stds_k).astype(np.float32)
-            rk = torch.zeros((1, HT_CH_Y, yh, yw), dtype=torch.float32, device=dev)
-            rk[mk] = torch.from_numpy(syms_k).to(dev)
-            y_so_far = y_so_far + (rk + means_k) * mk
+            adaptors = (self.y_spatial_prior_adaptor_1, self.y_spatial_prior_adaptor_2, self.y_spatial_prior_adaptor_3)
+            for step_idx, adaptor in enumerate(adaptors, start=1):
+                mk = masks[step_idx]
+                if self.is_hts:
+                    means_k = self.y_spatial_prior(adaptor(y_so_far, cp_red)).float()
+                    scales_k = scales_f
+                else:
+                    sk, mk_t = self.y_spatial_prior(adaptor(torch.cat((y_so_far, cp_red), dim=1))).chunk(2, dim=1)
+                    scales_k, means_k = sk.float(), mk_t.float()
+                stds_k = quantize_dcvc_scales_deterministic(scales_k[mk])
+                syms_k = dec_y.decode(self._qg_model, np.zeros_like(stds_k), stds_k).astype(np.float32)
+                rk = torch.zeros((1, HT_CH_Y, yh, yw), dtype=torch.float32, device=dev)
+                rk[mk] = torch.from_numpy(syms_k).to(dev)
+                y_so_far = y_so_far + (rk + means_k) * mk
 
-        y_hat = y_so_far * q_dec
-        feature = self.decoder(y_hat, self.ctx, q_dec_p)
-        x_hat_ycbcr_list = self.recon_head(feature)
-        self._set_ref_feature(feature, reset_feature_memory)
+            y_hat = y_so_far * q_dec.float()
+            feature = self.decoder(y_hat, self.ctx, q_dec_p)
+            x_hat_ycbcr_list = self.recon_head(feature)
+            self._set_ref_feature(feature, reset_feature_memory)
 
-        return [ycbcr_to_rgb(xf + 0.5, clamp=True)[:, :, :oh, :ow] for xf in x_hat_ycbcr_list]
+        return [ycbcr_to_rgb(xf.float() + 0.5, clamp=True)[:, :, :oh, :ow] for xf in x_hat_ycbcr_list]
+
+    @torch.no_grad()
+    def decompress_chunk_batch(
+        self,
+        blobs: list[bytes],
+        reset_feature_memory: bool = False,
+        r_pool: Any | None = None,
+    ) -> list[list[torch.Tensor]]:
+        """Decode B independent GOP chunks simultaneously on BF16 Tensor Cores + parallel Rust rANS."""
+        self.eval()
+        dev = next(self.parameters()).device
+        use_bf16 = self._use_bf16(dev)
+        b = len(blobs)
+        parsed = [struct.unpack(">HHBII", bl[:13]) for bl in blobs]
+        oh, ow, qp = parsed[0][0], parsed[0][1], parsed[0][2]
+        ph = ((oh + 63) // 64) * 64
+        pw = ((ow + 63) // 64) * 64
+        yh, yw = ph // 16, pw // 16
+        zh, zw = ph // 64, pw // 64
+
+        cat_models = self._get_cat_models(qp)
+
+        def _dec_z_one(idx: int) -> np.ndarray:
+            _, _, _, z_len, _ = parsed[idx]
+            z_bytes = blobs[idx][13 : 13 + z_len]
+            dz = constriction.stream.stack.AnsCoder(np.frombuffer(z_bytes, dtype=np.uint32).copy())
+            arr = np.empty((HT_CH_Z, zh * zw), dtype=np.int32)
+            for c in range(HT_CH_Z):
+                arr[c] = dz.decode(cat_models[c], zh * zw) - DCVC_MAX_Z_SYM
+            return arr.reshape(HT_CH_Z, zh, zw).astype(np.float32)
+
+        if r_pool is not None and b > 1:
+            z_list = list(r_pool.map(_dec_z_one, range(b)))
+        else:
+            z_list = [_dec_z_one(i) for i in range(b)]
+        z_hat_int = torch.from_numpy(np.stack(z_list, axis=0)).to(dev)
+
+        dec_ys = [
+            constriction.stream.stack.AnsCoder(
+                np.frombuffer(blobs[i][13 + parsed[i][3] : 13 + parsed[i][3] + parsed[i][4]], dtype=np.uint32).copy()
+            )
+            for i in range(b)
+        ]
+
+        q_dec_p = self._idx_qp(self.q_decoder, qp)
+        q_feat_p = self._idx_qp(self.q_feature, qp)
+        masks_1 = self._get_masks_4x(1, HT_CH_Y, yh, yw, dev)
+        masks_b = self._get_masks_4x(b, HT_CH_Y, yh, yw, dev)
+
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+            self._apply_feature_adaptor()
+            assert self.ctx is not None
+            common_params = self._res_prior_params(z_hat_int, q_feat_p)
+            _, q_dec, scales, means = self._separate_prior_video(common_params)
+            cp_red = self.y_spatial_prior_reduction(common_params)
+            scales_f, means_f = scales.float(), means.float()
+
+            def _dec_step(step_idx: int, sc_tensor: torch.Tensor) -> torch.Tensor:
+                m1 = masks_1[step_idx]
+                stds_list = [quantize_dcvc_scales_deterministic(sc_tensor[i : i + 1][m1]) for i in range(b)]
+                def _do_one(i: int) -> np.ndarray:
+                    st = stds_list[i]
+                    return dec_ys[i].decode(self._qg_model, np.zeros_like(st), st).astype(np.float32)
+                if r_pool is not None and b > 1:
+                    syms_list = list(r_pool.map(_do_one, range(b)))
+                else:
+                    syms_list = [_do_one(i) for i in range(b)]
+                rk = torch.zeros((b, HT_CH_Y, yh, yw), dtype=torch.float32, device=dev)
+                for i in range(b):
+                    rk[i : i + 1][m1] = torch.from_numpy(syms_list[i]).to(dev)
+                return rk
+
+            r0 = _dec_step(0, scales_f)
+            y_so_far = (r0 + means_f) * masks_b[0]
+
+            adaptors = (self.y_spatial_prior_adaptor_1, self.y_spatial_prior_adaptor_2, self.y_spatial_prior_adaptor_3)
+            for step_idx, adaptor in enumerate(adaptors, start=1):
+                mk = masks_b[step_idx]
+                if self.is_hts:
+                    means_k = self.y_spatial_prior(adaptor(y_so_far, cp_red)).float()
+                    scales_k = scales_f
+                else:
+                    sk, mk_t = self.y_spatial_prior(adaptor(torch.cat((y_so_far, cp_red), dim=1))).chunk(2, dim=1)
+                    scales_k, means_k = sk.float(), mk_t.float()
+                rk = _dec_step(step_idx, scales_k)
+                y_so_far = y_so_far + (rk + means_k) * mk
+
+            y_hat = y_so_far * q_dec.float()
+            feature = self.decoder(y_hat, self.ctx, q_dec_p)
+            x_hat_ycbcr_list = self.recon_head(feature)
+            self._set_ref_feature(feature, reset_feature_memory)
+
+        rgb_frames_b = [ycbcr_to_rgb(xf.float() + 0.5, clamp=True)[:, :, :oh, :ow] for xf in x_hat_ycbcr_list]
+        return [[rgb_frames_b[fi][bi : bi + 1] for fi in range(HT_FRAME_DELAY)] for bi in range(b)]
 
     # -----------------------------------------------------------------------
     # Checkpoint Save / Load (Pretrained Microsoft .pth.tar OR OmniCodec .pt)
@@ -1002,6 +1222,7 @@ class OmniVideoDCVCUF(nn.Module):
         clean_sd = {k.removeprefix("module."): v.float() for k, v in sd.items() if isinstance(v, torch.Tensor)}
         self.load_state_dict(clean_sd, strict=True)
         self.bit_estimator_z.invalidate_cache()
+        self._cat_models_cache.clear()
 
     def save_checkpoint(self, path: str | Path, extra: dict[str, Any] | None = None) -> None:
         p = Path(path)
@@ -1027,6 +1248,7 @@ class OmniVideoDCVCUF(nn.Module):
             m = cls(model_structure="hts")
             m.load_pretrained_microsoft(path)
         m.bit_estimator_z.invalidate_cache()
+        m._cat_models_cache.clear()
         return m.to(device).eval()
 
 

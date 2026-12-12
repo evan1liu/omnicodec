@@ -121,6 +121,7 @@ async def health() -> dict[str, Any]:
             "gpu_name": "Hugging Face ZeroGPU",
             "gpu_state": "online",
             "gpu_control_available": False,
+            "supports_async": False,
         }
     dev = get_device()
     gpu_name = ""
@@ -137,6 +138,7 @@ async def health() -> dict[str, Any]:
         "device": str(dev),
         "gpu_name": gpu_name,
         "gpu_state": "online",
+        "supports_async": True,
     }
 
 
@@ -581,10 +583,10 @@ def _estimate_compress_seconds(in_path: Path, total_bytes: int, img_wh: tuple[in
             info = probe_video(in_path)
             dur = float(info.get("duration", 0.0) or 0.0)
             if dur > 0:
-                return round(max(4.0, 2.5 + 1.45 * dur), 1)
+                return round(max(3.0, 2.5 + 0.30 * dur), 1)
         except Exception:
             pass
-        return round(max(4.0, 2.5 + (total_bytes / 350_000.0)), 1)
+        return round(max(3.0, 2.5 + (total_bytes / 6_000_000.0)), 1)
     if ext in AUDIO_EXTS:
         try:
             import soundfile as sf
@@ -601,37 +603,22 @@ def _estimate_compress_seconds(in_path: Path, total_bytes: int, img_wh: tuple[in
     return round(max(2.0, 1.8 + (total_bytes / 600_000.0)), 1)
 
 
-@app.post("/api/compress_async")
-async def api_compress_async(
-    file: UploadFile = File(...),
-    quality: int = Form(50),
-    target_kb: float | None = Form(None),
-    route: str = Form("auto"),
-    engine: str = Form("auto"),
-    prompt: str = Form(""),
+def _launch_async_compress_job(
+    job_id: str,
+    job_dir: Path,
+    in_path: Path,
+    omni_path: Path,
+    filename_saved: str,
+    total_written: int,
+    quality: int,
+    target_kb: float | None,
+    route: str,
+    engine: str,
+    prompt: str,
 ) -> JSONResponse:
-    """Non-blocking Stage 1 compression: returns job_id immediately after upload so multi-hour files never hit HTTP timeouts!"""
-    if os.environ.get("SPACE_ID"):
-        raise HTTPException(status_code=404, detail="Use /api/compress on ZeroGPU")
     import threading
     from omnicodec.codecs.audio import set_audio_progress_callback
-
-    if not file.filename:
-        raise HTTPException(status_code=400, detail="Missing filename")
-
-    job_id = uuid.uuid4().hex[:12]
-    job_dir = SESSION_DIR / job_id
-    job_dir.mkdir(parents=True, exist_ok=True)
-
-    ext = Path(file.filename).suffix.lower() or ".bin"
-    in_path = job_dir / f"input{ext}"
-    omni_path = job_dir / f"{Path(file.filename).stem}.omni"
-
-    total_written = 0
-    with in_path.open("wb") as out_f:
-        while chunk := await file.read(1024 * 1024):
-            out_f.write(chunk)
-            total_written += len(chunk)
+    from omnicodec.codecs.video import set_video_progress_callback
 
     if total_written == 0:
         raise HTTPException(status_code=400, detail="File is empty (0 bytes).")
@@ -654,7 +641,6 @@ async def api_compress_async(
 
     est_seconds = _estimate_compress_seconds(in_path, total_written, img_wh=img_wh)
     route_override = None if route.lower() in {"", "auto"} else route
-    filename_saved = file.filename
     _ASYNC_JOBS[job_id] = {
         "status": "running",
         "pct": 0.0,
@@ -675,6 +661,7 @@ async def api_compress_async(
                 j["message"] = msg
 
         set_audio_progress_callback(_cb)
+        set_video_progress_callback(_cb)
         try:
             comp = compress_file(
                 input_path=in_path,
@@ -710,9 +697,106 @@ async def api_compress_async(
             _ASYNC_JOBS[job_id].update({"status": "error", "error": str(exc)})
         finally:
             set_audio_progress_callback(None)
+            set_video_progress_callback(None)
 
     threading.Thread(target=_worker, daemon=True).start()
     return JSONResponse({"job_id": job_id, "status": "running", "estimated_seconds": est_seconds})
+
+
+@app.post("/api/internal/chunk_upload/{upload_id}")
+async def api_internal_chunk_upload(upload_id: str, request: Request, offset: int = 0) -> JSONResponse:
+    """Receive one parallel raw-byte upload chunk at exact byte offset (enables full-line multi-stream uploads)."""
+    safe_id = "".join(ch for ch in upload_id if ch.isalnum() or ch in {"-", "_"})[:40]
+    if not safe_id:
+        raise HTTPException(status_code=400, detail="Invalid upload_id")
+    up_dir = SESSION_DIR / "_uploads"
+    up_dir.mkdir(parents=True, exist_ok=True)
+    target = up_dir / f"{safe_id}.bin"
+    body = await request.body()
+    fd = os.open(str(target), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        os.pwrite(fd, body, max(0, int(offset)))
+    finally:
+        os.close(fd)
+    return JSONResponse({"ok": True, "written": len(body), "offset": offset})
+
+
+@app.post("/api/internal/compress_uploaded")
+async def api_internal_compress_uploaded(payload: dict[str, Any]) -> JSONResponse:
+    """Start async compression immediately on a file assembled via parallel /api/internal/chunk_upload."""
+    if os.environ.get("SPACE_ID"):
+        raise HTTPException(status_code=404, detail="Not available on ZeroGPU")
+    safe_id = "".join(ch for ch in str(payload.get("upload_id", "")) if ch.isalnum() or ch in {"-", "_"})[:40]
+    filename = str(payload.get("filename") or "upload.bin")
+    src = SESSION_DIR / "_uploads" / f"{safe_id}.bin"
+    if not safe_id or not src.exists():
+        raise HTTPException(status_code=404, detail="Uploaded staging file not found")
+    job_id = uuid.uuid4().hex[:12]
+    job_dir = SESSION_DIR / job_id
+    job_dir.mkdir(parents=True, exist_ok=True)
+    ext = Path(filename).suffix.lower() or ".bin"
+    in_path = job_dir / f"input{ext}"
+    omni_path = job_dir / f"{Path(filename).stem}.omni"
+    os.replace(src, in_path)
+    total_written = in_path.stat().st_size
+    return _launch_async_compress_job(
+        job_id=job_id,
+        job_dir=job_dir,
+        in_path=in_path,
+        omni_path=omni_path,
+        filename_saved=filename,
+        total_written=total_written,
+        quality=int(payload.get("quality", 16)),
+        target_kb=float(payload["target_kb"]) if payload.get("target_kb") not in (None, "") else None,
+        route=str(payload.get("route", "auto")),
+        engine=str(payload.get("engine", "auto")),
+        prompt=str(payload.get("prompt", "")),
+    )
+
+
+@app.post("/api/compress_async")
+async def api_compress_async(
+    file: UploadFile = File(...),
+    quality: int = Form(50),
+    target_kb: float | None = Form(None),
+    route: str = Form("auto"),
+    engine: str = Form("auto"),
+    prompt: str = Form(""),
+) -> JSONResponse:
+    """Non-blocking Stage 1 compression: returns job_id immediately after upload so multi-hour files never hit HTTP timeouts!"""
+    if os.environ.get("SPACE_ID"):
+        raise HTTPException(status_code=404, detail="Use /api/compress on ZeroGPU")
+
+    if not file.filename:
+        raise HTTPException(status_code=400, detail="Missing filename")
+
+    job_id = uuid.uuid4().hex[:12]
+    job_dir = SESSION_DIR / job_id
+    job_dir.mkdir(parents=True, exist_ok=True)
+
+    ext = Path(file.filename).suffix.lower() or ".bin"
+    in_path = job_dir / f"input{ext}"
+    omni_path = job_dir / f"{Path(file.filename).stem}.omni"
+
+    total_written = 0
+    with in_path.open("wb") as out_f:
+        while chunk := await file.read(1024 * 1024):
+            out_f.write(chunk)
+            total_written += len(chunk)
+
+    return _launch_async_compress_job(
+        job_id=job_id,
+        job_dir=job_dir,
+        in_path=in_path,
+        omni_path=omni_path,
+        filename_saved=file.filename,
+        total_written=total_written,
+        quality=quality,
+        target_kb=target_kb,
+        route=route,
+        engine=engine,
+        prompt=prompt,
+    )
 
 
 @app.get("/api/job/{job_id}")
@@ -785,16 +869,16 @@ def _inspect_image_sync(
         bg.paste(dec_raw, mask=dec_raw.split()[3])
         dec_img = bg
 
+    # Always serve 100% BIT-EXACT LOSSLESS PNG previews (never pass Original or .omni through a lossy codec!).
     use_alpha_png = bool(has_alpha and orig_raw.mode in {"RGBA", "LA", "P"} and dec_raw.mode == "RGBA")
-    use_fast_webp = (not use_alpha_png) and (orig_img.width * orig_img.height > 2_000_000)
-    orig_preview_path = job_dir / ("original_view.webp" if use_fast_webp else "original_view.png")
-    dec_preview_path = job_dir / ("decoded_view.webp" if use_fast_webp else "decoded_view.png")
+    orig_preview_path = job_dir / "original_view.png"
+    dec_preview_path = job_dir / "decoded_view.png"
     orig_icc = orig_img.info.get("icc_profile") or orig_raw.info.get("icc_profile")
     dec_icc = dec_raw.info.get("icc_profile")
 
     def _save_previews() -> None:
-        o_kw: dict[str, Any] = {"quality": 96, "method": 0} if use_fast_webp else {"compress_level": 1}
-        d_kw: dict[str, Any] = {"quality": 96, "method": 0} if use_fast_webp else {"compress_level": 1}
+        o_kw: dict[str, Any] = {"compress_level": 1}
+        d_kw: dict[str, Any] = {"compress_level": 1}
         if orig_icc:
             o_kw["icc_profile"] = orig_icc
         if dec_icc:
@@ -802,9 +886,6 @@ def _inspect_image_sync(
         if use_alpha_png:
             orig_raw.convert("RGBA").save(orig_preview_path, format="PNG", **o_kw)
             dec_raw.save(dec_preview_path, format="PNG", **d_kw)
-        elif use_fast_webp:
-            orig_img.save(orig_preview_path, format="WEBP", **o_kw)
-            dec_img.save(dec_preview_path, format="WEBP", **d_kw)
         else:
             orig_img.save(orig_preview_path, format="PNG", **o_kw)
             dec_img.save(dec_preview_path, format="PNG", **d_kw)
@@ -818,11 +899,9 @@ def _inspect_image_sync(
     def _make_alt():
         fmt_a = "AVIF" if orig_img.width * orig_img.height <= 2_500_000 else "WEBP"
         img_a, b_a, q_a = make_standard_default_baseline(orig_img, fmt=fmt_a)
-        p_a = job_dir / "matched_alt.webp"
-        w_kw: dict[str, Any] = {"quality": 95, "method": 0}
-        if orig_icc:
-            w_kw["icc_profile"] = orig_icc
-        img_a.save(p_a, format="WEBP", **w_kw)
+        ext_a = "avif" if fmt_a == "AVIF" else "webp"
+        p_a = job_dir / f"matched_alt.{ext_a}"
+        p_a.write_bytes(b_a)
         return fmt_a, img_a, b_a, q_a, p_a.name
 
     with ThreadPoolExecutor(max_workers=3) as pool:
