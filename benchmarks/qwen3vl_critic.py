@@ -58,16 +58,19 @@ class Qwen3VLPerceptualCritic:
         w, h = img.size
         crop_psnr_db = None
         if w > int(h * 2.3):
-            panel_w = (w - 8) // 3
-            left_p = img.crop((0, 34, panel_w, h))
-            right_p = img.crop((panel_w + 4, 34, panel_w * 2 + 4, h))
+            # Support both 6px-gap (tw*3+12, hdr=26) and 4px-gap (tw*3+8, hdr=34) 3-panel strips with 0-pixel shift!
+            gap = 6 if (w - 12) % 3 == 0 else 4
+            panel_w = (w - 2 * gap) // 3
+            y0 = 26 if (h - 28) == panel_w else 34
+            left_p = img.crop((0, y0, panel_w, h))
+            right_p = img.crop((panel_w + gap, y0, panel_w * 2 + gap, h))
             if left_p.size == right_p.size and left_p.size[0] > 8 and left_p.size[1] > 8:
                 import math
                 import numpy as np
                 mse = float(np.mean((np.asarray(left_p, dtype=np.float32) - np.asarray(right_p, dtype=np.float32)) ** 2))
                 crop_psnr_db = 99.0 if mse < 1e-6 else round(float(10.0 * math.log10((255.0**2) / mse)), 2)
             # Keep exact 2-panel side-by-side without header bar so VLM focuses 100% on pixels
-            img = img.crop((0, 34, panel_w * 2 + 4, h))
+            img = img.crop((0, y0, panel_w * 2 + gap, h))
 
         messages = [
             {

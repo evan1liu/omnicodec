@@ -1273,8 +1273,10 @@ class OmniVideoDCVCUF(nn.Module):
 
 
 def find_video_dcvc_uf_checkpoint() -> Path | None:
+    repo_root = Path(__file__).resolve().parents[2]
     for cand in [
         Path("models/omni_video_dcvc_uf.pt"),
+        repo_root / "models" / "omni_video_dcvc_uf.pt",
         Path.home() / ".cache" / "omnicodec" / "omni_video_dcvc_uf.pt",
     ]:
         if cand.exists() and cand.stat().st_size > 20_000_000:

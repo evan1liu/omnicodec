@@ -897,13 +897,17 @@ def decode_video_container(
                 cmd += ["-i", str(audio_wav_path), "-c:a", "aac", "-b:a", "128k", "-shortest"]
             if use_nvenc:
                 cmd += [
-                    "-c:v", "h264_nvenc", "-preset", "p1", "-rc", "vbr", "-cq", "20", "-pix_fmt", "yuv420p",
+                    "-vf", "scale=in_range=full:out_range=tv:out_color_matrix=bt709",
+                    "-c:v", "h264_nvenc", "-preset", "p1", "-rc", "vbr", "-cq", "20",
+                    "-pix_fmt", "yuv420p", "-color_range", "tv",
                     "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
                     "-movflags", "+faststart", str(out_path),
                 ]
             else:
                 cmd += [
-                    "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18", "-pix_fmt", "yuv420p",
+                    "-vf", "scale=in_range=full:out_range=tv:out_color_matrix=bt709",
+                    "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18",
+                    "-pix_fmt", "yuv420p", "-color_range", "tv",
                     "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
                     "-movflags", "+faststart", str(out_path),
                 ]
@@ -1087,7 +1091,8 @@ def decode_video_container(
         if audio_wav_path:
             cmd += ["-i", str(audio_wav_path), "-c:a", "aac", "-b:a", "128k", "-shortest"]
         cmd += [
-            "-c:v", "libx264", "-crf", "16", "-pix_fmt", "yuv420p",
+            "-vf", "scale=in_range=full:out_range=tv:out_color_matrix=bt709",
+            "-c:v", "libx264", "-crf", "16", "-pix_fmt", "yuv420p", "-color_range", "tv",
             "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
             "-movflags", "+faststart", str(out_path),
         ]

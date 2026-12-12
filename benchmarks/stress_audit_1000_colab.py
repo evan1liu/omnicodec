@@ -633,8 +633,10 @@ def _audio_band_and_stereo_analysis(ref: np.ndarray, est: np.ndarray, sr: int) -
     r = ref[:n].astype(np.float32)
     e = est[:n].astype(np.float32)
     is_st = r.ndim == 2 and e.ndim == 2 and r.shape[1] == 2 and e.shape[1] == 2
-    rm = np.mean(r, axis=1) if is_st else r.reshape(-1)
-    em = np.mean(e, axis=1) if is_st else e.reshape(-1)
+    rm = np.mean(r, axis=1) if (r.ndim == 2 and r.shape[1] > 1) else r.reshape(-1)
+    em = np.mean(e, axis=1) if (e.ndim == 2 and e.shape[1] > 1) else e.reshape(-1)
+    m_len = min(len(rm), len(em))
+    rm, em = rm[:m_len], em[:m_len]
     nfft, hop = 2048, 512
     win = np.hanning(nfft).astype(np.float32)
     n_fr = max(1, (len(rm) - nfft) // hop)

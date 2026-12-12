@@ -15,9 +15,12 @@ hand-coded edge-case detectors, ZERO heuristic tier switchers, and ZERO lossless
 
 from __future__ import annotations
 
+import hashlib
 import io
 import math
 import os
+import shutil
+import tempfile
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -53,27 +56,65 @@ def _load_msillm(tier: str) -> Any:
     return OmniMSILLMCodec.from_checkpoint(ckpt, device=get_device(), tier=tier)
 
 
-_V3_CACHE: dict[str, Any] = {"path": None, "mtime": 0.0, "enc": None, "dec": None}
+_V3_CACHE: dict[str, Any] = {"path": None, "mtime": 0.0, "sha8": "", "enc": None, "dec": None}
+_V3_ARCHIVE: dict[str, OmniImageV3Codec] = {}
 
 
-def _load_v3_codec(for_encode: bool = True) -> OmniImageV3Codec | None:
+def _file_sha8(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            b = f.read(1024 * 1024)
+            if not b:
+                break
+            h.update(b)
+    return h.hexdigest()[:8]
+
+
+def _load_v3_codec(for_encode: bool = True, target_sha8: str | None = None) -> tuple[OmniImageV3Codec | None, str]:
+    if not for_encode and target_sha8:
+        if target_sha8 == _V3_CACHE.get("sha8") and (_V3_CACHE.get("dec") is not None or _V3_CACHE.get("enc") is not None):
+            return (_V3_CACHE["dec"] or _V3_CACHE["enc"]), target_sha8
+        if target_sha8 in _V3_ARCHIVE:
+            return _V3_ARCHIVE[target_sha8], target_sha8
+        arch_p = Path(tempfile.gettempdir()) / "omnicodec_ckpt_archive" / f"omni_image_v3_{target_sha8}.pt"
+        if arch_p.exists() and arch_p.stat().st_size > 20_000_000:
+            m = OmniImageV3Codec.from_checkpoint(arch_p, device=get_device(), load_encoder_vlm=False)
+            if len(_V3_ARCHIVE) >= 2:
+                _V3_ARCHIVE.clear()
+            _V3_ARCHIVE[target_sha8] = m
+            return m, target_sha8
+
     p = find_omni_image_v3_checkpoint()
     if p is None:
-        return None
+        return None, ""
     mt = p.stat().st_mtime
     if _V3_CACHE["path"] != str(p) or _V3_CACHE["mtime"] != mt:
+        sha8 = _file_sha8(p)
+        try:
+            arch_dir = Path(tempfile.gettempdir()) / "omnicodec_ckpt_archive"
+            arch_dir.mkdir(parents=True, exist_ok=True)
+            dst = arch_dir / f"omni_image_v3_{sha8}.pt"
+            if not dst.exists():
+                shutil.copy2(p, dst)
+            snaps = sorted(arch_dir.glob("omni_image_v3_*.pt"), key=lambda q: q.stat().st_mtime, reverse=True)
+            for old in snaps[3:]:
+                old.unlink(missing_ok=True)
+        except Exception:
+            pass
         _V3_CACHE["path"] = str(p)
         _V3_CACHE["mtime"] = mt
+        _V3_CACHE["sha8"] = sha8
         _V3_CACHE["enc"] = None
         _V3_CACHE["dec"] = None
     key = "enc" if for_encode else "dec"
     if _V3_CACHE[key] is None:
         # Decoder NEVER loads SigLIP-2 VLM! (Reuse encoder's System 1 if already loaded!)
         if not for_encode and _V3_CACHE["enc"] is not None:
-            return _V3_CACHE["enc"]
+            return _V3_CACHE["enc"], str(_V3_CACHE["sha8"])
         use_vlm = for_encode and (os.environ.get("OMNI_DISABLE_VLM", "0") != "1")
         _V3_CACHE[key] = OmniImageV3Codec.from_checkpoint(p, device=get_device(), load_encoder_vlm=use_vlm)
-    return _V3_CACHE[key]
+    return _V3_CACHE[key], str(_V3_CACHE["sha8"])
 
 
 def _encode_neural_tiled(
@@ -230,7 +271,7 @@ def encode_photo_image(
     ef = edge_flags or {}
 
     # 1. Primary Dual-System OmniImage-V3 (System 2 SigLIP-2 NaFlex + System 1 Spatially-Adaptive + Sparse 8x)
-    v3 = _load_v3_codec(for_encode=True)
+    v3, v3_sha8 = _load_v3_codec(for_encode=True)
     if v3 is not None:
         bitstream, rec, neural_meta = _encode_neural_tiled(v3, rgb, need_rec=return_recon, quality=q)
         header = OmniHeader(
@@ -245,6 +286,7 @@ def encode_photo_image(
                 "engine": "omni-image-v3",
                 "actual_engine": "OmniImage-V3 (Dual-System SigLIP-2 Encoder + Spatially-Adaptive MS-ILLM + Sparse 8x Residual · Rust rANS)",
                 "pure_neural_v3": True,
+                "model_sha8": v3_sha8,
                 **neural_meta,
                 "edge_flags": ef,
             },
@@ -296,7 +338,7 @@ def decode_photo_image(
     tiled = bool(container.header.extra.get("tiled", False))
     is_v3 = bool(container.header.extra.get("pure_neural_v3")) or (not tiled and bitstream[:2] == MAGIC_V3)
     if is_v3:
-        v3_dec = _load_v3_codec(for_encode=False)
+        v3_dec, _ = _load_v3_codec(for_encode=False, target_sha8=container.header.extra.get("model_sha8"))
         if v3_dec is None:
             raise RuntimeError("This .omni file uses OmniImage-V3, but models/omni_image_v3_dual.pt is not available.")
         layer1 = _decode_neural_tiled(v3_dec, bitstream, tiled=tiled)

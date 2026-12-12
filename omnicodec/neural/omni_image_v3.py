@@ -774,8 +774,10 @@ class OmniImageV3Codec(nn.Module):
 
 
 def find_omni_image_v3_checkpoint() -> Path | None:
+    repo_root = Path(__file__).resolve().parents[2]
     for cand in [
         Path("models/omni_image_v3_dual.pt"),
+        repo_root / "models" / "omni_image_v3_dual.pt",
         Path.home() / ".cache" / "omnicodec" / "omni_image_v3_dual.pt",
     ]:
         if cand.exists() and cand.stat().st_size > 20_000_000:
