@@ -309,9 +309,7 @@ class OmniMSILLMCodec(nn.Module):
         dev = torch.device(device)
         m.device_obj = dev
         if dev.type == "cuda":
-            torch.backends.cudnn.benchmark = True
-            torch.backends.cuda.matmul.allow_tf32 = True
-            torch.backends.cudnn.allow_tf32 = True
+            pass  # Keep deterministic IEEE-754 FP32 for bit-exact cross-platform rANS!
         # Encoder, decoder, and encoder-only hyper_analysis run in full FP32 (+ TF32 Tensor Cores on A100/H100)
         # so ChannelNorm2D & RGB output never suffer BF16 7-bit mantissa color tint drift!
         # Hyperprior synthesis & optional checkerboard prior run on deterministic CPU FP32 for 100% cross-platform bit-exactness!

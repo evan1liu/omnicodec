@@ -600,8 +600,6 @@ def _decompress_dac_codes_stereo_chunked(
 def _load_dac_44khz_cached(v2_path: str, mtime_ns: int) -> tuple[Any, torch.device]:
     _ = mtime_ns
     device = get_device()
-    if device.type == "cuda":
-        torch.backends.cudnn.benchmark = True
     try:
         pth = _find_or_download_dac_pth("44khz_16kbps")
         model = _load_dac_from_official_pth(pth)

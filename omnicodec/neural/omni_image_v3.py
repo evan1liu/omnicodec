@@ -758,11 +758,7 @@ class OmniImageV3Codec(nn.Module):
         dev = torch.device(device)
         codec.device_obj = dev
         codec.msillm.device_obj = dev
-        if dev.type == "cuda":
-            torch.backends.cudnn.benchmark = True
-            torch.backends.cuda.matmul.allow_tf32 = True
-            torch.backends.cudnn.allow_tf32 = True
-        # Full FP32 (+ TF32) on GPU so ChannelNorm2D & RGB output never suffer BF16 color tint drift!
+        # Pure IEEE-754 FP32 (never mutate global cudnn.benchmark / allow_tf32, which breaks bit-exact video rANS!)
         codec.msillm.encoder.to(dev)
         codec.msillm.decoder.to(dev)
         codec.msillm.hyper_analysis.to(dev)

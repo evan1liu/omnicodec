@@ -21,6 +21,7 @@ OmniCodec Integration & Bit-Exact Pure-PyTorch + Rust rANS Adaptations:
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import math
 import struct
@@ -664,7 +665,33 @@ class OmniVideoDCVCUF(nn.Module):
 
     @staticmethod
     def _use_bf16(dev: torch.device) -> bool:
-        return dev.type == "cuda" and torch.cuda.is_bf16_supported()
+        # Strict IEEE-754 FP32 for bit-exact 0-ULP Rust rANS across Blackwell, H100, ZeroGPU, MPS & CPU!
+        # (BF16 caused 2,678 scale-bin mismatches and TF32 caused 117 mismatches vs CPU FP32!)
+        _ = dev
+        return False
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _deterministic_fp32_ctx():
+        """Enforce strict IEEE-754 FP32 (no TF32 / non-deterministic cuDNN) for bit-exact rANS encode/decode."""
+        if not torch.cuda.is_available():
+            yield
+            return
+        prev_mt = torch.backends.cuda.matmul.allow_tf32
+        prev_ct = torch.backends.cudnn.allow_tf32
+        prev_bm = torch.backends.cudnn.benchmark
+        prev_dt = torch.backends.cudnn.deterministic
+        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.backends.cudnn.allow_tf32 = False
+        torch.backends.cudnn.benchmark = False
+        torch.backends.cudnn.deterministic = True
+        try:
+            yield
+        finally:
+            torch.backends.cuda.matmul.allow_tf32 = prev_mt
+            torch.backends.cudnn.allow_tf32 = prev_ct
+            torch.backends.cudnn.benchmark = prev_bm
+            torch.backends.cudnn.deterministic = prev_dt
 
     def set_use_ckpt(self, use_ckpt: bool = True) -> None:
         for mod in (
@@ -900,7 +927,7 @@ class OmniVideoDCVCUF(nn.Module):
         q_dec_p = self._idx_qp(self.q_decoder, qp)
         q_feat_p = self._idx_qp(self.q_feature, qp)
 
-        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+        with self._deterministic_fp32_ctx(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
             self._apply_feature_adaptor()
             assert self.ctx is not None
             y = self.encoder(x, self.ctx, q_enc_p)
@@ -979,7 +1006,7 @@ class OmniVideoDCVCUF(nn.Module):
         q_dec_p = self._idx_qp(self.q_decoder, qp)
         q_feat_p = self._idx_qp(self.q_feature, qp)
 
-        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+        with self._deterministic_fp32_ctx(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
             self._apply_feature_adaptor()
             assert self.ctx is not None
             y = self.encoder(ycbcr, self.ctx, q_enc_p)
@@ -1087,7 +1114,7 @@ class OmniVideoDCVCUF(nn.Module):
             z_arr[c] = dec_z.decode(cat_models[c], zh * zw) - DCVC_MAX_Z_SYM
         z_hat_int = torch.from_numpy(z_arr.reshape(1, HT_CH_Z, zh, zw).astype(np.float32)).to(dev)
 
-        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+        with self._deterministic_fp32_ctx(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
             self._apply_feature_adaptor()
             assert self.ctx is not None
             # 2. Decode 4-pass y_q
@@ -1176,7 +1203,7 @@ class OmniVideoDCVCUF(nn.Module):
         masks_1 = self._get_masks_4x(1, HT_CH_Y, yh, yw, dev)
         masks_b = self._get_masks_4x(b, HT_CH_Y, yh, yw, dev)
 
-        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+        with self._deterministic_fp32_ctx(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
             self._apply_feature_adaptor()
             assert self.ctx is not None
             common_params = self._res_prior_params(z_hat_int, q_feat_p)
