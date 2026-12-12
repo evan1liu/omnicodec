@@ -51,7 +51,7 @@ uv run omni inspect photo.omni
 uv run omni decompress photo.omni -o photo_restored.png
 
 # Launch the Two-Stage Interactive Web Studio
-# (Curtain Slider, 2x/4x Loupe, Blind A/B Test, Sample-Locked Audio Switcher)
+# (Curtain Slider, 2x/4x Loupe, Instant Local Original vs .omni Switcher for Video & Audio)
 uv run omni serve --port 8000
 ```
 
@@ -68,7 +68,9 @@ All training, H100/G4 availability watching, and zero-shot verification scripts 
 - **Pretrained MIT `DCVC-UF (HT-S)` Neural Video Fine-Tune (`81.2M`, `ColorVideoVDP` 30 fps + `SigLIP-2`):** [`training/train_video_dcvc_uf.py`](training/train_video_dcvc_uf.py)
 - **2,500+ File Zero-Shot Multi-Modal Audit + `Qwen3-VL` Perceptual Critic:** [`benchmarks/stress_audit_1000_colab.py`](benchmarks/stress_audit_1000_colab.py), [`benchmarks/qwen3vl_critic.py`](benchmarks/qwen3vl_critic.py)
 - **Empirical Human-Calibrated Quality Knob Curve (Post-Training Temperature-Style Knob):** [`benchmarks/calibrate_perceptual_curve.py`](benchmarks/calibrate_perceptual_curve.py)
-- **Automated Test Suite (`25/25` passing):** `uv run pytest -v`
+- **Live ZeroGPU Studio (Free Cloud GPU):** [`https://huggingface.co/spaces/evan1liu/omnicodec-studio`](https://huggingface.co/spaces/evan1liu/omnicodec-studio)
+- **Pretrained Weights & Held-Out Eval Suite:** [`evan1liu/omnicodec-weights`](https://huggingface.co/evan1liu/omnicodec-weights) · [`evan1liu/omnicodec-datasets`](https://huggingface.co/datasets/evan1liu/omnicodec-datasets)
+- **Automated Test Suite (`25+` passing):** `uv run pytest -v`
 
 ---
 

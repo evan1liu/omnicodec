@@ -58,4 +58,5 @@ uv run omni serve --port 8000
 
 - GitHub (MIT): https://github.com/evan1liu/omnicodec
 - Weights & Audit Report: `v0.3.0` Release
-- Live ZeroGPU Studio: `[PENDING_LIVE_URL]`
+- Live ZeroGPU Studio: https://huggingface.co/spaces/evan1liu/omnicodec-studio
+- Weights & Eval Suite: https://huggingface.co/evan1liu/omnicodec-weights
