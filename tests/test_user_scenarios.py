@@ -133,5 +133,7 @@ def test_public_studio_safari_picker_and_zero_dev_clutter() -> None:
     assert ".omni" not in media_tag.lower() and " hidden" not in media_tag.lower(), f"#fileIn must not include .omni or hidden: {media_tag}"
     assert omni_tag and "accept=" not in omni_tag.lower(), f"#omniIn must have zero accept= filter: {omni_tag}"
     assert 'for="fileIn"' in html and 'for="omniIn"' in html, "Must use native <label for=...> triggers for macOS Safari"
+    assert "let quality = 30;" in html and "Smallest" in html and "Balanced" in html and "Sharpest" in html
+    assert "99% Match" not in html, "Middle preset must use clean name ('Balanced'), not '99% Match'"
     for dev_tok in ("DEV ONLY", "Stop Cloud GPU", "Start Cloud GPU", "CLOUD TRAINING", "MODELS & EVENTUAL TARGETS"):
         assert dev_tok not in html, f"Public Studio index.html must not contain dev panel token: {dev_tok}"
