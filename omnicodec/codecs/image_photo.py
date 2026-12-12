@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import io
 import math
+import os
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -70,7 +71,8 @@ def _load_v3_codec(for_encode: bool = True) -> OmniImageV3Codec | None:
         # Decoder NEVER loads SigLIP-2 VLM! (Reuse encoder's System 1 if already loaded!)
         if not for_encode and _V3_CACHE["enc"] is not None:
             return _V3_CACHE["enc"]
-        _V3_CACHE[key] = OmniImageV3Codec.from_checkpoint(p, device=get_device(), load_encoder_vlm=for_encode)
+        use_vlm = for_encode and (os.environ.get("OMNI_DISABLE_VLM", "0") != "1")
+        _V3_CACHE[key] = OmniImageV3Codec.from_checkpoint(p, device=get_device(), load_encoder_vlm=use_vlm)
     return _V3_CACHE[key]
 
 
