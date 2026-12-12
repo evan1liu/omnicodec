@@ -138,3 +138,37 @@ def test_public_studio_safari_picker_and_zero_dev_clutter() -> None:
     assert "blindBtn" not in html and "Blind test" not in html, "Blind test toggle and quiz UI must be removed from Public Studio"
     for dev_tok in ("DEV ONLY", "Stop Cloud GPU", "Start Cloud GPU", "CLOUD TRAINING", "MODELS & EVENTUAL TARGETS"):
         assert dev_tok not in html, f"Public Studio index.html must not contain dev panel token: {dev_tok}"
+
+
+def test_audio_v2_checkpoint_gate_and_local_ab_toggle(tmp_path: Path, monkeypatch) -> None:
+    """Verify Audio v2 metrics gate parses JSON cleanly (zero silent NameError) and Studio uses zero-download local Originals."""
+    import json
+    from omnicodec.codecs import audio as audio_mod
+
+    monkeypatch.chdir(tmp_path)
+    mdir = tmp_path / "models"
+    mdir.mkdir()
+    ckpt = mdir / "omni_audio_v2_dac44k.pt"
+    ckpt.write_bytes(b"\x00" * 21_000_000)
+    mp = mdir / "omni_audio_v2_dac44k.metrics.json"
+    mp.write_text(json.dumps({
+        "epoch": 22, "real_rans_kbps": 14.4, "log_spec_l1": 0.0229, "si_sdr_db": 14.77,
+        "baseline": {"si_sdr_db": 13.91, "log_spec_l1": 0.0229},
+    }), encoding="utf-8")
+    assert audio_mod._find_audio_v2_checkpoint() == Path("models/omni_audio_v2_dac44k.pt")
+
+    # Degraded checkpoint must be rejected by the 99%-indistinguishable clarity floor
+    mp.write_text(json.dumps({
+        "epoch": 1, "real_rans_kbps": 14.0, "log_spec_l1": 0.0229, "si_sdr_db": 11.0,
+        "baseline": {"si_sdr_db": 13.91, "log_spec_l1": 0.0229},
+    }), encoding="utf-8")
+    res_bad = audio_mod._find_audio_v2_checkpoint()
+    assert res_bad is None or res_bad.resolve() != ckpt.resolve()
+
+    repo_root = Path(__file__).resolve().parents[1]
+    html = (repo_root / "omnicodec/server/static/index.html").read_text(encoding="utf-8")
+    assert 'id="vCmpBtn"' in html and 'id="aCmpBtn"' in html
+    assert "S.lastOriginals" in html
+    assert "URL.createObjectURL(S.source)" in html
+    assert "URL.createObjectURL(matchedOrig)" in html
+
