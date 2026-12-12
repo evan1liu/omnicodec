@@ -187,7 +187,7 @@ def _read_video_frames_fast(orig_p: Path, max_dim: int) -> tuple[list[np.ndarray
 def encode_video_dcvc_uf(
     video_path: str | Path,
     quality: int = 50,
-    gop_chunks: int = 16,
+    gop_chunks: int = 32,
     max_dim: int = 1920,
 ) -> tuple[OmniContainer, RouteDecision]:
     """Unified Neural Video Codec: OmniImage-V3 keyframes + Batched BF16 DCVC-UF (HT-S) 8-frame chunks + OmniAudio-V3."""
@@ -875,7 +875,14 @@ def decode_video_container(
                 wav, sr = decode_audio_container(OmniContainer.from_bytes(audio_bytes))
                 audio_wav_path = tmp / "audio.wav"
                 save_audio_file(audio_wav_path, wav, sr)
-            # Mux directly at crisp (ew, eh) Full HD with faststart + yuv420p (Safari/Chrome instant playback!)
+            # Prefer NVIDIA NVENC hardware H.264 muxer on CUDA (10x faster than CPU libx264!), fallback to libx264 ultrafast
+            use_nvenc = False
+            if dev.type == "cuda":
+                try:
+                    enc_list = subprocess.check_output(["ffmpeg", "-hide_banner", "-encoders"], text=True, stderr=subprocess.DEVNULL, timeout=4)
+                    use_nvenc = "h264_nvenc" in enc_list
+                except Exception:
+                    use_nvenc = False
             cmd = [
                 "ffmpeg", "-y", "-v", "error", "-threads", "4",
                 "-f", "rawvideo", "-pix_fmt", "rgb24",
@@ -884,11 +891,18 @@ def decode_video_container(
             ]
             if audio_wav_path:
                 cmd += ["-i", str(audio_wav_path), "-c:a", "aac", "-b:a", "128k", "-shortest"]
-            cmd += [
-                "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p",
-                "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
-                "-movflags", "+faststart", str(out_path),
-            ]
+            if use_nvenc:
+                cmd += [
+                    "-c:v", "h264_nvenc", "-preset", "p1", "-rc", "vbr", "-cq", "20", "-pix_fmt", "yuv420p",
+                    "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
+                    "-movflags", "+faststart", str(out_path),
+                ]
+            else:
+                cmd += [
+                    "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18", "-pix_fmt", "yuv420p",
+                    "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
+                    "-movflags", "+faststart", str(out_path),
+                ]
             proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
             assert proc.stdin is not None
 

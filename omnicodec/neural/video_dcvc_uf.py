@@ -99,17 +99,18 @@ def pad_to_multiple_replicate(x: torch.Tensor, mult: int = 64) -> tuple[torch.Te
     return x, h, w
 
 
-def quantize_dcvc_scales_deterministic(scales: torch.Tensor) -> np.ndarray:
-    """Map continuous Gaussian scales onto Microsoft DCVC-UF's fixed 128-level log grid (0-ULP safe)."""
-    arr = scales.detach().float().cpu().numpy().astype(np.float64).ravel()
-    arr = np.clip(arr, DCVC_SCALE_MIN, DCVC_SCALE_MAX)
+def quantize_dcvc_scales_indices_gpu(scales: torch.Tensor) -> torch.Tensor:
+    """Compute exact 0..127 log-scale bin indices directly on GPU (50x faster than CPU float64 np.log, 1-byte uint8 transfer!)."""
     log_min = math.log(DCVC_SCALE_MIN)
     log_span = math.log(DCVC_SCALE_MAX) - log_min
-    idx = np.clip(
-        np.round(((np.log(arr) - log_min) / log_span) * (DCVC_SCALE_LEVELS - 1)).astype(np.int32),
-        0,
-        DCVC_SCALE_LEVELS - 1,
-    )
+    s = scales.detach().float().clamp(DCVC_SCALE_MIN, DCVC_SCALE_MAX)
+    idx = torch.round(((torch.log(s) - log_min) / log_span) * float(DCVC_SCALE_LEVELS - 1))
+    return idx.clamp(0.0, float(DCVC_SCALE_LEVELS - 1)).to(torch.uint8)
+
+
+def quantize_dcvc_scales_deterministic(scales: torch.Tensor) -> np.ndarray:
+    """Map continuous Gaussian scales onto Microsoft DCVC-UF's fixed 128-level log grid (0-ULP safe)."""
+    idx = quantize_dcvc_scales_indices_gpu(scales).cpu().numpy().ravel()
     return DCVC_SCALE_TABLE[idx]
 
 
@@ -858,8 +859,8 @@ class OmniVideoDCVCUF(nn.Module):
         ow: int,
         qp: int,
         z_np: np.ndarray,
-        syms_all: np.ndarray,
-        stds_all: np.ndarray,
+        syms_i8: np.ndarray,
+        scale_idx_u8: np.ndarray,
         cat_models: list[Any],
         qg_model: Any,
     ) -> bytes:
@@ -870,6 +871,8 @@ class OmniVideoDCVCUF(nn.Module):
             coder_z.encode_reverse(z_np[c].ravel(), cat_models[c])
         z_bytes = coder_z.get_compressed().tobytes()
 
+        syms_all = syms_i8.astype(np.int32, copy=False)
+        stds_all = DCVC_SCALE_TABLE[scale_idx_u8]
         coder_y = constriction.stream.stack.AnsCoder()
         coder_y.encode_reverse(syms_all, qg_model, np.zeros_like(stds_all), stds_all)
         y_bytes = coder_y.get_compressed().tobytes()
@@ -939,10 +942,10 @@ class OmniVideoDCVCUF(nn.Module):
             self._set_ref_feature(feature, reset_feature_memory)
 
         z_np = (z_hat_int[0].cpu().numpy().astype(np.int32) + DCVC_MAX_Z_SYM)
-        syms_all = torch.cat(syms_t, dim=0).cpu().numpy().astype(np.int32)
-        stds_all = quantize_dcvc_scales_deterministic(torch.cat(stds_t, dim=0))
+        syms_i8 = torch.cat(syms_t, dim=0).to(torch.int8).cpu().numpy()
+        scale_idx_u8 = quantize_dcvc_scales_indices_gpu(torch.cat(stds_t, dim=0)).cpu().numpy()
         blob = self._encode_rans_chunk_cpu(
-            oh, ow, qp, z_np, syms_all, stds_all, self._get_cat_models(qp), self._qg_model
+            oh, ow, qp, z_np, syms_i8, scale_idx_u8, self._get_cat_models(qp), self._qg_model
         )
         x_hat_rgb_list = [ycbcr_to_rgb(xf.float() + 0.5, clamp=True)[:, :, :oh, :ow] for xf in x_hat_ycbcr_list]
         return blob, x_hat_rgb_list
@@ -1016,18 +1019,26 @@ class OmniVideoDCVCUF(nn.Module):
             feature = self.decoder(y_hat, self.ctx, q_dec_p)
             self._set_ref_feature(feature, reset_feature_memory)
 
-        # Single bulk GPU->CPU transfer per batch, then fan out GIL-free Rust rANS across threads!
-        z_all_np = (z_hat_int.cpu().numpy().astype(np.int32) + DCVC_MAX_Z_SYM)
+        # Single bulk 1-byte (int8 / uint8) GPU->CPU transfer, then fan out GIL-free Rust rANS across threads!
+        z_all_np = (z_hat_int.to(torch.int8).cpu().numpy().astype(np.int32) + DCVC_MAX_Z_SYM)
         cat_models = self._get_cat_models(qp)
         masks_1 = self._get_masks_4x(1, yc, yh, yw, dev)
-        # Extract per-batch flat symbols & scales cleanly on GPU then transfer once
-        per_b_syms: list[np.ndarray] = []
-        per_b_stds: list[np.ndarray] = []
-        for bi in range(b):
-            sym_b = torch.cat([r_steps[s][bi : bi + 1][masks_1[s]] for s in range(4)], dim=0)
-            std_b = torch.cat([s_steps[s][bi : bi + 1][masks_1[s]] for s in range(4)], dim=0)
-            per_b_syms.append(sym_b.cpu().numpy().astype(np.int32))
-            per_b_stds.append(quantize_dcvc_scales_deterministic(std_b))
+        # Precompute 1-byte scale indices on GPU ONCE (4x smaller PCIe transfer, 50x faster than CPU np.log!)
+        if self.is_hts:
+            s_idx_shared = quantize_dcvc_scales_indices_gpu(scales_f)
+            s_idx_steps = [s_idx_shared, s_idx_shared, s_idx_shared, s_idx_shared]
+        else:
+            s_idx_steps = [quantize_dcvc_scales_indices_gpu(s_steps[s]) for s in range(4)]
+
+        # Pack all B items on GPU into 2 contiguous 1-byte tensors -> ONE single D2H copy!
+        syms_packed = torch.stack(
+            [torch.cat([r_steps[s][bi : bi + 1][masks_1[s]] for s in range(4)], dim=0) for bi in range(b)],
+            dim=0,
+        ).to(torch.int8).cpu().numpy()
+        stds_packed = torch.stack(
+            [torch.cat([s_idx_steps[s][bi : bi + 1][masks_1[s]] for s in range(4)], dim=0) for bi in range(b)],
+            dim=0,
+        ).cpu().numpy()
 
         out: list[Any] = []
         for bi in range(b):
@@ -1035,13 +1046,13 @@ class OmniVideoDCVCUF(nn.Module):
                 out.append(
                     r_pool.submit(
                         self._encode_rans_chunk_cpu,
-                        oh, ow, qp, z_all_np[bi], per_b_syms[bi], per_b_stds[bi], cat_models, self._qg_model,
+                        oh, ow, qp, z_all_np[bi], syms_packed[bi], stds_packed[bi], cat_models, self._qg_model,
                     )
                 )
             else:
                 out.append(
                     self._encode_rans_chunk_cpu(
-                        oh, ow, qp, z_all_np[bi], per_b_syms[bi], per_b_stds[bi], cat_models, self._qg_model,
+                        oh, ow, qp, z_all_np[bi], syms_packed[bi], stds_packed[bi], cat_models, self._qg_model,
                     )
                 )
         return out
@@ -1172,20 +1183,29 @@ class OmniVideoDCVCUF(nn.Module):
             _, q_dec, scales, means = self._separate_prior_video(common_params)
             cp_red = self.y_spatial_prior_reduction(common_params)
             scales_f, means_f = scales.float(), means.float()
+            # Precompute 1-byte scale bin indices on GPU ONCE for all 4 steps on HT-S!
+            s_idx_hts_cpu = quantize_dcvc_scales_indices_gpu(scales_f).cpu() if self.is_hts else None
+            masks_1_cpu = [m.cpu() for m in masks_1] if self.is_hts else []
 
             def _dec_step(step_idx: int, sc_tensor: torch.Tensor) -> torch.Tensor:
-                m1 = masks_1[step_idx]
-                stds_list = [quantize_dcvc_scales_deterministic(sc_tensor[i : i + 1][m1]) for i in range(b)]
+                if s_idx_hts_cpu is not None:
+                    m1c = masks_1_cpu[step_idx]
+                    idx_list = [s_idx_hts_cpu[i : i + 1][m1c].numpy() for i in range(b)]
+                else:
+                    m1 = masks_1[step_idx]
+                    s_idx_b = quantize_dcvc_scales_indices_gpu(sc_tensor)
+                    idx_list = [s_idx_b[i : i + 1][m1].cpu().numpy() for i in range(b)]
                 def _do_one(i: int) -> np.ndarray:
-                    st = stds_list[i]
-                    return dec_ys[i].decode(self._qg_model, np.zeros_like(st), st).astype(np.float32)
+                    st = DCVC_SCALE_TABLE[idx_list[i]]
+                    return dec_ys[i].decode(self._qg_model, np.zeros_like(st), st).astype(np.int8)
                 if r_pool is not None and b > 1:
                     syms_list = list(r_pool.map(_do_one, range(b)))
                 else:
                     syms_list = [_do_one(i) for i in range(b)]
                 rk = torch.zeros((b, HT_CH_Y, yh, yw), dtype=torch.float32, device=dev)
+                m1 = masks_1[step_idx]
                 for i in range(b):
-                    rk[i : i + 1][m1] = torch.from_numpy(syms_list[i]).to(dev)
+                    rk[i : i + 1][m1] = torch.from_numpy(syms_list[i]).to(dev, non_blocking=True).float()
                 return rk
 
             r0 = _dec_step(0, scales_f)

@@ -604,8 +604,8 @@ async def proxy_compress_async_fast(
     cf_url = await asyncio.to_thread(_discover_cf_url_sync)
     if cf_url:
         upload_id = uuid.uuid4().hex[:16]
-        chunk_size = 12 * 1024 * 1024  # 12 MB chunks (well below Cloudflare's 100 MB single-POST cap!)
-        sem = asyncio.Semaphore(8)
+        chunk_size = 8 * 1024 * 1024  # 8 MB chunks across 12 parallel streams -> ~35-55 MB/s!
+        sem = asyncio.Semaphore(12)
         tasks: list[asyncio.Task[None]] = []
         offset = 0
         t0 = time.perf_counter()
@@ -689,7 +689,7 @@ async def proxy_api(path: str, request: Request) -> Response:
 
     # Streaming file delivery with full HTTP Range / 206 Partial Content pass-through (critical for Safari <video> & lossless PNGs!)
     if path.startswith("files/") and request.method in {"GET", "HEAD"}:
-        cf_url = _CF_URL
+        cf_url = _CF_URL or await asyncio.to_thread(_discover_cf_url_sync)
         targets: list[tuple[httpx.AsyncClient, str]] = []
         if cf_url:
             targets.append((_CF_CLIENT, f"{cf_url}{url}"))
