@@ -55,10 +55,11 @@ def _standard_jpeg(img: Image.Image, quality: int = 85) -> tuple[Image.Image, by
 
 
 @spaces.GPU(duration=60)
-def process_any_file_gpu(file_path: str | None) -> tuple[Any, Any, Any, Any, str, str | None]:
+def process_any_file_gpu(file_path: str | None, quality_preset: str = "99% Match (50)") -> tuple[Any, Any, Any, Any, str, str | None]:
     if not file_path:
         return None, None, None, None, "Drop any image, audio, video, or `.omni` file.", None
 
+    q_val = 30 if "30" in str(quality_preset) else (80 if "80" in str(quality_preset) else 50)
     in_p = Path(file_path)
     out_dir = Path(tempfile.mkdtemp(prefix="omni_hf_"))
 
@@ -87,7 +88,7 @@ def process_any_file_gpu(file_path: str | None) -> tuple[Any, Any, Any, Any, str
         pass
 
     omni_p = out_dir / f"{in_p.stem}.omni"
-    res = compress_file(input_path=in_p, output_path=omni_p, quality=50)
+    res = compress_file(input_path=in_p, output_path=omni_p, quality=q_val)
 
     if res.media_type == "image":
         dec_p = out_dir / "decoded.png"
@@ -133,6 +134,11 @@ with gr.Blocks(title=".omni — Unified Neural Media Codec", theme=gr.themes.Mon
         "Drop any image, audio, or video to compress at 99% human-indistinguishable quality — or drop a `.omni` file to restore it instantly."
     )
     inp = gr.File(label="Drop any media file or .omni archive")
+    q_sel = gr.Radio(
+        choices=["Compact (30)", "99% Match (50)", "Ultra-Sharp (80)"],
+        value="99% Match (50)",
+        label="Quality Preset",
+    )
     summary = gr.Markdown()
     dl = gr.File(label="Download Output")
     cmp_orig = gr.ImageSlider(label="Original (Left) vs .omni (Right)")
@@ -142,7 +148,12 @@ with gr.Blocks(title=".omni — Unified Neural Media Codec", theme=gr.themes.Mon
 
     inp.change(
         process_any_file_gpu,
-        inputs=[inp],
+        inputs=[inp, q_sel],
+        outputs=[cmp_orig, cmp_jpeg, aud_out, vid_out, summary, dl],
+    )
+    q_sel.change(
+        process_any_file_gpu,
+        inputs=[inp, q_sel],
         outputs=[cmp_orig, cmp_jpeg, aud_out, vid_out, summary, dl],
     )
 
