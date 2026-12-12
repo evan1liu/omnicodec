@@ -46,6 +46,7 @@ def _ensure_weights() -> None:
     models_dir = Path("models")
     if (
         (models_dir / "omni_image_v3_dual.pt").exists()
+        and (models_dir / "omni_audio_v2_dac44k.pt").exists()
         and (models_dir / "omni_audio_prior_dac44k.pt").exists()
         and (models_dir / "omni_video_dcvc_uf.pt").exists()
     ):
