@@ -329,11 +329,8 @@ def dac_forward_with_soft_vq(
         q_soft = F.softmax(-dist / tau, dim=-1)  # (B, T, K) differentiable!
 
         z_q_cb = F.embedding(idx, vq.codebook.weight).transpose(1, 2)  # (B, d_cb, T)
-        # Properly averaged per-codebook commitment + codebook loss (prevents 18x VQ blowup!)
-        vq_loss = vq_loss + (
-            0.25 * F.mse_loss(z_e.float(), z_q_cb.detach().float())
-            + F.mse_loss(z_q_cb.float(), z_e.detach().float())
-        ) / float(n_q)
+        # Encoder commitment loss only (RVQ codebooks & GAN-trained decoder stay frozen on 400k-step studio manifold!)
+        vq_loss = vq_loss + (0.25 * F.mse_loss(z_e.float(), z_q_cb.detach().float())) / float(n_q)
         z_q_ste = z_e + (z_q_cb - z_e).detach()
         z_q_out = vq.out_proj(z_q_ste)
 
@@ -416,8 +413,15 @@ def main() -> None:
 
     dac, _ = _load_dac_44khz()
     dac = dac.to(device).float()
+    # Freeze GAN-trained DAC decoder & RVQ codebooks so audio NEVER blurs or drops SI-SDR without GAN discriminators!
+    # Train ONLY dac.encoder (rate-distortion token-selection steering) + 16.5M hierarchical prior!
     for p in dac.parameters():
+        p.requires_grad_(False)
+    for p in dac.encoder.parameters():
         p.requires_grad_(True)
+    dac.decoder.eval()
+    dac.quantizer.eval()
+    print(">>> Froze GAN-trained DAC decoder & 18x1024 RVQ codebooks; training dac.encoder + 16.5M prior!", flush=True)
 
     prior_ck = torch.load(args.prior_ckpt, map_location="cpu", weights_only=False)
     prior = OmniAudioPriorDAC44k(**prior_ck["config"]).to(device).float()
@@ -475,11 +479,11 @@ def main() -> None:
 
     from training.train_image_v3_dual import check_cu_budget_ok
 
-    lr_dac = 6e-6 if args.resume_v2 else 8e-6
-    lr_pr = 8e-5 if args.resume_v2 else 1.2e-4
+    lr_dac = 3e-6 if args.resume_v2 else 4e-6
+    lr_pr = 1.0e-4 if args.resume_v2 else 1.5e-4
     opt = torch.optim.AdamW(
         [
-            {"params": dac.parameters(), "lr": lr_dac},
+            {"params": dac.encoder.parameters(), "lr": lr_dac},
             {"params": prior.parameters(), "lr": lr_pr},
         ],
         weight_decay=1e-4,
@@ -493,12 +497,14 @@ def main() -> None:
     for ep in range(1, args.epochs + 1):
         if not check_cu_budget_ok():
             break
-        dac.train()
+        dac.encoder.train()
+        dac.quantizer.eval()
+        dac.decoder.eval()
         prior.train()
         tau = max(0.08, 0.20 * (0.90 ** (ep - 1)))
         # Smooth rate warmup over first 2 epochs so DAC preserves 100% phase & SI-SDR before gently compressing!
         lam_cur = args.lambda_rate * min(1.0, ep / 3.0)
-        ep_bits, ep_stft, ep_wav, ep_cdpam, steps = 0.0, 0.0, 0.0, 0.0, 0
+        ep_bits, ep_stft, ep_wav, ep_cdpam, ep_sdr, steps = 0.0, 0.0, 0.0, 0.0, 0.0, 0
         opt.zero_grad(set_to_none=True)
         for bi, wav_b in enumerate(loader):
             if bi % 200 == 0 and not check_cu_budget_ok():
@@ -576,13 +582,13 @@ def main() -> None:
                 f_rec = wavlm_fn(w_rec_16.to(torch.bfloat16)).last_hidden_state.float()
                 l_wavlm = (1.0 - F.cosine_similarity(f_ref, f_rec, dim=-1)).mean() + 0.15 * F.l1_loss(f_ref, f_rec)
 
-            # Strict 99%-indistinguishable audio reconstruction: SI-SDR + Human JND + Bark + Transient Minimax + WavLM!
+            # Strict 99%-indistinguishable audio reconstruction: frozen GAN decoder + SI-SDR + Human JND + Bark + WavLM!
             loss = (
-                3.8 * l_stft
-                + 48.0 * l_wav
-                + 0.45 * l_sisdr
-                + 18.0 * l_cdpam
-                + 1.8 * l_wavlm
+                3.5 * l_stft
+                + 30.0 * l_wav
+                + 0.60 * l_sisdr
+                + 14.0 * l_cdpam
+                + 1.5 * l_wavlm
                 + 0.25 * vq_loss
                 + avg_prior_bits
                 + lam_cur * avg_soft_bits
@@ -590,7 +596,7 @@ def main() -> None:
 
             loss.backward()
             if (bi + 1) % max(1, args.grad_accum) == 0 or (bi + 1) == len(loader):
-                torch.nn.utils.clip_grad_norm_(list(dac.parameters()) + list(prior.parameters()), 1.0)
+                torch.nn.utils.clip_grad_norm_(list(dac.encoder.parameters()) + list(prior.parameters()), 1.0)
                 opt.step()
                 sched.step()
                 opt.zero_grad(set_to_none=True)
@@ -599,11 +605,12 @@ def main() -> None:
             ep_stft += float(l_stft.item())
             ep_wav += float(l_wav.item())
             ep_cdpam += float(l_cdpam.item())
+            ep_sdr += float(sisdr_b.mean().item())
             steps += 1
-            if steps % 1000 == 0:
+            if steps % 500 == 0:
                 print(
                     f"  [Audio-OptB Ep {ep:02d} {steps:4d}/{len(loader)}] bits/tok={ep_bits/steps:.3f} | "
-                    f"stft={ep_stft/steps:.3f} | cdpam={ep_cdpam/steps:.5f} | {time.perf_counter()-t0:.0f}s",
+                    f"stft={ep_stft/steps:.3f} | sisdr={ep_sdr/steps:.2f}dB | cdpam={ep_cdpam/steps:.5f} | {time.perf_counter()-t0:.0f}s",
                     flush=True,
                 )
 
@@ -618,7 +625,7 @@ def main() -> None:
         print(f"    >>> VAL REAL Rust rANS: {val_m} (vs baseline {base_m})", flush=True)
         spec_ok = val_m["log_spec_l1"] <= base_m["log_spec_l1"] + 0.0025
         sdr_ok = val_m["si_sdr_db"] >= base_m["si_sdr_db"] - 0.60
-        healthy = val_m["si_sdr_db"] >= base_m["si_sdr_db"] - 2.0 and val_m["log_spec_l1"] <= base_m["log_spec_l1"] + 0.010
+        healthy = bool(spec_ok and sdr_ok)
         cur_score = val_m["real_rans_kbps"] - 0.35 * val_m["si_sdr_db"]
         improved = (val_m["real_rans_kbps"] < best_kbps) or (
             args.resume_v2 and val_m["real_rans_kbps"] <= best_kbps + 0.15 and cur_score < best_score - 0.05
