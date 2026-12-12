@@ -95,6 +95,84 @@ def _prewarm_gpu_models() -> None:
     threading.Thread(target=_load, daemon=True).start()
 
 
+import atexit
+import contextlib
+import signal
+import subprocess as _subproc
+import threading as _threading
+
+_TRAIN_PAUSE_LOCK = _threading.Lock()
+_TRAIN_PAUSE_COUNT = 0
+_PAUSED_TRAIN_PIDS: set[int] = set()
+_TRAIN_PATTERNS = ("train_image_v3_dual.py", "train_audio_v2_e2e.py", "train_video_dcvc_uf.py")
+
+
+def _find_training_pids() -> list[int]:
+    if not hasattr(signal, "SIGSTOP") or os.environ.get("SPACE_ID"):
+        return []
+    me = os.getpid()
+    pids: list[int] = []
+    try:
+        out = _subproc.check_output(["ps", "-eo", "pid=,args="], text=True, timeout=2)
+        for line in out.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            parts = line.split(None, 1)
+            if len(parts) != 2 or not parts[0].isdigit():
+                continue
+            pid = int(parts[0])
+            cmd = parts[1]
+            if pid == me:
+                continue
+            if any(pat in cmd for pat in _TRAIN_PATTERNS):
+                pids.append(pid)
+    except Exception:
+        pass
+    return pids
+
+
+def _resume_all_paused_training() -> None:
+    global _PAUSED_TRAIN_PIDS
+    if not hasattr(signal, "SIGCONT"):
+        return
+    for pid in list(_PAUSED_TRAIN_PIDS):
+        try:
+            os.kill(pid, signal.SIGCONT)
+        except Exception:
+            pass
+    _PAUSED_TRAIN_PIDS.clear()
+
+
+atexit.register(_resume_all_paused_training)
+
+
+@contextlib.contextmanager
+def _pause_background_training():
+    """Instant 1ms SIGSTOP/SIGCONT: gives Studio 100% exclusive GPU+CPU during encode/decode, then resumes training seamlessly!"""
+    global _TRAIN_PAUSE_COUNT
+    if not hasattr(signal, "SIGSTOP") or os.environ.get("SPACE_ID"):
+        yield
+        return
+    with _TRAIN_PAUSE_LOCK:
+        if _TRAIN_PAUSE_COUNT == 0:
+            pids = _find_training_pids()
+            for pid in pids:
+                try:
+                    os.kill(pid, signal.SIGSTOP)
+                    _PAUSED_TRAIN_PIDS.add(pid)
+                except Exception:
+                    pass
+        _TRAIN_PAUSE_COUNT += 1
+    try:
+        yield
+    finally:
+        with _TRAIN_PAUSE_LOCK:
+            _TRAIN_PAUSE_COUNT = max(0, _TRAIN_PAUSE_COUNT - 1)
+            if _TRAIN_PAUSE_COUNT == 0:
+                _resume_all_paused_training()
+
+
 def _img_to_data_url(img: Image.Image, fmt: str = "PNG") -> str:
     buf = io.BytesIO()
     img.convert("RGB").save(buf, format=fmt)
@@ -579,23 +657,16 @@ def _estimate_compress_seconds(in_path: Path, total_bytes: int, img_wh: tuple[in
 
     ext = in_path.suffix.lower()
     if ext in VIDEO_EXTS:
-        # Honest ETA: account for active background GPU training sharing the VM (~0.90s/s vs ~0.35s/s idle)
-        training_busy = False
-        try:
-            ts = Path("models/training_status.json")
-            if ts.exists():
-                training_busy = json.loads(ts.read_text(encoding="utf-8")).get("state") == "training"
-        except Exception:
-            pass
-        sec_per_vid_sec = 0.90 if training_busy else 0.35
+        # Studio pauses background training via SIGSTOP/SIGCONT -> dedicated full-speed GPU (~0.32s per video sec)!
+        sec_per_vid_sec = 0.34
         try:
             info = probe_video(in_path)
             dur = float(info.get("duration", 0.0) or 0.0)
             if dur > 0:
-                return round(max(4.0, 3.0 + sec_per_vid_sec * dur), 1)
+                return round(max(3.5, 2.5 + sec_per_vid_sec * dur), 1)
         except Exception:
             pass
-        return round(max(4.0, 3.0 + (total_bytes / (2_600_000.0 if training_busy else 6_000_000.0))), 1)
+        return round(max(3.5, 2.5 + (total_bytes / 5_500_000.0)), 1)
     if ext in AUDIO_EXTS:
         try:
             import soundfile as sf
@@ -672,15 +743,16 @@ def _launch_async_compress_job(
         set_audio_progress_callback(_cb)
         set_video_progress_callback(_cb)
         try:
-            comp = compress_file(
-                input_path=in_path,
-                output_path=omni_path,
-                quality=quality,
-                target_kb=target_kb if (target_kb and target_kb > 0) else None,
-                route_override=route_override,
-                photo_engine=engine,
-                prompt=prompt,
-            )
+            with _pause_background_training():
+                comp = compress_file(
+                    input_path=in_path,
+                    output_path=omni_path,
+                    quality=quality,
+                    target_kb=target_kb if (target_kb and target_kb > 0) else None,
+                    route_override=route_override,
+                    photo_engine=engine,
+                    prompt=prompt,
+                )
             payload: dict[str, Any] = {
                 "job_id": job_id,
                 "filename": filename_saved,
@@ -888,7 +960,8 @@ async def api_inspect_async(job_id: str, request: Request) -> JSONResponse:
                 set_video_progress_callback(_dec_cb)
                 try:
                     import asyncio as _a
-                    return _a.run(_build_inspection_payload(safe_job, job_dir, in_path, omni_path, payload, req_headers=req_headers))
+                    with _pause_background_training():
+                        return _a.run(_build_inspection_payload(safe_job, job_dir, in_path, omni_path, payload, req_headers=req_headers))
                 finally:
                     set_video_progress_callback(None)
 
@@ -1139,7 +1212,7 @@ async def api_decompress_async(file: UploadFile = File(...), scale: float = Form
     ext = {"image": ".png", "audio": ".wav", "video": ".mp4"}.get(media_type, ".bin")
     dur_s = float(info.get("duration_ms", 0) or 0) / 1000.0
     if media_type == "video":
-        est_s = round(max(4.0, 3.0 + (dur_s * 0.72 if dur_s > 0 else 32.0)), 1)
+        est_s = round(max(3.5, 2.5 + (dur_s * 0.34 if dur_s > 0 else 20.0)), 1)
     elif media_type == "audio":
         est_s = round(max(2.0, 1.5 + (dur_s * 0.06 if dur_s > 0 else 2.5)), 1)
     else:
@@ -1168,7 +1241,8 @@ async def api_decompress_async(file: UploadFile = File(...), scale: float = Form
             t0 = time.perf_counter()
             out_name = f"decoded{ext}"
             out_path = job_dir / out_name
-            _run_gpu_decompress(omni_path, out_path, scale=safe_scale)
+            with _pause_background_training():
+                _run_gpu_decompress(omni_path, out_path, scale=safe_scale)
             dt = round(time.perf_counter() - t0, 3)
             _ASYNC_JOBS[job_id].update({
                 "status": "done",

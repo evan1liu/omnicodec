@@ -539,9 +539,12 @@ function makeUnifiedProgress(f, estCompSec, mode = 'compress') {
     let rem = 1.0;
 
     if (st.phase === 'upload') {
-      const fUp = Math.max(0, Math.min(1, st.upFrac));
-      frac = fUp * wUp;
-      const upRem = fUp > 0.08 && phSec > 0.25 ? ((1 - fUp) / fUp) * phSec : st.upEst * (1 - fUp);
+      // On localhost proxy (127.0.0.1), browser->proxy hits 100% in ~0.1s while proxy->cloud still streams chunks!
+      // Blend browser upload bytes with linear cloud-upload estimate so upload doesn't teleport to compress before cloud starts.
+      const estUpFrac = Math.min(0.95, phSec / Math.max(0.5, st.upEst));
+      const fUp = st.upFrac >= 0.995 ? estUpFrac : Math.min(st.upFrac, Math.max(estUpFrac, st.upFrac * 0.5));
+      frac = Math.max(0, Math.min(0.98, fUp)) * wUp;
+      const upRem = Math.max(0.2, st.upEst - phSec);
       rem = upRem + st.compEst + st.decEst + st.dlEst;
     } else if (st.phase === 'compress') {
       let cFrac, cRem;
@@ -598,12 +601,6 @@ function makeUnifiedProgress(f, estCompSec, mode = 'compress') {
     start() { stopEstTimer(); render(); estTimer = setInterval(render, 200); },
     onUpload(loaded, total) {
       st.upFrac = total > 0 ? Math.min(1, loaded / total) : 0;
-      if (st.upFrac >= 0.995 && st.phase === 'upload') {
-        st.phase = isRestore ? 'decode' : 'compress';
-        st.phaseT0 = performance.now();
-        st.srvHasPct = false;
-        st.srvPct = 0;
-      }
       render();
     },
     enterCompress() {
@@ -837,7 +834,8 @@ async function runCompress(f) {
       try {
         const start = await xhrPost('/api/compress_async', compressForm(f), 'json',
           (l, t) => up.onUpload(l, t),
-          () => up.enterCompress());
+          null);
+        up.enterCompress();
         if (start.response && Number(start.response.estimated_seconds) > 0) {
           up.updateServer({ estimated_seconds: Number(start.response.estimated_seconds) });
         }
@@ -1056,7 +1054,8 @@ async function runDecompress(f, scale = 1) {
       try {
         const start = await xhrPost('/api/decompress_async', fd, 'json',
           (l, t) => up.onUpload(l, t),
-          () => up.enterDecode(f.size > 1_000_000 ? 45 : 4));
+          null);
+        up.enterDecode(Number((start.response && start.response.estimated_seconds) || (f.size > 1_000_000 ? 30 : 4)));
         if (start.response && start.response.job_id) {
           if (Number(start.response.estimated_seconds) > 0) up.updateServer({ estimated_seconds: Number(start.response.estimated_seconds) });
           asyncResult = await pollJob(start.response.job_id, run, up);
