@@ -726,10 +726,35 @@ def run_audio_audit(target_clips: int = 600) -> dict[str, Any]:
             sf.write(str(wp), np.clip(w, -1.0, 1.0), sr_a, subtype="PCM_16")
             pool.append(("librispeech", wp))
             cnt_s += 1
-            if cnt_s >= 140:
+            if cnt_s >= 100:
                 break
     except Exception as e:
         print(f"  [LibriSpeech note] {e}", flush=True)
+
+    # 3B. Everyday Corporate Meetings (AMI sdm/ihm) + Phone Calls (MINDS-14) — Rule R195!
+    for cat, repo, cfg, sp, lim in [
+        ("ami_meeting", "edinburghcstr/ami", "sdm", "validation", 40),
+        ("minds14_phone", "PolyAI/minds14", "en-US", "train", 30),
+    ]:
+        try:
+            from datasets import load_dataset
+            ds_m = load_dataset(repo, cfg, split=sp, streaming=True)
+            cnt_m = 0
+            for ex in ds_m:
+                got = _unpack_hf_audio(ex.get("audio"))
+                if got is None:
+                    continue
+                arr, sr_a = got
+                if len(arr) < sr_a * 2:
+                    continue
+                wp = td / f"{cat}_{cnt_m:03d}.wav"
+                sf.write(str(wp), np.clip(arr[: sr_a * 4], -1.0, 1.0), sr_a, subtype="PCM_16")
+                pool.append((cat, wp))
+                cnt_m += 1
+                if cnt_m >= lim:
+                    break
+        except Exception as e:
+            print(f"  [{cat} note] {e}", flush=True)
 
     # 4. Extreme Real-World Audio Stress (wide hard-panned stereo, pure tones/DTMF/chiptune, silence floor, clipped, sharp bell/drum transients, speech-over-music)
     rng = np.random.default_rng(777)
