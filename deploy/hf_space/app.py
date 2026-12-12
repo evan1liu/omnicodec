@@ -66,7 +66,7 @@ _ensure_weights()
 
 import omnicodec.server.app as studio_srv  # noqa: E402
 from omnicodec.container import OmniContainer, OmniRoute  # noqa: E402
-from omnicodec.engine import CompressionResult  # noqa: E402
+from omnicodec.engine import CompressResult  # noqa: E402
 from omnicodec.router import AUDIO_EXTS, VIDEO_EXTS  # noqa: E402
 
 
@@ -194,7 +194,7 @@ def _hf_compress_request(
     route_override: str | None,
     engine: str,
     prompt: str,
-) -> tuple[CompressionResult, float]:
+) -> tuple[CompressResult, float]:
     res = _call_local_gradio_zero(
         "compress_job",
         {
@@ -209,7 +209,8 @@ def _hf_compress_request(
         },
         req_headers,
     )
-    comp = CompressionResult(
+    comp = CompressResult(
+        input_path=in_path,
         output_path=omni_path,
         media_type=res["media_type"],
         route=OmniRoute[res["route"]],
