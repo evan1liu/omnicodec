@@ -844,6 +844,48 @@ async def api_inspect_job(job_id: str, request: Request) -> JSONResponse:
     return JSONResponse(full_payload)
 
 
+@app.post("/api/inspect_async/{job_id}")
+async def api_inspect_async(job_id: str, request: Request) -> JSONResponse:
+    """Non-blocking Stage 2 preview/decode so long 4K videos never hit Cloudflare's 100s HTTP 524 timeout!"""
+    if os.environ.get("SPACE_ID"):
+        raise HTTPException(status_code=404, detail="Use /api/inspect on ZeroGPU")
+    safe_job = Path(job_id).name
+    job_dir = SESSION_DIR / safe_job
+    meta_path = job_dir / "meta.json"
+    if not meta_path.exists():
+        raise HTTPException(status_code=404, detail="Compression session not found or expired")
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    in_path = job_dir / meta["in_name"]
+    omni_path = job_dir / meta["omni_name"]
+    payload = dict(meta["payload"])
+    req_headers = dict(request.headers)
+
+    insp_id = f"insp_{safe_job}_{uuid.uuid4().hex[:6]}"
+    est_s = max(2.0, float(payload.get("encode_seconds", 4.0)) * 0.75)
+    _ASYNC_JOBS[insp_id] = {
+        "status": "running",
+        "pct": 0.0,
+        "has_exact_pct": False,
+        "estimated_seconds": est_s,
+        "message": "Restoring preview…",
+        "started_at": time.time(),
+        "result": None,
+        "error": None,
+    }
+
+    async def _run() -> None:
+        try:
+            full_payload = await _build_inspection_payload(safe_job, job_dir, in_path, omni_path, payload, req_headers=req_headers)
+            _ASYNC_JOBS[insp_id].update({"status": "done", "pct": 100.0, "message": "Done", "result": full_payload})
+        except Exception as exc:
+            _ASYNC_JOBS[insp_id].update({"status": "error", "error": str(exc)})
+
+    import asyncio as _asyncio
+
+    _asyncio.create_task(_run())
+    return JSONResponse({"job_id": insp_id, "status": "running", "estimated_seconds": est_s})
+
+
 def _inspect_image_sync(
     job_id: str,
     job_dir: Path,

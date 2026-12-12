@@ -904,15 +904,27 @@ async function runInspect(run, encodedPayload, up) {
     });
   }
   try {
-    let r = null, lastErr = null;
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try { r = await fetch(`/api/inspect/${encodeURIComponent(jobId)}`, { method: 'POST' }); lastErr = null; break; }
-      catch (netErr) { lastErr = netErr; if (attempt === 0) await new Promise(res => setTimeout(res, 1200)); }
+    let d = null;
+    if (S.supportsAsync !== false) {
+      const sr = await fetch(`/api/inspect_async/${encodeURIComponent(jobId)}`, { method: 'POST' });
+      if (sr.ok) {
+        const sj = await sr.json();
+        if (sj && sj.job_id) d = await pollJob(sj.job_id, run, null);
+      } else if (sr.status !== 404 && sr.status !== 405) {
+        throw await readErr(sr);
+      }
     }
-    if (lastErr) throw new Error('Lost connection to the server while preparing the comparison.');
-    if (!r.ok) throw await readErr(r);
-    const d = await r.json();
-    if (run !== S.run) return;
+    if (!d) {
+      let r = null, lastErr = null;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try { r = await fetch(`/api/inspect/${encodeURIComponent(jobId)}`, { method: 'POST' }); lastErr = null; break; }
+        catch (netErr) { lastErr = netErr; if (attempt === 0) await new Promise(res => setTimeout(res, 1200)); }
+      }
+      if (lastErr) throw new Error('Lost connection to the server while preparing the comparison.');
+      if (!r.ok) throw await readErr(r);
+      d = await r.json();
+    }
+    if (run !== S.run || !d) return;
     await renderCompared(d);
     hideProg();
   } catch (e) {
