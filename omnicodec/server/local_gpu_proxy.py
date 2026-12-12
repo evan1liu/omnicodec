@@ -37,7 +37,8 @@ from omnicodec.server.app import STATIC_DIR, api_models_status
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TUNNEL_PORT = 8001
-UPSTREAM = f"http://127.0.0.1:{TUNNEL_PORT}"
+DIRECT_UPSTREAM = os.environ.get("OMNI_DIRECT_UPSTREAM_URL", "").strip().rstrip("/")
+UPSTREAM = DIRECT_UPSTREAM or f"http://127.0.0.1:{TUNNEL_PORT}"
 SSH_KEY = Path.home() / ".ssh" / "badger_oracle"
 SSH_PUB = Path.home() / ".ssh" / "badger_oracle.pub"
 STUDIO_CTL = "/tmp/omni_studio_ctl"
@@ -66,6 +67,8 @@ _CF_LOCK = threading.Lock()
 def _discover_cf_url_sync(force: bool = False) -> str | None:
     """Discover or start a direct cloudflared HTTP/2 tunnel on omni-train (15-20x faster than Colab SSH WebSocket!)."""
     global _CF_URL, _CF_CHECKED_AT
+    if DIRECT_UPSTREAM.startswith("https://"):
+        return DIRECT_UPSTREAM
     now = time.time()
     with _CF_LOCK:
         if not force and _CF_URL and (now - _CF_CHECKED_AT) < 120.0:
