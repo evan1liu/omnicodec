@@ -42,7 +42,7 @@ OUT_CKPT = Path("models/omni_audio_v2_dac44k.pt")
 
 def prepare_wav_corpus(max_clips: int = 10000, clip_sec: float = 2.0) -> tuple[list[np.ndarray], list[Path]]:
     """Cache diverse 44.1 kHz raw audio clips (speech, ocean/nature/SFX, music, speech-over-music) for fast E2E training."""
-    cache_file = WAV_CACHE_DIR / f"clips_44k_{max_clips}.npy"
+    cache_file = WAV_CACHE_DIR / f"clips_44k_everyday_{max_clips}.npy"
     val_paths = sorted(p for p in Path("demo_stocks/audio").glob("*.wav") if not p.name.startswith("._"))
     if cache_file.exists():
         arr = np.load(cache_file, allow_pickle=False)
@@ -97,9 +97,9 @@ def prepare_wav_corpus(max_clips: int = 10000, clip_sec: float = 2.0) -> tuple[l
             return arr.astype(np.float32), int(sm.sample_rate)
         return None
 
-    # 1. Real Uncompressed Studio Master Music (MUSDB18-HQ 44.1 kHz stems & mixes!)
+    # 1. Real Uncompressed Studio Master Music (MUSDB18-HQ 44.1 kHz stems & mixes — 20%)
     if max_clips >= 15000:
-        mus_cap = int(max_clips * 0.25)
+        mus_cap = int(max_clips * 0.20)
         try:
             ds = load_dataset("danjacobellis/musdb18HQ", split="train", streaming=True)
             for ex in ds:
@@ -112,8 +112,8 @@ def prepare_wav_corpus(max_clips: int = 10000, clip_sec: float = 2.0) -> tuple[l
             print(f"  [MUSDB18-HQ note] {e}", flush=True)
         print(f"    After MUSDB18-HQ studio masters: {len(clips)}", flush=True)
 
-        # 2. Full-Bandwidth Modern Music (JamendoMaxCaps — electronic, pop, rock, orchestral, hip-hop!)
-        jam_cap = int(max_clips * 0.55)
+        # 2. Full-Bandwidth Modern Music (JamendoMaxCaps — +22%, cumulative 42%)
+        jam_cap = int(max_clips * 0.42)
         try:
             ds = load_dataset("amaai-lab/JamendoMaxCaps", split="train", streaming=True)
             for ex in ds:
@@ -126,9 +126,9 @@ def prepare_wav_corpus(max_clips: int = 10000, clip_sec: float = 2.0) -> tuple[l
             print(f"  [JamendoMaxCaps note] {e}", flush=True)
         print(f"    After JamendoMaxCaps real music: {len(clips)}", flush=True)
 
-    # 3. Diverse Human Speech (LibriSpeech clean + other)
+    # 3. Clean & Everyday Human Speech (LibriSpeech clean + other — +16%, cumulative 58%)
     sp_start = len(clips)
-    sp_cap = int(max_clips * (0.78 if max_clips >= 15000 else 0.40))
+    sp_cap = int(max_clips * (0.58 if max_clips >= 15000 else 0.35))
     for cfg, spl in [("clean", "train.100"), ("other", "train.500")]:
         if len(clips) >= sp_cap:
             break
@@ -144,8 +144,43 @@ def prepare_wav_corpus(max_clips: int = 10000, clip_sec: float = 2.0) -> tuple[l
             print(f"  [LibriSpeech {cfg} note] {e}", flush=True)
     print(f"    After LibriSpeech clips cached: {len(clips)}", flush=True)
 
-    # 4. Nature / Ocean / Rain / Animals / Applause / Drums / SFX (ESC-50)
-    esc_cap = int(max_clips * (0.88 if max_clips >= 15000 else 0.78))
+    # 3B. Real Corporate Conference Rooms & Zoom/Teams Meeting Audio (AMI sdm + ihm — Rule R195!) — +14% (cum 72%)
+    ami_cap = int(max_clips * (0.72 if max_clips >= 15000 else 0.52))
+    for cfg in ("sdm", "ihm"):
+        if len(clips) >= ami_cap:
+            break
+        sub_cap = int(max_clips * 0.65) if (cfg == "sdm" and max_clips >= 15000) else ami_cap
+        try:
+            ds = load_dataset("edinburghcstr/ami", cfg, split="train", streaming=True)
+            for ex in ds:
+                got = _unpack_hf_audio(ex.get("audio"))
+                if got is not None:
+                    _add(got[0], got[1], sub_cap)
+                if len(clips) >= sub_cap:
+                    break
+        except Exception as e:
+            print(f"  [AMI {cfg} note] {e}", flush=True)
+    print(f"    After AMI real corporate meetings (sdm+ihm): {len(clips)}", flush=True)
+
+    # 3C. Everyday Telephone / Voice-Note / Customer-Call Audio (MINDS-14 developed-country locales — Rule R195!) — +8% (cum 80%)
+    phone_cap = int(max_clips * (0.80 if max_clips >= 15000 else 0.62))
+    for lang_cfg in ("en-US", "en-GB", "de-DE", "fr-FR", "ko-KR", "zh-CN", "es-ES", "it-IT"):
+        if len(clips) >= phone_cap:
+            break
+        try:
+            ds = load_dataset("PolyAI/minds14", lang_cfg, split="train", streaming=True)
+            for ex in ds:
+                got = _unpack_hf_audio(ex.get("audio"))
+                if got is not None:
+                    _add(got[0], got[1], phone_cap)
+                if len(clips) >= phone_cap:
+                    break
+        except Exception as e:
+            print(f"  [MINDS-14 {lang_cfg} note] {e}", flush=True)
+    print(f"    After MINDS-14 everyday phone/voice-call clips: {len(clips)}", flush=True)
+
+    # 4. Everyday Environmental / Office / Urban / Nature / Foley / Drums SFX (ESC-50 — +10%, cum 90%)
+    esc_cap = int(max_clips * (0.90 if max_clips >= 15000 else 0.78))
     try:
         ds = load_dataset("ashraq/esc50", split="train", streaming=True)
         for ex in ds:
@@ -156,9 +191,9 @@ def prepare_wav_corpus(max_clips: int = 10000, clip_sec: float = 2.0) -> tuple[l
                 break
     except Exception as e:
         print(f"  [ESC-50 note] {e}", flush=True)
-    print(f"    After ESC-50 clips cached: {len(clips)}", flush=True)
+    print(f"    After ESC-50 everyday SFX clips cached: {len(clips)}", flush=True)
 
-    # 5. Local Stock Music + Hybrid Speech-Over-Music Mixes!
+    # 5. Local Stock Music + Realistic Hybrid Speech/Meeting-Over-Music/Ambience Mixes (fills cleanly to 100%)
     mu_cap = int(max_clips * 0.91)
     for p in list(Path("demo_stocks/audio").glob("*.wav")) + list(Path("train_cache_dac44k").glob("*.ogg")) + list(Path("train_cache_dac44k").glob("*.wav")):
         if p.name.startswith("._"):
@@ -168,14 +203,13 @@ def prepare_wav_corpus(max_clips: int = 10000, clip_sec: float = 2.0) -> tuple[l
             _add(w, 44100, mu_cap)
         except Exception:
             pass
-    # Synthesize real hybrid speech-over-music / speech-over-ambience mixes (key real-world movie/podcast case!)
     rng = np.random.default_rng(2026)
     if len(clips) > 200:
-        n_hyb = min(int(max_clips * 0.08), max(0, max_clips - len(clips)))
+        n_hyb = max(0, max_clips - len(clips))
         for _ in range(n_hyb):
-            a = clips[int(rng.integers(sp_start, max(sp_start + 1, min(len(clips), sp_cap))))]
+            a = clips[int(rng.integers(sp_start, max(sp_start + 1, min(len(clips), phone_cap))))]
             b = clips[int(rng.integers(0, max(1, sp_start if sp_start > 50 else len(clips))))]
-            alpha = float(rng.uniform(0.35, 0.70))
+            alpha = float(rng.uniform(0.35, 0.75))
             mix = np.clip(a * alpha + b * (1.0 - alpha), -0.92, 0.92).astype(np.float32)
             clips.append(mix)
 

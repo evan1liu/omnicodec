@@ -152,8 +152,186 @@ def _extract_vimeo_triplets(out_dir: Path, target_clips: int = 8000) -> list[Pat
     return existing
 
 
+def _extract_7frame_clips_from_mp4_path(
+    mp4_path: Path,
+    out_dir: Path,
+    saved: int,
+    target_clips: int,
+    seq_len: int = 7,
+    crop_min: int = 256,
+    max_windows: int = 3,
+    preserve_sharp_ui: bool = False,
+) -> int:
+    """Decode up to `max_windows` crisp 7-frame sequences from any real MP4/MOV/WebM file."""
+    cap = cv2.VideoCapture(str(mp4_path))
+    n_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    if n_frames < seq_len + 2:
+        # Fallback: scan frames directly when container header lacks frame count
+        raw_frs: list[np.ndarray] = []
+        while len(raw_frs) < 240:
+            ok, bgr = cap.read()
+            if not ok or bgr is None:
+                break
+            raw_frs.append(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+        cap.release()
+        if len(raw_frs) < seq_len:
+            return saved
+        starts = sorted(set([0, len(raw_frs) // 3, max(0, len(raw_frs) - seq_len)]))[:max_windows]
+        for s0 in starts:
+            if saved >= target_clips:
+                break
+            win = raw_frs[s0 : s0 + seq_len]
+            if len(win) < seq_len:
+                continue
+            frames_list = []
+            for arr in win:
+                h, w = arr.shape[:2]
+                if min(h, w) < crop_min:
+                    sc = float(crop_min) / float(max(1, min(h, w)))
+                    arr = cv2.resize(arr, (max(crop_min, int(w * sc)), max(crop_min, int(h * sc))), interpolation=cv2.INTER_AREA)
+                elif max(h, w) > (768 if preserve_sharp_ui else 512):
+                    cap_side = 768.0 if preserve_sharp_ui else 512.0
+                    sc = cap_side / float(max(h, w))
+                    arr = cv2.resize(arr, (max(crop_min, int(w * sc)), max(crop_min, int(h * sc))), interpolation=cv2.INTER_AREA)
+                frames_list.append(arr)
+            np.savez(out_dir / f"clip_{saved:05d}.npz", frames=np.stack(frames_list, axis=0))
+            saved += 1
+        return saved
+
+    stride = max(1, (n_frames - seq_len) // max(1, max_windows))
+    starts = [min(n_frames - seq_len, i * stride) for i in range(max_windows)]
+    starts = sorted(set(starts))
+    for s0 in starts:
+        if saved >= target_clips:
+            break
+        cap.set(cv2.CAP_PROP_POS_FRAMES, s0)
+        frames_list = []
+        for _ in range(seq_len):
+            ok, bgr = cap.read()
+            if not ok or bgr is None:
+                break
+            arr = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+            h, w = arr.shape[:2]
+            if min(h, w) < crop_min:
+                sc = float(crop_min) / float(max(1, min(h, w)))
+                arr = cv2.resize(arr, (max(crop_min, int(w * sc)), max(crop_min, int(h * sc))), interpolation=cv2.INTER_AREA)
+            elif max(h, w) > (768 if preserve_sharp_ui else 512):
+                cap_side = 768.0 if preserve_sharp_ui else 512.0
+                sc = cap_side / float(max(h, w))
+                arr = cv2.resize(arr, (max(crop_min, int(w * sc)), max(crop_min, int(h * sc))), interpolation=cv2.INTER_AREA)
+            frames_list.append(arr)
+        if len(frames_list) == seq_len:
+            np.savez(out_dir / f"clip_{saved:05d}.npz", frames=np.stack(frames_list, axis=0))
+            saved += 1
+    cap.release()
+    return saved
+
+
+def _extract_7frame_clips_from_hf_video_tars(
+    repo_id: str,
+    tar_paths: list[str],
+    out_dir: Path,
+    target_clips: int = 2500,
+    seq_len: int = 7,
+    crop_min: int = 256,
+) -> list[Path]:
+    """Download & unpack everyday non-cinema YouTube/phone/tutorial/gaming/animation tars (Rule R195)."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    existing = sorted(out_dir.glob("*.npz"))
+    if len(existing) >= int(target_clips * 0.85):
+        print(f"    {out_dir.name:22s}: {len(existing)} cached 7-frame everyday clips", flush=True)
+        return existing
+
+    import tarfile
+    import tempfile
+    from huggingface_hub import hf_hub_download
+
+    print(f">>> Caching everyday real-world videos from {repo_id} ({len(tar_paths)} archives, target={target_clips} clips)...", flush=True)
+    saved = len(existing)
+    for tp in tar_paths:
+        if saved >= target_clips:
+            break
+        try:
+            local_tar = hf_hub_download(repo_id=repo_id, filename=tp, repo_type="dataset")
+            with tempfile.TemporaryDirectory(prefix="omni_vidtar_") as td, tarfile.open(local_tar, "r:*") as tf:
+                members = [m for m in tf.getmembers() if m.isfile() and m.name.lower().endswith((".mp4", ".mkv", ".webm", ".mov"))]
+                random.Random(2026).shuffle(members)
+                for m in members:
+                    if saved >= target_clips:
+                        break
+                    try:
+                        fobj = tf.extractfile(m)
+                        if fobj is None:
+                            continue
+                        mp = Path(td) / f"v_{saved}.mp4"
+                        mp.write_bytes(fobj.read())
+                        prev = saved
+                        saved = _extract_7frame_clips_from_mp4_path(mp, out_dir, saved, target_clips, seq_len=seq_len, crop_min=crop_min, max_windows=2)
+                        mp.unlink(missing_ok=True)
+                        if saved // 250 > prev // 250:
+                            print(f"      [{out_dir.name}] cached {saved}/{target_clips} real everyday 7-frame clips...", flush=True)
+                    except Exception:
+                        continue
+            Path(local_tar).unlink(missing_ok=True)
+        except Exception as e:
+            print(f"    [{repo_id}:{tp} note] {e}", flush=True)
+    existing = sorted(out_dir.glob("*.npz"))
+    print(f"    {out_dir.name:22s}: {len(existing)} cached 7-frame everyday clips", flush=True)
+    return existing
+
+
+def _extract_7frame_clips_from_screen_recording_repos(
+    repos: list[str],
+    out_dir: Path,
+    target_clips: int = 800,
+    seq_len: int = 7,
+    crop_min: int = 256,
+) -> list[Path]:
+    """Download real desktop & mobile app screen recordings (Chrome/web/apps — Rule R195!)."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    existing = sorted(out_dir.glob("*.npz"))
+    if len(existing) >= int(target_clips * 0.80):
+        print(f"    {out_dir.name:22s}: {len(existing)} cached real screen-recording clips", flush=True)
+        return existing
+
+    from huggingface_hub import HfApi, hf_hub_download
+
+    api = HfApi()
+    saved = len(existing)
+    print(f">>> Caching REAL desktop & mobile screen recordings from {len(repos)} repos (target={target_clips} clips)...", flush=True)
+    for repo in repos:
+        if saved >= target_clips:
+            break
+        try:
+            mp4s = [
+                f for f in api.list_repo_files(repo, repo_type="dataset")
+                if f.lower().endswith((".mp4", ".mov", ".webm", ".mkv"))
+            ]
+            for fn in mp4s:
+                if saved >= target_clips:
+                    break
+                try:
+                    lp = Path(hf_hub_download(repo_id=repo, filename=fn, repo_type="dataset"))
+                    saved = _extract_7frame_clips_from_mp4_path(
+                        lp, out_dir, saved, target_clips, seq_len=seq_len, crop_min=crop_min,
+                        max_windows=24, preserve_sharp_ui=True,
+                    )
+                except Exception:
+                    continue
+        except Exception as e:
+            print(f"    [{repo} screen-rec note] {e}", flush=True)
+    existing = sorted(out_dir.glob("*.npz"))
+    print(f"    {out_dir.name:22s}: {len(existing)} cached real screen-recording clips", flush=True)
+    return existing
+
+
 def prepare_video_corpus(scaled_vid: bool = True, crop: int = 256) -> tuple[list[Path], list[Path], list[np.ndarray], list[list[np.ndarray]]]:
-    """Build real-world cinematography corpus + held-out MP4 eval sequences."""
+    """Build true developed-country everyday device video corpus (Rule R195):
+      - Everyday YouTube / tutorials / vlogs / gaming / animation (LLaVA-Video-178K YouTube)
+      - Everyday handheld smartphone / home / first-person Ego4D (LLaVA-Video-178K Academic & NExT-QA)
+      - REAL desktop & mobile app screen recordings (Chrome/web/apps)
+      - Crisp general camera video & motion triplets (Open-Sora Pexels + Pexels + Vimeo-90k)
+    """
     # Held-out real MP4 evaluation clips
     real_vids: list[list[np.ndarray]] = []
     for vdir in [Path("demo_stocks/video"), Path("demo_stocks/adversarial/video")]:
@@ -175,11 +353,50 @@ def prepare_video_corpus(scaled_vid: bool = True, crop: int = 256) -> tuple[list
     clips_3f: list[Path] = []
     if scaled_vid:
         VIDEO_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        clips_7f.extend(_extract_7frame_clips_from_hf_video("zengxianyu/open-sora-pexels-subset", "mp4", VIDEO_CACHE_DIR / "opensora_pexels", target_clips=2500))
-        clips_7f.extend(_extract_7frame_clips_from_hf_video("minh132/pexels-videos", "video", VIDEO_CACHE_DIR / "pexels_videos", target_clips=1500))
-        clips_3f.extend(_extract_vimeo_triplets(VIDEO_CACHE_DIR / "vimeo90k_triplets", target_clips=9000))
+        # 1. Everyday YouTube / tutorials / talking heads / vlogs / gaming / animation (Rule R195)
+        clips_7f.extend(
+            _extract_7frame_clips_from_hf_video_tars(
+                "lmms-lab/LLaVA-Video-178K",
+                [
+                    "0_30_s_youtube_v0_1/0_30_s_youtube_v0_1_videos_1.tar.gz",
+                    "0_30_s_youtube_v0_1/0_30_s_youtube_v0_1_videos_2.tar.gz",
+                    "30_60_s_youtube_v0_1/30_60_s_youtube_v0_1_videos_1.tar.gz",
+                ],
+                VIDEO_CACHE_DIR / "llava_youtube_everyday",
+                target_clips=2500,
+            )
+        )
+        # 2. Everyday handheld smartphone / home / first-person Ego4D / indoor-outdoor life (Rule R195)
+        clips_7f.extend(
+            _extract_7frame_clips_from_hf_video_tars(
+                "lmms-lab/LLaVA-Video-178K",
+                [
+                    "0_30_s_nextqa/0_30_s_nextqa_videos_1.tar.gz",
+                    "0_30_s_academic_v0_1/0_30_s_academic_v0_1_videos_1.tar.gz",
+                    "0_30_s_activitynetqa/0_30_s_activitynetqa_videos_1.tar.gz",
+                ],
+                VIDEO_CACHE_DIR / "llava_handheld_everyday",
+                target_clips=2000,
+            )
+        )
+        # 3. REAL desktop & mobile app screen recordings (Chrome/web UI/apps — Rule R195!)
+        clips_7f.extend(
+            _extract_7frame_clips_from_screen_recording_repos(
+                [
+                    "HumynLabs/flight-booking-screen-recording",
+                    "vvijwal/Quick_Commerce_Grocery_App_Screen_Recording_Dataset",
+                    "ijlewis/Food_Delivery_App_Screen_Recording_Dataset",
+                ],
+                VIDEO_CACHE_DIR / "real_screen_recordings",
+                target_clips=800,
+            )
+        )
+        # 4. Crisp high-res camera footage & motion triplets (balanced share, NOT cinema-only!)
+        clips_7f.extend(_extract_7frame_clips_from_hf_video("zengxianyu/open-sora-pexels-subset", "mp4", VIDEO_CACHE_DIR / "opensora_pexels", target_clips=1800))
+        clips_7f.extend(_extract_7frame_clips_from_hf_video("minh132/pexels-videos", "video", VIDEO_CACHE_DIR / "pexels_videos", target_clips=1000))
+        clips_3f.extend(_extract_vimeo_triplets(VIDEO_CACHE_DIR / "vimeo90k_triplets", target_clips=7000))
 
-    # Real UI/document/photo scenes (15% of training batches so screen-scrolling & slides ALSO compress sharply!)
+    # Real UI/document/photo scrolling scenes (ensures crisp text-scroll & slide decks even when disk-limited)
     photo_pool: list[np.ndarray] = []
     for pdir in [
         Path("train_cache_photo/real_multidomain/ui_wave"),
@@ -207,7 +424,8 @@ def prepare_video_corpus(scaled_vid: bool = True, crop: int = 256) -> tuple[list
             break
 
     print(
-        f">>> FINAL VIDEO CORPUS: {len(clips_7f)} real 7-frame Pexels/OpenSora cinema clips + "
+        f">>> FINAL EVERYDAY VIDEO CORPUS (Rule R195): {len(clips_7f)} real 7-frame everyday clips "
+        f"(YouTube/tutorials/vlogs/gaming + handheld phone/Ego4D + REAL desktop/mobile screen recordings + Pexels) + "
         f"{len(clips_3f)} real Vimeo-90k triplets + {len(photo_pool)} UI/photo scroll scenes + "
         f"{len(real_vids)} held-out MP4 eval videos!",
         flush=True,
