@@ -266,14 +266,45 @@ class OmniAudioPredictorV4(nn.Module):
         logits = torch.stack([self.depth_heads[k](d_x[:, k, :]) for k in range(nq)], dim=1)  # (BT, nq, V)
         return logits.reshape(b, t, nq, self.vocab_size)
 
-    def forward_loss(self, codes_bt: torch.Tensor) -> tuple[torch.Tensor, float]:
-        """Exact causal cross-entropy -> bits/sec = exact Shannon compressed bitrate!"""
+    def forward_loss(
+        self,
+        codes_bt: torch.Tensor,
+        *,
+        mask_repeated_silence: bool = True,
+        label_smoothing: float = 0.02,
+    ) -> tuple[torch.Tensor, float]:
+        """Exact causal cross-entropy on active non-silence frames -> real Shannon compressed bitrate!"""
         h_t = self.forward_temporal(codes_bt)
         logits = self.forward_depth_logits(h_t, codes_bt)  # (B, T, nq, V)
         targets = codes_bt.permute(0, 2, 1).contiguous()  # (B, T, nq)
-        ce = F.cross_entropy(logits.reshape(-1, self.vocab_size), targets.reshape(-1))
-        # Exact theoretical kbps = bits/token * nq * 12.5 Hz / 1000
-        bits_per_token = float(ce.detach().item()) / math.log(2.0)
+        if mask_repeated_silence and targets.shape[1] > 4 and targets.shape[2] >= 3:
+            # Mask repeated constant silence-pad frames so predictor learns real music & speech (not zero-padding!)
+            same_prev = (targets[:, 1:, :3] == targets[:, :-1, :3]).all(dim=-1)
+            active = torch.ones((targets.shape[0], targets.shape[1]), device=targets.device, dtype=torch.bool)
+            active[:, 1:] = ~same_prev
+            if float(active.float().mean().item()) < 0.25:
+                active = torch.ones_like(active)
+            per_tok = F.cross_entropy(
+                logits.reshape(-1, self.vocab_size),
+                targets.reshape(-1),
+                reduction="none",
+                label_smoothing=label_smoothing,
+            ).reshape(targets.shape)
+            ce = (per_tok * active.unsqueeze(-1).float()).sum() / (
+                active.float().sum().clamp(min=1.0) * float(targets.shape[2])
+            )
+            # Report unsmoothed true NLL Shannon kbps on active frames
+            with torch.no_grad():
+                raw_nll = F.cross_entropy(logits.reshape(-1, self.vocab_size), targets.reshape(-1), reduction="none").reshape(targets.shape)
+                true_ce = float((raw_nll * active.unsqueeze(-1).float()).sum().item() / (active.float().sum().clamp(min=1.0).item() * float(targets.shape[2])))
+        else:
+            ce = F.cross_entropy(
+                logits.reshape(-1, self.vocab_size),
+                targets.reshape(-1),
+                label_smoothing=label_smoothing,
+            )
+            true_ce = float(ce.detach().item())
+        bits_per_token = true_ce / math.log(2.0)
         kbps = bits_per_token * codes_bt.shape[1] * 12.5 / 1000.0
         return ce, kbps
 

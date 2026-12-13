@@ -520,8 +520,8 @@ def train_audio_v4_moss(
     )
     opt = torch.optim.AdamW(
         [
-            {"params": temp_params, "lr": lr * 0.5, "weight_decay": 1e-2},
-            {"params": depth_params, "lr": lr, "weight_decay": 1e-2},
+            {"params": temp_params, "lr": lr * 0.5, "weight_decay": 5e-2},
+            {"params": depth_params, "lr": lr, "weight_decay": 5e-2},
         ]
     )
 
