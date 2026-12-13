@@ -106,14 +106,13 @@ a{color:inherit}
 .notice .x:hover{color:var(--text);background:var(--s2)}
 
 /* Progress */
-.prog{padding:16px 18px;display:flex;flex-direction:column;gap:12px}
-.prog-row{display:flex;align-items:center;gap:12px}
+.prog{padding:16px 18px;display:flex;flex-direction:column;gap:12px}.prog-row{display:flex;align-items:center;gap:12px}
 .spin{width:14px;height:14px;border-radius:50%;border:1.5px solid rgba(255,255,255,.14);border-top-color:var(--text);animation:sp .75s linear infinite;flex:none}
 @keyframes sp{to{transform:rotate(360deg)}}
-.prog-txt{flex:1;min-width:0;display:flex;gap:10px;align-items:baseline;flex-wrap:wrap}
-.prog-txt b{font-weight:600;font-size:13.5px}
-.prog-txt span{color:var(--dim);font-size:12.5px}
-.prog-pct{font-size:12.5px;color:var(--muted)}
+.prog-txt{flex:1;min-width:0;display:flex;gap:10px;align-items:baseline;flex-wrap:wrap}.prog-txt b{font-weight:600;font-size:13.5px}.prog-txt span{color:var(--dim);font-size:12.5px}
+.prog-pct{font-size:12.5px;color:var(--muted)}.pstages{display:flex;flex-direction:column;gap:12px}.pstage{display:flex;flex-direction:column;gap:6px;transition:opacity .15s}.pstage.wait{opacity:.4}
+.pdot{width:14px;height:14px;border-radius:50%;flex:none;display:grid;place-items:center;font-size:9.5px;font-weight:700;line-height:1}.pdot.wait{border:1.5px solid rgba(255,255,255,.18)}.pdot.done{background:rgba(52,211,153,.16);color:var(--ok);border:1px solid rgba(52,211,153,.4)}
+.pstage.done .fill{background:var(--ok)}.pstage.done .prog-pct{color:var(--ok)}
 .track{height:3px;border-radius:99px;background:rgba(255,255,255,.07);overflow:hidden}
 .fill{height:100%;width:0;border-radius:99px;background:linear-gradient(90deg,var(--accent),var(--accent2));transition:width .2s ease}
 .fill.indet{width:30%;animation:indet 1.25s ease-in-out infinite}
@@ -293,12 +292,11 @@ tr:last-child td{border-bottom:0}
     </div>
 
     <div class="prog card hidden" id="prog">
-      <div class="prog-row">
-        <span class="spin"></span>
-        <div class="prog-txt"><b id="progT"></b><span id="progS"></span></div>
-        <span class="prog-pct num" id="progP"></span>
+      <div class="pstages hidden" id="progStages"></div>
+      <div id="progSingle" style="display:flex;flex-direction:column;gap:12px">
+        <div class="prog-row"><span class="spin"></span><div class="prog-txt"><b id="progT"></b><span id="progS"></span></div><span class="prog-pct num" id="progP"></span></div>
+        <div class="track"><div class="fill" id="progF"></div></div>
       </div>
-      <div class="track"><div class="fill" id="progF"></div></div>
     </div>
 
     <!-- Image -->
@@ -469,14 +467,11 @@ $('notice').addEventListener('click', e => {
 /* ================= Progress ================= */
 let progTimer = 0;
 function prog(title, sub = '', pct = null, indet = false) {
-  $('prog').classList.remove('hidden');
-  $('progT').textContent = title;
-  $('progS').textContent = sub;
+  $('prog').classList.remove('hidden'); $('progStages').classList.add('hidden'); $('progSingle').classList.remove('hidden');
+  $('progT').textContent = title; $('progS').textContent = sub;
   $('progP').textContent = pct == null || indet ? '' : `${Math.round(pct)}%`;
-  const f = $('progF');
-  f.classList.toggle('indet', !!indet);
-  if (!indet) f.style.width = `${Math.max(2, Math.min(100, pct ?? 0))}%`;
-  else f.style.width = '';
+  const f = $('progF'); f.classList.toggle('indet', !!indet);
+  f.style.width = indet ? '' : `${Math.max(2, Math.min(100, pct ?? 0))}%`;
 }
 function progTicker(title, subFn) {
   clearInterval(progTimer);
@@ -497,203 +492,95 @@ function estimateCompressSec(f, dim) {
     return Math.max(2.0, 1.5 + 0.85 * mp);
   }
   if (k === 'Audio') return Math.max(2.0, 1.5 + (f.size / 500000));
-  if (k === 'Video') return Math.max(5.0, 5.0 + (f.size / 2200000));
+  if (k === 'Video') return Math.max(4.0, 3.0 + (f.size / 12000000));
   return Math.max(2.0, 1.8 + (f.size / 600000));
 }
 let estTimer = 0;
 function stopEstTimer() { clearInterval(estTimer); estTimer = 0; }
 function makeUnifiedProgress(f, estCompSec, mode = 'compress') {
-  const isRestore = mode === 'restore';
-  const isVid = !isRestore && kindOf(f) === 'Video';
-  const fileBytes = Number((f && f.size) || 0);
-  const upEst = Math.max(0.3, fileBytes / 8e6);
-  const compEst = isRestore ? 0 : Math.max(1.5, estCompSec || 3.5);
-  const decEst = isRestore
-    ? Math.max(2.0, estCompSec || 20.0)
-    : (isVid ? Math.max(4.0, compEst * 0.80) : Math.max(1.0, Math.min(8.0, compEst * 0.45)));
+  const isRestore = mode === 'restore', isVid = !isRestore && kindOf(f) === 'Video', fileBytes = Number((f && f.size) || 0);
+  const upEst = Math.max(0.3, fileBytes / 8e6), compEst = isRestore ? 0 : Math.max(1.5, estCompSec || 3.5);
+  const decEst = isRestore ? Math.max(2.0, estCompSec || 12.0) : (isVid ? Math.max(3.5, compEst * 0.85) : Math.max(1.0, Math.min(8.0, compEst * 0.45)));
   const dlEst = isRestore ? 1.0 : (isVid ? 1.5 : Math.max(0.6, Math.min(4.0, compEst * 0.25)));
+  const stages = isRestore ? [['upload', 'Uploading'], ['decode', 'Decoding'], ['download', 'Downloading']]
+    : [['upload', 'Uploading'], ['compress', 'Encoding'], ['decode', 'Decoding'], ['download', 'Downloading']];
+  const order = stages.map(s => s[0]);
   const st = {
-    t0: performance.now(),
-    mode,
-    phase: 'upload', // upload | compress | decode | download
-    phaseT0: performance.now(),
-    upFrac: 0,
-    upLoaded: 0,
-    upTotal: fileBytes,
-    upReal: false,
-    upSpeedBps: 0,
-    dlFrac: 0,
-    dlLoaded: 0,
-    dlTotal: 0,
-    upEst,
-    compEst,
-    decEst,
-    dlEst,
-    srvHasPct: false,
-    srvPct: 0,
-    srvAt: performance.now(),
-    maxPct: 0,
-    lastRem: upEst + compEst + decEst + dlEst,
+    t0: performance.now(), mode, phase: 'upload', phaseT0: performance.now(),
+    upFrac: 0, upLoaded: 0, upTotal: fileBytes, upReal: false, upSpeedBps: 0,
+    dlFrac: 0, dlLoaded: 0, dlTotal: 0, dlSpeedBps: 0, upEst, compEst, decEst, dlEst,
+    srvHasPct: false, srvPct: 0, srvAt: performance.now(),
+    maxPct: { upload: 0, compress: 0, decode: 0, download: 0 }, doneSec: {}, doneSub: {},
+    lastRem: { upload: upEst, compress: compEst, decode: decEst, download: dlEst },
+  };
+  const host = $('progStages');
+  host.innerHTML = stages.map(([id, lbl]) => `<div class="pstage wait" data-st="${id}"><div class="prog-row"><span class="pdot wait" data-ic="${id}"></span><div class="prog-txt"><b>${lbl}</b><span data-sub="${id}">Waiting</span></div><span class="prog-pct num" data-pct="${id}">0%</span></div><div class="track"><div class="fill" data-fill="${id}" style="width:0%"></div></div></div>`).join('');
+  const markDone = (id) => {
+    if (st.doneSec[id] == null) st.doneSec[id] = Math.max(0.1, (performance.now() - st.phaseT0) / 1000);
+    st.maxPct[id] = 100;
+    st.doneSub[id] = id === 'upload' && st.upTotal > 0 ? `${fmtB(st.upTotal)} · ${fmtSec(st.doneSec[id])}`
+      : (id === 'download' && st.dlTotal > 0 ? `${fmtB(st.dlTotal)} · ${fmtSec(st.doneSec[id])}` : `Done in ${fmtSec(st.doneSec[id])}`);
   };
   const render = () => {
-    const now = performance.now();
-    const phSec = (now - st.phaseT0) / 1000;
-    // Honest visual phase allocation so uploading a large video visibly advances 0%->25% instead of freezing at 3%-4%!
-    const wUp = isRestore ? (fileBytes > 2e6 ? 0.15 : 0.05) : (fileBytes >= 10e6 ? 0.25 : 0.10);
-    const wDl = 0.07;
-    const remW = 1.0 - wUp - wDl;
-    const wComp = isRestore ? 0 : (isVid ? remW * 0.58 : remW * 0.65);
-    const wDec = isRestore ? remW : (remW - wComp);
-
-    let frac = 0;
-    let rem = 1.0;
-    let xferTxt = '';
-
-    if (st.phase === 'upload') {
-      let fUp, upRem;
-      if (st.upReal && st.upTotal > 0) {
-        fUp = Math.min(0.99, st.upLoaded / st.upTotal);
-        upRem = st.upSpeedBps > 1000 ? Math.max(0.2, (st.upTotal - st.upLoaded) / st.upSpeedBps) : Math.max(0.5, st.upEst * (1 - fUp));
-        const spdTxt = st.upSpeedBps > 50000 ? ` · ${fmtB(st.upSpeedBps)}/s` : '';
-        xferTxt = `${fmtB(Math.min(st.upTotal, st.upLoaded))} / ${fmtB(st.upTotal)}${spdTxt}`;
-      } else {
-        // Fallback when direct remote server (no local proxy): smooth real XHR upload bytes
-        const isLocalProxy = location.hostname === '127.0.0.1' || location.hostname === 'localhost';
-        const estUpFrac = Math.min(0.95, phSec / Math.max(1.0, st.upEst));
-        fUp = (isLocalProxy && st.upFrac >= 0.99) ? estUpFrac : Math.min(0.99, st.upFrac);
-        upRem = Math.max(0.2, st.upEst * (1 - fUp));
-        if (st.upTotal > 0) {
-          const shown = Math.round(fUp * st.upTotal);
-          xferTxt = `${fmtB(shown)} / ${fmtB(st.upTotal)}`;
+    $('prog').classList.remove('hidden'); $('progSingle').classList.add('hidden'); host.classList.remove('hidden');
+    const now = performance.now(), phSec = (now - st.phaseT0) / 1000, curIdx = order.indexOf(st.phase);
+    for (let i = 0; i < stages.length; i++) {
+      const id = stages[i][0], row = host.querySelector(`[data-st="${id}"]`);
+      const ic = host.querySelector(`[data-ic="${id}"]`), subEl = host.querySelector(`[data-sub="${id}"]`);
+      const pctEl = host.querySelector(`[data-pct="${id}"]`), fillEl = host.querySelector(`[data-fill="${id}"]`);
+      if (!row) continue;
+      if (i < curIdx || st.doneSec[id] != null) {
+        row.className = 'pstage done'; ic.className = 'pdot done'; ic.textContent = '✓';
+        subEl.textContent = st.doneSub[id] || 'Done'; pctEl.textContent = '100%'; fillEl.style.width = '100%'; continue;
+      }
+      if (i > curIdx) {
+        row.className = 'pstage wait'; ic.className = 'pdot wait'; ic.textContent = '';
+        subEl.textContent = 'Waiting'; pctEl.textContent = '0%'; fillEl.style.width = '0%'; continue;
+      }
+      row.className = 'pstage active'; ic.className = 'spin'; ic.textContent = '';
+      let frac = 0, rem = 1.0, xferTxt = '';
+      if (id === 'upload') {
+        if (st.upReal && st.upTotal > 0) {
+          frac = Math.min(0.99, st.upLoaded / st.upTotal);
+          rem = st.upSpeedBps > 1000 ? Math.max(0.2, (st.upTotal - st.upLoaded) / st.upSpeedBps) : Math.max(0.5, st.upEst * (1 - frac));
+          xferTxt = `${fmtB(Math.min(st.upTotal, st.upLoaded))} / ${fmtB(st.upTotal)}${st.upSpeedBps > 50000 ? ` · ${fmtB(st.upSpeedBps)}/s` : ''}`;
+        } else {
+          const isLP = location.hostname === '127.0.0.1' || location.hostname === 'localhost';
+          frac = (isLP && st.upFrac >= 0.99) ? Math.min(0.95, phSec / Math.max(1.0, st.upEst)) : Math.min(0.99, st.upFrac);
+          rem = Math.max(0.2, st.upEst * (1 - frac));
+          if (st.upTotal > 0) xferTxt = `${fmtB(Math.round(frac * st.upTotal))} / ${fmtB(st.upTotal)}`;
         }
-      }
-      frac = Math.max(0, Math.min(0.99, fUp)) * wUp;
-      rem = upRem + st.compEst + st.decEst + st.dlEst;
-    } else if (st.phase === 'compress') {
-      let cFrac, cRem;
-      if (st.srvHasPct && st.srvPct >= 1) {
-        // Strictly linear server progress + tiny linear drift between 400ms polls
-        const dtPoll = Math.max(0, (now - st.srvAt) / 1000);
-        const drift = Math.min(0.015, dtPoll / Math.max(3.0, st.compEst));
-        cFrac = Math.max(0.01, Math.min(0.99, (st.srvPct / 100) + drift));
-        const linRem = ((1 - cFrac) / cFrac) * phSec;
-        const estRem = Math.max(0.5, st.compEst * (1 - cFrac));
-        const blend = Math.max(0, Math.min(1, (st.srvPct - 12) / 25));
-        cRem = blend * linRem + (1 - blend) * estRem;
+      } else if (id === 'compress' || id === 'decode') {
+        const est = id === 'compress' ? st.compEst : st.decEst;
+        if (st.srvHasPct && st.srvPct >= 1) {
+          const drift = Math.min(0.015, Math.max(0, (now - st.srvAt) / 1000) / Math.max(3.0, est));
+          frac = Math.max(0.01, Math.min(0.99, (st.srvPct / 100) + drift));
+          const blend = Math.max(0, Math.min(1, (st.srvPct - 12) / 25));
+          rem = blend * (((1 - frac) / frac) * phSec) + (1 - blend) * Math.max(0.5, est * (1 - frac));
+        } else { frac = Math.max(0.01, Math.min(0.95, phSec / Math.max(1.5, est))); rem = Math.max(0.5, est - phSec); }
       } else {
-        // Strictly linear progress (never front-loaded t/(t+c)!)
-        cFrac = Math.max(0.01, Math.min(0.95, phSec / Math.max(1.5, st.compEst)));
-        cRem = Math.max(0.5, st.compEst - phSec);
+        frac = st.dlFrac > 0 ? Math.min(1, st.dlFrac) : Math.min(0.95, phSec / Math.max(0.8, st.dlEst));
+        rem = st.dlSpeedBps > 1000 && st.dlTotal > st.dlLoaded ? Math.max(0.2, (st.dlTotal - st.dlLoaded) / st.dlSpeedBps) : Math.max(0.3, st.dlEst * (1 - frac));
+        const spd = st.dlSpeedBps > 50000 ? ` · ${fmtB(st.dlSpeedBps)}/s` : '';
+        xferTxt = st.dlTotal > 0 ? `${fmtB(Math.min(st.dlTotal, st.dlLoaded))} / ${fmtB(st.dlTotal)}${spd}` : (st.dlLoaded > 0 ? `${fmtB(st.dlLoaded)} downloaded${spd}` : '');
       }
-      frac = wUp + cFrac * wComp;
-      rem = cRem + st.decEst + st.dlEst;
-    } else if (st.phase === 'decode') {
-      let dFrac, dRem;
-      if (st.srvHasPct && st.srvPct >= 1) {
-        const dtPoll = Math.max(0, (now - st.srvAt) / 1000);
-        const drift = Math.min(0.015, dtPoll / Math.max(3.0, st.decEst));
-        dFrac = Math.max(0.01, Math.min(0.99, (st.srvPct / 100) + drift));
-        const linRem = ((1 - dFrac) / dFrac) * phSec;
-        const estRem = Math.max(0.5, st.decEst * (1 - dFrac));
-        const blend = Math.max(0, Math.min(1, (st.srvPct - 12) / 25));
-        dRem = blend * linRem + (1 - blend) * estRem;
-      } else {
-        dFrac = Math.max(0.01, Math.min(0.95, phSec / Math.max(1.5, st.decEst)));
-        dRem = Math.max(0.5, st.decEst - phSec);
-      }
-      frac = wUp + wComp + dFrac * wDec;
-      rem = dRem + st.dlEst;
-    } else {
-      const fDl = st.dlFrac > 0 ? Math.min(1, st.dlFrac) : Math.min(0.95, phSec / Math.max(0.8, st.dlEst));
-      frac = wUp + wComp + wDec + fDl * wDl;
-      rem = Math.max(0.3, st.dlEst * (1 - fDl));
-      if (st.dlTotal > 0) xferTxt = `${fmtB(Math.min(st.dlTotal, st.dlLoaded))} / ${fmtB(st.dlTotal)}`;
-      else if (st.dlLoaded > 0) xferTxt = `${fmtB(st.dlLoaded)} downloaded`;
+      const pct = Math.max(st.maxPct[id], Math.max(1, Math.min(99, frac * 100)));
+      st.maxPct[id] = pct;
+      st.lastRem[id] = Number.isFinite(st.lastRem[id]) ? (0.75 * st.lastRem[id] + 0.25 * Math.max(0.4, rem)) : Math.max(0.4, rem);
+      const etaTxt = st.lastRem[id] > 0.8 ? `${fmtEta(st.lastRem[id])} left` : `Almost done · ${phSec.toFixed(0)}s`;
+      subEl.textContent = xferTxt ? `${xferTxt} · ${etaTxt}` : etaTxt;
+      pctEl.textContent = `${Math.round(pct)}%`; fillEl.style.width = `${Math.max(2, pct)}%`;
     }
-
-    const targetPct = Math.max(1, Math.min(99, frac * 100));
-    // Strictly monotonic — never goes backward!
-    st.maxPct = Math.max(st.maxPct, targetPct);
-    st.lastRem = Number.isFinite(st.lastRem) ? (0.75 * st.lastRem + 0.25 * Math.max(0.4, rem)) : Math.max(0.4, rem);
-    const totalElapsed = (now - st.t0) / 1000;
-    const etaTxt = st.lastRem > 0.8
-      ? `${fmtEta(st.lastRem)} left`
-      : `Almost done · ${totalElapsed.toFixed(0)}s`;
-    const detail = xferTxt ? `${xferTxt} · ${etaTxt}` : etaTxt;
-    const phaseTitle = st.phase === 'upload'
-      ? 'Uploading…'
-      : st.phase === 'compress'
-        ? 'Compressing…'
-        : st.phase === 'decode'
-          ? (isRestore ? 'Restoring…' : 'Building preview…')
-          : 'Downloading…';
-    prog(phaseTitle, detail, st.maxPct, false);
   };
   return {
-    st,
-    start() { stopEstTimer(); render(); estTimer = setInterval(render, 200); },
-    onUpload(loaded, total) {
-      if (st.upReal) return;
-      if (total > 0) st.upTotal = total;
-      st.upLoaded = Math.max(st.upLoaded, Number(loaded || 0));
-      st.upFrac = st.upTotal > 0 ? Math.min(1, st.upLoaded / st.upTotal) : 0;
-      render();
-    },
-    onCloudUpload(sent, total, speedBps) {
-      st.upReal = true;
-      if (total > 0) st.upTotal = total;
-      st.upLoaded = Math.max(st.upLoaded, Number(sent || 0));
-      if (speedBps > 0) st.upSpeedBps = speedBps;
-      st.upFrac = st.upTotal > 0 ? Math.min(1, st.upLoaded / st.upTotal) : 0;
-      render();
-    },
-    enterCompress() {
-      if (st.phase !== 'compress') {
-        st.phase = 'compress';
-        st.phaseT0 = performance.now();
-        st.srvHasPct = false;
-        st.srvPct = 0;
-      }
-      render();
-    },
-    updateServer(srv) {
-      if (!srv) return;
-      if (Number(srv.estimated_seconds) > 0) {
-        if (st.phase === 'decode') st.decEst = Number(srv.estimated_seconds);
-        else st.compEst = Number(srv.estimated_seconds);
-      }
-      if (srv.has_exact_pct) {
-        st.srvHasPct = true;
-        st.srvPct = Math.max(st.srvPct, Number(srv.pct || 0));
-        st.srvAt = performance.now();
-      }
-    },
-    enterDecode(actualSec) {
-      if (actualSec > 0) {
-        if (isRestore) st.decEst = Number(actualSec);
-        else st.decEst = isVid ? Math.max(3.0, Math.min(160.0, actualSec * 0.80)) : Math.max(1.0, Math.min(12.0, actualSec * 0.55));
-      }
-      st.phase = 'decode';
-      st.phaseT0 = performance.now();
-      st.srvHasPct = false;
-      st.srvPct = 0;
-      st.srvAt = performance.now();
-      render();
-    },
-    enterDownload(totalBytes = 0) {
-      st.phase = 'download';
-      st.phaseT0 = performance.now();
-      st.dlFrac = 0;
-      st.dlLoaded = 0;
-      st.dlTotal = Number(totalBytes || 0);
-      render();
-    },
-    onDownload(frac, loaded = 0, total = 0) {
-      if (total > 0) st.dlTotal = total;
-      if (loaded > 0) st.dlLoaded = Math.max(st.dlLoaded, loaded);
-      st.dlFrac = Math.max(0, Math.min(1, total > 0 ? loaded / total : frac));
-      render();
-    },
+    st, start() { stopEstTimer(); render(); estTimer = setInterval(render, 200); },
+    onUpload(loaded, total) { if (st.upReal) return; if (total > 0) st.upTotal = total; st.upLoaded = Math.max(st.upLoaded, Number(loaded || 0)); st.upFrac = st.upTotal > 0 ? Math.min(1, st.upLoaded / st.upTotal) : 0; render(); },
+    onCloudUpload(sent, total, speedBps) { st.upReal = true; if (total > 0) st.upTotal = total; st.upLoaded = Math.max(st.upLoaded, Number(sent || 0)); if (speedBps > 0) st.upSpeedBps = speedBps; st.upFrac = st.upTotal > 0 ? Math.min(1, st.upLoaded / st.upTotal) : 0; render(); },
+    enterCompress() { if (st.phase !== 'compress') { markDone('upload'); st.phase = 'compress'; st.phaseT0 = performance.now(); st.srvHasPct = false; st.srvPct = 0; } render(); },
+    updateServer(srv) { if (!srv) return; if (Number(srv.estimated_seconds) > 0) { if (st.phase === 'decode') st.decEst = Number(srv.estimated_seconds); else st.compEst = Number(srv.estimated_seconds); } if (srv.has_exact_pct) { st.srvHasPct = true; st.srvPct = Math.max(st.srvPct, Number(srv.pct || 0)); st.srvAt = performance.now(); } },
+    enterDecode(actualSec) { if (st.phase === 'upload') markDone('upload'); if (st.phase === 'compress') { if (actualSec > 0) st.doneSec.compress = Number(actualSec); markDone('compress'); } if (actualSec > 0) st.decEst = isRestore ? Number(actualSec) : (isVid ? Math.max(3.5, Math.min(120.0, actualSec * 0.85)) : Math.max(1.0, Math.min(12.0, actualSec * 0.55))); st.phase = 'decode'; st.phaseT0 = performance.now(); st.srvHasPct = false; st.srvPct = 0; st.srvAt = performance.now(); render(); },
+    enterDownload(totalBytes = 0) { if (st.phase === 'decode') markDone('decode'); if (st.phase !== 'download') { st.phase = 'download'; st.phaseT0 = performance.now(); st.dlFrac = 0; st.dlLoaded = 0; st.dlSpeedBps = 0; } if (totalBytes > 0) st.dlTotal = Number(totalBytes); render(); },
+    onDownload(frac, loaded = 0, total = 0) { if (total > 0) st.dlTotal = total; if (loaded > 0) { st.dlLoaded = Math.max(st.dlLoaded, loaded); st.dlSpeedBps = st.dlLoaded / Math.max(0.05, (performance.now() - st.phaseT0) / 1000); } st.dlFrac = Math.max(0, Math.min(1, total > 0 ? loaded / total : frac)); if (st.dlFrac >= 1) markDone('download'); render(); },
   };
 }
 function hideProg() { clearInterval(progTimer); progTimer = 0; stopEstTimer(); $('prog').classList.add('hidden'); }

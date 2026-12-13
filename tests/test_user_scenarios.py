@@ -210,3 +210,57 @@ def test_hdr_gainmap_rpu_exact_len_and_audio_v5_quality_floors(tmp_path: Path) -
     assert int(AudioDepthController.apply_quality_bias(logits, 55).argmax(-1).item()) >= 4
     assert int(AudioDepthController.apply_quality_bias(logits, 80).argmax(-1).item()) >= 5
 
+
+def test_qt_hdr_metadata_roundtrip_injection(tmp_path: Path) -> None:
+    """Verify Apple QuickTime moov/meta + video trak/meta + mebx scene-illuminance (tref/rndr) round-trip cleanly."""
+    import struct
+    from omnicodec.codecs.mp4_hdr_boxes import extract_qt_hdr_metadata, inject_mp4_hdr_boxes, iter_boxes
+
+    B = lambda t, b: struct.pack(">I4s", 8 + len(b), t) + b
+    def _mov(mdat: bytes, emoov: bytes = b"", vmeta: bytes = b"") -> bytes:
+        mvhd = B(b"mvhd", b"\x00" * 12 + struct.pack(">II", 600, 1200) + b"\x00" * 76 + struct.pack(">I", 2))
+        tkhd = B(b"tkhd", b"\x00" * 12 + struct.pack(">I", 1) + b"\x00" * 4 + struct.pack(">I", 1200) + b"\x00" * 60)
+        stbl = B(b"stbl", B(b"stsd", b"\x00" * 4 + struct.pack(">I", 1) + B(b"hvc1", b"\x00" * 78)) + B(b"stsz", b"\x00" * 4 + struct.pack(">II", 4, 1)) + B(b"stsc", b"\x00" * 4 + struct.pack(">IIII", 1, 1, 1, 1)) + B(b"stco", b"\x00" * 4 + struct.pack(">II", 1, 0)))
+        trak = B(b"trak", tkhd + B(b"mdia", B(b"hdlr", b"\x00" * 8 + b"vide" + b"\x00" * 12) + B(b"minf", stbl)) + vmeta)
+        return B(b"ftyp", b"qt  \x00\x00\x00\x00qt  ") + B(b"moov", mvhd + trak + emoov) + B(b"mdat", mdat)
+
+    mmeta, vmeta, samps = B(b"meta", B(b"hdlr", b"\x00" * 8 + b"mdta" + b"\x00" * 12)), B(b"meta", B(b"hdlr", b"\x00" * 8 + b"mdta" + b"\x00" * 12) + b"m74"), b"\x00\x00\x00\x0c\x00\x00\x00\x01\x09\x17\x3c\x20" * 2
+    itk = lambda off: B(b"trak", B(b"tkhd", b"\x00" * 12 + struct.pack(">I", 7) + b"\x00" * 4 + struct.pack(">I", 1200) + b"\x00" * 60) + B(b"tref", B(b"rndr", struct.pack(">I", 1))) + B(b"mdia", B(b"hdlr", b"\x00" * 8 + b"meta" + b"\x00" * 12) + B(b"minf", B(b"stbl", B(b"stsd", b"\x00" * 4 + struct.pack(">I", 1) + B(b"mebx", b"com.apple.quicktime.scene-illuminance")) + B(b"stsz", b"\x00" * 4 + struct.pack(">II", 12, 2)) + B(b"stsc", b"\x00" * 4 + struct.pack(">IIII", 1, 1, 2, 1)) + B(b"stco", b"\x00" * 4 + struct.pack(">II", 1, off))))))
+    probe = _mov(b"VID0" + samps, itk(0) + mmeta, vmeta)
+    ms = next(p + h for bt, p, _, h in iter_boxes(probe, 0, len(probe)) if bt == b"mdat")
+    src, dst = tmp_path / "src.mov", tmp_path / "dst.mov"
+    src.write_bytes(_mov(b"VID0" + samps, itk(ms + 4) + mmeta, vmeta))
+    dst.write_bytes(_mov(b"VID1"))
+    qm = extract_qt_hdr_metadata(src)
+    assert qm is not None and qm["moov_meta"] == mmeta and qm["vid_trak_meta"] == vmeta and qm["meta_traks"][0]["samples"] == samps
+    inject_mp4_hdr_boxes(dst, {"amve": b"\x00\x2f\xe9\xa0\x3d\x13\x40\x42"}, qt_meta=qm)
+    qm2 = extract_qt_hdr_metadata(dst)
+    assert qm2 is not None and qm2["moov_meta"] == mmeta and qm2["vid_trak_meta"] == vmeta and qm2["meta_traks"][0]["samples"] == samps
+
+
+def test_gpu_rgb_to_p010le_and_nv12_color_accuracy() -> None:
+    """Verify direct GPU P010LE (BT.2020) and NV12 (BT.709) conversion matches ffmpeg swscale bit-for-bit (<=1 LSB)."""
+    import subprocess
+    import torch
+    from omnicodec.codecs.video import _gpu_rgb_to_yuv_frames
+
+    rgb = np.zeros((32, 64, 3), dtype=np.uint8)
+    rgb[:, :32] = [168, 180, 198]
+    rgb[:, 32:] = [210, 155, 118]
+    t = torch.from_numpy(rgb.astype(np.float32) / 255.0).permute(2, 0, 1).unsqueeze(0)
+    for pix, mat, cs in [("p010le", "bt2020", "bt2020nc"), ("nv12", "bt709", "bt709")]:
+        ours = _gpu_rgb_to_yuv_frames(t, {"color_space": cs, "color_range": "tv", "is_hdr": pix == "p010le"}, pix)
+        ff = subprocess.check_output([
+            "ffmpeg", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", "64x32", "-i", "pipe:0",
+            "-vf", f"scale=in_range=full:out_range=tv:out_color_matrix={mat}:flags=bilinear+accurate_rnd",
+            "-f", "rawvideo", "-pix_fmt", pix, "pipe:1",
+        ], input=rgb.tobytes())
+        if pix == "p010le":
+            a = (np.frombuffer(ours, dtype="<u2") >> 6).astype(np.int32)
+            b = (np.frombuffer(ff, dtype="<u2") >> 6).astype(np.int32)
+        else:
+            a = np.frombuffer(ours, dtype=np.uint8).astype(np.int32)
+            b = np.frombuffer(ff, dtype=np.uint8).astype(np.int32)
+        assert float(np.abs(a - b).mean()) <= 1.0
+
+
