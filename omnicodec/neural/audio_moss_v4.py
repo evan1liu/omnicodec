@@ -462,12 +462,15 @@ class OmniAudioV4Codec:
         codes_np = ac[:nq].detach().cpu().numpy().astype(np.int32)  # (nq, T)
         t_len = int(codes_np.shape[1])
 
+        raw_payload = _pack_10bit_codes(codes_np)
         if self.predictor is not None and nq <= self.predictor.n_q:
-            payload = self.predictor.encode_codes_rans(codes_np, window_frames=window_frames)
-            coded_flag = 1
+            rans_payload = self.predictor.encode_codes_rans(codes_np, window_frames=window_frames)
+            if len(rans_payload) < len(raw_payload):
+                payload, coded_flag = rans_payload, 1
+            else:
+                payload, coded_flag = raw_payload, 0
         else:
-            payload = _pack_10bit_codes(codes_np)
-            coded_flag = 0
+            payload, coded_flag = raw_payload, 0
 
         hdr = struct.pack(">4sBBHIfI", MAGIC_AUD4, nq, coded_flag, window_frames, t_len, float(scale), orig_samples)
         blob = hdr + payload
