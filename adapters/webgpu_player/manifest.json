@@ -1,0 +1,42 @@
+{
+  "manifest_version": 3,
+  "name": "OmniCodec WebGPU Player (.omni)",
+  "version": "0.2.0",
+  "description": "Zero-server native browser viewer and streaming WebGPU player for OmniCodec (.omni) images, audio, and video.",
+  "permissions": [
+    "activeTab",
+    "storage"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "action": {
+    "default_title": "Open OmniCodec (.omni) WebGPU Player",
+    "default_popup": "player.html"
+  },
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["content_script.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": [
+        "player.html",
+        "zstd_msgpack.js",
+        "omni_container.js",
+        "omni_webgpu_player.js"
+      ],
+      "matches": ["<all_urls>"]
+    }
+  ],
+  "content_security_policy": {
+    "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'"
+  }
+}

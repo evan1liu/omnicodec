@@ -1,0 +1,7 @@
+{
+  "name": "omnicodec-webgpu-player",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "description": "Zero-server browser WebGPU player and MV3 extension for OmniCodec (.omni) files."
+}
