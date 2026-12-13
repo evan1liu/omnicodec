@@ -35,6 +35,9 @@ from omnicodec.neural.audio_moss_v4 import (
     OmniAudioPredictorV4,
     find_audio_v4_predictor_checkpoint,
 )
+from omnicodec.neural.audio_qwen3_omni import CHUNK_DRIFT_DIM, FILE_CODE_DIM, FILM_CODE_DIM, MOSS_OUT_DIM, NUM_DEPTH_LEVELS, AudioDecoderWeightAdapter
+from omnicodec.neural.audio_v5_codec import OmniAudioV5Module, find_audio_v5_checkpoint
+from omnicodec.neural.audio_v5_predictor import FastVariableDepthPredictor
 from omnicodec.neural.image_dcvc_uf import (
     DMCI_CH_Y,
     OmniImageV4Codec,
@@ -113,6 +116,28 @@ class OmniAudioV4PredictorWrapper(nn.Module):
     def forward(self, audio_codes: torch.Tensor) -> torch.Tensor:
         h_t = self.predictor.forward_temporal(audio_codes)
         return self.predictor.forward_depth_logits(h_t, audio_codes)
+
+
+class OmniAudioV5DecoderAdapterWrapper(nn.Module):
+    """Pure System-1 OmniAudio-V5 Single-Pass Rank-128 Weight-Space Adapter (ZERO Qwen3-Omni S2!)."""
+
+    def __init__(self, adapter: AudioDecoderWeightAdapter) -> None:
+        super().__init__()
+        self.adapter = adapter
+
+    def forward(self, z: torch.Tensor, file_code: torch.Tensor, film_code: torch.Tensor, chunk_drift: torch.Tensor, depth_probs: torch.Tensor) -> torch.Tensor:
+        return self.adapter(z, file_code, film_code, chunk_drift, depth_probs)
+
+
+class OmniAudioV5TemporalWrapper(nn.Module):
+    """Pure System-1 OmniAudio-V5 Fast Variable-Depth Temporal Context Backbone (ZERO Qwen3-Omni S2!)."""
+
+    def __init__(self, predictor: FastVariableDepthPredictor) -> None:
+        super().__init__()
+        self.predictor = predictor
+
+    def forward(self, audio_codes: torch.Tensor, depth_idx: torch.Tensor, file_code: torch.Tensor) -> torch.Tensor:
+        return self.predictor.forward_temporal(audio_codes, depth_idx, file_code)
 
 
 class OmniVideoDCVCUFDecoderWrapper(nn.Module):
@@ -601,6 +626,35 @@ def _build_jobs(modalities: tuple[str, ...], lightweight: bool) -> list[dict[str
             peak_value=10.0, checkpoint_path=ckpt,
             extra_meta={"architecture": "OmniAudioPredictorV4-MOSSv2", "sample_rate": AUDIO_V4_SAMPLE_RATE, "n_codebooks": pred.n_q},
         ))
+        v5_ckpt = None if lightweight else find_audio_v5_checkpoint()
+        if lightweight or v5_ckpt is not None:
+            v5_mod = OmniAudioV5Module.from_checkpoint(v5_ckpt, device="cpu") if v5_ckpt is not None else OmniAudioV5Module().eval()
+            torch.manual_seed(205)
+            z_ex = torch.randn(1, MOSS_OUT_DIM, 16)
+            fc_ex, fl_ex, dr_ex = torch.randn(1, FILE_CODE_DIM), torch.randn(1, FILM_CODE_DIM), torch.randn(1, 1, CHUNK_DRIFT_DIM)
+            dp_ex = torch.zeros(1, 16, NUM_DEPTH_LEVELS)
+            dp_ex[:, :, 3] = 1.0
+            c5_ex = torch.randint(0, v5_mod.entropy_predictor.vocab_size, (1, v5_mod.entropy_predictor.max_nq, 16), dtype=torch.long)
+            d5_ex = torch.full((1, 16), 3, dtype=torch.long)
+            jobs.extend([
+                dict(
+                    name="audio_v5_decoder_adapter", modality="audio", model=OmniAudioV5DecoderAdapterWrapper(v5_mod.decoder_adapter),
+                    inputs=(z_ex, fc_ex, fl_ex, dr_ex, dp_ex),
+                    input_names=["z_moss", "file_code", "film_code", "chunk_drift", "depth_probs"], output_names=["z_adapted"],
+                    dynamic_axes={"z_moss": {0: "batch", 2: "frames"}, "file_code": {0: "batch"}, "film_code": {0: "batch"},
+                                  "chunk_drift": {0: "batch", 1: "chunks"}, "depth_probs": {0: "batch", 1: "frames"}, "z_adapted": {0: "batch", 2: "frames"}},
+                    peak_value=6.0, checkpoint_path=v5_ckpt,
+                    extra_meta={"architecture": "OmniAudioV5-Rank128WeightAdapter", "sample_rate": AUDIO_V4_SAMPLE_RATE},
+                ),
+                dict(
+                    name="audio_v5_temporal_predictor", modality="audio", model=OmniAudioV5TemporalWrapper(v5_mod.entropy_predictor),
+                    inputs=(c5_ex, d5_ex, fc_ex), input_names=["audio_codes", "depth_idx", "file_code"], output_names=["temporal_ctx"],
+                    dynamic_axes={"audio_codes": {0: "batch", 2: "frames"}, "depth_idx": {0: "batch", 1: "frames"},
+                                  "file_code": {0: "batch"}, "temporal_ctx": {0: "batch", 1: "frames"}},
+                    peak_value=10.0, checkpoint_path=v5_ckpt,
+                    extra_meta={"architecture": "OmniAudioV5-FastVariableDepthPredictor", "sample_rate": AUDIO_V4_SAMPLE_RATE},
+                ),
+            ])
 
     if "video" in modalities:
         ckpt = None if lightweight else find_video_dcvc_uf_checkpoint()

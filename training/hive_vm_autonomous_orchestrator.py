@@ -430,7 +430,7 @@ for key, fn in [
     res[f"{key}_metrics"] = json.loads(p.read_text()) if p.exists() else {}
 res["vid_tail"] = subprocess.getoutput("tail -n 25 /workspace/train_master.log 2>/dev/null")
 res["img_tail"] = subprocess.getoutput("tail -n 25 /workspace/train_image_v4.log 2>/dev/null")
-res["aud_tail"] = subprocess.getoutput("tail -n 25 /workspace/train_audio_v4.log 2>/dev/null")
+res["aud_tail"] = subprocess.getoutput("tail -n 25 /workspace/train_audio_v5_hyper.log 2>/dev/null || tail -n 25 /workspace/train_audio_v4.log 2>/dev/null")
 res["audit_tail"] = subprocess.getoutput("tail -n 20 /workspace/stage5_audit.log 2>/dev/null")
 ap = pathlib.Path("/content/omnicodec/benchmark_results/stress_audit_1000.json")
 res["audit_done"] = ap.exists() and ap.stat().st_size > 10000
@@ -511,7 +511,7 @@ repo = Path('/content/omnicodec')
 mdir = repo / 'models'
 
 # 0. Ensure Stage-5 packages (onnx, onnxruntime, audiobox_aesthetics) are present
-for _mod, _pkg in [('onnx', 'onnx'), ('onnxruntime', 'onnxruntime'), ('audiobox_aesthetics', 'audiobox-aesthetics')]:
+for _mod, _pkg in [('onnx', 'onnx'), ('onnxruntime', 'onnxruntime'), ('audiobox_aesthetics', 'audiobox-aesthetics'), ('resampy', 'resampy'), ('cdpam', 'cdpam')]:
     try:
         __import__(_mod)
     except Exception:
@@ -582,11 +582,13 @@ def _fmt_gpu(raw: str) -> str:
 def publish_status(usage: dict[str, Any], g1: dict[str, Any], g2: dict[str, Any], phase: str, stage5_done: bool) -> None:
     vid_m = g1.get("vid_metrics") or g2.get("vid_metrics") or {}
     img_m = g2.get("img_metrics") or g1.get("img_metrics") or {}
-    aud_m = g1.get("aud_metrics") or g2.get("aud_metrics") or {}
+    aud5_m = g1.get("aud5_metrics") or g2.get("aud5_metrics") or {}
+    aud_m = aud5_m or g1.get("aud_metrics") or g2.get("aud_metrics") or {}
 
     vid_ep = int(vid_m.get("epoch", 0))
     img_ep = int(img_m.get("epoch", 0))
     aud_ep = int(aud_m.get("epoch", 0))
+    aud_tot = 30 if aud5_m else 36
 
     vid_run = bool(g1.get("vid_running") or g2.get("vid_running"))
     img_run = bool(g1.get("img_running") or g2.get("img_running"))
@@ -640,11 +642,11 @@ def publish_status(usage: dict[str, Any], g1: dict[str, Any], g2: dict[str, Any]
             },
             {
                 "id": "V4-AUD",
-                "label": "Audio — 48 kHz Stereo Causal Predictor (36 passes)",
+                "label": "Audio — 48 kHz Stereo Human-JND Breakthrough (30 passes)" if aud5_m else "Audio — 48 kHz Stereo Causal Predictor (36 passes)",
                 "status": "running" if aud_run else ("done" if aud_done else "pending"),
-                "progress": f"Pass {aud_ep} of 36",
+                "progress": f"Pass {aud_ep} of {aud_tot}",
                 "est_time": "Running" if aud_run else ("Done!" if aud_done else "Queued after Video"),
-                "est_cu": f"~{max(0, 36 - aud_ep) * 3.5:.0f} units",
+                "est_cu": f"~{max(0, aud_tot - aud_ep) * 2.0:.0f} units",
             },
             {
                 "id": "V4-AUDIT",
