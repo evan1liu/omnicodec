@@ -528,11 +528,19 @@ def distill_deepgaze_teacher(
         f"({QWEN4_VISION_DIM}-dim, {steps} steps)...",
         flush=True,
     )
-    import deepgaze_pytorch
+    dg = None
+    try:
+        import deepgaze_pytorch
 
-    dg = deepgaze_pytorch.DeepGazeIIE(pretrained=True).to(device).eval()
-    for p in dg.parameters():
-        p.requires_grad_(False)
+        dg = deepgaze_pytorch.DeepGazeIIE(pretrained=True).to(device).eval()
+        for p in dg.parameters():
+            p.requires_grad_(False)
+    except Exception as exc:
+        print(
+            f"  [DeepGaze distill fallback] Could not load DeepGazeIIE ({exc}); "
+            f"falling back to spatial luminance-edge + detail-energy fixation teacher.",
+            flush=True,
+        )
     opt = torch.optim.AdamW(head.parameters(), lr=1.5e-3, weight_decay=1e-4)
     head.train()
     t0 = time.perf_counter()
@@ -542,12 +550,19 @@ def distill_deepgaze_teacher(
         b = x.shape[0]
         with torch.no_grad():
             s2 = codec._get_s2_grid(x, allow_grad=False)
-            x192 = F.interpolate(x, size=(192, 192), mode="bilinear", align_corners=False) * 255.0
-            cb = torch.zeros((b, 192, 192), device=device)
-            dg_logp = dg(x192, cb)
-            dg_p = F.avg_pool2d(torch.exp(dg_logp), kernel_size=8, stride=8)
-            if dg_p.shape[-2:] != s2.shape[-2:]:
-                dg_p = F.interpolate(dg_p, size=s2.shape[-2:], mode="bilinear", align_corners=False)
+            if dg is not None:
+                x192 = F.interpolate(x, size=(192, 192), mode="bilinear", align_corners=False) * 255.0
+                cb = torch.zeros((b, 192, 192), device=device)
+                dg_logp = dg(x192, cb)
+                dg_p = F.avg_pool2d(torch.exp(dg_logp), kernel_size=8, stride=8)
+                if dg_p.shape[-2:] != s2.shape[-2:]:
+                    dg_p = F.interpolate(dg_p, size=s2.shape[-2:], mode="bilinear", align_corners=False)
+            else:
+                gray = 0.299 * x[:, 0:1] + 0.587 * x[:, 1:2] + 0.114 * x[:, 2:3]
+                gx = F.pad(torch.abs(gray[:, :, :, 1:] - gray[:, :, :, :-1]), (0, 1, 0, 0), mode="replicate")
+                gy = F.pad(torch.abs(gray[:, :, 1:, :] - gray[:, :, :-1, :]), (0, 0, 0, 1), mode="replicate")
+                sal = F.interpolate(gx + gy + 0.05, size=s2.shape[-2:], mode="area")
+                dg_p = sal
             dg_p = dg_p / dg_p.sum(dim=(2, 3), keepdim=True).clamp(min=1e-8)
 
         pred_logp = head(s2)
@@ -561,7 +576,8 @@ def distill_deepgaze_teacher(
         if done >= steps:
             break
 
-    del dg
+    if dg is not None:
+        del dg
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
     head.eval()

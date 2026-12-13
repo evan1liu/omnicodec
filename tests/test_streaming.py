@@ -147,7 +147,8 @@ def test_audio_stream_info_and_chunk_iteration(monkeypatch) -> None:
     blob = struct.pack(">4sBBHIfI", MAGIC_AUD4, nq, 0, 128, t_len, 1.0, orig_samples) + payload
 
     class _FakeTok:
-        def decode(self, c, return_dict=True):
+        def decode(self, c, num_quantizers=None, return_dict=True):
+            assert num_quantizers == nq
             n_samp = c.shape[-1] * AUDIO_V4_DOWNSAMPLE
             return types.SimpleNamespace(audio=torch.zeros((1, 2, n_samp), dtype=torch.float32))
 

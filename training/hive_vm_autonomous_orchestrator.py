@@ -285,6 +285,13 @@ needed = [
     ('huggingface_hub', 'huggingface-hub>=0.25.0'),
     ('datasets', 'datasets>=3.0.0'),
     ('audiobox_aesthetics', 'audiobox-aesthetics'),
+    ('deepgaze_pytorch', 'git+https://github.com/matthias-k/deepgaze.git'),
+    ('onnx', 'onnx'),
+    ('onnxruntime', 'onnxruntime'),
+    ('accelerate', 'accelerate'),
+    ('skimage', 'scikit-image'),
+    ('httpx', 'httpx'),
+    ('typer', 'typer'),
 ]
 to_install = []
 for mod, pkg in needed:
@@ -312,6 +319,7 @@ try:
     (mdir / 'base_weights').mkdir(parents=True, exist_ok=True)
     for rem, loc in [
         ('base_weights/cvpr2026_image.pth.tar', mdir / 'base_weights/cvpr2026_image.pth.tar'),
+        ('qwen4_deepgaze_teacher.pt', mdir / 'qwen4_deepgaze_teacher.pt'),
         ('omni_video_dcvc_uf.pt', mdir / 'omni_video_dcvc_uf.pt'),
         ('omni_video_dcvc_uf.metrics.json', mdir / 'omni_video_dcvc_uf.metrics.json'),
         ('omni_image_v4_dcvc.pt', mdir / 'omni_image_v4_dcvc.pt'),
@@ -348,6 +356,7 @@ watched = [
     ("models/omni_audio_v4_predictor.pt", "omni_audio_v4_predictor.pt"),
     ("models/omni_audio_v4_predictor.best.pt", "omni_audio_v4_predictor.best.pt"),
     ("models/omni_audio_v4_predictor.metrics.json", "omni_audio_v4_predictor.metrics.json"),
+    ("models/qwen4_deepgaze_teacher.pt", "qwen4_deepgaze_teacher.pt"),
 ]
 seen = {{}}
 while True:
@@ -481,6 +490,13 @@ tok = Path('/root/.cache/huggingface/token').read_text().strip()
 api = HfApi(token=tok)
 repo = Path('/content/omnicodec')
 mdir = repo / 'models'
+
+# 0. Ensure Stage-5 packages (onnx, onnxruntime, audiobox_aesthetics) are present
+for _mod, _pkg in [('onnx', 'onnx'), ('onnxruntime', 'onnxruntime'), ('audiobox_aesthetics', 'audiobox-aesthetics')]:
+    try:
+        __import__(_mod)
+    except Exception:
+        subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', _pkg], check=False)
 
 # 1. Sync all 3 latest V4 checkpoints from HuggingFace Hub
 for fn in [
@@ -640,6 +656,28 @@ def publish_status(usage: dict[str, Any], g1: dict[str, Any], g2: dict[str, Any]
         pass
 
 
+def fetch_hf_epochs() -> dict[str, int]:
+    """Read latest committed epoch numbers from HuggingFace so 24h VM resets never lose modality progress."""
+    out = {"vid": 0, "img": 0, "aud": 0}
+    try:
+        from huggingface_hub import hf_hub_download
+
+        tok = _read_hf_token() or None
+        for key, fn in (
+            ("vid", "omni_video_dcvc_uf.metrics.json"),
+            ("img", "omni_image_v4_dcvc.metrics.json"),
+            ("aud", "omni_audio_v4_predictor.metrics.json"),
+        ):
+            try:
+                p = hf_hub_download(HF_REPO, fn, token=tok)
+                out[key] = int(json.loads(Path(p).read_text(encoding="utf-8")).get("epoch", 0))
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return out
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Autonomous 24/7 Dual-Blackwell 75%-CU-Maximizing Orchestrator")
     ap.add_argument("--poll-seconds", type=int, default=90)
@@ -658,6 +696,8 @@ def main() -> None:
         "img_hires_bs": 4,
         "aud_bs": 16,
         "last_hf_status_push": 0.0,
+        "max_epochs": {"vid": 0, "img": 0, "aud": 0},
+        "oom_sigs": {},
     }
     if STATE_FILE.exists():
         try:
@@ -744,29 +784,51 @@ def main() -> None:
                 g1 = probe_vm(slot1) if slot1 else {}
                 g2 = probe_vm(slot2) if slot2 else {}
 
-                # Check OOM auto-recovery on both GPUs
-                if "OutOfMemoryError" in (g1.get("vid_tail") or ""):
-                    state["vid_bs"] = max(1, state["vid_bs"] // 2)
-                    state["vid_hires_bs"] = max(1, state["vid_hires_bs"] // 2)
-                if "OutOfMemoryError" in (g2.get("img_tail") or ""):
-                    state["img_bs"] = max(2, state["img_bs"] // 2)
-                    state["img_hires_bs"] = max(1, state["img_hires_bs"] // 2)
+                # Check OOM auto-recovery on both GPUs (at most once per unique crashed log tail!)
+                oom_sigs = state.setdefault("oom_sigs", {})
+                if (not g1.get("vid_running")) and "OutOfMemoryError" in (g1.get("vid_tail") or ""):
+                    sig = (g1.get("vid_tail") or "")[-180:]
+                    if oom_sigs.get("vid") != sig:
+                        oom_sigs["vid"] = sig
+                        state["vid_bs"] = max(1, state["vid_bs"] // 2)
+                        state["vid_hires_bs"] = max(1, state["vid_hires_bs"] // 2)
+                        log(f"OOM detected on Video -> halving batch size to vid_bs={state['vid_bs']}, hires={state['vid_hires_bs']}")
+                if (not g2.get("img_running")) and "OutOfMemoryError" in (g2.get("img_tail") or ""):
+                    sig = (g2.get("img_tail") or "")[-180:]
+                    if oom_sigs.get("img") != sig:
+                        oom_sigs["img"] = sig
+                        state["img_bs"] = max(2, state["img_bs"] // 2)
+                        state["img_hires_bs"] = max(1, state["img_hires_bs"] // 2)
+                        log(f"OOM detected on Image -> halving batch size to img_bs={state['img_bs']}, hires={state['img_hires_bs']}")
 
-                # Check shared progress across BOTH GPUs + HF Hub so ALL 3 modalities ALWAYS complete R1 before extra polish!
+                # Check shared progress across BOTH GPUs + HuggingFace Hub so ALL 3 modalities ALWAYS complete R1 before extra polish!
+                hf_ep = fetch_hf_epochs()
+                max_ep = state.setdefault("max_epochs", {"vid": 0, "img": 0, "aud": 0})
+                vid_ep_global = max(
+                    int(max_ep.get("vid", 0)),
+                    int(hf_ep.get("vid", 0)),
+                    int((g1.get("vid_metrics") or {}).get("epoch", 0)),
+                    int((g2.get("vid_metrics") or {}).get("epoch", 0)),
+                )
                 img_ep_global = max(
+                    int(max_ep.get("img", 0)),
+                    int(hf_ep.get("img", 0)),
                     int((g1.get("img_metrics") or {}).get("epoch", 0)),
                     int((g2.get("img_metrics") or {}).get("epoch", 0)),
                 )
                 aud_ep_global = max(
+                    int(max_ep.get("aud", 0)),
+                    int(hf_ep.get("aud", 0)),
                     int((g1.get("aud_metrics") or {}).get("epoch", 0)),
                     int((g2.get("aud_metrics") or {}).get("epoch", 0)),
                 )
+                max_ep["vid"], max_ep["img"], max_ep["aud"] = vid_ep_global, img_ep_global, aud_ep_global
                 img_busy_anywhere = bool(g1.get("img_running") or g2.get("img_running"))
                 aud_busy_anywhere = bool(g1.get("aud_running") or g2.get("aud_running"))
 
                 # --- GPU #1 (`slot1`) DISPATCH: Video R1 -> Fallback Images -> Audio V4 -> Video R2 High-Res -> Video Polish ---
                 if slot1 and not (g1.get("vid_running") or g1.get("aud_running") or g1.get("img_running")):
-                    vid_ep = int((g1.get("vid_metrics") or {}).get("epoch", 0))
+                    vid_ep = vid_ep_global
                     if vid_ep < 32:
                         launch_detached_cmd(
                             slot1,
@@ -801,7 +863,7 @@ def main() -> None:
 
                 # --- GPU #2 (`slot2`) DISPATCH: Images V4 R1 -> Fallback Audio -> Images V4 R2 High-Res -> Images Polish ---
                 if slot2 and not (g2.get("img_running") or g2.get("aud_running") or g2.get("vid_running")):
-                    img_ep = int((g2.get("img_metrics") or {}).get("epoch", 0))
+                    img_ep = img_ep_global
                     if img_ep < 30:
                         launch_detached_cmd(
                             slot2,

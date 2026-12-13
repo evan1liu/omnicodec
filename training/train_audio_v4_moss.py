@@ -18,7 +18,7 @@ Pipeline:
        - Real bit-exact Universal Zero-Drift Rust `rANS` kbps & savings vs 10-bit raw tokens
        - Meta 2025 `Audiobox Aesthetics` (`facebook/audiobox-aesthetics` PQ / PC / CE / CU + ref deltas)
        - Fraunhofer-IIS `ODAQ` MUSHRA proxy calibration
-  5. Enforces strict Colab 75% monthly CU budget guard (`MAX_SAFE_CU = 1810.0`) and atomically saves:
+  5. Enforces strict Colab 75% monthly CU budget guard (`MAX_SAFE_CU = 1855.0`) and atomically saves:
        - `models/omni_audio_v4_predictor.pt`
        - `models/omni_audio_v4_predictor.best.pt`
        - `models/omni_audio_v4_predictor.metrics.json`
@@ -31,6 +31,7 @@ import io
 import json
 import math
 import random
+import subprocess
 import time
 from pathlib import Path
 from typing import Any
@@ -72,7 +73,23 @@ def _unpack_hf_audio(au: Any) -> tuple[np.ndarray, int] | None:
                 arr, sr = sf.read(io.BytesIO(au["bytes"]), dtype="float32")
                 return np.asarray(arr, dtype=np.float32), int(sr)
             except Exception:
-                return None
+                try:
+                    proc = subprocess.run(
+                        [
+                            "ffmpeg", "-v", "error", "-i", "pipe:0",
+                            "-f", "f32le", "-acodec", "pcm_f32le",
+                            "-ac", "2", "-ar", str(AUDIO_V4_SAMPLE_RATE), "pipe:1",
+                        ],
+                        input=au["bytes"],
+                        capture_output=True,
+                        timeout=20,
+                    )
+                    if proc.returncode == 0 and len(proc.stdout) >= 16:
+                        raw = np.frombuffer(proc.stdout, dtype=np.float32)
+                        n_fr = len(raw) // 2
+                        return raw[: n_fr * 2].reshape(n_fr, 2).copy(), AUDIO_V4_SAMPLE_RATE
+                except Exception:
+                    return None
     if au is not None and hasattr(au, "get_all_samples"):
         try:
             sm = au.get_all_samples()
@@ -208,11 +225,17 @@ def extract_or_load_moss_tokens(
         src_start = len(all_tokens)
         print(f"  >>> Streaming {tag:14s} ({repo}) target=+{src_goal} clips...", flush=True)
         try:
+            from datasets import Audio as _HFAudio
+
             ds = (
                 load_dataset(repo, cfg, split=split, streaming=True)
                 if cfg
                 else load_dataset(repo, split=split, streaming=True)
             )
+            try:
+                ds = ds.cast_column(col, _HFAudio(decode=False))
+            except Exception:
+                pass
             for ex in ds:
                 if len(all_tokens) + len(pending_segs) >= min(target_clips, src_start + src_goal):
                     break

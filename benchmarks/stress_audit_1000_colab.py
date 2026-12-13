@@ -684,7 +684,19 @@ def run_audio_audit(target_clips: int = 600) -> dict[str, Any]:
                     arr, sr = sf.read(io.BytesIO(au["bytes"]), dtype="float32")
                     return np.asarray(arr, dtype=np.float32), int(sr)
                 except Exception:
-                    return None
+                    try:
+                        proc = subprocess.run(
+                            ["ffmpeg", "-v", "error", "-i", "pipe:0", "-f", "f32le", "-acodec", "pcm_f32le", "-ac", "2", "-ar", "48000", "pipe:1"],
+                            input=au["bytes"],
+                            capture_output=True,
+                            timeout=20,
+                        )
+                        if proc.returncode == 0 and len(proc.stdout) >= 16:
+                            raw = np.frombuffer(proc.stdout, dtype=np.float32)
+                            n_fr = len(raw) // 2
+                            return raw[: n_fr * 2].reshape(n_fr, 2).copy(), 48000
+                    except Exception:
+                        return None
         if au is not None and hasattr(au, "get_all_samples"):
             sm = au.get_all_samples()
             arr = sm.data.cpu().numpy()
@@ -1143,6 +1155,31 @@ def main() -> None:
     out_json = OUT_DIR / "stress_audit_1000.json"
     out_json.write_text(json.dumps(report, indent=2), encoding="utf-8")
     print(f"\n>>> SAVED {report['total_scenarios']}-SCENARIO RIGOROUS MULTI-MODAL AUDIT -> {out_json} in {report['elapsed_seconds']}s!", flush=True)
+    # Free all cached neural codecs from GPU VRAM before spawning Dec-2026 Qwen4-35B-A3B (~70 GB bf16)!
+    try:
+        import gc
+        import torch
+        from omnicodec.codecs import audio as _aud_mod
+        from omnicodec.codecs import image as _img_mod
+        from omnicodec.codecs import video as _vid_mod
+
+        for _m, _attr in [
+            (_img_mod, "_V4_CODEC_CACHE"),
+            (_aud_mod, "_AUDIO_V4_CACHE"),
+            (_vid_mod, "_VIDEO_UF_CACHE"),
+        ]:
+            if hasattr(_m, _attr):
+                cache_obj = getattr(_m, _attr)
+                if isinstance(cache_obj, dict):
+                    cache_obj.clear()
+                else:
+                    setattr(_m, _attr, None)
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+
     # Run Dec-2026 Frontier VLM Perceptual Critic (Qwen/Qwen4-35B-A3B) on BOTH Top-24 worst 1:1 image crops AND paused video frames!
     try:
         import sys as _sys
