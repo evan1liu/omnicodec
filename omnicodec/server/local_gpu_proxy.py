@@ -701,20 +701,31 @@ async def proxy_compress_async_fast(
                 _UPLOAD_PROGRESS[client_upload_id]["done"] = True
             dt_up = max(0.01, time.perf_counter() - t0)
             print(f"[gpu_proxy] Fast parallel upload {file.filename}: {offset/1e6:.1f} MB in {dt_up:.2f}s ({offset/1e6/dt_up:.1f} MB/s)", flush=True)
-            r_go = await cf_client.post(
-                f"{cf_url}/api/internal/compress_uploaded",
-                json={
-                    "upload_id": upload_id,
-                    "filename": file.filename or "upload.bin",
-                    "quality": quality,
-                    "target_kb": target_kb,
-                    "route": route,
-                    "engine": engine,
-                    "prompt": prompt,
-                },
-                timeout=30.0,
-            )
-            return Response(content=r_go.content, status_code=r_go.status_code, media_type="application/json")
+            r_go: httpx.Response | None = None
+            for attempt in range(4):
+                try:
+                    r_go = await cf_client.post(
+                        f"{cf_url}/api/internal/compress_uploaded",
+                        json={
+                            "upload_id": upload_id,
+                            "filename": file.filename or "upload.bin",
+                            "quality": quality,
+                            "target_kb": target_kb,
+                            "route": route,
+                            "engine": engine,
+                            "prompt": prompt,
+                        },
+                        timeout=30.0,
+                    )
+                    if r_go.status_code not in (502, 503, 504):
+                        break
+                except Exception:
+                    r_go = None
+                if attempt < 3:
+                    await asyncio.sleep(0.5 * (attempt + 1))
+            if r_go is not None and r_go.status_code not in (502, 503, 504):
+                return Response(content=r_go.content, status_code=r_go.status_code, media_type="application/json")
+            raise RuntimeError(f"compress_uploaded returned {r_go.status_code if r_go is not None else 'no response'}")
         except Exception as exc:
             print(f"[gpu_proxy] Direct cloudflared upload fallback -> SSH ({exc})", flush=True)
             await file.seek(0)
@@ -786,12 +797,17 @@ async def proxy_api(path: str, request: Request) -> Response:
                 continue
         return JSONResponse(status_code=502, content={"detail": f"Cloud GPU file stream interrupted: {last_exc}"})
 
-    # Lightweight JSON GET/HEAD/DELETE (no chunked GET body that breaks Safari)
+    # Lightweight JSON GET/HEAD/DELETE (no chunked GET body that breaks Safari; retry transient 502/503/504!)
     if request.method in {"GET", "HEAD", "DELETE"}:
         last_exc = None
-        for attempt in range(3):
+        last_resp: httpx.Response | None = None
+        for attempt in range(5):
             try:
                 r = await http_client.request(request.method, url, headers=headers)
+                if r.status_code in (502, 503, 504) and attempt < 4:
+                    last_resp = r
+                    await asyncio.sleep(0.45 * (attempt + 1))
+                    continue
                 resp_headers = {
                     k: v for k, v in r.headers.items()
                     if k.lower() not in {"content-encoding", "transfer-encoding", "connection", "content-length"}
@@ -804,8 +820,10 @@ async def proxy_api(path: str, request: Request) -> Response:
                 )
             except Exception as exc:
                 last_exc = exc
-                if attempt < 2:
-                    await asyncio.sleep(0.35 * (attempt + 1))
+                if attempt < 4:
+                    await asyncio.sleep(0.45 * (attempt + 1))
+        if last_resp is not None:
+            return Response(content=last_resp.content, status_code=last_resp.status_code, media_type=last_resp.headers.get("content-type"))
         return JSONResponse(status_code=502, content={"detail": f"Cloud GPU connection interrupted: {last_exc}"})
 
     async def _req_body():

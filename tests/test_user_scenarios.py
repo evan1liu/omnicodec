@@ -264,3 +264,31 @@ def test_gpu_rgb_to_p010le_and_nv12_color_accuracy() -> None:
         assert float(np.abs(a - b).mean()) <= 1.0
 
 
+def test_v3_block_skip_rans_and_qp_and_lean_nvenc() -> None:
+    """Verify Zero-Drift v3 4x4 block-skip video rANS bit-exact roundtrip, Studio QP curve, and lean NVENC preview args."""
+    import constriction, struct
+    from omnicodec.codecs.video import _build_ffmpeg_video_out_args
+    from omnicodec.neural.video_dcvc_uf import HT_CH_Y, HT_CH_Z, OmniVideoDCVCUF, quality_to_dcvc_qp
+
+    assert quality_to_dcvc_qp(32) == 28 and quality_to_dcvc_qp(55) == 36 and quality_to_dcvc_qp(80) == 48
+    qg = constriction.stream.model.QuantizedGaussian(-127, 127)
+    cat_models = [constriction.stream.model.Categorical(np.full(65, 1.0 / 65.0, dtype=np.float32), perfect=False) for _ in range(HT_CH_Z)]
+    rng = np.random.default_rng(7)
+    r_i8 = np.zeros((HT_CH_Y, 17, 23), dtype=np.int8)
+    r_i8[3, 1:5, 2:6] = rng.integers(-4, 5, size=(4, 4), dtype=np.int8)
+    r_i8[19, 12:17, 18:23] = rng.integers(-12, 13, size=(5, 5), dtype=np.int8)
+    z_np = np.full((HT_CH_Z, 5, 6), 32, dtype=np.int32)
+    blob = OmniVideoDCVCUF._encode_rans_chunk_v2_cpu(272, 368, 36, z_np, r_i8, cat_models, qg)
+    _, _, _, z_len, y_len = struct.unpack(">HHBII", blob[:13])
+    y_bytes = blob[13 + z_len : 13 + z_len + y_len]
+    assert y_bytes[0] == 2
+    dec = OmniVideoDCVCUF._decode_rans_chunk_v2_cpu(y_bytes, 17, 23, qg)
+    assert np.array_equal(dec.astype(np.int8), r_i8)
+
+    sdr_args = _build_ffmpeg_video_out_args({"is_hdr": False}, "h264_nvenc", direct_pix_fmt="nv12")
+    assert "p4" in sdr_args and "-maxrate" in sdr_args and "p1" not in sdr_args
+    hdr_args = _build_ffmpeg_video_out_args({"is_hdr": True}, "hevc_nvenc", direct_pix_fmt="p010le")
+    assert "p4" in hdr_args and "-maxrate" in hdr_args and "p1" not in hdr_args
+
+
+

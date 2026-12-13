@@ -151,6 +151,7 @@ import subprocess as _subproc
 import threading as _threading
 
 _TRAIN_PAUSE_LOCK = _threading.Lock()
+_GPU_INFER_LOCK = _threading.Lock()
 _TRAIN_PAUSE_COUNT = 0
 _PAUSED_TRAIN_PIDS: set[int] = set()
 _TRAIN_PATTERNS = ("train_image_v4_dcvc", "train_audio_v4_moss", "train_audio_v5_hyper", "train_video_dcvc_uf")
@@ -765,16 +766,7 @@ def _launch_async_compress_job(
 
     est_seconds = _estimate_compress_seconds(in_path, total_written, img_wh=img_wh)
     route_override = None if route.lower() in {"", "auto"} else route
-    _ASYNC_JOBS[job_id] = {
-        "status": "running",
-        "pct": 0.0,
-        "has_exact_pct": False,
-        "estimated_seconds": est_seconds,
-        "message": "Compressing on cloud GPU…",
-        "started_at": time.time(),
-        "result": None,
-        "error": None,
-    }
+    _ASYNC_JOBS[job_id] = {"status": "running", "pct": 0.0, "has_exact_pct": False, "estimated_seconds": est_seconds, "message": "Compressing on cloud GPU…", "started_at": time.time(), "result": None, "error": None}
 
     def _worker() -> None:
         def _cb(pct: float, msg: str) -> None:
@@ -787,7 +779,9 @@ def _launch_async_compress_job(
         set_audio_progress_callback(_cb)
         set_video_progress_callback(_cb)
         try:
-            with _pause_background_training():
+            if _GPU_INFER_LOCK.locked():
+                _ASYNC_JOBS[job_id]["message"] = "Waiting in GPU queue…"
+            with _GPU_INFER_LOCK, _pause_background_training():
                 comp = compress_file(
                     input_path=in_path,
                     output_path=omni_path,
@@ -798,20 +792,12 @@ def _launch_async_compress_job(
                     prompt=prompt,
                 )
             payload: dict[str, Any] = {
-                "job_id": job_id,
-                "filename": filename_saved,
-                "omni_filename": omni_path.name,
+                "job_id": job_id, "filename": filename_saved, "omni_filename": omni_path.name,
                 "download_url": f"/api/files/{job_id}/{urllib.parse.quote(omni_path.name, safe='')}",
-                "media_type": comp.media_type,
-                "route": comp.route.name,
-                "router_reason": comp.router_reason,
-                "original_bytes": comp.original_bytes,
-                "omni_bytes": comp.omni_bytes,
-                "compression_ratio": comp.compression_ratio,
-                "encode_seconds": comp.encode_seconds,
-                "layer_breakdown": comp.layer_breakdown,
-                "extra": comp.extra,
-                "preview_ready": False,
+                "media_type": comp.media_type, "route": comp.route.name, "router_reason": comp.router_reason,
+                "original_bytes": comp.original_bytes, "omni_bytes": comp.omni_bytes,
+                "compression_ratio": comp.compression_ratio, "encode_seconds": comp.encode_seconds,
+                "layer_breakdown": comp.layer_breakdown, "extra": comp.extra, "preview_ready": False,
             }
             (job_dir / "meta.json").write_text(
                 json.dumps({"in_name": in_path.name, "omni_name": omni_path.name, "payload": payload}),
@@ -931,17 +917,7 @@ def api_job_status(job_id: str) -> JSONResponse:
     if st is None:
         raise HTTPException(status_code=404, detail="Compression job not found or server restarted")
     elapsed = round(max(0.0, time.time() - float(st.get("started_at", time.time()))), 1)
-    return JSONResponse({
-        "job_id": safe_job,
-        "status": st["status"],
-        "pct": st["pct"],
-        "has_exact_pct": bool(st.get("has_exact_pct", False)),
-        "estimated_seconds": float(st.get("estimated_seconds", 4.0)),
-        "message": st["message"],
-        "elapsed_seconds": elapsed,
-        "result": st["result"],
-        "error": st["error"],
-    })
+    return JSONResponse({"job_id": safe_job, "status": st["status"], "pct": st["pct"], "has_exact_pct": bool(st.get("has_exact_pct", False)), "estimated_seconds": float(st.get("estimated_seconds", 4.0)), "message": st["message"], "elapsed_seconds": elapsed, "result": st["result"], "error": st["error"]})
 
 
 @app.post("/api/inspect/{job_id}")
@@ -978,16 +954,7 @@ async def api_inspect_async(job_id: str, request: Request) -> JSONResponse:
 
     insp_id = f"insp_{safe_job}_{uuid.uuid4().hex[:6]}"
     est_s = max(2.0, float(payload.get("encode_seconds", 4.0)) * 0.75)
-    _ASYNC_JOBS[insp_id] = {
-        "status": "running",
-        "pct": 0.0,
-        "has_exact_pct": False,
-        "estimated_seconds": est_s,
-        "message": "Restoring preview…",
-        "started_at": time.time(),
-        "result": None,
-        "error": None,
-    }
+    _ASYNC_JOBS[insp_id] = {"status": "running", "pct": 0.0, "has_exact_pct": False, "estimated_seconds": est_s, "message": "Restoring preview…", "started_at": time.time(), "result": None, "error": None}
 
     async def _run() -> None:
         from omnicodec.codecs.video import set_video_progress_callback
@@ -1001,13 +968,11 @@ async def api_inspect_async(job_id: str, request: Request) -> JSONResponse:
 
         try:
             def _sync_wrapper() -> dict[str, Any]:
-                set_video_progress_callback(_dec_cb)
-                try:
-                    import asyncio as _a
-                    with _pause_background_training():
-                        return _a.run(_build_inspection_payload(safe_job, job_dir, in_path, omni_path, payload, req_headers=req_headers))
-                finally:
-                    set_video_progress_callback(None)
+                import asyncio as _a
+                if _GPU_INFER_LOCK.locked():
+                    _ASYNC_JOBS[insp_id]["message"] = "Waiting in GPU queue…"
+                with _GPU_INFER_LOCK, _pause_background_training():
+                    return _a.run(_build_inspection_payload(safe_job, job_dir, in_path, omni_path, payload, req_headers=req_headers, progress_cb=_dec_cb))
 
             full_payload = await run_in_threadpool(_sync_wrapper)
             _ASYNC_JOBS[insp_id].update({"status": "done", "pct": 100.0, "message": "Done", "result": full_payload})
@@ -1171,12 +1136,8 @@ def _inspect_audio_sync(
 
 
 async def _build_inspection_payload(
-    job_id: str,
-    job_dir: Path,
-    in_path: Path,
-    omni_path: Path,
-    payload: dict[str, Any],
-    req_headers: dict[str, str] | None = None,
+    job_id: str, job_dir: Path, in_path: Path, omni_path: Path, payload: dict[str, Any],
+    req_headers: dict[str, str] | None = None, progress_cb: Any | None = None,
 ) -> dict[str, Any]:
     media_type = payload["media_type"]
 
@@ -1197,7 +1158,14 @@ async def _build_inspection_payload(
             ret = await run_in_threadpool(_run_gpu_decompress_request, req_headers or {}, omni_path, decoded_path, 1.0)
             vid_dec_s = float(ret) if isinstance(ret, (int, float)) else round(time.perf_counter() - t0, 3)
         else:
-            dec = await run_in_threadpool(_run_gpu_decompress, omni_path, decoded_path)
+            def _dec_with_cb():
+                from omnicodec.codecs.video import set_video_progress_callback
+                set_video_progress_callback(progress_cb)
+                try:
+                    return _run_gpu_decompress(omni_path, decoded_path)
+                finally:
+                    set_video_progress_callback(None)
+            dec = await run_in_threadpool(_dec_with_cb)
             vid_dec_s = dec.decode_seconds
         orig_media_name = in_path.name
         if in_path.suffix.lower() == ".gif":
@@ -1281,7 +1249,7 @@ async def api_decompress_async(file: UploadFile = File(...), scale: float = Form
             t0 = time.perf_counter()
             out_name = f"decoded{ext}"
             out_path = job_dir / out_name
-            with _pause_background_training():
+            with _GPU_INFER_LOCK, _pause_background_training():
                 _run_gpu_decompress(omni_path, out_path, scale=safe_scale)
             dt = round(time.perf_counter() - t0, 3)
             _ASYNC_JOBS[job_id].update({
@@ -1484,7 +1452,7 @@ async def api_stream_video_gop(job_id: str, gop_idx: int, ext: str = "ts") -> Fi
     if not seg_path.exists() or seg_path.stat().st_size == 0:
         def _decode_one() -> Path:
             container = OmniContainer.load(omni_path)
-            with _pause_background_training():
+            with _GPU_INFER_LOCK, _pause_background_training():
                 return decode_video_gop_segment(container, int(gop_idx), seg_path, fmt=fmt, include_audio=True)
 
         try:

@@ -130,18 +130,22 @@ class FastVariableDepthPredictor(nn.Module):
         q = np.maximum(1.0, np.round(p * 65536.0))
         return q / q.sum()
 
-    def _depth_logits_step(self, hf: torch.Tensor, prev_syms: list[int]) -> torch.Tensor:
-        """Exact shared depth-step kernel used identically by BOTH encode & decode (0-ULP drift!)."""
-        k_len = len(prev_syms) + 1
-        di = torch.empty((1, k_len, self.d_model), dtype=torch.float32)
-        di[:, 0:1, :] = hf
-        for i, s in enumerate(prev_syms):
-            di[:, i + 1 : i + 2, :] = hf + self.tok_embs[i](torch.tensor([s], dtype=torch.long)).unsqueeze(1)
-        dx = di + self.depth_pos(torch.arange(k_len)).unsqueeze(0)
-        dm = self._causal_mask(k_len, torch.device("cpu"))
-        for blk in self.depth_blocks:
-            dx = blk(dx, dm)
-        return self.out_head(self.depth_ln(dx)[:, k_len - 1, :])[0]
+    @staticmethod
+    def _kv_block_step(blk: nn.Module, x_step: torch.Tensor, k_buf: torch.Tensor, v_buf: torch.Tensor, pos: int) -> torch.Tensor:
+        """Exact single-token KV-cached _CausalBlock step (eliminates O(T^2)+O(K^2), 0-ULP bit-exact encode==decode)."""
+        h = blk.ln1(x_step)
+        n_heads = blk.attn.num_heads
+        d_model = x_step.shape[-1]
+        hd = d_model // n_heads
+        qkv = F.linear(h, blk.attn.in_proj_weight, blk.attn.in_proj_bias).view(1, 3, n_heads, hd)
+        q, k, v = qkv[:, 0], qkv[:, 1], qkv[:, 2]
+        k_buf[:, :, pos, :] = k
+        v_buf[:, :, pos, :] = v
+        k_s, v_s = k_buf[:, :, : pos + 1, :], v_buf[:, :, : pos + 1, :]
+        att = torch.matmul(q.unsqueeze(2), k_s.transpose(-2, -1)) * (hd ** -0.5)
+        ctx = torch.matmul(F.softmax(att, dim=-1), v_s).reshape(1, 1, d_model)
+        x = x_step + blk.attn.out_proj(ctx)
+        return x + blk.ffn(blk.ln2(x))
 
     def _get_cpu_copy(self) -> "FastVariableDepthPredictor":
         """Return a thread-safe CPU copy (only 11 MB) so rANS never mutates GPU module device in-place!"""
@@ -159,31 +163,73 @@ class FastVariableDepthPredictor(nn.Module):
         self.eval()
         m = self._get_cpu_copy()
         fc = torch.from_numpy(file_code_np.astype(np.float32)).unsqueeze(0)
+        f_bias = m.file_proj(fc).unsqueeze(1)
+        tok_w = [e.weight.detach() for e in m.tok_embs]
+        d_pos_all = m.depth_pos(torch.arange(m.max_nq)).unsqueeze(1).unsqueeze(1)
+        out_w = m.out_head.weight.detach()
+        n_temp, n_depth = len(m.temp_blocks), len(m.depth_blocks)
+        n_heads = m.temp_blocks[0].attn.num_heads
+        hd = m.d_model // n_heads
         starts = list(range(0, int(depth_idx_np.shape[0]), window_frames))
 
         def _enc_win(s: int) -> bytes:
             d_sub, c_sub = depth_idx_np[s : s + window_frames], codes_np[:, s : s + window_frames]
             tw = int(d_sub.shape[0])
-            ct = torch.from_numpy(c_sub.astype(np.int64)).unsqueeze(0)
             dt = torch.from_numpy(d_sub.astype(np.int64)).unsqueeze(0)
-            per_f: list[list[torch.Tensor]] = []
+            dc_all = m.depth_cond(dt)
+            tp_all = m.temp_pos(torch.arange(tw) % m.max_ctx).unsqueeze(0)
+            t_k = [torch.empty((1, n_heads, tw, hd), dtype=torch.float32) for _ in range(n_temp)]
+            t_v = [torch.empty((1, n_heads, tw, hd), dtype=torch.float32) for _ in range(n_temp)]
+            d_k = [torch.empty((1, n_heads, m.max_nq, hd), dtype=torch.float32) for _ in range(n_depth)]
+            d_v = [torch.empty((1, n_heads, m.max_nq, hd), dtype=torch.float32) for _ in range(n_depth)]
+            per_f: list[list[np.ndarray]] = []
+            prev_frame_syms: list[int] = []
             for ti in range(tw):
+                if ti == 0:
+                    base = m.temp_bos
+                elif prev_frame_syms:
+                    acc = tok_w[0][prev_frame_syms[0]].clone()
+                    for k in range(1, len(prev_frame_syms)):
+                        acc.add_(tok_w[k][prev_frame_syms[k]])
+                    base = (acc * (1.0 / math.sqrt(len(prev_frame_syms)))).view(1, 1, m.d_model)
+                else:
+                    base = torch.zeros((1, 1, m.d_model), dtype=torch.float32)
+                x_t = base + f_bias + dc_all[:, ti : ti + 1, :] + tp_all[:, ti : ti + 1, :]
+                for li, blk in enumerate(m.temp_blocks):
+                    x_t = m._kv_block_step(blk, x_t, t_k[li], t_v[li], ti)
                 km = DEPTH_LUT[int(d_sub[ti])]
                 if km == 0:
                     per_f.append([])
+                    prev_frame_syms = []
                     continue
-                hf = m.forward_temporal(ct[:, :, : ti + 1], dt[:, : ti + 1], fc)[:, ti : ti + 1, :]
-                syms = [int(c_sub[k, ti]) for k in range(km)]
-                per_f.append([m._depth_logits_step(hf, syms[:ki]) for ki in range(km)])
+                hf = m.temp_ln(x_t)
+                pmfs_ti: list[np.ndarray] = []
+                cur_syms: list[int] = []
+                prev_sym = 0
+                for ki in range(km):
+                    dx = (hf if ki == 0 else (hf + tok_w[ki - 1][prev_sym].view(1, 1, m.d_model))) + d_pos_all[ki]
+                    for li, blk in enumerate(m.depth_blocks):
+                        dx = m._kv_block_step(blk, dx, d_k[li], d_v[li], ki)
+                    lg = F.linear(m.depth_ln(dx)[0, 0], out_w)
+                    pmfs_ti.append(self._pmf(lg))
+                    prev_sym = int(c_sub[ki, ti])
+                    cur_syms.append(prev_sym)
+                per_f.append(pmfs_ti)
+                prev_frame_syms = cur_syms
             coder = constriction.stream.stack.AnsCoder()
             for ti in range(tw - 1, -1, -1):
                 for ki in range(len(per_f[ti]) - 1, -1, -1):
-                    coder.encode_reverse(np.array([int(c_sub[ki, ti])], dtype=np.int32), constriction.stream.model.Categorical(self._pmf(per_f[ti][ki]), perfect=False))
+                    coder.encode_reverse(np.array([int(c_sub[ki, ti])], dtype=np.int32), constriction.stream.model.Categorical(per_f[ti][ki], perfect=False))
             return coder.get_compressed().tobytes()
 
         if len(starts) > 1:
-            with ThreadPoolExecutor(max_workers=min(8, len(starts))) as pool:
-                blobs = list(pool.map(_enc_win, starts))
+            prev_nt = torch.get_num_threads()
+            try:
+                torch.set_num_threads(1)
+                with ThreadPoolExecutor(max_workers=min(8, len(starts))) as pool:
+                    blobs = list(pool.map(_enc_win, starts))
+            finally:
+                torch.set_num_threads(prev_nt)
         else:
             blobs = [_enc_win(s) for s in starts]
         out = bytearray(struct.pack(">H", len(blobs)))
@@ -199,6 +245,13 @@ class FastVariableDepthPredictor(nn.Module):
         m = self._get_cpu_copy()
         t_tot = int(depth_idx_np.shape[0])
         fc = torch.from_numpy(file_code_np.astype(np.float32)).unsqueeze(0)
+        f_bias = m.file_proj(fc).unsqueeze(1)
+        tok_w = [e.weight.detach() for e in m.tok_embs]
+        d_pos_all = m.depth_pos(torch.arange(m.max_nq)).unsqueeze(1).unsqueeze(1)
+        out_w = m.out_head.weight.detach()
+        n_temp, n_depth = len(m.temp_blocks), len(m.depth_blocks)
+        n_heads = m.temp_blocks[0].attn.num_heads
+        hd = m.d_model // n_heads
         (n_c,) = struct.unpack(">H", blob[:2])
         pos, chunks = 2, []
         for _ in range(n_c):
@@ -212,26 +265,55 @@ class FastVariableDepthPredictor(nn.Module):
             tw = min(window_frames, t_tot - s)
             d_sub = depth_idx_np[s : s + tw]
             dt = torch.from_numpy(d_sub.astype(np.int64)).unsqueeze(0)
+            dc_all = m.depth_cond(dt)
+            tp_all = m.temp_pos(torch.arange(tw) % m.max_ctx).unsqueeze(0)
+            t_k = [torch.empty((1, n_heads, tw, hd), dtype=torch.float32) for _ in range(n_temp)]
+            t_v = [torch.empty((1, n_heads, tw, hd), dtype=torch.float32) for _ in range(n_temp)]
+            d_k = [torch.empty((1, n_heads, m.max_nq, hd), dtype=torch.float32) for _ in range(n_depth)]
+            d_v = [torch.empty((1, n_heads, m.max_nq, hd), dtype=torch.float32) for _ in range(n_depth)]
             dec = constriction.stream.stack.AnsCoder(np.frombuffer(cb, dtype=np.uint32).copy())
-            dec_t = torch.zeros((1, MAX_ACTIVE_NQ, tw), dtype=torch.long)
             w_out = np.zeros((MAX_ACTIVE_NQ, tw), dtype=np.int32)
+            prev_frame_syms: list[int] = []
             for ti in range(tw):
+                if ti == 0:
+                    base = m.temp_bos
+                elif prev_frame_syms:
+                    acc = tok_w[0][prev_frame_syms[0]].clone()
+                    for k in range(1, len(prev_frame_syms)):
+                        acc.add_(tok_w[k][prev_frame_syms[k]])
+                    base = (acc * (1.0 / math.sqrt(len(prev_frame_syms)))).view(1, 1, m.d_model)
+                else:
+                    base = torch.zeros((1, 1, m.d_model), dtype=torch.float32)
+                x_t = base + f_bias + dc_all[:, ti : ti + 1, :] + tp_all[:, ti : ti + 1, :]
+                for li, blk in enumerate(m.temp_blocks):
+                    x_t = m._kv_block_step(blk, x_t, t_k[li], t_v[li], ti)
                 km = DEPTH_LUT[int(d_sub[ti])]
                 if km == 0:
+                    prev_frame_syms = []
                     continue
-                hf = m.forward_temporal(dec_t[:, :, : ti + 1], dt[:, : ti + 1], fc)[:, ti : ti + 1, :]
-                prev_syms: list[int] = []
+                hf = m.temp_ln(x_t)
+                cur_syms: list[int] = []
+                prev_sym = 0
                 for ki in range(km):
-                    lg = m._depth_logits_step(hf, prev_syms)
+                    dx = (hf if ki == 0 else (hf + tok_w[ki - 1][prev_sym].view(1, 1, m.d_model))) + d_pos_all[ki]
+                    for li, blk in enumerate(m.depth_blocks):
+                        dx = m._kv_block_step(blk, dx, d_k[li], d_v[li], ki)
+                    lg = F.linear(m.depth_ln(dx)[0, 0], out_w)
                     sym = int(dec.decode(constriction.stream.model.Categorical(self._pmf(lg), perfect=False), 1)[0])
-                    dec_t[0, ki, ti] = w_out[ki, ti] = sym
-                    prev_syms.append(sym)
+                    w_out[ki, ti] = prev_sym = sym
+                    cur_syms.append(sym)
+                prev_frame_syms = cur_syms
             return s, w_out
 
         out = np.zeros((MAX_ACTIVE_NQ, t_tot), dtype=np.int32)
         if len(chunks) > 1:
-            with ThreadPoolExecutor(max_workers=min(8, len(chunks))) as pool:
-                parts = list(pool.map(_dec_win, enumerate(chunks)))
+            prev_nt = torch.get_num_threads()
+            try:
+                torch.set_num_threads(1)
+                with ThreadPoolExecutor(max_workers=min(8, len(chunks))) as pool:
+                    parts = list(pool.map(_dec_win, enumerate(chunks)))
+            finally:
+                torch.set_num_threads(prev_nt)
         else:
             parts = [_dec_win(x) for x in enumerate(chunks)]
         for s, w_out in parts:

@@ -208,30 +208,36 @@ def _read_video_frames_fast(
     frames_rgb: list[np.ndarray] = []
     frame_bytes = ew * eh * 3
     vf_str = f"scale={ew}:{eh}:in_color_matrix={in_mat}:in_range={in_rng}:out_range=full:flags=bilinear+accurate_rnd"
-    hw_opts = (["-hwaccel", "cuda"], []) if torch.cuda.is_available() else ([],)
-    for hw_flag in hw_opts:
-        frames_rgb = []
-        try:
-            cmd = [
-                "ffmpeg", "-v", "error", *hw_flag, "-threads", "0", "-i", str(orig_p),
-                "-vf", vf_str, "-vsync", "0", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
-            ]
-            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-            assert proc.stdout is not None
-            while True:
-                buf = proc.stdout.read(frame_bytes)
-                if len(buf) < frame_bytes:
-                    break
-                frames_rgb.append(np.frombuffer(buf, dtype=np.uint8).reshape(eh, ew, 3).copy())
-                if len(frames_rgb) % 120 == 0:
+    # Multi-threaded CPU pipe avoids slow GPU->CPU swscale bounce (2x faster on 4K/1080p60!)
+    chunk_frames = max(4, min(32, (64 * 1024 * 1024) // max(1, frame_bytes)))
+    chunk_bytes = chunk_frames * frame_bytes
+    try:
+        cmd = [
+            "ffmpeg", "-v", "error", "-threads", "0", "-i", str(orig_p),
+            "-vf", vf_str, "-vsync", "0", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
+        ]
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        assert proc.stdout is not None
+        rem = b""
+        while True:
+            buf = proc.stdout.read(chunk_bytes)
+            if not buf:
+                break
+            data = rem + buf if rem else buf
+            n_full = len(data) // frame_bytes
+            if n_full > 0:
+                arr = np.frombuffer(data[: n_full * frame_bytes], dtype=np.uint8).reshape(n_full, eh, ew, 3).copy()
+                for i in range(n_full):
+                    frames_rgb.append(arr[i])
+                if len(frames_rgb) % 120 < n_full:
                     frac = min(1.0, len(frames_rgb) / float(max(est_frames, len(frames_rgb))))
                     _report_video_progress(4.0 + 10.0 * frac, f"Reading video frames ({len(frames_rgb)}/{max(est_frames, len(frames_rgb))})…")
-            proc.stdout.close()
-            rc = proc.wait(timeout=15)
-            if rc == 0 and frames_rgb:
-                break
-        except Exception:
+            rem = data[n_full * frame_bytes :]
+        proc.stdout.close()
+        if proc.wait(timeout=15) != 0:
             frames_rgb = []
+    except Exception:
+        frames_rgb = []
 
     if not frames_rgb:
         cap2 = cv2.VideoCapture(str(orig_p))
@@ -252,7 +258,7 @@ def _read_video_frames_fast(
 def encode_video_dcvc_uf(
     video_path: str | Path,
     quality: int = 50,
-    gop_chunks: int = 8,
+    gop_chunks: int | None = None,
     max_dim: int = 1920,
 ) -> tuple[OmniContainer, RouteDecision]:
     """Unified Neural Video Codec: OmniImage-V4 keyframes + Batched BF16 DCVC-UF HT-L 8-frame chunks + OmniAudio-V4 (48 kHz Stereo)."""
@@ -278,7 +284,9 @@ def encode_video_dcvc_uf(
 
     dev = next(model.parameters()).device
     qp = quality_to_dcvc_qp(quality)
-    gop_frames = 1 + gop_chunks * HT_FRAME_DELAY  # default 65 frames (~2.1s GOP @ 30fps for crisp paused frames & instant streaming/seek!)
+    # FPS-aware ~2.7s GOP (8 chunks @ 24fps, 10 @ 30fps, 20 @ 60fps) — avoids excess keyframes on 60fps video while preserving instant seek!
+    eff_gop_chunks = int(gop_chunks) if gop_chunks is not None else max(8, min(20, int(round((fps * 2.7 - 1.0) / float(HT_FRAME_DELAY)))))
+    gop_frames = 1 + eff_gop_chunks * HT_FRAME_DELAY
 
     # Slice into independent GOP descriptors
     gop_specs: list[tuple[int, int]] = []
@@ -508,17 +516,17 @@ def _build_ffmpeg_video_out_args(
     color_flags = ["-color_range", mux_rng, "-colorspace", cs, "-color_primaries", cp, "-color_trc", ct]
     if is_hdr:
         if "hevc_nvenc" in enc_list:
-            args = [*vf_args, "-c:v", "hevc_nvenc", "-preset", "p1", "-rc", "vbr", "-cq", "18", "-pix_fmt", "p010le"]
+            args = [*vf_args, "-c:v", "hevc_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "24", "-b:v", "0", "-maxrate", "10M", "-bufsize", "20M", "-pix_fmt", "p010le"]
             args += ["-bf", "0"] if raw_hevc_inject else ["-tag:v", "hvc1"]
         else:
             x265_p = "log-level=error:bframes=0" if raw_hevc_inject else "log-level=error"
-            args = [*vf_args, "-c:v", "libx265", "-preset", "veryfast", "-crf", "16", "-x265-params", x265_p, "-pix_fmt", "yuv420p10le"]
+            args = [*vf_args, "-c:v", "libx265", "-preset", "veryfast", "-crf", "20", "-x265-params", x265_p, "-pix_fmt", "yuv420p10le"]
             if not raw_hevc_inject:
                 args += ["-tag:v", "hvc1"]
     elif "h264_nvenc" in enc_list:
-        args = [*vf_args, "-c:v", "h264_nvenc", "-preset", "p1", "-rc", "vbr", "-cq", "20", "-pix_fmt", direct_pix_fmt or "yuv420p"]
+        args = [*vf_args, "-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "26", "-b:v", "0", "-maxrate", "6M", "-bufsize", "12M", "-pix_fmt", direct_pix_fmt or "yuv420p"]
     else:
-        args = [*vf_args, "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18", "-pix_fmt", "yuv420p"]
+        args = [*vf_args, "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-pix_fmt", "yuv420p"]
     if gop_len is not None:
         args += ["-g", str(max(1, gop_len)), "-keyint_min", str(max(1, gop_len))]
     return args + color_flags

@@ -12,6 +12,7 @@ import math
 import struct
 import subprocess
 import tempfile
+import threading
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
@@ -29,10 +30,10 @@ from omnicodec.neural.audio_moss_v4 import (
     _unpack_10bit_codes,
     find_audio_v4_predictor_checkpoint,
 )
-from omnicodec.neural.audio_v5_codec import MAGIC_AUD5, OmniAudioV5Codec, find_audio_v5_checkpoint
+from omnicodec.neural.audio_v5_codec import MAGIC_AUD5, MAGIC_AUD5_MS, OmniAudioV5Codec, find_audio_v5_checkpoint
 from omnicodec.router import RouteDecision, route_audio
 
-_AUDIO_PROGRESS_CB: Callable[[float, str], None] | None = None
+_AUDIO_PROGRESS_TLS = threading.local()
 _AUDIO_V4_CODEC: OmniAudioV4Codec | None = None
 _AUDIO_V4_PRED_MTIME: float = 0.0
 _AUDIO_V5_CODEC: OmniAudioV5Codec | None = None
@@ -40,14 +41,14 @@ _AUDIO_V5_MTIME: float = 0.0
 
 
 def set_audio_progress_callback(cb: Callable[[float, str], None] | None) -> None:
-    global _AUDIO_PROGRESS_CB
-    _AUDIO_PROGRESS_CB = cb
+    _AUDIO_PROGRESS_TLS.cb = cb
 
 
 def _emit_audio_progress(pct: float, msg: str) -> None:
-    if _AUDIO_PROGRESS_CB is not None:
+    cb = getattr(_AUDIO_PROGRESS_TLS, "cb", None)
+    if cb is not None:
         try:
-            _AUDIO_PROGRESS_CB(float(pct), str(msg))
+            cb(float(pct), str(msg))
         except Exception:
             pass
 
@@ -207,7 +208,7 @@ def decode_audio_container(container: OmniContainer, max_seconds: float | None =
     blob = container.get_chunk(ChunkType.AUDIO_TOKENS)
     if blob is None:
         raise ValueError("Missing AUDIO_TOKENS chunk in .omni container")
-    if blob[:4] == MAGIC_AUD5:
+    if blob[:4] in {MAGIC_AUD5, MAGIC_AUD5_MS}:
         v5 = _get_audio_v5_codec()
         if v5 is None:
             raise RuntimeError("Missing models/omni_audio_v5_hyper.pt required to decode OA5 audio stream.")
@@ -259,8 +260,9 @@ def make_streaming_wav_header(sample_rate: int, channels: int, total_samples: in
 def get_audio_stream_info(container: OmniContainer) -> dict[str, Any]:
     blob = container.get_chunk(ChunkType.AUDIO_TOKENS)
     ch = int(container.header.extra.get("orig_channels", container.header.channels or 2))
-    if blob is not None and blob[:4] == MAGIC_AUD5 and _get_audio_v5_codec() is not None:
-        st = _get_audio_v5_codec().parse_oa5(blob)  # type: ignore[union-attr]
+    v5_info = _get_audio_v5_codec() if (blob is not None and blob[:4] in {MAGIC_AUD5, MAGIC_AUD5_MS}) else None
+    if blob is not None and v5_info is not None:
+        st = v5_info.parse_oa5(blob[16 : 16 + struct.unpack(">I", blob[8:12])[0]] if blob[:4] == MAGIC_AUD5_MS else blob)
         return {"sample_rate": AUDIO_V4_SAMPLE_RATE, "channels": ch, "total_samples": int(st["orig_samples"]),
                 "duration_sec": round(float(st["orig_samples"]) / float(AUDIO_V4_SAMPLE_RATE), 3),
                 "frames_12_5hz": int(st["t_len"]), "window_frames": int(st["window_frames"]),
@@ -279,7 +281,7 @@ def iter_decode_audio_chunks(container: OmniContainer, *, start_sec: float = 0.0
     """Yield progressive PCM16 stereo/mono chunks directly from OmniAudio-V5/V4 causal streaming decode."""
     blob = container.get_chunk(ChunkType.AUDIO_TOKENS)
     orig_ch = int(container.header.extra.get("orig_channels", container.header.channels or 2))
-    if blob is not None and blob[:4] == MAGIC_AUD5:
+    if blob is not None and blob[:4] in {MAGIC_AUD5, MAGIC_AUD5_MS}:
         v5 = _get_audio_v5_codec()
         if v5 is None:
             raise RuntimeError("Missing models/omni_audio_v5_hyper.pt required to stream OA5 audio.")

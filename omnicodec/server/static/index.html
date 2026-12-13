@@ -838,7 +838,7 @@ async function pollJob(jobId, run, up) {
       if (++netErrs >= 6) throw new Error('Lost connection to the server while compressing.');
       continue;
     }
-    if (!r.ok) throw await readErr(r);
+    if (!r.ok) { if ((r.status === 502 || r.status === 503 || r.status === 504) && ++netErrs < 8) continue; throw await readErr(r); }
     netErrs = 0;
     const st = await r.json();
     if (st.status === 'done') return st.result;
@@ -941,7 +941,7 @@ async function runInspect(run, encodedPayload, up) {
         catch (netErr) { lastErr = netErr; if (attempt === 0) await new Promise(res => setTimeout(res, 1200)); }
       }
       if (lastErr) throw new Error('Lost connection to the server while preparing the comparison.');
-      if (!r.ok) throw await readErr(r);
+      if (!r.ok) { if ((r.status === 502 || r.status === 503 || r.status === 504) && ++netErrs < 8) continue; throw await readErr(r); }
       d = await r.json();
     }
     if (run !== S.run || !d) return;
