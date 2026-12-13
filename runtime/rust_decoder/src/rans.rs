@@ -349,18 +349,18 @@ pub fn decode_zd_video_v2_y_rans(y_bytes: &[u8], yh: usize, yw: usize) -> Result
     if y_bytes.is_empty() || y_bytes[0] == 0 {
         return Ok(out);
     }
-    if y_bytes[0] != 1 || y_bytes.len() < 5 {
-        return Err(OmniError::Rans("Invalid DCVC-UF v2 zero-drift video residual tag".into()));
+    if (y_bytes[0] != 1 && y_bytes[0] != 2) || y_bytes.len() < 5 {
+        return Err(OmniError::Rans("Invalid DCVC-UF v2/v3 zero-drift video residual tag".into()));
     }
     let hdr_len = u32::from_be_bytes([y_bytes[1], y_bytes[2], y_bytes[3], y_bytes[4]]) as usize;
     if 5 + hdr_len > y_bytes.len() {
-        return Err(OmniError::Rans("Truncated DCVC-UF v2 video header".into()));
+        return Err(OmniError::Rans("Truncated DCVC-UF v2/v3 video header".into()));
     }
     let hdr_raw = zstd::stream::decode_all(&y_bytes[5..5 + hdr_len])
         .map_err(|e| OmniError::Zstd(e.to_string()))?;
     let rans_b = &y_bytes[5 + hdr_len..];
     if hdr_raw.len() < 32 {
-        return Err(OmniError::Rans("Truncated DCVC-UF v2 active-channel bitmask".into()));
+        return Err(OmniError::Rans("Truncated DCVC-UF v2/v3 active-channel bitmask".into()));
     }
     let mut active = Vec::with_capacity(HTL_CH_Y);
     for c in 0..HTL_CH_Y {
@@ -370,6 +370,52 @@ pub fn decode_zd_video_v2_y_rans(y_bytes: &[u8], yh: usize, yw: usize) -> Result
     }
     let ca = active.len();
     if ca == 0 {
+        return Ok(out);
+    }
+    if y_bytes[0] == 2 {
+        const BS: usize = 4;
+        const BLK_STDS: [f64; 8] = [0.0, 0.22, 0.45, 0.85, 1.50, 2.75, 5.20, 10.5];
+        let ph = ((yh + BS - 1) / BS) * BS;
+        let pw = ((yw + BS - 1) / BS) * BS;
+        let bh = ph / BS;
+        let bw = pw / BS;
+        let n_blk = ca * bh * bw;
+        if hdr_raw.len() < 32 + n_blk {
+            return Err(OmniError::Rans("Truncated DCVC-UF v3 4x4 block class map".into()));
+        }
+        let b_cls = &hdr_raw[32..32 + n_blk];
+        let mut stds = Vec::new();
+        for &cls in b_cls {
+            if cls > 0 {
+                let s = BLK_STDS[usize::from(cls).min(7)];
+                for _ in 0..(BS * BS) {
+                    stds.push(s);
+                }
+            }
+        }
+        let zeros = vec![0.0f64; stds.len()];
+        let syms = decode_quantized_gaussian_rans(rans_b, -VIDEO_MAX_Y_SYM, VIDEO_MAX_Y_SYM, &zeros, &stds)?;
+        let mut s_pos = 0usize;
+        for (ai, &c_idx) in active.iter().enumerate() {
+            for by in 0..bh {
+                for bx in 0..bw {
+                    let cls = b_cls[(ai * bh + by) * bw + bx];
+                    if cls > 0 {
+                        for dy in 0..BS {
+                            let y = by * BS + dy;
+                            for dx in 0..BS {
+                                let x = bx * BS + dx;
+                                let val = syms[s_pos];
+                                s_pos += 1;
+                                if y < yh && x < yw {
+                                    out[c_idx * hw + y * yw + x] = val;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         return Ok(out);
     }
     if hdr_raw.len() < 32 + ca + hw {
