@@ -43,6 +43,9 @@ from omnicodec.neural.photo_prior_msillm import OmniPhotoPriorMSILLM
 
 SIGLIP2_MODEL_ID = "google/siglip2-base-patch16-naflex"
 SIGLIP2_DIM = 768
+QWEN4_VISION_MODEL_ID = "Qwen/Qwen4-35B-A3B#visual"
+QWEN4_VISION_REPO = "evan1liu/omnicodec-weights"
+QWEN4_VISION_DIM = 1152
 
 # Fixed exact FP64 spatial quantization-gain LUT (0-ULP identical across ARM64/x86_64/CUDA!)
 # Index 2 == 1.00 -> exact identity with pretrained MS-ILLM at initialization!
@@ -129,6 +132,166 @@ class System2SigLIP2Vision(nn.Module):
         if (ph_s, pw_s) != (ph_lat, pw_lat):
             grid = F.interpolate(grid, size=(ph_lat, pw_lat), mode="bilinear", align_corners=False)
         return grid
+
+
+def _find_or_download_qwen4_vision() -> tuple[Path, Path]:
+    """Locate or download standalone Dec-2026 Alibaba Qwen4-35B-A3B Vision Tower (~446.6M params)."""
+    repo_root = Path(__file__).resolve().parents[2]
+    for base in (Path("models"), repo_root / "models", Path.home() / ".cache" / "omnicodec"):
+        w_p = base / "qwen4_vision_s2.safetensors"
+        c_p = base / "qwen4_vision_s2_config.json"
+        if w_p.exists() and w_p.stat().st_size > 200_000_000 and c_p.exists():
+            return w_p, c_p
+    from huggingface_hub import hf_hub_download
+
+    cache_dir = Path.home() / ".cache" / "omnicodec"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    w_src = hf_hub_download(QWEN4_VISION_REPO, "base_weights/qwen4_vision_s2.safetensors")
+    c_src = hf_hub_download(QWEN4_VISION_REPO, "base_weights/qwen4_vision_s2_config.json")
+    return Path(w_src), Path(c_src)
+
+
+class System2Qwen4Vision(nn.Module):
+    """Frozen encoder-only Dec-2026 Alibaba Qwen4-35B-A3B Vision Tower (~446.6M params, 27 layers, 1152-dim).
+
+    Native 3D spatiotemporal vision tower (patch_size=16, temporal_patch_size=2, spatial_merge_size=2)
+    shared across BOTH OmniImage-V3 and OmniVideo DCVC-UF HT-L! NEVER loaded or executed on decode!
+    """
+
+    def __init__(self, max_patches: int = 1600) -> None:
+        super().__init__()
+        self.model_id = QWEN4_VISION_MODEL_ID
+        self.dim = QWEN4_VISION_DIM
+        self.max_patches = int(max_patches)
+        self.vision_model: nn.Module | None = None
+
+    def _ensure_loaded(self, device: torch.device) -> nn.Module:
+        if self.vision_model is not None:
+            p_dev = next(self.vision_model.parameters()).device
+            if p_dev != device:
+                self.vision_model = self.vision_model.to(device)
+            return self.vision_model
+        import json
+        from safetensors.torch import load_file
+        import transformers
+
+        w_p, c_p = _find_or_download_qwen4_vision()
+        cfg_d = json.loads(c_p.read_text(encoding="utf-8"))
+        cfg_kw = {k: v for k, v in cfg_d.items() if k != "model_type"}
+        dtype = torch.bfloat16 if device.type == "cuda" else (torch.float16 if device.type == "mps" else torch.float32)
+
+        vm = None
+        for c_name, m_name in (
+            ("Qwen4ExpVisionConfig", "Qwen4ExpVisionModel"),
+            ("Qwen3_5VisionConfig", "Qwen3_5VisionModel"),
+            ("Qwen3VLVisionConfig", "Qwen3VLVisionModel"),
+        ):
+            c_cls = getattr(transformers, c_name, None)
+            m_cls = getattr(transformers, m_name, None)
+            if c_cls is None or m_cls is None:
+                continue
+            try:
+                vcfg = c_cls(**cfg_kw)
+                cand = m_cls._from_config(vcfg).to(dtype=dtype)
+                cand.load_state_dict(load_file(str(w_p)), strict=True)
+                vm = cand
+                break
+            except Exception:
+                continue
+        if vm is None:
+            raise RuntimeError("Could not instantiate Qwen4 Vision Tower from installed transformers version.")
+        vm = vm.to(device).eval()
+        for p in vm.parameters():
+            p.requires_grad_(False)
+        self.vision_model = vm
+        return vm
+
+    def _even_patch_dims(self, ph_lat: int, pw_lat: int, t_pairs: int = 1) -> tuple[int, int]:
+        """Compute aspect-preserving even (ph_s, pw_s) within max_patches (required for spatial_merge_size=2)."""
+        ph_s = max(2, ((ph_lat + 1) // 2) * 2)
+        pw_s = max(2, ((pw_lat + 1) // 2) * 2)
+        budget = max(4, self.max_patches // max(1, t_pairs))
+        if ph_s * pw_s > budget:
+            sc = math.sqrt(float(budget) / float(ph_s * pw_s))
+            ph_s = max(2, (int(round(ph_s * sc)) // 2) * 2)
+            pw_s = max(2, (int(round(pw_s * sc)) // 2) * 2)
+            while ph_s * pw_s > budget and max(ph_s, pw_s) > 2:
+                if ph_s >= pw_s:
+                    ph_s = max(2, ph_s - 2)
+                else:
+                    pw_s = max(2, pw_s - 2)
+        return ph_s, pw_s
+
+    def extract_grid(self, x: torch.Tensor, allow_grad: bool = False) -> torch.Tensor:
+        """Return dense Dec-2026 Qwen4 semantic features `(B, 1152, H//16, W//16)` aligned 1-to-1 with 16x latents."""
+        b, _, h, w = x.shape
+        ph_lat, pw_lat = max(1, h // 16), max(1, w // 16)
+        vm = self._ensure_loaded(x.device)
+        vm_dtype = next(vm.parameters()).dtype
+        ph_s, pw_s = self._even_patch_dims(ph_lat, pw_lat, t_pairs=1)
+        th, tw = ph_s * 16, pw_s * 16
+        if (h, w) != (th, tw):
+            x_in = F.interpolate(x, size=(th, tw), mode="bilinear", align_corners=False)
+        else:
+            x_in = x
+
+        x_norm = (x_in * 2.0 - 1.0).to(vm_dtype)
+        # Native temporal_patch_size=2 for still images: repeat along T=2
+        xt = x_norm.unsqueeze(2).expand(b, 3, 2, th, tw)
+        # Verified Qwen spatial_merge_size=2 block order: (B, ph//2, pw//2, 2, 2, 3, 2, 16, 16)
+        patches = (
+            xt.reshape(b, 3, 2, ph_s // 2, 2, 16, pw_s // 2, 2, 16)
+            .permute(0, 3, 6, 4, 7, 1, 2, 5, 8)
+            .reshape(b * ph_s * pw_s, 3 * 2 * 16 * 16)
+        )
+        grid_thw = torch.tensor([[1, ph_s, pw_s]] * b, dtype=torch.long, device=x.device)
+
+        ctx = torch.enable_grad() if allow_grad else torch.no_grad()
+        with ctx:
+            out = vm(patches, grid_thw=grid_thw)
+            lh = out.last_hidden_state  # (B * ph_s * pw_s, 1152)
+        grid = (
+            lh.reshape(b, ph_s // 2, pw_s // 2, 2, 2, QWEN4_VISION_DIM)
+            .permute(0, 5, 1, 3, 2, 4)
+            .reshape(b, QWEN4_VISION_DIM, ph_s, pw_s)
+            .float()
+        )
+        if (ph_s, pw_s) != (ph_lat, pw_lat):
+            grid = F.interpolate(grid, size=(ph_lat, pw_lat), mode="bilinear", align_corners=False)
+        return grid
+
+    def extract_video_grid(self, frames: torch.Tensor, allow_grad: bool = False) -> torch.Tensor:
+        """Native 3D spatiotemporal Qwen4 features over `(B, T, 3, H, W)` (even T, e.g. T=8 -> 4 pairs).
+
+        Returns `(B, T//2, 1152, ph_s, pw_s)` in float32.
+        """
+        b, t, _, h, w = frames.shape
+        assert t >= 2 and t % 2 == 0, f"Expected even frame count, got {t}"
+        t_pairs = t // 2
+        ph_lat, pw_lat = max(2, h // 16), max(2, w // 16)
+        vm = self._ensure_loaded(frames.device)
+        vm_dtype = next(vm.parameters()).dtype
+        ph_s, pw_s = self._even_patch_dims(ph_lat, pw_lat, t_pairs=t_pairs)
+        th, tw = ph_s * 16, pw_s * 16
+        flat = frames.reshape(b * t, 3, h, w)
+        if (h, w) != (th, tw):
+            flat = F.interpolate(flat, size=(th, tw), mode="bilinear", align_corners=False)
+        xt = (flat * 2.0 - 1.0).to(vm_dtype).reshape(b, t_pairs, 2, 3, th, tw).permute(0, 3, 1, 2, 4, 5)
+        patches = (
+            xt.reshape(b, 3, t_pairs, 2, ph_s // 2, 2, 16, pw_s // 2, 2, 16)
+            .permute(0, 2, 4, 7, 5, 8, 1, 3, 6, 9)
+            .reshape(b * t_pairs * ph_s * pw_s, 3 * 2 * 16 * 16)
+        )
+        grid_thw = torch.tensor([[t_pairs, ph_s, pw_s]] * b, dtype=torch.long, device=frames.device)
+        ctx = torch.enable_grad() if allow_grad else torch.no_grad()
+        with ctx:
+            lh = vm(patches, grid_thw=grid_thw).last_hidden_state
+        return (
+            lh.reshape(b, t_pairs, ph_s // 2, pw_s // 2, 2, 2, QWEN4_VISION_DIM)
+            .permute(0, 1, 6, 2, 4, 3, 5)
+            .reshape(b, t_pairs, QWEN4_VISION_DIM, ph_s, pw_s)
+            .float()
+        )
 
 
 class _BiasFreeResBlock(nn.Module):
@@ -404,16 +567,49 @@ class OmniImageV3Codec(nn.Module):
         msillm: OmniMSILLMCodec,
         photo_prior: OmniPhotoPriorMSILLM,
         use_siglip2: bool = True,
+        s2_backend: str = "siglip2",
     ) -> None:
         super().__init__()
         self.msillm = msillm
         self.photo_prior = photo_prior
-        self.system2 = System2SigLIP2Vision() if use_siglip2 else None
-        self.importance = SpatialImportanceController()
+        self.s2_backend = str(s2_backend or "siglip2").lower()
+        self.s2_dim = QWEN4_VISION_DIM if self.s2_backend == "qwen4" else SIGLIP2_DIM
+        if not use_siglip2:
+            self.system2: nn.Module | None = None
+        elif self.s2_backend == "qwen4":
+            self.system2 = System2Qwen4Vision()
+        else:
+            self.system2 = System2SigLIP2Vision()
+        self.importance = SpatialImportanceController(siglip_dim=self.s2_dim)
         self.res8 = Sparse8xDetailResidual()
         self.register_buffer("gain_lut", torch.tensor(GAIN_LUT, dtype=torch.float32))
         self._res8_prior_cpu: nn.Module | None = None
         self.device_obj = torch.device("cpu")
+
+    def upgrade_s2_to_qwen4(self, load_vlm: bool = True, reset_controller: bool = True) -> None:
+        """Ideal System 2 brain upgrade from SigLIP-2 (93M, 768-dim) -> Dec-2026 Qwen4 Vision (446.6M, 1152-dim).
+
+        Preserves the elite trained System 1 pixel autoencoder + lossless coder + 8x detail decoder from Pass 20,
+        while freshly resetting the entire SpatialImportanceController (`reset_controller=True`) so Qwen4 takes
+        100% full command with ZERO leftover SigLIP-2 local-minimum habits!
+        """
+        if self.s2_backend == "qwen4" and self.s2_dim == QWEN4_VISION_DIM:
+            if load_vlm and self.system2 is None:
+                self.system2 = System2Qwen4Vision()
+            return
+        dev = next(self.importance.parameters()).device
+        if reset_controller:
+            self.importance = SpatialImportanceController(siglip_dim=QWEN4_VISION_DIM).to(dev)
+        else:
+            old_conv = self.importance.s2_proj[0]
+            new_conv = nn.Conv2d(QWEN4_VISION_DIM, old_conv.out_channels, kernel_size=1)
+            nn.init.normal_(new_conv.weight, std=0.02)
+            if new_conv.bias is not None and old_conv.bias is not None:
+                new_conv.bias.data.copy_(old_conv.bias.data)
+            self.importance.s2_proj[0] = new_conv.to(dev)
+        self.s2_backend = "qwen4"
+        self.s2_dim = QWEN4_VISION_DIM
+        self.system2 = System2Qwen4Vision() if load_vlm else None
 
     def _sync_cpu_entropy_copies(self) -> None:
         """Keep deterministic CPU FP32 copies of hyperprior + prior + res8_prior for 0-ULP rANS!"""
@@ -425,7 +621,7 @@ class OmniImageV3Codec(nn.Module):
     def _get_s2_grid(self, x: torch.Tensor, allow_grad: bool = False) -> torch.Tensor:
         if self.system2 is None:
             b, _, h, w = x.shape
-            return torch.zeros((b, SIGLIP2_DIM, h // 16, w // 16), device=x.device, dtype=torch.float32)
+            return torch.zeros((b, self.s2_dim, h // 16, w // 16), device=x.device, dtype=torch.float32)
         return self.system2.extract_grid(x, allow_grad=allow_grad)
 
     def forward_train(
@@ -725,7 +921,9 @@ class OmniImageV3Codec(nn.Module):
         torch.save(
             {
                 "version": 3,
-                "siglip2_model_id": SIGLIP2_MODEL_ID,
+                "s2_backend": self.s2_backend,
+                "s2_dim": self.s2_dim,
+                "siglip2_model_id": QWEN4_VISION_MODEL_ID if self.s2_backend == "qwen4" else SIGLIP2_MODEL_ID,
                 "gain_lut": list(GAIN_LUT),
                 "res8_channels": RES8_CHANNELS,
                 "prior_config": {"ctx_dim": self.photo_prior.ctx_dim, "hidden": self.photo_prior.hidden},
@@ -751,7 +949,11 @@ class OmniImageV3Codec(nn.Module):
         ms.load_state_dict({k: v.float() for k, v in raw["msillm_state_dict"].items()}, strict=False)
         pr = OmniPhotoPriorMSILLM(**raw["prior_config"])
         pr.load_state_dict({k: v.float() for k, v in raw["prior_state_dict"].items()}, strict=True)
-        codec = cls(msillm=ms, photo_prior=pr, use_siglip2=load_encoder_vlm)
+        s2_backend = str(raw.get("s2_backend") or "").lower()
+        if not s2_backend:
+            w0 = raw["importance_state_dict"].get("s2_proj.0.weight")
+            s2_backend = "qwen4" if (w0 is not None and int(w0.shape[1]) == QWEN4_VISION_DIM) else "siglip2"
+        codec = cls(msillm=ms, photo_prior=pr, use_siglip2=load_encoder_vlm, s2_backend=s2_backend)
         codec.importance.load_state_dict({k: v.float() for k, v in raw["importance_state_dict"].items()}, strict=True)
         codec.res8.load_state_dict({k: v.float() for k, v in raw["res8_state_dict"].items()}, strict=True)
 

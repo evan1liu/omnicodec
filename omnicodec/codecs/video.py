@@ -197,10 +197,10 @@ def _read_video_frames_fast(orig_p: Path, max_dim: int) -> tuple[list[np.ndarray
 def encode_video_dcvc_uf(
     video_path: str | Path,
     quality: int = 50,
-    gop_chunks: int = 32,
+    gop_chunks: int = 8,
     max_dim: int = 1920,
 ) -> tuple[OmniContainer, RouteDecision]:
-    """Unified Neural Video Codec: OmniImage-V3 keyframes + Batched BF16 DCVC-UF (HT-S) 8-frame chunks + OmniAudio-V3."""
+    """Unified Neural Video Codec: OmniImage-V3 keyframes + Batched BF16 DCVC-UF (HT-L/HT-S) 8-frame chunks + OmniAudio-V3."""
     from omnicodec.neural.video_dcvc_uf import HT_FRAME_DELAY, quality_to_dcvc_qp
 
     model, model_sha8 = _get_video_dcvc_uf_model()
@@ -221,7 +221,7 @@ def encode_video_dcvc_uf(
 
     dev = next(model.parameters()).device
     qp = quality_to_dcvc_qp(quality)
-    gop_frames = 1 + gop_chunks * HT_FRAME_DELAY  # default 129 frames (~5.4s GOP @ 24fps)
+    gop_frames = 1 + gop_chunks * HT_FRAME_DELAY  # default 65 frames (~2.1s GOP @ 30fps for crisp paused frames & instant streaming/seek!)
 
     # Slice into independent GOP descriptors
     gop_specs: list[tuple[int, int]] = []
@@ -333,12 +333,13 @@ def encode_video_dcvc_uf(
         {"gops": gops_out, "ew": ew, "eh": eh, "qp": qp, "num_frames": n_total},
         use_bin_type=True,
     )
+    m_struct = str(getattr(model, "model_structure", "htl")).lower()
     dec = RouteDecision(
         route=OmniRoute.VIDEO_GENERAL,
         confidence=0.99,
         reason=(
             f"Unified Neural Video (OmniImage-V3 {len(gops_out)} keyframes + "
-            f"DCVC-UF HT-S {total_chunks}x8-frame Rust rANS chunks, QP={qp})"
+            f"DCVC-UF {m_struct.upper()} {total_chunks}x8-frame zero-drift Rust rANS chunks, QP={qp})"
         ),
         features={"fps": round(fps, 2), "total_frames": float(n_total)},
     )
@@ -351,9 +352,10 @@ def encode_video_dcvc_uf(
         duration_ms=duration_ms,
         original_size_bytes=orig_size,
         original_format=orig_p.suffix.lstrip("."),
-        model_id="omni-video-dcvc-uf-hts+omni-image-v3+omni-audio-v3",
+        model_id=f"omni-video-dcvc-uf-{m_struct}+omni-image-v3+omni-audio-v3",
         extra={
             "codec": "omni_video_dcvc_uf",
+            "model_structure": m_struct,
             "model_sha8": model_sha8,
             "encoded_size": [ew, eh],
             "gop_frames": gop_frames,

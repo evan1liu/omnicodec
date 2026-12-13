@@ -239,18 +239,20 @@ def distill_deepgaze_teacher(
     device: torch.device,
     steps: int = 180,
 ) -> SigLIP2GazeTeacher:
-    """Distill real DeepGazeIIE human eye-tracking fixations into our 0.2ms SigLIP-2 head (~60s on GPU!)."""
-    cache_p = Path("models/siglip2_deepgaze_teacher.pt")
-    head = SigLIP2GazeTeacher().to(device)
+    """Distill real DeepGazeIIE human eye-tracking fixations into our 0.2ms System 2 head (~45s on GPU!)."""
+    s2_tag = getattr(codec, "s2_backend", "siglip2")
+    s2_dim = int(getattr(codec, "s2_dim", SIGLIP2_DIM))
+    cache_p = Path(f"models/{s2_tag}_deepgaze_teacher.pt")
+    head = SigLIP2GazeTeacher(in_dim=s2_dim).to(device)
     if cache_p.exists() and cache_p.stat().st_size > 100_000:
         head.load_state_dict(torch.load(str(cache_p), map_location=device, weights_only=False))
         head.eval()
         for p in head.parameters():
             p.requires_grad_(False)
-        print(f">>> Loaded cached DeepGazeIIE->SigLIP-2 human fixation teacher ({cache_p})", flush=True)
+        print(f">>> Loaded cached DeepGazeIIE->{s2_tag} human fixation teacher ({cache_p})", flush=True)
         return head
 
-    print(f">>> Distilling real DeepGazeIIE human eye-tracking fixations onto SigLIP-2 ({steps} steps)...", flush=True)
+    print(f">>> Distilling real DeepGazeIIE human eye-tracking fixations onto {s2_tag} ({s2_dim}-dim, {steps} steps)...", flush=True)
     import deepgaze_pytorch
 
     dg = deepgaze_pytorch.DeepGazeIIE(pretrained=True).to(device).eval()
@@ -410,6 +412,7 @@ def train_omni_image_v3(
     lr_backbone: float = 2.5e-5,
     lr_heads: float = 1.8e-4,
     max_steps_per_epoch: int = 4500,
+    s2_backend: str = "qwen4",
 ) -> Path:
     import pycvvdp
     import pyiqa
@@ -429,10 +432,25 @@ def train_omni_image_v3(
     #    (or resume from models/omni_image_v3_dual.pt if already started!)
     res8_reopened = False
     resumed_healthy = False
+    qwen4_fresh_ctrl = False
+    start_ep = 1
     if OUT_CKPT.exists() and OUT_CKPT.stat().st_size > 20_000_000:
-        print(f">>> Resuming OmniImage-V3 from {OUT_CKPT}...", flush=True)
+        print(f">>> Resuming OmniImage-V3 from {OUT_CKPT} (target s2_backend={s2_backend})...", flush=True)
         ckpt_meta = torch.load(OUT_CKPT, map_location="cpu", weights_only=False).get("extra", {})
+        prev_ep = int(ckpt_meta.get("epoch", 0))
+        if prev_ep > 0 and prev_ep < epochs:
+            start_ep = prev_ep + 1
         codec = OmniImageV3Codec.from_checkpoint(OUT_CKPT, device=device, load_encoder_vlm=True)
+        if s2_backend == "qwen4" and codec.s2_backend != "qwen4":
+            print(
+                f">>> Ideal Qwen4 Brain Upgrade: keeping trained System 1 pixel decoder + lossless coder, "
+                "and FRESH-RESETTING the entire SpatialImportanceController onto Dec-2026 Qwen4 Vision (446.6M, 1152-dim) "
+                "with 2-pass controller warmup before full joint end-to-end training!",
+                flush=True,
+            )
+            codec.upgrade_s2_to_qwen4(load_vlm=True, reset_controller=True)
+            qwen4_fresh_ctrl = True
+            resumed_healthy = False
         prev_res8_act = float(ckpt_meta.get("kodak24", {}).get("res8_active_pct", 100.0))
         # Wake up Sparse8xDetailResidual cleanly if an earlier pass collapsed its latents into the [-0.5, 0.5) dead zone!
         if (
@@ -447,7 +465,7 @@ def train_omni_image_v3(
             )
             codec.res8.init_healthy_weights()
             res8_reopened = True
-        else:
+        elif codec.s2_backend == s2_backend:
             resumed_healthy = True
         for p in codec.msillm.parameters():
             p.requires_grad_(True)
@@ -476,14 +494,15 @@ def train_omni_image_v3(
             p.requires_grad_(True)
         for p in pr.parameters():
             p.requires_grad_(True)
-        codec = OmniImageV3Codec(msillm=ms, photo_prior=pr, use_siglip2=True)
+        codec = OmniImageV3Codec(msillm=ms, photo_prior=pr, use_siglip2=True, s2_backend=s2_backend)
         codec.device_obj = device
         codec.msillm.device_obj = device
         codec.importance.to(device)
         codec.res8.to(device)
 
     n_s1 = sum(p.numel() for p in list(codec.msillm.parameters()) + list(codec.photo_prior.parameters()) + list(codec.importance.parameters()) + list(codec.res8.parameters())) / 1e6
-    print(f">>> OmniImage-V3 System 1 trainable params: {n_s1:.1f}M (+ frozen System 2 SigLIP-2 NaFlex 92.9M encoder-only!)", flush=True)
+    s2_desc = "Dec-2026 Qwen4 Vision 446.6M" if codec.s2_backend == "qwen4" else "SigLIP-2 NaFlex 92.9M"
+    print(f">>> OmniImage-V3 System 1 trainable params: {n_s1:.1f}M (+ frozen System 2 {s2_desc} encoder-only!)", flush=True)
 
     # 2. Pure Open-World real corpus (ZERO cherry-picked language/synthetic patches!) + strictly held-out zero-shot eval
     train_paths, kodak_val, ui_val, ml_val = ensure_open_world_datasets()
@@ -538,7 +557,8 @@ def train_omni_image_v3(
     )
     steps_per_ep = min(len(loader), max_steps_per_epoch)
     ga = max(1, int(grad_accum))
-    total_opt_steps = max(1, epochs * math.ceil(steps_per_ep / float(ga)))
+    rem_eps = max(1, epochs - start_ep + 1)
+    total_opt_steps = max(1, rem_eps * math.ceil(steps_per_ep / float(ga)))
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=total_opt_steps, eta_min=5e-6)
     train_params = [p for g in opt.param_groups for p in g["params"]]
 
@@ -562,14 +582,20 @@ def train_omni_image_v3(
     t_start = time.perf_counter()
 
     print(
-        f"\n>>> Starting OmniImage-V3 Dual-System training: {epochs} epochs x {steps_per_ep} steps "
+        f"\n>>> Starting OmniImage-V3 Dual-System ({codec.s2_backend}) training: Pass {start_ep}->{epochs} x {steps_per_ep} steps "
         f"(bs={batch_size}x{ga}={batch_size*ga}, crop={crop_size}, lambda_rate={lambda_rate})...",
         flush=True,
     )
-    for ep in range(1, epochs + 1):
+    for ep in range(start_ep, epochs + 1):
         if not check_cu_budget_ok():
             break
-        codec.msillm.train()
+        # 2-pass fresh Qwen4 Importance Controller warmup (protects trained 16x pixel decoder while Qwen4 takes command!)
+        in_ctrl_warmup = qwen4_fresh_ctrl and (ep < start_ep + 2)
+        for p in codec.msillm.parameters():
+            p.requires_grad_(not in_ctrl_warmup)
+        if in_ctrl_warmup:
+            print(f">>> [Pass {ep}] Qwen4 Importance Controller warmup (16x pixel backbone frozen while Qwen4 locks in!)", flush=True)
+        codec.msillm.train(not in_ctrl_warmup)
         codec.photo_prior.train()
         codec.importance.train()
         codec.res8.train()
@@ -714,11 +740,12 @@ def train_omni_image_v3(
             )
 
         sc = _val_score(vk, vu, vm)
-        is_best = (sc < best_score) or (ep == 1 and not resumed_healthy)
+        is_best = (sc < best_score) or (ep == start_ep and not resumed_healthy)
         if is_best:
             best_score = min(best_score, sc)
         extra_m = {
             "epoch": ep,
+            "s2_backend": codec.s2_backend,
             "score": round(sc, 4),
             "best_score": round(best_score, 4),
             "is_best": bool(is_best),
@@ -749,6 +776,7 @@ def main() -> None:
     ap.add_argument("--crop-size", type=int, default=384)
     ap.add_argument("--lambda-rate", type=float, default=2.80)
     ap.add_argument("--max-steps-per-epoch", type=int, default=4500)
+    ap.add_argument("--s2-backend", type=str, default="qwen4", choices=["qwen4", "siglip2"])
     args = ap.parse_args()
     train_omni_image_v3(
         epochs=args.epochs,
@@ -757,6 +785,7 @@ def main() -> None:
         crop_size=args.crop_size,
         lambda_rate=args.lambda_rate,
         max_steps_per_epoch=args.max_steps_per_epoch,
+        s2_backend=args.s2_backend,
     )
 
 
