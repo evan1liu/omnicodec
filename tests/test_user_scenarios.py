@@ -270,7 +270,7 @@ def test_v3_block_skip_rans_and_qp_and_lean_nvenc() -> None:
     from omnicodec.codecs.video import _build_ffmpeg_video_out_args
     from omnicodec.neural.video_dcvc_uf import HT_CH_Y, HT_CH_Z, OmniVideoDCVCUF, quality_to_dcvc_qp
 
-    assert quality_to_dcvc_qp(32) == 28 and quality_to_dcvc_qp(55) == 36 and quality_to_dcvc_qp(80) == 48
+    assert quality_to_dcvc_qp(32) == 30 and quality_to_dcvc_qp(55) == 40 and quality_to_dcvc_qp(80) == 50
     qg = constriction.stream.model.QuantizedGaussian(-127, 127)
     cat_models = [constriction.stream.model.Categorical(np.full(65, 1.0 / 65.0, dtype=np.float32), perfect=False) for _ in range(HT_CH_Z)]
     rng = np.random.default_rng(7)

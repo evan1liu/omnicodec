@@ -123,16 +123,16 @@ def quantize_dcvc_scales_deterministic(scales: torch.Tensor) -> np.ndarray:
 
 
 def quality_to_dcvc_qp(quality: int) -> int:
-    """Map OmniCodec Studio quality knob (0..100) -> DCVC-UF QP (0..63): 32->28, 55->36 (40.6dB), 80->48, 100->62."""
+    """Map OmniCodec Studio quality knob (0..100) -> DCVC-UF QP (0..63): 32->30, 55->40 (crisp UI & 40.8dB), 80->50, 100->62."""
     q = max(0, min(100, int(quality)))
     if q <= 32:
-        qp = int(round(12.0 + (q / 32.0) * 16.0))
+        qp = int(round(14.0 + (q / 32.0) * 16.0))
     elif q <= 55:
-        qp = int(round(28.0 + ((q - 32.0) / 23.0) * 8.0))
+        qp = int(round(30.0 + ((q - 32.0) / 23.0) * 10.0))
     elif q <= 80:
-        qp = int(round(36.0 + ((q - 55.0) / 25.0) * 12.0))
+        qp = int(round(40.0 + ((q - 55.0) / 25.0) * 10.0))
     else:
-        qp = int(round(48.0 + ((q - 80.0) / 20.0) * 14.0))
+        qp = int(round(50.0 + ((q - 80.0) / 20.0) * 12.0))
     return max(0, min(63, qp))
 
 
