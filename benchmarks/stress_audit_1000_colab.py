@@ -1159,21 +1159,14 @@ def main() -> None:
     try:
         import gc
         import torch
-        from omnicodec.codecs import audio as _aud_mod
-        from omnicodec.codecs import image as _img_mod
+        from omnicodec.codecs.audio import clear_audio_codec_cache
+        from omnicodec.codecs.image_photo import clear_image_codec_cache
         from omnicodec.codecs import video as _vid_mod
 
-        for _m, _attr in [
-            (_img_mod, "_V4_CODEC_CACHE"),
-            (_aud_mod, "_AUDIO_V4_CACHE"),
-            (_vid_mod, "_VIDEO_UF_CACHE"),
-        ]:
-            if hasattr(_m, _attr):
-                cache_obj = getattr(_m, _attr)
-                if isinstance(cache_obj, dict):
-                    cache_obj.clear()
-                else:
-                    setattr(_m, _attr, None)
+        clear_image_codec_cache()
+        clear_audio_codec_cache()
+        _vid_mod._VIDEO_UF_CACHE.update({"path": None, "mtime": 0.0, "sha8": "", "model": None})
+        _vid_mod._VIDEO_UF_ARCHIVE.clear()
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
