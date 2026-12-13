@@ -161,7 +161,7 @@ def score_video_forensic(orig_p: Path, dec_p: Path, max_frames: int = 80) -> dic
 
 def _make_adv_images(tmp: Path) -> list[tuple[str, Path]]:
     y, x = np.linspace(0, 1, 512)[:, None], np.linspace(0, 1, 768)[None, :]
-    sky = np.clip(np.stack([0.18 + 0.55 * y + 0.05 * x, 0.42 + 0.42 * y, 0.88 + 0.10 * (1 - y)], -1) * 255, 0, 255).astype(np.uint8)
+    sky = np.clip(np.stack([0.18 + 0.55 * y + 0.05 * x, 0.42 + 0.42 * y + 0.0 * x, 0.88 + 0.10 * (1 - y) + 0.0 * x], -1) * 255, 0, 255).astype(np.uint8)
     paper = np.full((512, 768, 3), [236, 232, 224], dtype=np.uint8)
     for r in range(40, 480, 28): paper[r : r + 2, 40:720] = [42, 48, 62]
     for c in range(60, 700, 48): paper[60:460, c : c + 1] = [28, 72, 168]
