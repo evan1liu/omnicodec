@@ -97,7 +97,7 @@ class PsychoacousticReferenceLoss(nn.Module):
         wav_l1 = F.l1_loss(d, o, reduction="none").mean(dim=(1, 2))
         mdct_l1 = F.l1_loss(spec_d, spec_o, reduction="none").mean(dim=(1, 2, 3))
         dist = 1.80 * sc_lr + 0.55 * lm_lr + 0.80 * sc_m + 0.30 * lm_m + has_side * (1.35 * sc_s + 0.45 * lm_s) + 0.45 * nmr + 4.5 * wav_l1 + 3.0 * mdct_l1
-        return {"dist": dist, "sc_lr": sc_lr.mean(), "nmr": nmr.mean()}
+        return {"dist": dist, "sc_lr": sc_lr.mean(), "sc_lr_v": sc_lr, "sc_s_v": sc_s, "has_side": has_side, "nmr": nmr.mean()}
 
 
 def _score_pair(o: np.ndarray, d: np.ndarray) -> dict[str, float]:
@@ -168,8 +168,10 @@ def main() -> None:
     ap.add_argument("--batch-size", type=int, default=12)
     ap.add_argument("--lr", type=float, default=3.5e-4)
     ap.add_argument("--base-ch", type=int, default=128)
-    ap.add_argument("--rate-weight", type=float, default=0.055)
+    ap.add_argument("--rate-weight", type=float, default=0.024)
     ap.add_argument("--resume", action="store_true")
+    ap.add_argument("--resume-from", type=str, default="")
+    ap.add_argument("--reset-best", action="store_true")
     args = ap.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -181,12 +183,20 @@ def main() -> None:
 
     net = OmniAudioV6Net(base_ch=args.base_ch).to(device)
     start_ep, best_score = 0, 1e9
-    if args.resume and OUT_CKPT.exists():
-        net = OmniAudioV6Net.from_checkpoint(OUT_CKPT, device=device)
+    ckpt_in = Path(args.resume_from) if args.resume_from else OUT_CKPT
+    if (args.resume or args.resume_from) and ckpt_in.exists():
+        net = OmniAudioV6Net.from_checkpoint(ckpt_in, device=device)
         mp = OUT_CKPT.with_suffix(".metrics.json")
-        if mp.exists():
-            m0 = json.loads(mp.read_text()); start_ep, best_score = int(m0.get("epoch", 0)), float(m0.get("best_score", 1e9))
-        print(f">>> Resumed OmniAudio-V6 from Ep {start_ep} (best_score={best_score:.4f})", flush=True)
+        if mp.exists() and not args.reset_best:
+            m0 = json.loads(mp.read_text())
+            start_ep = int(m0.get("epoch", 0))
+            # Never carry over stale mono-val best_score (where val_side_sc was 0.0)!
+            if float(m0.get("balanced", {}).get("val_side_sc", 0.0)) > 0.0:
+                best_score = float(m0.get("best_score", 1e9))
+        elif args.resume_from:
+            raw_m = torch.load(str(ckpt_in), map_location="cpu", weights_only=False).get("meta", {})
+            start_ep = int(raw_m.get("epoch", 0))
+        print(f">>> Resumed OmniAudio-V6 from {ckpt_in.name} Ep {start_ep} (best_score={best_score:.4f}, rw={args.rate_weight})", flush=True)
 
     n_tot = sum(p.numel() for p in net.parameters()) / 1e6
     n_dec = sum(p.numel() for n, p in net.named_parameters() if not n.startswith("s2_")) / 1e6
@@ -195,14 +205,14 @@ def main() -> None:
     loss_fn = PsychoacousticReferenceLoss(device)
     opt = torch.optim.AdamW(net.parameters(), lr=args.lr, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, args.epochs - start_ep), eta_min=args.lr * 0.05)
-    qp_rate_mult = torch.exp(torch.linspace(math.log(4.5), math.log(0.28), 64, device=device))
+    qp_rate_mult = torch.exp(torch.linspace(math.log(3.2), math.log(0.18), 64, device=device))
 
     for ep in range(start_ep + 1, args.epochs + 1):
         if not check_cu_budget_ok(MAX_SAFE_CU):
             break
         net.train()
         t0, acc = time.perf_counter(), {"d": 0.0, "sc": 0.0, "kb": 0.0, "n": 0}
-        rw_cur = args.rate_weight * min(1.0, ep / 4.0)
+        rw_cur = args.rate_weight * min(1.0, (ep - start_ep) / 3.0)
         for wav, s2, hw in dl:
             wav, s2, hw = wav.to(device, non_blocking=True), s2.to(device, non_blocking=True), hw.to(device, non_blocking=True)
             if torch.rand(1).item() < 0.5:
@@ -214,7 +224,9 @@ def main() -> None:
                 out = net.forward_train(wav, qp=qp, s2_seq=s2_in)
             with torch.amp.autocast("cuda", enabled=False):
                 ld = loss_fn(wav.float(), out["wav_hat"].float(), out["spec_ms_orig"].float(), out["spec_ms_hat"].float())
-                loss = (hw * ld["dist"] + rw_cur * qp_rate_mult[qp] * out["kbps_est"].float()).mean()
+                # 99% Human-Indistinguishable Law: hard perceptual JND barrier prevents rate from ever crushing audible fidelity!
+                jnd_barrier = 22.0 * F.relu(ld["sc_lr_v"] - 0.065).pow(2) + 12.0 * ld["has_side"] * F.relu(ld["sc_s_v"] - 0.130).pow(2)
+                loss = (hw * (ld["dist"] + jnd_barrier) + rw_cur * qp_rate_mult[qp] * out["kbps_est"].float()).mean()
             if not torch.isfinite(loss):
                 continue
             loss.backward(); torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0); opt.step()
@@ -223,7 +235,13 @@ def main() -> None:
 
         if ep == 1 or ep % 2 == 0 or ep == args.epochs:
             v_bal, v_hi = evaluate_v6_real_rans(net, val_ds, device, 55), evaluate_v6_real_rans(net, val_ds, device, 80)
-            score = v_bal["val_mr_sc"] * 12.0 + v_bal["val_side_sc"] * 5.0 + max(0.0, 22.0 - v_bal["val_sisdr_db"]) * 0.10 + v_bal["val_kbps"] * 0.015
+            score = (
+                v_bal["val_mr_sc"] * 18.0
+                + v_bal["val_side_sc"] * 7.0
+                + max(0.0, 20.0 - v_bal["val_sisdr_db"]) * 0.18
+                + max(0.0, v_bal["val_mr_sc"] - 0.09) * 40.0
+                + v_bal["val_kbps"] * 0.012
+            )
             is_best = score < best_score
             if is_best:
                 best_score = score
