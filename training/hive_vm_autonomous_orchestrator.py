@@ -268,40 +268,43 @@ if not link.exists():
     except Exception:
         pass
 
-# Install missing 2026 dependencies cleanly (skip already-installed fast!)
+# Install missing 2026 dependencies cleanly ONE-BY-ONE so a single optional package can NEVER abort core deps!
 needed = [
-    ('constriction', 'constriction>=0.5.0'),
+    ('constriction', 'constriction>=0.3.5'),
     ('safetensors', 'safetensors>=0.4.0'),
     ('zstandard', 'zstandard>=0.23.0'),
     ('msgpack', 'msgpack>=1.0.8'),
     ('soundfile', 'soundfile>=0.12.1'),
     ('pyiqa', 'pyiqa'),
-    ('pycvvdp', 'pycvvdp'),
+    ('pycvvdp', 'cvvdp'),
     ('lpips', 'lpips>=0.1.4'),
-    ('pillow_avif', 'pillow-avif-plugin>=1.4.5'),
-    ('pillow_heif', 'pillow-heif>=1.0.0'),
+    ('pillow_avif', 'pillow-avif-plugin'),
+    ('pillow_heif', 'pillow-heif'),
     ('fastapi', 'fastapi>=0.115.0'),
     ('uvicorn', 'uvicorn[standard]>=0.30.0'),
     ('huggingface_hub', 'huggingface-hub>=0.25.0'),
     ('datasets', 'datasets>=3.0.0'),
-    ('audiobox_aesthetics', 'audiobox-aesthetics'),
-    ('deepgaze_pytorch', 'git+https://github.com/matthias-k/deepgaze.git'),
     ('onnx', 'onnx'),
     ('onnxruntime', 'onnxruntime'),
     ('accelerate', 'accelerate'),
     ('skimage', 'scikit-image'),
     ('httpx', 'httpx'),
     ('typer', 'typer'),
+    ('audiobox_aesthetics', 'audiobox-aesthetics'),
+    ('deepgaze_pytorch', 'git+https://github.com/matthias-k/deepgaze.git'),
 ]
-to_install = []
 for mod, pkg in needed:
     try:
         __import__(mod)
     except Exception:
-        to_install.append(pkg)
-if to_install:
-    print('Installing:', to_install, flush=True)
-    subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', *to_install], check=False)
+        print('Installing:', pkg, flush=True)
+        r_pip = subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', pkg], capture_output=True, text=True)
+        if r_pip.returncode != 0:
+            print(f'  [pip warn] {pkg} failed: {r_pip.stderr.splitlines()[-1] if r_pip.stderr else r_pip.returncode}', flush=True)
+
+# Verify every core training dependency actually imports before claiming BOOTSTRAP_OK!
+for core_mod in ('constriction', 'safetensors', 'zstandard', 'msgpack', 'soundfile', 'pycvvdp', 'pyiqa', 'lpips', 'huggingface_hub', 'datasets', 'transformers'):
+    __import__(core_mod)
 
 # Ensure transformers>=4.50.0 for Qwen4 Vision + MOSS-Audio-Tokenizer-v2
 try:
@@ -319,6 +322,8 @@ try:
     (mdir / 'base_weights').mkdir(parents=True, exist_ok=True)
     for rem, loc in [
         ('base_weights/cvpr2026_image.pth.tar', mdir / 'base_weights/cvpr2026_image.pth.tar'),
+        ('base_weights/qwen4_vision_s2.safetensors', mdir / 'base_weights/qwen4_vision_s2.safetensors'),
+        ('base_weights/qwen4_vision_s2_config.json', mdir / 'base_weights/qwen4_vision_s2_config.json'),
         ('qwen4_deepgaze_teacher.pt', mdir / 'qwen4_deepgaze_teacher.pt'),
         ('omni_video_dcvc_uf.pt', mdir / 'omni_video_dcvc_uf.pt'),
         ('omni_video_dcvc_uf.metrics.json', mdir / 'omni_video_dcvc_uf.metrics.json'),
