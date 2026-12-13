@@ -297,13 +297,14 @@ def evaluate_audio_v4_on_stocks(
     val_paths: list[Path],
     device: torch.device,
     audiobox_judge: AudioboxAestheticsJudge | None = None,
+    eval_codec: OmniAudioV4Codec | None = None,
     quality: int = 32,
     max_clips: int = 8,
     max_seconds: float = 12.0,
 ) -> dict[str, Any]:
     """Validate REAL bit-exact Universal Zero-Drift Rust rANS kbps + Meta 2025 Audiobox Aesthetics on held-out audio."""
     predictor.eval()
-    codec = OmniAudioV4Codec(device=device, load_predictor=False)
+    codec = eval_codec if eval_codec is not None else OmniAudioV4Codec(device=device, load_predictor=False)
     codec.predictor = predictor
     odaq = ODAQMushraCalibrator()
 
@@ -454,8 +455,9 @@ def train_audio_v4_moss(
     params_m = sum(p.numel() for p in predictor.parameters()) / 1e6
     print(f">>> OmniAudioPredictorV4 params: {params_m:.2f}M | Dataset: {len(ds)} sequences", flush=True)
 
-    # 3. Initialize Meta 2025 Audiobox Aesthetics Judge (PQ/PC/CE/CU)
+    # 3. Initialize Meta 2025 Audiobox Aesthetics Judge (PQ/PC/CE/CU) + single reusable eval codec (prevents 4.3GB reload every epoch!)
     audiobox_judge = AudioboxAestheticsJudge(device=device)
+    eval_codec = OmniAudioV4Codec(device=device, load_predictor=False)
     print(
         f">>> Meta 2025 Audiobox Aesthetics Judge available: {audiobox_judge.available}",
         flush=True,
@@ -463,7 +465,7 @@ def train_audio_v4_moss(
 
     # Pass 0 baseline check
     if start_epoch == 0 and val_paths:
-        v0 = evaluate_audio_v4_on_stocks(predictor, val_paths, device, audiobox_judge=audiobox_judge, quality=32)
+        v0 = evaluate_audio_v4_on_stocks(predictor, val_paths, device, audiobox_judge=audiobox_judge, eval_codec=eval_codec, quality=32)
         print(
             f">>> [AudioV4 Pass 0] real_rans_kbps={v0['real_rans_kbps']:.3f} "
             f"(raw_10bit={v0['raw_10bit_kbps']:.3f}, savings={v0['savings_pct']:+.2f}%) | "
@@ -562,6 +564,7 @@ def train_audio_v4_moss(
             val_paths,
             device,
             audiobox_judge=audiobox_judge,
+            eval_codec=eval_codec,
             quality=32,
             max_clips=8,
         )

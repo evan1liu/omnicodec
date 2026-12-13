@@ -281,18 +281,18 @@ def train_omni_image_v4(
                 loss_w32 = _worst_patch_minimax_loss(x, x_hat, patch=32, top_frac=0.05)
 
                 # 3. Real Human Eye Physics (ColorVideoVDP zoomed 1:1) & Human Neural-Artifact Judge (TOPIQ-PIPAL)
+                # Run BOTH in FP32 with autocast disabled using differentiable `.loss()` so gradients flow cleanly!
                 loss_cv = torch.tensor(0.0, device=device)
                 jod_val = 9.5
                 if step % 2 == 0:
                     try:
-                        # Differentiable JOD on 256px sub-crops for speed
                         c0 = random.randint(0, max(0, x.shape[-2] - 256))
                         c1 = random.randint(0, max(0, x.shape[-1] - 256))
                         xr = x[:, :, c0 : c0 + 256, c1 : c1 + 256].float()
                         xh = x_hat[:, :, c0 : c0 + 256, c1 : c1 + 256].float()
-                        jod_z, _ = cv_zoom.predict(xh, xr, dim_order="BCHW")
-                        jod_val = float(jod_z.detach().mean().item())
-                        loss_cv = F.relu(10.0 - jod_z.mean())
+                        with torch.amp.autocast("cuda", enabled=False):
+                            loss_cv = cv_zoom.loss(xh, xr, dim_order="BCHW")
+                        jod_val = float(max(0.0, 10.0 - float(loss_cv.detach().mean().item())))
                     except Exception:
                         pass
 
@@ -301,7 +301,8 @@ def train_omni_image_v4(
                     try:
                         xr_p = F.interpolate(x.float(), size=(256, 256), mode="bilinear", align_corners=False)
                         xh_p = F.interpolate(x_hat.float(), size=(256, 256), mode="bilinear", align_corners=False)
-                        loss_pipal = (1.0 - topiq_fn(xh_p, xr_p).mean()).clamp(min=0.0)
+                        with torch.amp.autocast("cuda", enabled=False):
+                            loss_pipal = (1.0 - topiq_fn(xh_p, xr_p).mean()).clamp(min=0.0)
                     except Exception:
                         pass
 
@@ -332,6 +333,10 @@ def train_omni_image_v4(
                 ) * w_qp.clamp(0.45, 2.2)
 
                 loss = (loss_dist + loss_rate) / float(grad_accum)
+
+            if not torch.isfinite(loss):
+                opt.zero_grad(set_to_none=True)
+                continue
 
             scaler.scale(loss).backward()
             if step % grad_accum == 0:
