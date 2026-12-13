@@ -596,7 +596,14 @@ function makeUnifiedProgress(f, estCompSec, mode = 'compress') {
     const detail = st.lastRem > 0.8
       ? `${fmtEta(st.lastRem)} left`
       : `Almost done · ${totalElapsed.toFixed(0)}s`;
-    prog(isRestore ? 'Restoring…' : 'Processing…', detail, st.maxPct, false);
+    const phaseTitle = st.phase === 'upload'
+      ? 'Uploading…'
+      : st.phase === 'compress'
+        ? 'Compressing…'
+        : st.phase === 'decode'
+          ? (isRestore ? 'Restoring…' : 'Building preview…')
+          : 'Downloading…';
+    prog(phaseTitle, detail, st.maxPct, false);
   };
   return {
     st,
