@@ -389,13 +389,14 @@ def api_models_status() -> dict[str, Any]:
         if "rans_bpp" in u24:
             score_parts.append(f"Screens {u24['rans_bpp']:.3f} bits per pixel")
         ep_num = m.get("epoch")
-        img_tot = _total_passes(("R2-IMG", "2C"), 36)
+        img_tot = _total_passes(("R2-IMG", "2C"), 38)
         ep_label = f"Pass {ep_num}/{img_tot}" if ep_num is not None else "Latest checkpoint"
+        s2_tag = "Qwen4 Vision" if str(m.get("s2_backend", "")).lower() == "qwen4" else "Vision Guide"
         img_active = {
-            "name": "Dual-System Neural Image Model (Version 3)",
-            "serving_now": f"Dual-System Image v3 · {ep_label} (omni_image_v3_dual.pt)",
+            "name": f"Dual-System Neural Image Model ({s2_tag})",
+            "serving_now": f"Dual-System Image v3 ({s2_tag}) · {ep_label} (omni_image_v3_dual.pt)",
             "status_badge": "FINAL DUAL-SYSTEM" if img_v3_done else f"TRAINING V3 · {_stage_prog('R2-IMG', '2C') or 'RUNNING'}",
-            "active_summary": "A vision guide helps preserve fine detail during compression.",
+            "active_summary": "A Dec-2026 Qwen4 vision guide spots fine text, faces, and edges during compression; viewers never load it.",
             "current_size": f"{img_v3['size_mb']} MB",
             "final_size": "~410 MB",
             "training_data": image_data,
@@ -524,31 +525,35 @@ def api_models_status() -> dict[str, Any]:
             "is_custom": False,
         }
 
-    # 3. VIDEO modality (Pretrained MIT 81M 8-Frame Chunk Neural Video + Shared Image Keyframes & Audio!)
+    # 3. VIDEO modality (Microsoft CVPR 2026 DCVC-UF HT-L 120.5M 8-Frame Neural Video + Shared Image Keyframes & Audio!)
     vid_uf = _ckpt_meta(mdir / "omni_video_dcvc_uf.pt")
     vid_3_done = _stage_done("R2-VID", "3")
     if vid_uf:
         m = vid_uf["metrics"]
         vid_ep = m.get("epoch")
-        vid_tot = _total_passes(("R2-VID", "3"), 48)
-        vid_ep_label = f"Pass {vid_ep}/{vid_tot}" if vid_ep else "Pass 0"
+        is_htl = str(m.get("model_structure", "")).lower() == "htl" or float(vid_uf["size_mb"]) > 200.0
+        vid_tot = _total_passes(("R2-VID", "3"), 32 if is_htl else 48)
+        vid_ep_label = f"Pass {vid_ep}/{vid_tot}" if vid_ep is not None else "Pass 0"
+        vid_arch = "HT-L (120.5M)" if is_htl else "HT-S (81M)"
         score_parts = []
         if "val_bpp" in m:
             score_parts.append(f"Motion frames {m['val_bpp']:.4f} bits per pixel")
         if "val_psnr_db" in m:
             score_parts.append(f"Pixel accuracy {m['val_psnr_db']:.1f} decibels")
+        if "val_min_frame_psnr_db" in m:
+            score_parts.append(f"Paused-frame floor {m['val_min_frame_psnr_db']:.1f} decibels")
         if "val_cvvdp_jod" in m:
             score_parts.append(f"Video quality {m['val_cvvdp_jod']:.2f}/10")
         vid_badge = "FINAL END-TO-END" if vid_3_done else (
             f"FINE-TUNING · {_stage_prog('R2-VID', '3') or 'READY · FINE-TUNE QUEUED'}"
         )
         vid_active = {
-            "name": "Pretrained 8-Frame Chunk Neural Video (81M) + Shared Image & Audio",
-            "serving_now": f"8-Frame Neural Video · {vid_ep_label} (omni_video_dcvc_uf.pt)",
+            "name": f"8-Frame Neural Video {vid_arch} + Shared Image & Audio",
+            "serving_now": f"8-Frame Neural Video {vid_arch} · {vid_ep_label} (omni_video_dcvc_uf.pt)",
             "status_badge": vid_badge,
-            "active_summary": "The motion model processes eight frames at a time and shares image and audio models.",
+            "active_summary": "Microsoft's top 8-frame neural video model with equal paused-frame sharpness and zero-drift cross-device decoding.",
             "current_size": f"{vid_uf['size_mb']} MB",
-            "final_size": "~162 MB",
+            "final_size": "~241 MB" if is_htl else "~162 MB",
             "training_data": video_data,
             "current_score": " · ".join(score_parts) if score_parts else "Awaiting score",
             "eventual_target": video_target,

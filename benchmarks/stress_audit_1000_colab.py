@@ -1118,15 +1118,43 @@ def main() -> None:
     out_json = OUT_DIR / "stress_audit_1000.json"
     out_json.write_text(json.dumps(report, indent=2), encoding="utf-8")
     print(f"\n>>> SAVED {report['total_scenarios']}-SCENARIO RIGOROUS MULTI-MODAL AUDIT -> {out_json} in {report['elapsed_seconds']}s!", flush=True)
-    # Run 2026 Frontier VLM Perceptual Critic (Qwen3-VL-4B-Instruct) on the Top-24 worst 1:1 crops!
+    # Run Dec-2026 Frontier VLM Perceptual Critic (Qwen/Qwen4-35B-A3B) on BOTH Top-24 worst 1:1 image crops AND paused video frames!
     try:
         import sys as _sys
         subprocess.run(
-            [_sys.executable, "-u", "benchmarks/qwen3vl_critic.py", "--dir", str(WORST_DIR), "--glob", "worst_image_*_1to1_crop.png"],
+            [
+                _sys.executable,
+                "-u",
+                "benchmarks/qwen3vl_critic.py",
+                "--dir",
+                str(WORST_DIR),
+                "--glob",
+                "worst_image_*_1to1_crop.png",
+                "--mode",
+                "image",
+                "--out",
+                str(OUT_DIR / "qwen3vl_critic_report.json"),
+            ],
+            check=False,
+        )
+        subprocess.run(
+            [
+                _sys.executable,
+                "-u",
+                "benchmarks/qwen3vl_critic.py",
+                "--dir",
+                str(WORST_DIR),
+                "--glob",
+                "worst_video_*_frame.png",
+                "--mode",
+                "video_paused",
+                "--out",
+                str(OUT_DIR / "qwen4_paused_video_critic_report.json"),
+            ],
             check=False,
         )
     except Exception as e:
-        print(f"  [Qwen3-VL critic note] {e}", flush=True)
+        print(f"  [Qwen4 frontier critic note] {e}", flush=True)
 
 
 if __name__ == "__main__":

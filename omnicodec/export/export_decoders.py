@@ -610,12 +610,15 @@ def _build_jobs(modalities: tuple[str, ...], lightweight: bool) -> list[dict[str
         torch.manual_seed(303)
         y_hat, ctx = torch.randn(1, HT_CH_Y, 4, 4), torch.randn(1, HT_CH_D, 8, 8)
         q_dec = vid.q_decoder[44:45, :, None, None].detach().clone().float()
+        vid_struct = str(getattr(vid, "model_structure", "hts")).upper()
+        vid_params_m = round(sum(p.numel() for p in vid.parameters()) / 1e6, 2)
         jobs.append(dict(
             name="video_dcvc_uf_decoder", modality="video", model=OmniVideoDCVCUFDecoderWrapper(vid),
             inputs=(y_hat, ctx, q_dec), input_names=["y_hat", "ctx", "q_dec"], output_names=["frames_rgb", "next_feature"],
             dynamic_axes={"y_hat": {0: "batch", 2: "h16", 3: "w16"}, "ctx": {0: "batch", 2: "h8", 3: "w8"},
                           "q_dec": {0: "batch"}, "frames_rgb": {0: "batch", 3: "h", 4: "w"}, "next_feature": {0: "batch", 2: "h8", 3: "w8"}},
-            peak_value=1.0, checkpoint_path=ckpt, extra_meta={"architecture": "OmniVideoDCVCUF-HTS", "frame_delay": 8},
+            peak_value=1.0, checkpoint_path=ckpt,
+            extra_meta={"architecture": f"OmniVideoDCVCUF-{vid_struct}", "model_structure": vid_struct.lower(), "params_m": vid_params_m, "frame_delay": 8},
         ))
     return jobs
 
