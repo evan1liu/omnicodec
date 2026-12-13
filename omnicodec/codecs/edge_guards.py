@@ -142,14 +142,19 @@ def load_image_with_edge_metadata(path: str | Path) -> tuple[Image.Image, bytes 
     else:
         rgb = im.convert("RGB")
 
+    from omnicodec.codecs.hdr_metadata import extract_image_hdr_gainmap
+    gm_blob = extract_image_hdr_gainmap(path)
     if icc_profile:
         rgb.info["icc_profile"] = icc_profile
+    if gm_blob:
+        rgb.info["hdr_gainmap"] = gm_blob
 
     meta = {
         "orig_mode": orig_mode,
         "has_alpha": has_real_alpha,
         "has_icc_profile": bool(icc_profile),
         "icc_profile_bytes": len(icc_profile) if icc_profile else 0,
+        "has_hdr_gainmap": bool(gm_blob),
         "is_16bit": is_16bit,
     }
     return rgb, alpha_blob, meta

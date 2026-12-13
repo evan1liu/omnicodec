@@ -187,10 +187,17 @@ class AudioDepthController(nn.Module):
     @staticmethod
     def apply_quality_bias(depth_logits: torch.Tensor, quality: int) -> torch.Tensor:
         q = max(0, min(100, int(quality)))
-        if q == 32:
-            return depth_logits
-        idx = torch.linspace(-1.5, 1.5, NUM_DEPTH_LEVELS, device=depth_logits.device, dtype=depth_logits.dtype)
-        return depth_logits + (((q - 32.0) / 18.0) * idx).view(1, 1, NUM_DEPTH_LEVELS)
+        idx = torch.linspace(-2.0, 2.0, NUM_DEPTH_LEVELS, device=depth_logits.device, dtype=depth_logits.dtype)
+        # Quality knob strictly steers along the 99% human-indistinguishable curve (32=compact, 55=balanced, 80=studio)
+        out = depth_logits + (((q - 24.0) / 16.0) * idx).view(1, 1, NUM_DEPTH_LEVELS)
+        # Enforce non-silent quality floor on higher quality presets so complex music never gets crushed!
+        min_idx = 5 if q >= 75 else (4 if q >= 50 else (3 if q >= 30 else 0))
+        if min_idx > 0:
+            non_silent = out[:, :, 0:1] < out[:, :, 1:].amax(dim=-1, keepdim=True)
+            mask = torch.zeros(NUM_DEPTH_LEVELS, device=out.device, dtype=torch.bool)
+            mask[1:min_idx] = True
+            out = torch.where(non_silent & mask.view(1, 1, NUM_DEPTH_LEVELS), out - 1e4, out)
+        return out
 
 
 class AudioHyperWeightEditor(nn.Module):

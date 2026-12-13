@@ -318,4 +318,10 @@ test("OmniVideo-V4 (DCVC-UF HT-L + v2 zero-drift chunks) multi-GOP parsing and G
   const s1 = c.seekMs(1200);
   assert.equal(s1.subIndex, 1);
   assert.equal(s1.frameIndex, 25);
+
+  const hdrOmni = buildTestOmni(
+    { route: OmniRoute.VIDEO_GENERAL, media_type: "video", route_name: "VIDEO_GENERAL", quality: 50, w: 320, h: 192, fps: 30, sr: 0, ch: 0, dur: 1000, orig_sz: 1000, orig_fmt: ".mov", model: "omni-video-dcvc-uf-htl", extra: {} },
+    [{ type: ChunkType.VIDEO_HDR_METADATA, data: new Uint8Array([1, 2, 3]), compress: false }]
+  );
+  assert.equal(parseOmniContainer(hdrOmni).findChunkIndex(ChunkType.VIDEO_HDR_METADATA), 0);
 });

@@ -145,7 +145,7 @@ def test_public_studio_safari_picker_and_zero_dev_clutter() -> None:
     assert " hidden" not in media_tag.lower(), f"#fileIn must not have hidden attr: {media_tag}"
     assert omni_tag and "accept=" not in omni_tag.lower(), f"#omniIn must have zero accept= filter: {omni_tag}"
     assert 'for="fileIn"' in html and 'for="omniIn"' in html, "Must use native <label for=...> triggers for macOS Safari"
-    assert "let quality = 16;" in html and "Maximum Compression" in html and "Balanced" in html and "Highest Quality" in html
+    assert "let quality = 55;" in html and "Maximum Compression" in html and "Balanced" in html and "Highest Quality" in html
     assert "99% Match" not in html and "Sharpest" not in html, "Must use clean owner-chosen names: Maximum Compression / Balanced / Highest Quality"
     assert "blindBtn" not in html and "Blind test" not in html, "Blind test toggle and quiz UI must be removed from Public Studio"
     for dev_tok in ("DEV ONLY", "Stop Cloud GPU", "Start Cloud GPU", "CLOUD TRAINING", "MODELS & EVENTUAL TARGETS"):
@@ -169,4 +169,44 @@ def test_audio_v4_predictor_discovery_and_local_ab_toggle(tmp_path: Path, monkey
     assert "S.lastOriginals" in html
     assert "URL.createObjectURL(S.source)" in html
     assert "URL.createObjectURL(matchedOrig)" in html
+
+
+def test_hdr_gainmap_rpu_exact_len_and_audio_v5_quality_floors(tmp_path: Path) -> None:
+    """Verify HDR Gain Map round-trip, exact NAL 62 RPU bytes (no trailing 0x00), and Audio V5 quality floors."""
+    import io, struct, torch
+    from PIL import Image
+    from omnicodec.codecs.hdr_metadata import (
+        _find_annexb_nals, extract_image_hdr_gainmap, inject_hevc_hdr_nals, save_jpeg_with_hdr_gainmap,
+    )
+    from omnicodec.neural.audio_qwen3_omni import AudioDepthController
+
+    # 1. Exact NAL 62 RPU preservation (ZERO trailing 0x00 byte corruption)
+    rpu = b"\x7c\x01\x19\x08\x09\x08\x80"
+    h_in = tmp_path / "in.h265"
+    h_out = tmp_path / "out.h265"
+    # IDR frame (nt=19, first_vcl bit=0x80) followed by PREFIX_SEI (nt=39) + P-frame (nt=1)
+    h_in.write_bytes(b"\x00\x00\x00\x01\x26\x01\x80\xaa\x00\x00\x00\x01\x4e\x01\x01\x03\x00\x00\x00\x01\x02\x01\x80\xbb")
+    inject_hevc_hdr_nals(h_in, h_out, {"dovi_rpus": [rpu, rpu], "prefix_seis": [], "hdr10p_seis": []})
+    out_nals = [h_out.read_bytes()[ns:ne] for _, ns, ne in _find_annexb_nals(h_out.read_bytes())]
+    rpu_out = [n for n in out_nals if ((n[0] >> 1) & 0x3F) == 62]
+    assert len(rpu_out) == 2 and all(n == rpu for n in rpu_out)
+
+    # 2. JPEG HDR Gain Map extract + re-embed round-trip
+    b1, b2 = io.BytesIO(), io.BytesIO()
+    Image.new("RGB", (32, 24), (140, 130, 120)).save(b1, format="JPEG", quality=92)
+    Image.new("L", (16, 12), 128).save(b2, format="JPEG", quality=85)
+    xmp = b"http://ns.adobe.com/xap/1.0/\x00<HDRGainMapVersion>1.0</HDRGainMapVersion>"
+    gm_j = b2.getvalue()[:2] + struct.pack(">BBH", 0xFF, 0xE1, len(xmp) + 2) + xmp + b2.getvalue()[2:]
+    src_jpg = tmp_path / "hdr_src.jpg"
+    src_jpg.write_bytes(b1.getvalue() + gm_j)
+    blob = extract_image_hdr_gainmap(src_jpg)
+    assert blob is not None
+    dst_jpg = tmp_path / "hdr_dst.jpg"
+    assert save_jpeg_with_hdr_gainmap(Image.new("RGB", (32, 24), (140, 130, 120)), blob, dst_jpg)
+    assert b"MPF\x00" in dst_jpg.read_bytes() and extract_image_hdr_gainmap(dst_jpg) is not None
+
+    # 3. Audio V5 quality knob floors never crush non-silent frames on Balanced (55) / Highest Quality (80)
+    logits = torch.tensor([[[ -3.0, 2.0, 2.5, 1.0, 0.5, 0.2, 0.0, -0.5 ]]])
+    assert int(AudioDepthController.apply_quality_bias(logits, 55).argmax(-1).item()) >= 4
+    assert int(AudioDepthController.apply_quality_bias(logits, 80).argmax(-1).item()) >= 5
 

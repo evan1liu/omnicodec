@@ -25,6 +25,8 @@ export const V4_DECODER_MODELS = Object.freeze({
   IMAGE_RES8_DECODER: "image_res8_decoder",       // Sparse8xDetailResidual.dec (y8_hat -> delta_rgb)
   IMAGE_RES8_PRIOR: "image_res8_prior",           // Sparse8xDetailResidual.prior_net
   AUDIO_V4_PREDICTOR: "audio_v4_predictor",       // OmniAudioPredictorV4 (MOSS-v2 48 kHz Stereo)
+  AUDIO_V5_ADAPTER: "audio_v5_decoder_adapter",   // OmniAudioV5 instant per-file decoder weight adapter
+  AUDIO_V5_TEMPORAL: "audio_v5_temporal",         // OmniAudioV5 fast variable-depth predictor
   VIDEO_DCVC_UF_DECODER: "video_dcvc_uf_decoder", // DCVC-UF HT-L (y_hat, ctx, q_dec -> frames_rgb, next_feature)
 });
 

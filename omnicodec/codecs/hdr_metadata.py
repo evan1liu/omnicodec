@@ -164,20 +164,24 @@ def inject_hevc_hdr_nals(h265_in: Path, h265_out: Path, hdr_payload: dict[str, A
     for sc_s, ns, ne in _find_annexb_nals(raw):
         nal, nt = raw[ns:ne], (raw[ns] >> 1) & 0x3F
         first_vcl = nt <= 21 and len(nal) > 2 and (nal[2] & 0x80) != 0
+        flushed_rpu = False
         if (nt in (32, 33, 34, 35, 39) or first_vcl) and pend:
             out.extend(b"\x00\x00\x00\x01" + pend)
             pend = None
+            flushed_rpu = True
         if first_vcl:
             fidx += 1
             si = frame_offset + fidx
             if nt in (19, 20, 21):
                 for s in p_seis:
-                    out.extend(b"\x00\x00\x00\x01" + s)
+                    out.extend((b"\x00\x00\x01" if flushed_rpu else b"\x00\x00\x00\x01") + s)
+                    flushed_rpu = False
             if h10ps and (hs := h10ps[min(max(0, si), len(h10ps) - 1)]):
-                out.extend(b"\x00\x00\x00\x01" + hs)
+                out.extend((b"\x00\x00\x01" if flushed_rpu else b"\x00\x00\x00\x01") + hs)
+                flushed_rpu = False
             if rpus and (rp := rpus[min(max(0, si), len(rpus) - 1)]):
                 pend = rp
-        out.extend(raw[sc_s:ne])
+        out.extend((b"\x00\x00\x01" + raw[ns:ne]) if flushed_rpu else raw[sc_s:ne])
     if pend:
         out.extend(b"\x00\x00\x00\x01" + pend)
     h265_out.write_bytes(out)
@@ -186,3 +190,114 @@ def inject_hevc_hdr_nals(h265_in: Path, h265_out: Path, hdr_payload: dict[str, A
 def apply_mp4_hdr_boxes(mp4_path: Path, hdr_payload: dict[str, Any] | None) -> None:
     if hdr_payload and hdr_payload.get("stsd_boxes"):
         inject_mp4_hdr_boxes(mp4_path, hdr_payload["stsd_boxes"])
+
+
+def extract_image_hdr_gainmap(path: str | Path) -> bytes | None:
+    """Extract Apple/Android/ISO-21496-1 JPEG HDR Gain Map into a compact ~20 KB msgpack payload."""
+    import io, struct
+    from PIL import Image
+    p = Path(path)
+    if not p.exists() or p.suffix.lower() not in {".jpg", ".jpeg"}:
+        return None
+    raw = p.read_bytes()
+    if not raw.startswith(b"\xff\xd8"):
+        return None
+    pos, eoi, exif_seg, iso_seg, xmp_seg = 2, -1, b"", b"", b""
+    while pos + 4 <= len(raw) and raw[pos] == 0xFF:
+        m = raw[pos + 1]
+        if m == 0xDA:
+            eoi = raw.find(b"\xff\xd9\xff\xd8", pos)
+            break
+        if m in (0xD8, 0xD9, 0x01) or (0xD0 <= m <= 0xD7):
+            pos += 2
+            continue
+        sz = struct.unpack(">H", raw[pos + 2 : pos + 4])[0]
+        body = raw[pos + 4 : pos + 2 + sz]
+        if m == 0xE1 and body.startswith(b"Exif\x00\x00") and not exif_seg:
+            exif_seg = body
+        elif m == 0xE1 and b"http://ns.adobe.com/xap" in body[:40] and (b"HDRGainMap" in body or b"hdrgm" in body):
+            xmp_seg = body
+        elif m == 0xE2 and body.startswith(b"urn:iso:std:iso:ts:21496:-1\x00"):
+            iso_seg = body
+        pos += 2 + sz
+    if eoi < 0:
+        return None
+    tail = raw[eoi + 2 :]
+    if not tail.startswith(b"\xff\xd8") or not any(k in tail[:65536] for k in (b"HDRGainMap", b"hdrgm", b"urn:iso:std:iso:ts:21496:-1")):
+        return None
+    gm_meta, p2 = [], 2
+    while p2 + 4 <= len(tail) and tail[p2] == 0xFF:
+        m2 = tail[p2 + 1]
+        if m2 == 0xDA:
+            break
+        if m2 in (0xD8, 0xD9, 0x01) or (0xD0 <= m2 <= 0xD7):
+            p2 += 2
+            continue
+        s2 = struct.unpack(">H", tail[p2 + 2 : p2 + 4])[0]
+        b2 = tail[p2 + 4 : p2 + 2 + s2]
+        if m2 in (0xE1, 0xE2) and any(k in b2[:64] for k in (b"http://ns.adobe.com/xap", b"urn:iso:std:iso:ts:21496:-1")):
+            gm_meta.append((m2, b2))
+        p2 += 2 + s2
+    try:
+        gm_im = Image.open(io.BytesIO(tail)).convert("L")
+        if max(gm_im.size) > 512:
+            sc = 512.0 / float(max(gm_im.size))
+            gm_im = gm_im.resize((max(16, int(round(gm_im.width * sc))), max(16, int(round(gm_im.height * sc)))), Image.Resampling.LANCZOS)
+        buf = io.BytesIO()
+        gm_im.save(buf, format="JPEG", quality=78, optimize=True)
+        gm_small = buf.getvalue()
+        hdr_ins = b"".join(struct.pack(">BBH", 0xFF, m2, len(b2) + 2) + b2 for m2, b2 in gm_meta)
+        gm_final = gm_small[:2] + hdr_ins + gm_small[2:]
+    except Exception:
+        gm_final = tail
+    return msgpack.packb({"v": 1, "kind": "jpeg_hdr_gainmap", "exif": exif_seg, "xmp": xmp_seg, "iso": iso_seg, "gm_jpeg": gm_final}, use_bin_type=True)
+
+
+def save_jpeg_with_hdr_gainmap(img: Any, gm_blob: bytes, out_path: Path, quality: int = 96) -> bool:
+    """Save RGB image as JPEG with re-attached Apple/ISO-21496-1 MPF HDR Gain Map + ICC profile."""
+    import io, struct
+    from PIL import Image
+    try:
+        rec = msgpack.unpackb(gm_blob, raw=False)
+        if not isinstance(rec, dict) or rec.get("kind") != "jpeg_hdr_gainmap" or not rec.get("gm_jpeg"):
+            return False
+        buf = io.BytesIO()
+        kw: dict[str, Any] = {"format": "JPEG", "quality": quality, "subsampling": 0}
+        if img.info.get("icc_profile"):
+            kw["icc_profile"] = img.info["icc_profile"]
+        img.convert("RGB").save(buf, **kw)
+        base = buf.getvalue()
+        segs = bytearray()
+        if rec.get("exif"):
+            ex_b = rec["exif"]
+            try:
+                ex_obj = Image.Exif()
+                ex_obj.load(ex_b)
+                if 274 in ex_obj:
+                    ex_obj[274] = 1
+                nb = ex_obj.tobytes()
+                if nb.startswith(b"Exif\x00\x00"):
+                    ex_b = nb
+            except Exception:
+                pass
+            segs += struct.pack(">BBH", 0xFF, 0xE1, len(ex_b) + 2) + ex_b
+        if rec.get("xmp"):
+            segs += struct.pack(">BBH", 0xFF, 0xE1, len(rec["xmp"]) + 2) + rec["xmp"]
+        if rec.get("iso"):
+            segs += struct.pack(">BBH", 0xFF, 0xE2, len(rec["iso"]) + 2) + rec["iso"]
+        gm_jpeg = rec["gm_jpeg"]
+
+        def _mpf(p_sz: int, g_sz: int, g_off: int) -> bytes:
+            t = bytearray(b"MM\x00\x2a\x00\x00\x00\x08") + struct.pack(">H", 3)
+            t += struct.pack(">HHII", 0xB000, 7, 4, 0x30313030) + struct.pack(">HHII", 0xB001, 4, 1, 2) + struct.pack(">HHII", 0xB002, 7, 32, 50) + struct.pack(">I", 0)
+            t += struct.pack(">IIII", 0x00030000, p_sz, 0, 0) + struct.pack(">IIII", 0, g_sz, g_off, 0)
+            body = b"MPF\x00" + bytes(t)
+            return struct.pack(">BBH", 0xFF, 0xE2, len(body) + 2) + body
+
+        mpf_len = len(_mpf(0, len(gm_jpeg), 0))
+        prim_sz = len(base) + len(segs) + mpf_len
+        mpf = _mpf(prim_sz, len(gm_jpeg), prim_sz - (2 + len(segs) + 8))
+        out_path.write_bytes(base[:2] + bytes(segs) + mpf + base[2:] + gm_jpeg)
+        return True
+    except Exception:
+        return False

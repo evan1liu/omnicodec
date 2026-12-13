@@ -174,7 +174,8 @@ def decompress_file(
     media_type = route.media_type
 
     if output_path is None:
-        default_ext = {"image": ".png", "audio": ".wav", "video": ".mp4"}.get(media_type, ".bin")
+        img_ext = ".jpg" if container.header.extra.get("has_hdr_gainmap") else ".png"
+        default_ext = {"image": img_ext, "audio": ".wav", "video": ".mp4"}.get(media_type, ".bin")
         out_p = in_p.with_name(f"{in_p.stem}_decoded{default_ext}")
     else:
         out_p = Path(output_path)
@@ -200,6 +201,11 @@ def decompress_file(
         if icc_blob:
             im.info["icc_profile"] = icc_blob
             save_kw["icc_profile"] = icc_blob
+        gm_blob = im.info.get("hdr_gainmap")
+        if dst.suffix.lower() in {".jpg", ".jpeg"} and gm_blob:
+            from omnicodec.codecs.hdr_metadata import save_jpeg_with_hdr_gainmap
+            if save_jpeg_with_hdr_gainmap(im, gm_blob, dst):
+                return
         im.save(dst, **save_kw)
 
     if route == OmniRoute.IMAGE_DOCUMENT_UI and container.header.extra.get("lossless_discrete"):

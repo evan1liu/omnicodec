@@ -16,14 +16,16 @@ pub mod ort_bridge;
 pub mod rans;
 
 pub use container::{
-    parse_audio_v4_stream, parse_v4_bitstream_header, parse_video_chunk_v2_header,
-    AudioChunkIndexEntry, ChunkCompression, ChunkIndexEntry, ChunkType, OmniAudioV4Header,
-    OmniContainer, OmniError, OmniHeader, OmniRoute, OmniStreamIndex, OmniV4BitstreamHeader,
-    Result, SeekResult, VideoChunkV2Header, VideoGopIndexEntry, AUDIO_V4_CHANNELS,
-    AUDIO_V4_DOWNSAMPLE, AUDIO_V4_FRAME_MS, AUDIO_V4_SAMPLE_RATE, FORMAT_V4, FORMAT_VERSION,
-    MAGIC, MAGIC_AUD4, MAGIC_V4, MODEL_AUDIO_V4_PREDICTOR, MODEL_IMAGE_BASE_DECODER,
-    MODEL_IMAGE_RES8_DECODER, MODEL_IMAGE_RES8_PRIOR, MODEL_VIDEO_DCVC_UF_DECODER,
-    VIDEO_HTL_FRAME_DELAY, VIDEO_V2_ZERO_DRIFT_FLAG,
+    parse_audio_v4_stream, parse_audio_v5_stream, parse_v4_bitstream_header,
+    parse_video_chunk_v2_header, AudioChunkIndexEntry, ChunkCompression, ChunkIndexEntry,
+    ChunkType, OmniAudioV4Header, OmniAudioV5Header, OmniContainer, OmniError, OmniHeader,
+    OmniRoute, OmniStreamIndex, OmniV4BitstreamHeader, Result, SeekResult, VideoChunkV2Header,
+    VideoGopIndexEntry, AUDIO_V4_CHANNELS, AUDIO_V4_DOWNSAMPLE, AUDIO_V4_FRAME_MS,
+    AUDIO_V4_SAMPLE_RATE, AUDIO_V5_ADAPTER_PREFIX_BYTES, FORMAT_V4, FORMAT_VERSION, MAGIC,
+    MAGIC_AUD4, MAGIC_AUD5, MAGIC_V4, MODEL_AUDIO_V4_PREDICTOR, MODEL_AUDIO_V5_ADAPTER,
+    MODEL_AUDIO_V5_TEMPORAL, MODEL_IMAGE_BASE_DECODER, MODEL_IMAGE_RES8_DECODER,
+    MODEL_IMAGE_RES8_PRIOR, MODEL_VIDEO_DCVC_UF_DECODER, VIDEO_HTL_FRAME_DELAY,
+    VIDEO_V2_ZERO_DRIFT_FLAG,
 };
 pub use ort_bridge::{
     discover_ort_dylib, run_onnx_f32_inference, run_onnx_i64_inference, OrtInferenceSummary,
@@ -207,8 +209,35 @@ mod tests {
             assert_eq!(ffi::omni_open_file(bad.as_ptr(), &mut bad_h), ffi::OMNI_ERR_IO);
         }
 
-        // 4. Verify Pure 2026 V4 model registry has ZERO VLM on decode
-        assert_eq!(V4_DECODER_MODELS.len(), 5);
+        // 4. Verify OmniAudio-V5 (OA5\x01) + VideoHdrMetadata (ChunkType=14)
+        let mut oa5 = Vec::new();
+        oa5.extend_from_slice(MAGIC_AUD5);
+        oa5.extend_from_slice(&[1, 8]);
+        oa5.extend_from_slice(&128u16.to_be_bytes());
+        oa5.extend_from_slice(&2u16.to_be_bytes());
+        oa5.extend_from_slice(&256u32.to_be_bytes());
+        oa5.extend_from_slice(&1.0f32.to_be_bytes());
+        oa5.extend_from_slice(&(256u32 * 3840).to_be_bytes());
+        oa5.extend_from_slice(&12u16.to_be_bytes());
+        oa5.extend_from_slice(&32u16.to_be_bytes());
+        oa5.extend_from_slice(&vec![0u8; 128 + 32 + 12]);
+        oa5.extend_from_slice(&2u16.to_be_bytes());
+        for ci in 0..2u32 {
+            oa5.extend_from_slice(&20u32.to_be_bytes());
+            oa5.extend_from_slice(&vec![(ci as u8) + 9; 20]);
+        }
+        let parsed_a5 = OmniContainer::from_bytes(pack_test_omni(
+            21, "audio", "AUDIO_MUSIC", "omni-audio-v5-qwen3-omni-hyper", 48_000, 2, 20_480, ChunkType::AudioTokens, &oa5,
+        )).unwrap();
+        assert_eq!(parsed_a5.index.audio_v5.as_ref().unwrap().n_drift_chunks, 2);
+        assert_eq!(parsed_a5.seek_ms(12_000).sub_index, 1);
+        let parsed_hdr = OmniContainer::from_bytes(pack_test_omni(
+            32, "video", "VIDEO_GENERAL", "omni-video-dcvc-uf-htl", 0, 0, 1000, ChunkType::VideoHdrMetadata, b"{\"dv_profile\":8}",
+        )).unwrap();
+        assert!(parsed_hdr.find_chunk_index(ChunkType::VideoHdrMetadata).is_some());
+
+        // 5. Verify Pure 2026 V4/V5 model registry has ZERO VLM on decode
+        assert_eq!(V4_DECODER_MODELS.len(), 7);
         assert!(V4_DECODER_MODELS.iter().all(|m| !m.requires_vlm_on_decode));
     }
 }

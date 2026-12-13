@@ -18,8 +18,10 @@ pub const FORMAT_VERSION: u8 = 1;
 pub const MAGIC_V4: &[u8; 4] = b"OMV4";
 pub const FORMAT_V4: u8 = 1;
 
-/// OmniAudio-V4 (April 2026 OpenMOSS MOSS-Audio-Tokenizer-v2 48 kHz Stereo) header magic.
+/// OmniAudio-V4 (`OA4\x01`) & OmniAudio-V5 (`OA5\x01`) 48 kHz Stereo constants.
 pub const MAGIC_AUD4: &[u8; 4] = b"OA4\x01";
+pub const MAGIC_AUD5: &[u8; 4] = b"OA5\x01";
+pub const AUDIO_V5_ADAPTER_PREFIX_BYTES: usize = 128; // 64B file_code + 64B film_code
 pub const AUDIO_V4_SAMPLE_RATE: u32 = 48_000;
 pub const AUDIO_V4_CHANNELS: u8 = 2;
 pub const AUDIO_V4_DOWNSAMPLE: u64 = 3_840; // 48000 / 3840 = 12.5 Hz (80 ms per frame)
@@ -35,6 +37,8 @@ pub const MODEL_IMAGE_BASE_DECODER: &str = "image_base_decoder";
 pub const MODEL_IMAGE_RES8_DECODER: &str = "image_res8_decoder";
 pub const MODEL_IMAGE_RES8_PRIOR: &str = "image_res8_prior";
 pub const MODEL_AUDIO_V4_PREDICTOR: &str = "audio_v4_predictor";
+pub const MODEL_AUDIO_V5_ADAPTER: &str = "audio_v5_decoder_adapter";
+pub const MODEL_AUDIO_V5_TEMPORAL: &str = "audio_v5_temporal";
 pub const MODEL_VIDEO_DCVC_UF_DECODER: &str = "video_dcvc_uf_decoder";
 
 #[derive(Debug, Error)]
@@ -114,6 +118,7 @@ u8_enum!(ChunkType {
     AlphaMask = 11 => "ALPHA_MASK",
     LosslessPatches = 12 => "LOSSLESS_PATCHES",
     IccProfile = 13 => "ICC_PROFILE",
+    VideoHdrMetadata = 14 => "VIDEO_HDR_METADATA",
 });
 
 u8_enum!(ChunkCompression { Raw = 0 => "RAW", Zstd = 1 => "ZSTD" });
@@ -183,6 +188,24 @@ pub struct OmniAudioV4Header {
     pub rans_chunks_count: u16,
 }
 
+/// Parsed OmniAudio-V5 (`OA5\x01`) 26-byte header (`>4sBBHHIfIHH`) with dynamic depth & instant file adapter.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OmniAudioV5Header {
+    pub coded_with_predictor: bool,
+    pub depth_lut_len: u8,
+    pub window_frames: u16,
+    pub n_drift_chunks: u16,
+    pub total_frames_12_5hz: u32,
+    pub headroom_scale: f32,
+    pub orig_samples_48k: u32,
+    pub depths_zlib_len: u16,
+    pub drift_bytes_len: u16,
+    pub sample_rate: u32,
+    pub channels: u8,
+    pub duration_ms: u64,
+    pub rans_chunks_count: u16,
+}
+
 /// Parsed 13-byte header (`>HHBII`) of a DCVC-UF HT-L 8-frame v2 zero-drift video chunk.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VideoChunkV2Header {
@@ -235,6 +258,7 @@ pub struct OmniStreamIndex {
     pub chunks: Vec<ChunkIndexEntry>,
     pub image_v4: Option<OmniV4BitstreamHeader>,
     pub audio_v4: Option<OmniAudioV4Header>,
+    pub audio_v5: Option<OmniAudioV5Header>,
     pub audio_chunks: Vec<AudioChunkIndexEntry>,
     pub video_gops: Vec<VideoGopIndexEntry>,
     pub video_encoded_size: Option<[i64; 2]>,
@@ -363,101 +387,86 @@ pub fn parse_v4_bitstream_header(blob: &[u8]) -> Option<OmniV4BitstreamHeader> {
     })
 }
 
+fn index_audio_windows(
+    blob: &[u8], tok_off: usize, coded_flag: u8, n_codebooks: u8,
+    window_frames: u16, total_frames: u32, stream_name: &str,
+) -> Option<(u16, Vec<AudioChunkIndexEntry>)> {
+    let wf_u64 = u64::from(window_frames);
+    let mut chunks = Vec::new();
+    if coded_flag == 1 {
+        if tok_off + 2 > blob.len() { return None; }
+        let n_rans = u16::from_be_bytes([blob[tok_off], blob[tok_off + 1]]);
+        let mut off = tok_off + 2;
+        for ci in 0..usize::from(n_rans) {
+            if off + 4 > blob.len() { return None; }
+            let clen = u32::from_be_bytes([blob[off], blob[off + 1], blob[off + 2], blob[off + 3]]) as usize;
+            off += 4;
+            if off + clen > blob.len() { return None; }
+            let start_frame = (ci as u64) * wf_u64;
+            let tw = wf_u64.min(u64::from(total_frames).saturating_sub(start_frame)) as u32;
+            chunks.push(AudioChunkIndexEntry {
+                sub_index: ci, channel_stream: stream_name.into(), num_codebooks: n_codebooks,
+                t_frames: tw, window_frames: u32::from(window_frames), coded_with_predictor: true,
+                start_frame, start_ms: start_frame * AUDIO_V4_FRAME_MS,
+                end_ms: (start_frame + u64::from(tw)) * AUDIO_V4_FRAME_MS, byte_offset: off, byte_len: clen,
+            });
+            off += clen;
+        }
+        Some((n_rans, chunks))
+    } else {
+        let n_win = if total_frames == 0 { 0 } else { ((u64::from(total_frames) + wf_u64 - 1) / wf_u64) as usize };
+        let payload_len = blob.len().saturating_sub(tok_off);
+        for wi in 0..n_win {
+            let start_frame = (wi as u64) * wf_u64;
+            let tw = wf_u64.min(u64::from(total_frames).saturating_sub(start_frame)) as u32;
+            chunks.push(AudioChunkIndexEntry {
+                sub_index: wi, channel_stream: stream_name.into(), num_codebooks: n_codebooks,
+                t_frames: tw, window_frames: u32::from(window_frames), coded_with_predictor: false,
+                start_frame, start_ms: start_frame * AUDIO_V4_FRAME_MS,
+                end_ms: (start_frame + u64::from(tw)) * AUDIO_V4_FRAME_MS, byte_offset: tok_off, byte_len: payload_len,
+            });
+        }
+        Some((0, chunks))
+    }
+}
+
 /// Parse an OmniAudio-V4 (`OA4\x01`) 20-byte header (`>4sBBHIfI`) and index seekable 12.5 Hz windows.
 pub fn parse_audio_v4_stream(blob: &[u8]) -> Option<(OmniAudioV4Header, Vec<AudioChunkIndexEntry>)> {
-    if blob.len() < 20 || &blob[0..4] != MAGIC_AUD4 {
-        return None;
-    }
-    let n_codebooks = blob[4];
-    let coded_flag = blob[5];
+    if blob.len() < 20 || &blob[0..4] != MAGIC_AUD4 { return None; }
+    let (n_codebooks, coded_flag) = (blob[4], blob[5]);
     let raw_win = u16::from_be_bytes([blob[6], blob[7]]);
     let window_frames = if raw_win == 0 { AUDIO_V4_DEFAULT_WINDOW_FRAMES } else { raw_win };
     let total_frames = u32::from_be_bytes([blob[8], blob[9], blob[10], blob[11]]);
     let headroom_scale = f32::from_be_bytes([blob[12], blob[13], blob[14], blob[15]]);
     let orig_samples_48k = u32::from_be_bytes([blob[16], blob[17], blob[18], blob[19]]);
-    let duration_ms = ((u64::from(orig_samples_48k) * 1000) + u64::from(AUDIO_V4_SAMPLE_RATE / 2))
-        / u64::from(AUDIO_V4_SAMPLE_RATE);
+    let duration_ms = ((u64::from(orig_samples_48k) * 1000) + u64::from(AUDIO_V4_SAMPLE_RATE / 2)) / u64::from(AUDIO_V4_SAMPLE_RATE);
+    let (rans_chunks_count, chunks) = index_audio_windows(blob, 20, coded_flag, n_codebooks, window_frames, total_frames, "stereo_48k")?;
+    Some((OmniAudioV4Header {
+        n_codebooks, coded_with_predictor: coded_flag == 1, window_frames, total_frames_12_5hz: total_frames,
+        headroom_scale, orig_samples_48k, sample_rate: AUDIO_V4_SAMPLE_RATE, channels: AUDIO_V4_CHANNELS, duration_ms, rans_chunks_count,
+    }, chunks))
+}
 
-    let mut chunks = Vec::new();
-    let rans_chunks_count: u16;
-    let wf_u64 = u64::from(window_frames);
-
-    if coded_flag == 1 {
-        if blob.len() < 22 {
-            return None;
-        }
-        rans_chunks_count = u16::from_be_bytes([blob[20], blob[21]]);
-        let mut off = 22usize;
-        for ci in 0..usize::from(rans_chunks_count) {
-            if off + 4 > blob.len() {
-                return None;
-            }
-            let clen = u32::from_be_bytes([blob[off], blob[off + 1], blob[off + 2], blob[off + 3]]) as usize;
-            off += 4;
-            if off + clen > blob.len() {
-                return None;
-            }
-            let start_frame = (ci as u64) * wf_u64;
-            let tw = wf_u64.min(u64::from(total_frames).saturating_sub(start_frame)) as u32;
-            let start_ms = start_frame * AUDIO_V4_FRAME_MS;
-            let end_ms = (start_frame + u64::from(tw)) * AUDIO_V4_FRAME_MS;
-            chunks.push(AudioChunkIndexEntry {
-                sub_index: ci,
-                channel_stream: "stereo_48k".into(),
-                num_codebooks: n_codebooks,
-                t_frames: tw,
-                window_frames: u32::from(window_frames),
-                coded_with_predictor: true,
-                start_frame,
-                start_ms,
-                end_ms,
-                byte_offset: off,
-                byte_len: clen,
-            });
-            off += clen;
-        }
-    } else {
-        let n_windows = if total_frames == 0 {
-            0
-        } else {
-            ((u64::from(total_frames) + wf_u64 - 1) / wf_u64) as usize
-        };
-        rans_chunks_count = 0;
-        let payload_len = blob.len().saturating_sub(20);
-        for wi in 0..n_windows {
-            let start_frame = (wi as u64) * wf_u64;
-            let tw = wf_u64.min(u64::from(total_frames).saturating_sub(start_frame)) as u32;
-            let start_ms = start_frame * AUDIO_V4_FRAME_MS;
-            let end_ms = (start_frame + u64::from(tw)) * AUDIO_V4_FRAME_MS;
-            chunks.push(AudioChunkIndexEntry {
-                sub_index: wi,
-                channel_stream: "stereo_48k".into(),
-                num_codebooks: n_codebooks,
-                t_frames: tw,
-                window_frames: u32::from(window_frames),
-                coded_with_predictor: false,
-                start_frame,
-                start_ms,
-                end_ms,
-                byte_offset: 20,
-                byte_len: payload_len,
-            });
-        }
-    }
-
-    let hdr = OmniAudioV4Header {
-        n_codebooks,
-        coded_with_predictor: coded_flag == 1,
-        window_frames,
-        total_frames_12_5hz: total_frames,
-        headroom_scale,
-        orig_samples_48k,
-        sample_rate: AUDIO_V4_SAMPLE_RATE,
-        channels: AUDIO_V4_CHANNELS,
-        duration_ms,
-        rans_chunks_count,
-    };
-    Some((hdr, chunks))
+/// Parse an OmniAudio-V5 (`OA5\x01`) 26-byte header (`>4sBBHHIfIHH`) and index seekable 12.5 Hz windows.
+pub fn parse_audio_v5_stream(blob: &[u8]) -> Option<(OmniAudioV5Header, Vec<AudioChunkIndexEntry>)> {
+    if blob.len() < 26 || &blob[0..4] != MAGIC_AUD5 { return None; }
+    let (coded_flag, depth_lut_len) = (blob[4], blob[5]);
+    let raw_win = u16::from_be_bytes([blob[6], blob[7]]);
+    let window_frames = if raw_win == 0 { AUDIO_V4_DEFAULT_WINDOW_FRAMES } else { raw_win };
+    let n_drift_chunks = u16::from_be_bytes([blob[8], blob[9]]);
+    let total_frames = u32::from_be_bytes([blob[10], blob[11], blob[12], blob[13]]);
+    let headroom_scale = f32::from_be_bytes([blob[14], blob[15], blob[16], blob[17]]);
+    let orig_samples_48k = u32::from_be_bytes([blob[18], blob[19], blob[20], blob[21]]);
+    let depths_zlib_len = u16::from_be_bytes([blob[22], blob[23]]);
+    let drift_bytes_len = u16::from_be_bytes([blob[24], blob[25]]);
+    let tok_off = 26usize.checked_add(AUDIO_V5_ADAPTER_PREFIX_BYTES)?.checked_add(usize::from(drift_bytes_len))?.checked_add(usize::from(depths_zlib_len))?;
+    if tok_off > blob.len() { return None; }
+    let duration_ms = ((u64::from(orig_samples_48k) * 1000) + u64::from(AUDIO_V4_SAMPLE_RATE / 2)) / u64::from(AUDIO_V4_SAMPLE_RATE);
+    let (rans_chunks_count, chunks) = index_audio_windows(blob, tok_off, coded_flag, 28, window_frames, total_frames, "stereo_48k_v5")?;
+    Some((OmniAudioV5Header {
+        coded_with_predictor: coded_flag == 1, depth_lut_len, window_frames, n_drift_chunks, total_frames_12_5hz: total_frames,
+        headroom_scale, orig_samples_48k, depths_zlib_len, drift_bytes_len, sample_rate: AUDIO_V4_SAMPLE_RATE, channels: AUDIO_V4_CHANNELS, duration_ms, rans_chunks_count,
+    }, chunks))
 }
 
 /// Parse a 13-byte OmniVideo-V4 DCVC-UF HT-L 8-frame chunk header (`>HHBII`).
@@ -669,6 +678,7 @@ impl OmniContainer {
                 chunks,
                 image_v4: None,
                 audio_v4: None,
+                audio_v5: None,
                 audio_chunks: Vec::new(),
                 video_gops: Vec::new(),
                 video_encoded_size: None,
@@ -686,6 +696,9 @@ impl OmniContainer {
             let blob = self.read_chunk(idx)?;
             if let Some((aud4, chunks)) = parse_audio_v4_stream(&blob) {
                 self.index.audio_v4 = Some(aud4);
+                self.index.audio_chunks = chunks;
+            } else if let Some((aud5, chunks)) = parse_audio_v5_stream(&blob) {
+                self.index.audio_v5 = Some(aud5);
                 self.index.audio_chunks = chunks;
             }
         }

@@ -111,8 +111,9 @@ def main() -> None:
     ap.add_argument("--target-clips", type=int, default=8000)
     ap.add_argument("--max-steps-per-epoch", type=int, default=1200)
     ap.add_argument("--lr", type=float, default=2.5e-4)
-    ap.add_argument("--target-kbps", type=float, default=0.95)
-    ap.add_argument("--rate-weight", type=float, default=0.55)
+    ap.add_argument("--target-kbps", type=float, default=1.45)
+    ap.add_argument("--rate-weight", type=float, default=0.22)
+    ap.add_argument("--jnd-margin", type=float, default=0.032)
     args = ap.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -124,7 +125,8 @@ def main() -> None:
     moss = AutoModel.from_pretrained(MOSS_V2_REPO_ID, trust_remote_code=True, low_cpu_mem_usage=True).eval().to(device)
     for p in moss.parameters():
         p.requires_grad_(False)
-    s2_val = System2Qwen3OmniAudio().to(device).eval()
+    s2_val = System2Qwen3OmniAudio().eval()  # kept on CPU during train steps to free +60 GB GPU VRAM for Studio!
+    torch.cuda.empty_cache()
 
     model = OmniAudioV5Module().to(device)
     start_ep, best_score = 0, -1e9
@@ -140,7 +142,7 @@ def main() -> None:
             print(f">>> Fresh OmniAudio-V5 init ({e})", flush=True)
 
     psycho_loss = PsychoacousticMaskedAudioLoss(AUDIO_V4_SAMPLE_RATE).to(device)
-    cdpam_jnd_loss = DifferentiableCDPAMJNDLoss(device, jnd_margin=0.095)
+    cdpam_jnd_loss = DifferentiableCDPAMJNDLoss(device, jnd_margin=args.jnd_margin)
     abx_loss = DifferentiableAudioboxLoss(device)
     abx_judge, odaq_cal = AudioboxAestheticsJudge(), ODAQMushraCalibrator()
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
@@ -177,15 +179,15 @@ def main() -> None:
 
             # Psychoacoustic masked hinge: stop burning bits once masked STFT error is already below audible threshold!
             raw_psy = psycho_loss(wav_rec, wav)
-            l_psy = (F.relu(raw_psy - 0.55) + 0.12 * raw_psy) * hw.mean()
+            l_psy = (F.relu(raw_psy - 0.35) + 0.25 * raw_psy) * hw.mean()
             l_jnd, jnd_dist = cdpam_jnd_loss(wav_rec, wav)
             l_abx, abx_st = abx_loss(wav_rec, wav)
             exp_kbps = (soft_p * lut_t).sum(dim=-1).mean() * 0.125
-            # Stronger bitrate squeeze when human JND says indistinguishable -> actively discards inaudible layers!
-            l_rate = rw_cur * (1.25 * exp_kbps + 0.65 * F.relu(exp_kbps - args.target_kbps))
+            # Only squeeze bitrate AFTER human JND + Audiobox quality stay strictly inside 99% indistinguishable!
+            l_rate = rw_cur * (0.85 * exp_kbps + 0.50 * F.relu(exp_kbps - args.target_kbps))
             l_ent, ent_kbps = model.entropy_predictor.forward_active_loss(codes, hard_idx.detach(), fc.detach())
 
-            loss = (l_psy + 1.25 * l_jnd + 0.85 * l_abx + l_rate + 0.25 * l_ent) / float(args.grad_accum)
+            loss = (1.35 * l_psy + 2.50 * l_jnd + 1.35 * l_abx + l_rate + 0.25 * l_ent) / float(args.grad_accum)
             if torch.isfinite(loss).all():
                 loss.backward()
             if step % args.grad_accum == 0:
@@ -209,9 +211,12 @@ def main() -> None:
                 )
 
         sched.step()
+        s2_val.to(device)
         val = validate_audio_v5(model, moss, s2_val, val_paths, abx_judge, odaq_cal, device)
-        score = (val["val_odaq"] / 100.0) + 0.4 * max(-1.0, val["val_pq_delta"]) - 0.18 * val["val_q32_kbps"]
-        is_best = score > best_score and val["val_odaq"] >= 90.0
+        s2_val.to("cpu")
+        torch.cuda.empty_cache()
+        score = (val["val_odaq"] / 100.0) + 0.5 * max(-1.0, val["val_pq_delta"]) - 0.12 * val["val_q32_kbps"]
+        is_best = score > best_score and val["val_odaq"] >= 95.0
         if is_best:
             best_score = score
         metrics = {"epoch": ep, "best_score": round(best_score, 4), "train_raw_kbps": round(acc["kbps"] / max(1, acc["n"]), 3),

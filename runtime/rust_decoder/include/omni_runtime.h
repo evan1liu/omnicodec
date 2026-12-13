@@ -15,6 +15,8 @@ extern "C" {
 #define OMNI_MODEL_IMAGE_RES8_DECODER   "image_res8_decoder"
 #define OMNI_MODEL_IMAGE_RES8_PRIOR     "image_res8_prior"
 #define OMNI_MODEL_AUDIO_V4_PREDICTOR   "audio_v4_predictor"
+#define OMNI_MODEL_AUDIO_V5_ADAPTER     "audio_v5_decoder_adapter"
+#define OMNI_MODEL_AUDIO_V5_TEMPORAL    "audio_v5_temporal"
 #define OMNI_MODEL_VIDEO_DCVC_DECODER   "video_dcvc_uf_decoder"
 
 #define OMNI_AUDIO_V4_SAMPLE_RATE       48000u
@@ -48,7 +50,8 @@ typedef enum OmniChunkType {
     OMNI_CHUNK_EXTRA_BLOB = 10,
     OMNI_CHUNK_ALPHA_MASK = 11,
     OMNI_CHUNK_LOSSLESS_PATCHES = 12,
-    OMNI_CHUNK_ICC_PROFILE = 13
+    OMNI_CHUNK_ICC_PROFILE = 13,
+    OMNI_CHUNK_VIDEO_HDR_METADATA = 14
 } OmniChunkType;
 
 /** Opaque handle to a parsed, CRC-verified, indexed .omni container. */

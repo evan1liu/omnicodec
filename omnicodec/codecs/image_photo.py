@@ -239,16 +239,18 @@ def encode_photo_image(
     original_format: str = "",
     edge_flags: dict[str, Any] | None = None,
     return_recon: bool = False,
+    fast_video_keyframe: bool = False,
 ) -> tuple[OmniContainer, Image.Image]:
     """Encode ANY image via ONE generalized OmniImage-V4 Dual-System Neural Codec (Microsoft 2026 + Qwen4)."""
     _ = (target_kb, engine, prompt, enable_roi)
     icc_blob = image.info.get("icc_profile")
+    gm_blob = image.info.get("hdr_gainmap")
     rgb = image.convert("RGB")
     orig_w, orig_h = rgb.size
     q = max(1, min(100, int(quality)))
     ef = edge_flags or {}
 
-    v4, v4_sha8 = _load_v4_codec(for_encode=True)
+    v4, v4_sha8 = _load_v4_codec(for_encode=not fast_video_keyframe)
     bitstream, rec, neural_meta = _encode_neural_tiled(v4, rgb, need_rec=return_recon, quality=q)
     header = OmniHeader(
         route=OmniRoute.IMAGE_PHOTO,
@@ -272,9 +274,14 @@ def encode_photo_image(
     if icc_blob:
         container.add_chunk(ChunkType.ICC_PROFILE, icc_blob, compress=True)
         container.header.extra["has_icc_profile"] = True
+    if gm_blob:
+        container.add_chunk(ChunkType.EXTRA_BLOB, gm_blob, compress=True)
+        container.header.extra["has_hdr_gainmap"] = True
     out_im = rec if rec is not None else rgb
     if icc_blob:
         out_im.info["icc_profile"] = icc_blob
+    if gm_blob:
+        out_im.info["hdr_gainmap"] = gm_blob
     return container, out_im
 
 
@@ -301,4 +308,8 @@ def decode_photo_image(
     icc_blob = container.get_chunk(ChunkType.ICC_PROFILE)
     if icc_blob:
         img.info["icc_profile"] = icc_blob
+    if container.header.extra.get("has_hdr_gainmap"):
+        gm_blob = container.get_chunk(ChunkType.EXTRA_BLOB)
+        if gm_blob:
+            img.info["hdr_gainmap"] = gm_blob
     return img, img

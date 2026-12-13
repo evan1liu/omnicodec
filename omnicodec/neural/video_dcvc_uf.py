@@ -1237,14 +1237,39 @@ class OmniVideoDCVCUF(nn.Module):
 
         return [ycbcr_to_rgb(xf.float() + 0.5, clamp=True)[:, :, :oh, :ow] for xf in x_hat_ycbcr_list]
 
+    def prefetch_rans_chunk_batch(self, blobs: list[bytes], r_pool: Any | None = None) -> Any:
+        """Async CPU Rust rANS decode for the next v2 chunk batch (overlaps 100% with GPU neural decode!)."""
+        parsed = [struct.unpack(">HHBII", bl[:13]) for bl in blobs]
+        oh, ow, qp_flag0 = parsed[0][0], parsed[0][1], parsed[0][2]
+        if not bool(qp_flag0 & 0x80):
+            return None
+        qp = int(qp_flag0 & 0x7F)
+        ph, pw = ((oh + 63) // 64) * 64, ((ow + 63) // 64) * 64
+        yh, yw, zh, zw = ph // 16, pw // 16, ph // 64, pw // 64
+        cat_models = self._get_cat_models(qp)
+
+        def _one(idx: int) -> tuple[np.ndarray, np.ndarray]:
+            _, _, _, z_len, y_len = parsed[idx]
+            dz = constriction.stream.stack.AnsCoder(np.frombuffer(blobs[idx][13 : 13 + z_len], dtype=np.uint32).copy())
+            z_arr = np.empty((HT_CH_Z, zh * zw), dtype=np.int32)
+            for c in range(HT_CH_Z):
+                z_arr[c] = dz.decode(cat_models[c], zh * zw) - DCVC_MAX_Z_SYM
+            r_arr = self._decode_rans_chunk_v2_cpu(blobs[idx][13 + z_len : 13 + z_len + y_len], yh, yw, self._qg_model)
+            return z_arr.reshape(HT_CH_Z, zh, zw).astype(np.float32), r_arr
+
+        if r_pool is not None:
+            return [r_pool.submit(_one, i) for i in range(len(blobs))]
+        return [_one(i) for i in range(len(blobs))]
+
     @torch.no_grad()
     def decompress_chunk_batch(
         self,
         blobs: list[bytes],
         reset_feature_memory: bool = False,
         r_pool: Any | None = None,
+        prefetched_zy: Any | None = None,
     ) -> list[list[torch.Tensor]]:
-        """Decode B independent GOP chunks simultaneously on BF16 Tensor Cores + parallel Rust rANS."""
+        """Decode B independent GOP chunks simultaneously on BF16 Tensor Cores + overlapped parallel Rust rANS."""
         self.eval()
         dev = next(self.parameters()).device
         b = len(blobs)
@@ -1269,19 +1294,15 @@ class OmniVideoDCVCUF(nn.Module):
             return arr.reshape(HT_CH_Z, zh, zw).astype(np.float32)
 
         if is_v2:
-            def _dec_zy_v2_one(idx: int) -> tuple[np.ndarray, np.ndarray]:
-                _, _, _, z_len, y_len = parsed[idx]
-                z_arr = _dec_z_one(idx)
-                y_b = blobs[idx][13 + z_len : 13 + z_len + y_len]
-                r_arr = self._decode_rans_chunk_v2_cpu(y_b, yh, yw, self._qg_model)
-                return z_arr, r_arr
-
-            if r_pool is not None and b > 1:
-                zy_list = list(r_pool.map(_dec_zy_v2_one, range(b)))
+            if prefetched_zy is not None:
+                zy_list = [f.result() if hasattr(f, "result") else f for f in prefetched_zy]
             else:
-                zy_list = [_dec_zy_v2_one(i) for i in range(b)]
-            z_hat_int = torch.from_numpy(np.stack([x[0] for x in zy_list], axis=0)).to(dev)
-            r_tot = torch.from_numpy(np.stack([x[1] for x in zy_list], axis=0)).to(dev)
+                def _dec_zy_v2_one(idx: int) -> tuple[np.ndarray, np.ndarray]:
+                    _, _, _, z_len, y_len = parsed[idx]
+                    return _dec_z_one(idx), self._decode_rans_chunk_v2_cpu(blobs[idx][13 + z_len : 13 + z_len + y_len], yh, yw, self._qg_model)
+                zy_list = list(r_pool.map(_dec_zy_v2_one, range(b))) if (r_pool is not None and b > 1) else [_dec_zy_v2_one(i) for i in range(b)]
+            z_hat_int = torch.from_numpy(np.stack([x[0] for x in zy_list], axis=0)).to(dev, non_blocking=True)
+            r_tot = torch.from_numpy(np.stack([x[1] for x in zy_list], axis=0)).to(dev, non_blocking=True)
 
             q_dec_p = self._idx_qp(self.q_decoder, qp)
             q_feat_p = self._idx_qp(self.q_feature, qp)

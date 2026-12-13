@@ -132,12 +132,14 @@ def _optimal_gop_batch(dev: torch.device, ew: int, eh: int) -> int:
         except Exception:
             vram_gb = 8.0
     mp = (ew * eh) / 1_000_000.0
-    if vram_gb >= 40.0:
-        return 8 if mp <= 2.2 else 4
+    if vram_gb >= 55.0:
+        return 16 if mp <= 2.2 else 8
+    if vram_gb >= 36.0:
+        return 12 if mp <= 2.2 else 6
     if vram_gb >= 22.0:
-        return 4 if mp <= 2.2 else 2
+        return 6 if mp <= 2.2 else 3
     if vram_gb >= 12.0:
-        return 2 if mp <= 2.2 else 1
+        return 3 if mp <= 2.2 else 1
     return 1
 
 
@@ -173,26 +175,31 @@ def _read_video_frames_fast(
     in_rng = ffmpeg_swscale_range(str(cm.get("color_range") or "tv"))
     frames_rgb: list[np.ndarray] = []
     frame_bytes = ew * eh * 3
-    try:
-        cmd = [
-            "ffmpeg", "-v", "error", "-threads", "8", "-i", str(orig_p),
-            "-vf", f"scale={ew}:{eh}:in_color_matrix={in_mat}:in_range={in_rng}:out_range=full:flags=bilinear+accurate_rnd",
-            "-vsync", "0", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
-        ]
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-        assert proc.stdout is not None
-        while True:
-            buf = proc.stdout.read(frame_bytes)
-            if len(buf) < frame_bytes:
-                break
-            frames_rgb.append(np.frombuffer(buf, dtype=np.uint8).reshape(eh, ew, 3).copy())
-            if len(frames_rgb) % 120 == 0:
-                frac = min(1.0, len(frames_rgb) / float(max(est_frames, len(frames_rgb))))
-                _report_video_progress(4.0 + 10.0 * frac, f"Reading video frames ({len(frames_rgb)}/{max(est_frames, len(frames_rgb))})…")
-        proc.stdout.close()
-        proc.wait(timeout=15)
-    except Exception:
+    vf_str = f"scale={ew}:{eh}:in_color_matrix={in_mat}:in_range={in_rng}:out_range=full:flags=bilinear+accurate_rnd"
+    hw_opts = (["-hwaccel", "cuda"], []) if torch.cuda.is_available() else ([],)
+    for hw_flag in hw_opts:
         frames_rgb = []
+        try:
+            cmd = [
+                "ffmpeg", "-v", "error", *hw_flag, "-threads", "0", "-i", str(orig_p),
+                "-vf", vf_str, "-vsync", "0", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
+            ]
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            assert proc.stdout is not None
+            while True:
+                buf = proc.stdout.read(frame_bytes)
+                if len(buf) < frame_bytes:
+                    break
+                frames_rgb.append(np.frombuffer(buf, dtype=np.uint8).reshape(eh, ew, 3).copy())
+                if len(frames_rgb) % 120 == 0:
+                    frac = min(1.0, len(frames_rgb) / float(max(est_frames, len(frames_rgb))))
+                    _report_video_progress(4.0 + 10.0 * frac, f"Reading video frames ({len(frames_rgb)}/{max(est_frames, len(frames_rgb))})…")
+            proc.stdout.close()
+            rc = proc.wait(timeout=15)
+            if rc == 0 and frames_rgb:
+                break
+        except Exception:
+            frames_rgb = []
 
     if not frames_rgb:
         cap2 = cv2.VideoCapture(str(orig_p))
@@ -261,6 +268,7 @@ def encode_video_dcvc_uf(
             quality=quality,
             enable_roi=False,
             return_recon=True,
+            fast_video_keyframe=True,
         )
         kf_bytes_list.append(ic.to_bytes())
         if dec_im.size != (ew, eh):
@@ -679,7 +687,7 @@ def decode_video_container(
             raw_h265_path = tmp / "video_raw.h265"
             video_only_path = raw_h265_path if inject_nals else ((tmp / "video_only.mp4") if audio_fut is not None else out_path)
             cmd = [
-                "ffmpeg", "-y", "-v", "error", "-threads", "4",
+                "ffmpeg", "-y", "-v", "error", "-threads", "0",
                 "-f", "rawvideo", "-pix_fmt", "rgb24",
                 "-s", f"{ew}x{eh}", "-r", f"{fps:.6f}",
                 "-i", "pipe:0",
@@ -739,22 +747,26 @@ def decode_video_container(
                         model.set_keyframe_rgb(torch.cat(kf_ts, dim=0).to(dev, non_blocking=True))
 
                     per_gop_frames: list[list[bytes]] = [[kf_u8s[bi].tobytes()] for bi in range(b_sz)]
+                    # Overlapped CPU Rust rANS prefetch: decode chunk c+1 on CPU threads WHILE GPU decodes chunk c!
+                    next_pf = model.prefetch_rans_chunk_batch([gops_list[gi]["chunks"][0] for gi in cur_gops], r_pool=rans_pool) if n_ch0 > 0 else None
                     for c_idx in range(n_ch0):
                         blobs_c = [gops_list[gi]["chunks"][c_idx] for gi in cur_gops]
+                        cur_pf = next_pf
+                        next_pf = (
+                            model.prefetch_rans_chunk_batch([gops_list[gi]["chunks"][c_idx + 1] for gi in cur_gops], r_pool=rans_pool)
+                            if (c_idx + 1) < n_ch0 else None
+                        )
                         reset_mem = bool(gops_list[cur_gops[0]]["resets"][c_idx])
-                        batch_out = model.decompress_chunk_batch(blobs_c, reset_feature_memory=reset_mem, r_pool=rans_pool)
-                        # ONE batched GPU uint8 transfer per chunk instead of 32-64 separate CUDA sync stalls!
-                        all_t = torch.stack(
-                            [torch.cat(batch_out[bi], dim=0) for bi in range(b_sz)], dim=0
-                        )  # (B, 8, 3, H, W)
+                        batch_out = model.decompress_chunk_batch(blobs_c, reset_feature_memory=reset_mem, r_pool=rans_pool, prefetched_zy=cur_pf)
+                        all_t = torch.stack([torch.cat(batch_out[bi], dim=0) for bi in range(b_sz)], dim=0)
                         all_u8 = (
                             all_t.detach().float().mul(255.0).round().clamp(0, 255).to(torch.uint8)
                             .permute(0, 1, 3, 4, 2).contiguous().cpu().numpy()
                         )
                         for bi, gi in enumerate(cur_gops):
                             valid = int(gops_list[gi]["valids"][c_idx])
-                            for fi in range(valid):
-                                per_gop_frames[bi].append(all_u8[bi, fi].tobytes())
+                            if valid > 0:
+                                per_gop_frames[bi].append(all_u8[bi, :valid].tobytes())
                         dec_chunks_done += b_sz
                         if (c_idx + 1) % 2 == 0 or (c_idx + 1) == n_ch0:
                             _report_video_progress(

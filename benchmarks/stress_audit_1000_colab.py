@@ -903,6 +903,9 @@ def run_audio_audit(target_clips: int = 600) -> dict[str, Any]:
         (WORST_DIR / f"worst_audio_{k+1:02d}_omni_{rec['category']}.wav").write_bytes(dp.read_bytes())
 
     valid = [r for r in results if "error" not in r]
+    abx_pqs = [r["audiobox_pq"] for r in valid if r.get("audiobox_pq") is not None]
+    abx_dpqs = [r["audiobox_delta_pq"] for r in valid if r.get("audiobox_delta_pq") is not None]
+    odaqs = [r["odaq_mushra_proxy"] for r in valid if r.get("odaq_mushra_proxy") is not None]
     summary = {
         "total": len(results),
         "errors": len(results) - len(valid),
@@ -911,6 +914,9 @@ def run_audio_audit(target_clips: int = 600) -> dict[str, Any]:
         "avg_si_sdr_db": round(float(np.mean([r["si_sdr_db"] for r in valid])), 2) if valid else 0.0,
         "avg_log_spec_l1": round(float(np.mean([r["log_spec_l1"] for r in valid])), 4) if valid else 0.0,
         "avg_stereo_corr": round(float(np.mean([r["stereo_side_corr"] for r in valid])), 4) if valid else 0.0,
+        "avg_audiobox_pq": round(float(np.mean(abx_pqs)), 3) if abx_pqs else None,
+        "avg_audiobox_delta_pq": round(float(np.mean(abx_dpqs)), 3) if abx_dpqs else None,
+        "avg_odaq_mushra": round(float(np.mean(odaqs)), 2) if odaqs else None,
     }
     print(f">>> AUDIO AUDIT SUMMARY ({summary['total']} clips): {summary}", flush=True)
     return {"summary": summary, "items": results}
@@ -1127,6 +1133,9 @@ def run_video_audit(target_videos: int = 250) -> dict[str, Any]:
             strip.save(WORST_DIR / f"worst_video_{k+1:02d}_frame.png")
 
     valid = [r for r in results if "error" not in r]
+    vjods = [r["cvvdp_video_jod_30fps"] for r in valid if r.get("cvvdp_video_jod_30fps") is not None]
+    pjods = [r["cvvdp_paused_jod_min"] for r in valid if r.get("cvvdp_paused_jod_min") is not None]
+    fvqs = [r["finevq_score"] for r in valid if r.get("finevq_score") is not None]
     summary = {
         "total": len(results),
         "errors": len(results) - len(valid),
@@ -1135,6 +1144,9 @@ def run_video_audit(target_videos: int = 250) -> dict[str, Any]:
         "avg_worst_frame_psnr_db": round(float(np.mean([r["worst_frame_psnr_db"] for r in valid])), 2) if valid else 0.0,
         "avg_ssim": round(float(np.mean([r["mean_ssim"] for r in valid])), 4) if valid else 0.0,
         "avg_delta_e": round(float(np.mean([r["mean_delta_e"] for r in valid])), 3) if valid else 0.0,
+        "avg_cvvdp_video_jod": round(float(np.mean(vjods)), 3) if vjods else None,
+        "avg_cvvdp_paused_jod_min": round(float(np.mean(pjods)), 3) if pjods else None,
+        "avg_finevq_score": round(float(np.mean(fvqs)), 3) if fvqs else None,
     }
     print(f">>> VIDEO AUDIT SUMMARY ({summary['total']} videos): {summary}", flush=True)
     return {"summary": summary, "items": results}
