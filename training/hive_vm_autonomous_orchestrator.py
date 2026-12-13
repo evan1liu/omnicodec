@@ -329,6 +329,10 @@ try:
         ('omni_video_dcvc_uf.metrics.json', mdir / 'omni_video_dcvc_uf.metrics.json'),
         ('omni_image_v4_dcvc.pt', mdir / 'omni_image_v4_dcvc.pt'),
         ('omni_image_v4_dcvc.metrics.json', mdir / 'omni_image_v4_dcvc.metrics.json'),
+        ('base_weights/qwen3_omni_audio_s2.safetensors', mdir / 'base_weights/qwen3_omni_audio_s2.safetensors'),
+        ('base_weights/qwen3_omni_audio_s2_config.json', mdir / 'base_weights/qwen3_omni_audio_s2_config.json'),
+        ('omni_audio_v5_hyper.pt', mdir / 'omni_audio_v5_hyper.pt'),
+        ('omni_audio_v5_hyper.metrics.json', mdir / 'omni_audio_v5_hyper.metrics.json'),
         ('omni_audio_v4_predictor.pt', mdir / 'omni_audio_v4_predictor.pt'),
         ('omni_audio_v4_predictor.metrics.json', mdir / 'omni_audio_v4_predictor.metrics.json'),
     ]:
@@ -358,6 +362,9 @@ watched = [
     ("models/omni_image_v4_dcvc.pt", "omni_image_v4_dcvc.pt"),
     ("models/omni_image_v4_dcvc.best.pt", "omni_image_v4_dcvc.best.pt"),
     ("models/omni_image_v4_dcvc.metrics.json", "omni_image_v4_dcvc.metrics.json"),
+    ("models/omni_audio_v5_hyper.pt", "omni_audio_v5_hyper.pt"),
+    ("models/omni_audio_v5_hyper.best.pt", "omni_audio_v5_hyper.best.pt"),
+    ("models/omni_audio_v5_hyper.metrics.json", "omni_audio_v5_hyper.metrics.json"),
     ("models/omni_audio_v4_predictor.pt", "omni_audio_v4_predictor.pt"),
     ("models/omni_audio_v4_predictor.best.pt", "omni_audio_v4_predictor.best.pt"),
     ("models/omni_audio_v4_predictor.metrics.json", "omni_audio_v4_predictor.metrics.json"),
@@ -407,13 +414,14 @@ res = {"ok": True, "gpu": subprocess.getoutput("nvidia-smi --query-gpu=name,util
 for key, pat in [
     ("vid", "[t]rain_video_dcvc_uf"),
     ("img", "[t]rain_image_v4_dcvc"),
-    ("aud", "[t]rain_audio_v4_moss"),
+    ("aud", "[t]rain_audio_v5_hyper|[t]rain_audio_v4_moss"),
     ("audit", "[s]tress_audit_1000_colab|[c]alibrate_perceptual_curve|[e]xport_decoders"),
 ]:
     res[f"{key}_running"] = subprocess.run(["pgrep", "-f", pat], capture_output=True).returncode == 0
 for key, fn in [
     ("vid", "/content/omnicodec/models/omni_video_dcvc_uf.metrics.json"),
     ("img", "/content/omnicodec/models/omni_image_v4_dcvc.metrics.json"),
+    ("aud5", "/content/omnicodec/models/omni_audio_v5_hyper.metrics.json"),
     ("aud", "/content/omnicodec/models/omni_audio_v4_predictor.metrics.json"),
 ]:
     p = pathlib.Path(fn)
@@ -469,7 +477,7 @@ from huggingface_hub import HfApi
 tok = Path('/root/.cache/huggingface/token').read_text().strip()
 api = HfApi(token=tok)
 mdir = Path('/content/omnicodec/models')
-for stem in ('omni_video_dcvc_uf', 'omni_image_v4_dcvc', 'omni_audio_v4_predictor'):
+for stem in ('omni_video_dcvc_uf', 'omni_image_v4_dcvc', 'omni_audio_v5_hyper', 'omni_audio_v4_predictor'):
     best = mdir / f'{{stem}}.best.pt'
     cur = mdir / f'{{stem}}.pt'
     if best.exists() and best.stat().st_size > 1_000_000:
@@ -511,6 +519,7 @@ for _mod, _pkg in [('onnx', 'onnx'), ('onnxruntime', 'onnxruntime'), ('audiobox_
 for fn in [
     'omni_video_dcvc_uf.pt', 'omni_video_dcvc_uf.metrics.json',
     'omni_image_v4_dcvc.pt', 'omni_image_v4_dcvc.metrics.json',
+    'omni_audio_v5_hyper.pt', 'omni_audio_v5_hyper.metrics.json',
     'omni_audio_v4_predictor.pt', 'omni_audio_v4_predictor.metrics.json',
 ]:
     try:
@@ -676,6 +685,7 @@ def fetch_hf_epochs() -> dict[str, int]:
             ("vid", "omni_video_dcvc_uf.metrics.json"),
             ("img", "omni_image_v4_dcvc.metrics.json"),
             ("aud", "omni_audio_v4_predictor.metrics.json"),
+            ("aud5", "omni_audio_v5_hyper.metrics.json"),
         ):
             try:
                 p = hf_hub_download(HF_REPO, fn, token=tok)
@@ -836,6 +846,11 @@ def main() -> None:
                 aud_busy_anywhere = bool(g1.get("aud_running") or g2.get("aud_running"))
 
                 # --- GPU #1 (`slot1`) DISPATCH: Video R1 -> Fallback Images -> Audio V4 -> Video R2 High-Res -> Video Polish ---
+                aud5_ep_global = max(
+                    int(hf_ep.get("aud5", 0)),
+                    int((g1.get("aud5_metrics") or {}).get("epoch", 0)),
+                    int((g2.get("aud5_metrics") or {}).get("epoch", 0)),
+                )
                 if slot1 and g1.get("ok") and not (g1.get("vid_running") or g1.get("aud_running") or g1.get("img_running")):
                     vid_ep = vid_ep_global
                     if vid_ep < 32:
@@ -850,23 +865,17 @@ def main() -> None:
                             f"python3 -u -m training.train_image_v4_dcvc --epochs 30 --batch-size {state['img_bs']} --grad-accum 2 --crop-size 640 --max-steps-per-epoch 4500 --lr-backbone 2.5e-5 --lr-heads 2.0e-4",
                             "/workspace/train_image_v4.log",
                         )
-                    elif aud_ep_global < 36 and not aud_busy_anywhere:
+                    elif aud5_ep_global < 30 and not aud_busy_anywhere:
                         launch_detached_cmd(
                             slot1,
-                            f"python3 -u -m training.train_audio_v4_moss --epochs 36 --batch-size {state['aud_bs']} --grad-accum 2 --target-clips 24000 --max-steps-per-epoch 1800 --lr 2.0e-4",
-                            "/workspace/train_audio_v4.log",
+                            "python3 -u -m training.train_audio_v5_hyper --epochs 30 --batch-size 4 --grad-accum 2 --target-clips 8000 --max-steps-per-epoch 1200 --lr 2.5e-4 --target-kbps 0.95 --rate-weight 0.55",
+                            "/workspace/train_audio_v5.log",
                         )
                     elif vid_ep < 56:
                         launch_detached_cmd(
                             slot1,
                             f"python3 -u -m training.train_video_dcvc_uf --model-structure htl --epochs 56 --batch-size {state['vid_hires_bs']} --crop-size 384 --steps-per-epoch 1600 --lr 1.2e-5 --rate-weight 1.45 --r2-tight-rate --resume",
                             "/workspace/train_master.log",
-                        )
-                    elif aud_ep_global < 56 and not aud_busy_anywhere:
-                        launch_detached_cmd(
-                            slot1,
-                            f"python3 -u -m training.train_audio_v4_moss --epochs 56 --batch-size {state['aud_bs']} --grad-accum 2 --target-clips 24000 --max-steps-per-epoch 1800 --lr 6.0e-5",
-                            "/workspace/train_audio_v4.log",
                         )
                     else:
                         next_ep = vid_ep + 12
