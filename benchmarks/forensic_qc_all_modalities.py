@@ -18,9 +18,7 @@ import av, numpy as np, soundfile as sf, torch
 import torch.nn.functional as F
 from PIL import Image
 
-from omnicodec.codecs.audio import compress_audio_file, decompress_audio_file
-from omnicodec.codecs.image import compress_image_file, decompress_image_file
-from omnicodec.codecs.video import decode_video_container, encode_video_file
+from omnicodec.engine import compress_file, decompress_file, load_image_rgb_clean
 
 AUDIO_BANDS = [("sub", 20, 120), ("bass", 120, 500), ("mid", 500, 2000), ("pres", 2000, 6000), ("harm", 6000, 12000), ("air", 12000, 18000)]
 
@@ -186,8 +184,8 @@ def run_all_qc(quality: int = 55, out_json: Path | None = None) -> dict[str, Any
         for nm, p in imgs[:14]:
             try:
                 op, dp = tmp / f"i_{len(rep['images'])}.omni", tmp / f"i_{len(rep['images'])}.png"
-                compress_image_file(p, op, quality=quality); decompress_image_file(op, dp)
-                sc = score_image_forensic(np.array(Image.open(p).convert("RGB")), np.array(Image.open(dp).convert("RGB")))
+                compress_file(p, op, quality=quality); decompress_file(op, dp)
+                sc = score_image_forensic(np.array(load_image_rgb_clean(p)), np.array(load_image_rgb_clean(dp)))
                 sc.update({"name": nm, "ratio": round(p.stat().st_size / max(1, op.stat().st_size), 2)}); rep["images"].append(sc)
                 print(f"[{'PASS' if sc['passed'] else 'FAIL'}] {nm:<26} {sc['ratio']:5.2f}x | PSNR={sc['psnr_db']:5.2f} w64={sc['w64_psnr_db']:4.1f} | dE={sc['mean_de2000']:.2f} w64dE={sc['w64_de2000']:.2f} | luma={sc['luma_bias_255']:+.2f} brt={sc['bright_bias_255']:+.2f} edge={sc['edge_ret']:.3f} | {sc['fails']}", flush=True)
             except Exception as e: print(f"[ERR ] {nm}: {e}", flush=True)
@@ -201,7 +199,7 @@ def run_all_qc(quality: int = 55, out_json: Path | None = None) -> dict[str, Any
                 a, sr = sf.read(str(p), dtype="float32")
                 w2 = (a.T[:2] if a.ndim == 2 else np.stack([a, a], 0))[:, : sr * 10]
                 ip, op, dp = tmp / f"a_{len(rep['audio'])}.wav", tmp / f"a_{len(rep['audio'])}.omni", tmp / f"a_{len(rep['audio'])}_d.wav"
-                sf.write(str(ip), w2.T, sr, subtype="PCM_16"); compress_audio_file(ip, op, quality=quality); decompress_audio_file(op, dp)
+                sf.write(str(ip), w2.T, sr, subtype="PCM_16"); compress_file(ip, op, quality=quality); decompress_file(op, dp)
                 da, dsr = sf.read(str(dp), dtype="float32"); dw2 = da.T[:2] if da.ndim == 2 else np.stack([da, da], 0)
                 if sr != dsr:
                     import torchaudio
@@ -226,7 +224,7 @@ def run_all_qc(quality: int = 55, out_json: Path | None = None) -> dict[str, Any
             try:
                 cp, op, dp = tmp / f"v_{len(rep['video'])}.mp4", tmp / f"v_{len(rep['video'])}.omni", tmp / f"v_{len(rep['video'])}_d.mp4"
                 subprocess.run(["ffmpeg", "-y", "-i", str(p), "-t", "2.5", "-c:v", "libx264", "-crf", "16", "-pix_fmt", "yuv420p", "-an", str(cp)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
-                encode_video_file(cp, op, quality=quality); decode_video_container(op.read_bytes(), dp)
+                compress_file(cp, op, quality=quality); decompress_file(op, dp)
                 sc = score_video_forensic(cp, dp, max_frames=80)
                 sc.update({"name": nm, "ratio": round(cp.stat().st_size / max(1, op.stat().st_size), 2), "omni_kb": round(op.stat().st_size / 1024, 1)}); rep["video"].append(sc)
                 print(f"[{'PASS' if sc['passed'] else 'FAIL'}] {nm:<26} {sc['ratio']:5.2f}x | f={sc['frames']} mean={sc['mean_psnr']:5.2f} wF={sc['worst_psnr']:5.2f}(drop={sc['kf_drop']:.1f}) w64={sc['w64_psnr']:4.1f} | dE={sc['max_de']:.2f} w64dE={sc['max_w64_de']:.2f} luma={sc['max_luma']:.2f} pump={sc['max_pump']:.2f} edge={sc['min_edge']:.3f} | {sc['fails']}", flush=True)
