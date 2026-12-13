@@ -118,13 +118,9 @@ def _tokenize_stereo_48k_batch(
     if codes.ndim == 2:
         out.append(codes[:AUDIO_V4_MAX_NQ].detach().cpu().numpy().astype(np.uint16))
     elif codes.ndim == 3:
-        if codes.shape[0] == len(segs) and codes.shape[1] >= AUDIO_V4_MAX_NQ:
-            arr = codes[:, :AUDIO_V4_MAX_NQ, :].detach().cpu().numpy().astype(np.uint16)
-            out.extend([arr[i] for i in range(arr.shape[0])])
-        else:
-            # (nq, B, T) layout
-            arr = codes[:AUDIO_V4_MAX_NQ].permute(1, 0, 2).detach().cpu().numpy().astype(np.uint16)
-            out.extend([arr[i] for i in range(arr.shape[0])])
+        # MOSS-Audio-Tokenizer-v2 always returns (num_quantizers, batch_size, sequence_length)
+        arr = codes[:AUDIO_V4_MAX_NQ].permute(1, 0, 2).detach().cpu().numpy().astype(np.uint16)
+        out.extend([arr[i] for i in range(arr.shape[0])])
     return out
 
 

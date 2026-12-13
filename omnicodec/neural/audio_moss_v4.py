@@ -455,8 +455,11 @@ class OmniAudioV4Codec:
             w_in = np.pad(w_in, ((0, 0), (0, pad)), mode="constant")
 
         t_wav = torch.from_numpy(w_in).unsqueeze(0).to(self.device)
-        enc = tok.encode(t_wav, return_dict=True)
-        codes_np = enc.audio_codes[:nq].detach().cpu().numpy().astype(np.int32)  # (nq, T)
+        enc = tok.encode(t_wav, num_quantizers=nq, return_dict=True)
+        ac = enc.audio_codes
+        if ac.ndim == 3:
+            ac = ac[:, 0, :]
+        codes_np = ac[:nq].detach().cpu().numpy().astype(np.int32)  # (nq, T)
         t_len = int(codes_np.shape[1])
 
         if self.predictor is not None and nq <= self.predictor.n_q:
@@ -505,7 +508,7 @@ class OmniAudioV4Codec:
 
         tok = self._ensure_tokenizer()
         codes_t = torch.from_numpy(codes_np.astype(np.int64)).to(self.device)
-        dec = tok.decode(codes_t, return_dict=True)
+        dec = tok.decode(codes_t, num_quantizers=nq, return_dict=True)
         wav = dec.audio.squeeze(0).detach().cpu().float().numpy()[:, :orig_samples]
         if scale > 0 and abs(scale - 1.0) > 1e-4:
             wav = wav / scale

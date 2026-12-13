@@ -299,7 +299,7 @@ def iter_decode_audio_chunks(
         c0 = max(0, f0 - ctx_pad)
         sub_codes = torch.from_numpy(codes_np[:, c0:f1].astype(np.int64)).to(codec.device)
         with torch.no_grad():
-            wav_2n = tok.decode(sub_codes, return_dict=True).audio.squeeze(0).detach().cpu().float().numpy()
+            wav_2n = tok.decode(sub_codes, num_quantizers=nq, return_dict=True).audio.squeeze(0).detach().cpu().float().numpy()
         trim_left = (f0 - c0) * AUDIO_V4_DOWNSAMPLE
         wav_slice = wav_2n[:, trim_left : trim_left + (f1 - f0) * AUDIO_V4_DOWNSAMPLE]
         abs_start = f0 * AUDIO_V4_DOWNSAMPLE
