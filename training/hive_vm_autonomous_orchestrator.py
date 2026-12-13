@@ -403,7 +403,7 @@ print('BOOTSTRAP_OK', flush=True)
 def probe_vm(session: str) -> dict[str, Any]:
     code = r"""
 import json, pathlib, subprocess
-res = {"gpu": subprocess.getoutput("nvidia-smi --query-gpu=name,utilization.gpu,memory.used,memory.total --format=csv,noheader").strip()}
+res = {"ok": True, "gpu": subprocess.getoutput("nvidia-smi --query-gpu=name,utilization.gpu,memory.used,memory.total --format=csv,noheader").strip()}
 for key, pat in [
     ("vid", "[t]rain_video_dcvc_uf"),
     ("img", "[t]rain_image_v4_dcvc"),
@@ -438,21 +438,25 @@ print("PROBE_JSON:" + json.dumps(res))
 
 
 def launch_detached_cmd(session: str, cmd: str, log_file: str) -> bool:
+    # Atomic in-VM guard: never launch a second training process if ANY training.train_* process is already running!
     code = f"""
 import subprocess
-cmd = {cmd!r}
-lf = {log_file!r}
-with open(lf, 'a') as fh:
-    fh.write('\\n=== LAUNCH ' + cmd + ' ===\\n')
-subprocess.Popen(
-    ['setsid', 'bash', '-lc', f'cd /content/omnicodec && git pull --ff-only origin main || true; {{cmd}} >> {{lf}} 2>&1'],
-    start_new_session=True,
-)
-print('LAUNCH_OK')
+if subprocess.run(['pgrep', '-f', 'python3.*training\\.train_'], capture_output=True).returncode == 0:
+    print('ALREADY_RUNNING')
+else:
+    cmd = {cmd!r}
+    lf = {log_file!r}
+    with open(lf, 'a') as fh:
+        fh.write('\\n=== LAUNCH ' + cmd + ' ===\\n')
+    subprocess.Popen(
+        ['setsid', 'bash', '-lc', f'cd /content/omnicodec && git pull --ff-only origin main || true; {{cmd}} >> {{lf}} 2>&1'],
+        start_new_session=True,
+    )
+    print('LAUNCH_OK')
 """
     rc, out = colab_exec_py(session, code, timeout=45)
-    ok = rc == 0 and "LAUNCH_OK" in out
-    log(f"Launch on '{session}': {'OK' if ok else 'FAILED'} -> {cmd}")
+    ok = rc == 0 and ("LAUNCH_OK" in out or "ALREADY_RUNNING" in out)
+    log(f"Launch on '{session}': {'ALREADY_RUNNING' if 'ALREADY_RUNNING' in out else ('OK' if ok else 'FAILED')} -> {cmd}")
     return ok
 
 
@@ -832,7 +836,7 @@ def main() -> None:
                 aud_busy_anywhere = bool(g1.get("aud_running") or g2.get("aud_running"))
 
                 # --- GPU #1 (`slot1`) DISPATCH: Video R1 -> Fallback Images -> Audio V4 -> Video R2 High-Res -> Video Polish ---
-                if slot1 and not (g1.get("vid_running") or g1.get("aud_running") or g1.get("img_running")):
+                if slot1 and g1.get("ok") and not (g1.get("vid_running") or g1.get("aud_running") or g1.get("img_running")):
                     vid_ep = vid_ep_global
                     if vid_ep < 32:
                         launch_detached_cmd(
@@ -867,7 +871,7 @@ def main() -> None:
                         )
 
                 # --- GPU #2 (`slot2`) DISPATCH: Images V4 R1 -> Fallback Audio -> Images V4 R2 High-Res -> Images Polish ---
-                if slot2 and not (g2.get("img_running") or g2.get("aud_running") or g2.get("vid_running")):
+                if slot2 and g2.get("ok") and not (g2.get("img_running") or g2.get("aud_running") or g2.get("vid_running")):
                     img_ep = img_ep_global
                     if img_ep < 30:
                         launch_detached_cmd(
