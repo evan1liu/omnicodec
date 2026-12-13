@@ -1,11 +1,12 @@
-"""Empirically calibrate OmniImage-V3's encode-time perceptual quality knob (Rule R192).
+"""Empirically calibrate OmniImage-V4's encode-time perceptual quality knob.
 
-Sweeps `quality` across [15, 30, 40, 50, 65, 80, 95] using the exact same single trained
-OmniImage-V3 checkpoint (zero retraining, zero decoder change) against real human-labeled
-perceptual judges (ColorVideoVDP normal + 2.5x zoom ppd=24, TOPIQ-FR-PIPAL) AND real byte
-sizes vs standard JPEG (q85) and AVIF (q63).
+Sweeps `quality` across [16, 24, 32, 42, 55, 72, 90] using the exact same single trained
+OmniImage-V4 checkpoint (Microsoft CVPR 2026 DCVC-UF-Intra + Dec-2026 Qwen4 Vision, zero
+retraining, zero decoder change) against 2025-2026 human-labeled perceptual judges
+(ColorVideoVDP normal + 1:1 zoom ppd=24, TOPIQ-FR-PIPAL, optional DeQA-Score / VisualQuality-R1)
+AND real byte sizes vs standard JPEG (q85) and AVIF (q63).
 
-Outputs: `models/omni_image_v3_calibration.json` with exact operating curve & recommended
+Outputs: `models/omni_image_v4_calibration.json` with exact operating curve & recommended
 presets (`compact`, `indistinguishable_99`, `archival_zoom`).
 """
 
@@ -32,10 +33,11 @@ if str(REPO) not in sys.path:
 
 from omnicodec.engine import make_standard_default_baseline
 from omnicodec.metrics import compute_lpips, compute_psnr, compute_ssim
-from omnicodec.neural.omni_image_v3 import OmniImageV3Codec
-from training.train_image_v3_dual import OUT_CKPT, _worst_tile_psnr_pil, ensure_open_world_datasets
+from omnicodec.neural.image_dcvc_uf import OmniImageV4Codec
+from training.datasets_open_world import _worst_tile_psnr_pil, ensure_open_world_datasets
+from training.train_image_v4_dcvc import OUT_CKPT
 
-OUT_JSON = REPO / "models" / "omni_image_v3_calibration.json"
+OUT_JSON = REPO / "models" / "omni_image_v4_calibration.json"
 
 
 def _jpeg_avif_sizes(img: Image.Image) -> tuple[int, int]:
@@ -47,7 +49,7 @@ def _jpeg_avif_sizes(img: Image.Image) -> tuple[int, int]:
 
 @torch.no_grad()
 def evaluate_suite_at_quality(
-    codec: OmniImageV3Codec,
+    codec: OmniImageV4Codec,
     paths: list[Path],
     quality: int,
     cv_std: Any,
@@ -127,9 +129,9 @@ def main() -> None:
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     qualities = [int(x.strip()) for x in args.qualities.split(",") if x.strip()]
-    print(f">>> Calibrating OmniImage-V3 perceptual quality curve from {args.ckpt} on {device}...", flush=True)
-    codec = OmniImageV3Codec.from_checkpoint(args.ckpt, device=device, load_encoder_vlm=True).eval()
-    codec._sync_cpu_entropy_copies()
+    print(f">>> Calibrating OmniImage-V4 perceptual quality curve from {args.ckpt} on {device}...", flush=True)
+    codec = OmniImageV4Codec.from_checkpoint(args.ckpt, device=device, load_encoder_vlm=True).eval()
+    codec.dmci.invalidate_caches()
 
     _, kodak_val, ui_val, ml_val = ensure_open_world_datasets()
     cv_std = pycvvdp.cvvdp(display_name="standard_4k", device=device)
@@ -177,14 +179,14 @@ def main() -> None:
         "curve": curve,
     }
 
-    # Optional Video DCVC-UF (HT-S) perceptual quality curve calibration (Rule R192 + R193)
+    # Optional Video DCVC-UF (HT-L) perceptual quality curve calibration
     vid_ckpt = REPO / "models" / "omni_video_dcvc_uf.pt"
     if vid_ckpt.exists():
         try:
             from omnicodec.neural.video_dcvc_uf import OmniVideoDCVCUF
             from training.train_video_dcvc_uf import evaluate_dcvc_uf_on_stocks
 
-            print(f"\n>>> Calibrating Video DCVC-UF (HT-S) quality curve from {vid_ckpt}...", flush=True)
+            print(f"\n>>> Calibrating OmniVideo-V4 DCVC-UF (HT-L) quality curve from {vid_ckpt}...", flush=True)
             vmod = OmniVideoDCVCUF.load_checkpoint(vid_ckpt, device=device)
             vid_curve = []
             for vq in [15, 30, 50, 70, 85]:

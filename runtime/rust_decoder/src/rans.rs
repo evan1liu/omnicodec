@@ -1,12 +1,12 @@
-//! Bit-exact `constriction` 0.5.0 rANS entropy decoder/encoder matching Python's `constriction`.
+//! Bit-exact `constriction` 0.5.0 Universal Zero-Drift rANS entropy decoder/encoder
+//! for Pure 2026 OmniCodec V4 (`OmniImage-V4`, `OmniAudio-V4`, `OmniVideo-V4`).
 //!
 //! Uses identical 24-bit fixed-point precision (`PRECISION = 24`), `u32` compressed word stacks,
-//! and identical 64-level (`SCALE_TABLE`) & 128-level (`DCVC_SCALE_TABLE`) log-scale tables
-//! so bitstreams produced by Python `omnicodec` decode with 0-symbol error in native Rust.
+//! and identical CPU float64 scale LUTs so bitstreams produced on NVIDIA Blackwell BF16,
+//! Apple Silicon Metal, Windows DirectML, Linux CUDA, or Browser WebGPU decode with
+//! 0-ULP drift and 0-symbol error across every device.
 
-use constriction::stream::model::{
-    ContiguousCategoricalEntropyModel, LeakyQuantizer,
-};
+use constriction::stream::model::{ContiguousCategoricalEntropyModel, LeakyQuantizer};
 use constriction::stream::stack::DefaultAnsCoder;
 use constriction::stream::{Decode, Encode};
 use probability::distribution::Gaussian;
@@ -16,13 +16,17 @@ use crate::container::{OmniError, Result};
 pub const NUM_GAIN_LEVELS: usize = 8;
 pub const GAIN_LUT: [f64; NUM_GAIN_LEVELS] = [0.60, 0.78, 1.00, 1.28, 1.65, 2.10, 2.75, 3.60];
 
-pub const MIN_SCALE: f64 = 0.11;
-pub const MAX_SCALE: f64 = 25.0;
-pub const SCALE_TABLE_SIZE: usize = 64;
-
 pub const DCVC_SCALE_MIN: f64 = 0.11;
 pub const DCVC_SCALE_MAX: f64 = 16.0;
 pub const DCVC_SCALE_LEVELS: usize = 128;
+
+pub const DMCI_CH_Y: usize = 256;
+pub const RES8_CHANNELS: usize = 32;
+pub const INTRA_MAX_Y_SYM: i32 = 2048;
+pub const INTRA_MAX_R8_SYM: i32 = 256;
+
+pub const HTL_CH_Y: usize = 256;
+pub const VIDEO_MAX_Y_SYM: i32 = 127;
 
 fn bytes_to_u32_le(blob: &[u8]) -> Result<Vec<u32>> {
     if blob.len() % 4 != 0 {
@@ -46,20 +50,7 @@ fn u32_le_to_bytes(words: &[u32]) -> Vec<u8> {
     out
 }
 
-/// Deterministic 64-level logarithmic scale table matching `omnicodec/neural/entropy.py`.
-pub fn build_scale_table_64() -> [f64; SCALE_TABLE_SIZE] {
-    let mut table = [0.0f64; SCALE_TABLE_SIZE];
-    let log_min = MIN_SCALE.ln();
-    let log_max = MAX_SCALE.ln();
-    let denom = (SCALE_TABLE_SIZE - 1) as f64;
-    for (i, slot) in table.iter_mut().enumerate() {
-        let t = (i as f64) / denom;
-        *slot = (log_min + t * (log_max - log_min)).exp();
-    }
-    table
-}
-
-/// Deterministic 128-level logarithmic scale table matching `omnicodec/neural/video_dcvc_uf.py`.
+/// Deterministic 128-level logarithmic scale table matching Microsoft CVPR 2026 DCVC-UF.
 pub fn build_dcvc_scale_table_128() -> [f64; DCVC_SCALE_LEVELS] {
     let mut table = [0.0f64; DCVC_SCALE_LEVELS];
     let log_min = DCVC_SCALE_MIN.ln();
@@ -72,22 +63,44 @@ pub fn build_dcvc_scale_table_128() -> [f64; DCVC_SCALE_LEVELS] {
     table
 }
 
-/// Quantize continuous scales onto the exact 64-level log table (0-ULP safe).
-pub fn quantize_scales_deterministic_64(scales: &[f64]) -> Vec<f64> {
-    let table = build_scale_table_64();
-    let log_min = MIN_SCALE.ln();
-    let log_span = MAX_SCALE.ln() - log_min;
-    let max_idx = (SCALE_TABLE_SIZE - 1) as f64;
-    scales
-        .iter()
-        .map(|&s| {
-            let clamped = s.clamp(MIN_SCALE, MAX_SCALE);
-            let idx = (((clamped.ln() - log_min) / log_span) * max_idx)
-                .round()
-                .clamp(0.0, max_idx) as usize;
-            table[idx]
-        })
-        .collect()
+/// Universal Zero-Drift Image V4 256-level log channel scale LUT (`[0.05 .. 64.0]`).
+pub fn build_zd_image_ch_table() -> [f64; 256] {
+    let mut table = [0.0f64; 256];
+    let log_min = 0.05_f64.ln();
+    let log_span = 64.0_f64.ln() - log_min;
+    for (i, slot) in table.iter_mut().enumerate() {
+        *slot = (log_min + ((i as f64) / 255.0) * log_span).exp();
+    }
+    table
+}
+
+/// Universal Zero-Drift Image V4 32-level spatial envelope LUT.
+pub fn build_zd_image_sp_table() -> [f64; 32] {
+    let mut table = [0.0f64; 32];
+    for (i, slot) in table.iter_mut().enumerate() {
+        *slot = (((i as f64) / 8.0).exp_m1() / 3.0).max(0.10);
+    }
+    table
+}
+
+/// Universal Zero-Drift Video V4 v2 256-level log channel scale LUT (`[0.05 .. 16.0]`).
+pub fn build_zd_video_ch_table() -> [f64; 256] {
+    let mut table = [0.0f64; 256];
+    let log_min = 0.05_f64.ln();
+    let log_span = 16.0_f64.ln() - log_min;
+    for (i, slot) in table.iter_mut().enumerate() {
+        *slot = (log_min + ((i as f64) / 255.0) * log_span).exp();
+    }
+    table
+}
+
+/// Universal Zero-Drift Video V4 v2 16-level spatial envelope LUT.
+pub fn build_zd_video_sp_table() -> [f64; 16] {
+    let mut table = [0.0f64; 16];
+    for (i, slot) in table.iter_mut().enumerate() {
+        *slot = (((i as f64) / 5.0).exp_m1() / 3.0).max(0.15);
+    }
+    table
 }
 
 /// Encode integer symbols in `0..pmf.len()` using `constriction` AnsCoder + Categorical(perfect=False).
@@ -125,46 +138,60 @@ pub fn decode_categorical_rans(blob: &[u8], pmf: &[f64], count: usize) -> Result
     Ok(out)
 }
 
-/// Bit-exact decode of OmniImage-V3 spatial quantization gain map (`_decode_gain_map_rans`).
-pub fn decode_v3_gain_map(blob: &[u8], h16: usize, w16: usize) -> Result<Vec<usize>> {
+/// Bit-exact encode of OmniImage-V4 spatial quantization gain map (`vision_qwen4.py::encode_gain_map_rans`).
+pub fn encode_v4_gain_map(gain_idx: &[usize]) -> Result<Vec<u8>> {
+    let mut counts = [0.0f64; NUM_GAIN_LEVELS];
+    for &idx in gain_idx {
+        if idx >= NUM_GAIN_LEVELS {
+            return Err(OmniError::Rans(format!("Gain index {idx} >= {NUM_GAIN_LEVELS}")));
+        }
+        counts[idx] += 1.0;
+    }
+    let denom = (gain_idx.len().max(1)) as f64;
+    let mut probs = [0.0f64; NUM_GAIN_LEVELS];
+    let mut p_sum = 0.0f64;
+    for i in 0..NUM_GAIN_LEVELS {
+        probs[i] = (counts[i] / denom).max(1e-4);
+        p_sum += probs[i];
+    }
+    let mut q_probs = [0u16; NUM_GAIN_LEVELS];
+    let mut q_sum = 0.0f64;
+    for i in 0..NUM_GAIN_LEVELS {
+        let q = ((probs[i] / p_sum) * 65535.0).round().max(1.0) as u16;
+        q_probs[i] = q;
+        q_sum += f64::from(q);
+    }
+    let p_norm: Vec<f64> = q_probs.iter().map(|&q| f64::from(q) / q_sum).collect();
+    let rans = encode_categorical_rans(gain_idx, &p_norm)?;
+    let mut out = Vec::with_capacity(NUM_GAIN_LEVELS * 2 + rans.len());
+    for q in q_probs {
+        out.extend_from_slice(&q.to_le_bytes());
+    }
+    out.extend_from_slice(&rans);
+    Ok(out)
+}
+
+/// Bit-exact decode of OmniImage-V4 spatial quantization gain map (`vision_qwen4.py::decode_gain_map_rans`).
+/// Note: `q_probs` are stored as 8 little-endian `uint16` values (matching `numpy.uint16.tobytes()`).
+pub fn decode_v4_gain_map(blob: &[u8], h16: usize, w16: usize) -> Result<Vec<usize>> {
     let hdr_sz = NUM_GAIN_LEVELS * 2;
     if blob.len() < hdr_sz {
-        return Err(OmniError::Rans("V3 gain map blob shorter than 16-byte count header".into()));
+        return Err(OmniError::Rans(
+            "V4 gain map blob shorter than 16-byte probability header".into(),
+        ));
     }
     let mut counts = [0.0f64; NUM_GAIN_LEVELS];
     let mut sum = 0.0f64;
     for i in 0..NUM_GAIN_LEVELS {
-        let c = u16::from_be_bytes([blob[i * 2], blob[i * 2 + 1]]) as f64;
+        let c = f64::from(u16::from_le_bytes([blob[i * 2], blob[i * 2 + 1]]));
         counts[i] = c;
         sum += c;
     }
     if sum <= 0.0 {
-        return Err(OmniError::Rans("V3 gain map header has zero total count".into()));
+        return Err(OmniError::Rans("V4 gain map header has zero total weight".into()));
     }
     let pmf: Vec<f64> = counts.iter().map(|&c| c / sum).collect();
     decode_categorical_rans(&blob[hdr_sz..], &pmf, h16 * w16)
-}
-
-/// Bit-exact decode of OmniImage-V3 Sparse 8x binary significance mask (`_decode_binary_mask_rans`).
-pub fn decode_v3_binary_mask(blob: &[u8], h8: usize, w8: usize) -> Result<Vec<bool>> {
-    let n = h8 * w8;
-    let Some(&tag) = blob.first() else {
-        return Err(OmniError::Rans("Empty V3 binary mask blob".into()));
-    };
-    match tag {
-        0 => Ok(vec![false; n]),
-        1 => Ok(vec![true; n]),
-        2 => {
-            if blob.len() < 3 {
-                return Err(OmniError::Rans("Truncated V3 binary mask header".into()));
-            }
-            let q1 = u16::from_be_bytes([blob[1], blob[2]]) as f64;
-            let pmf = [(65536.0 - q1) / 65536.0, q1 / 65536.0];
-            let syms = decode_categorical_rans(&blob[3..], &pmf, n)?;
-            Ok(syms.into_iter().map(|s| s != 0).collect())
-        }
-        other => Err(OmniError::Rans(format!("Unknown V3 binary mask tag: {other}"))),
-    }
 }
 
 /// Encode integer residuals in `[min_sym, max_sym]` with per-symbol Gaussian `(mean, std)`.
@@ -219,6 +246,193 @@ pub fn decode_quantized_gaussian_rans(
             .decode_symbol(model)
             .map_err(|e| OmniError::Rans(format!("QuantizedGaussian decode error: {e:?}")))?;
         out.push(sym);
+    }
+    Ok(out)
+}
+
+/// Bit-exact decode of OmniImage-V4 Universal Zero-Drift 4-group Gaussian rANS tensor `(C, H, W)`.
+/// Matches `omnicodec/neural/image_dcvc_uf.py::_decode_zd_tensor_rans` with 0-ULP drift globally.
+pub fn decode_zd_image_tensor_rans(
+    blob: &[u8],
+    c_tot: usize,
+    h: usize,
+    w: usize,
+    max_sym: i32,
+) -> Result<Vec<i32>> {
+    let hw = h * w;
+    let mut out = vec![0i32; c_tot * hw];
+    if blob.is_empty() || blob[0] == 0 {
+        return Ok(out);
+    }
+    if blob[0] != 1 || blob.len() < 5 {
+        return Err(OmniError::Rans("Invalid Universal Zero-Drift image rANS tag/header".into()));
+    }
+    let hdr_len = u32::from_be_bytes([blob[1], blob[2], blob[3], blob[4]]) as usize;
+    if 5 + hdr_len > blob.len() {
+        return Err(OmniError::Rans("Truncated Universal Zero-Drift image header".into()));
+    }
+    let hdr_raw = zstd::stream::decode_all(&blob[5..5 + hdr_len])
+        .map_err(|e| OmniError::Zstd(e.to_string()))?;
+    let rans_b = &blob[5 + hdr_len..];
+    if hdr_raw.len() < 3 {
+        return Err(OmniError::Rans("Truncated decompressed Zero-Drift header".into()));
+    }
+    let c_hdr = u16::from_be_bytes([hdr_raw[0], hdr_raw[1]]) as usize;
+    let g_eff = hdr_raw[2] as usize;
+    if c_hdr != c_tot || g_eff == 0 {
+        return Err(OmniError::Rans(format!(
+            "Channel/group mismatch in Zero-Drift tensor: c_hdr={c_hdr} vs {c_tot}, g_eff={g_eff}"
+        )));
+    }
+    let nz_len = (c_tot + 7) / 8;
+    let mut pos = 3usize;
+    if pos + nz_len > hdr_raw.len() {
+        return Err(OmniError::Rans("Truncated Zero-Drift channel bitmask".into()));
+    }
+    let nz_bytes = &hdr_raw[pos..pos + nz_len];
+    pos += nz_len;
+    let mut active = Vec::with_capacity(c_tot);
+    for c in 0..c_tot {
+        if ((nz_bytes[c / 8] >> (7 - (c % 8))) & 1) != 0 {
+            active.push(c);
+        }
+    }
+    let ca = active.len();
+    if ca == 0 {
+        return Ok(out);
+    }
+    let sp_len = g_eff * hw;
+    if pos + ca + sp_len > hdr_raw.len() {
+        return Err(OmniError::Rans("Truncated Zero-Drift scale tables".into()));
+    }
+    let ch_idx = &hdr_raw[pos..pos + ca];
+    pos += ca;
+    let sp_q_groups = &hdr_raw[pos..pos + sp_len];
+
+    // Stable argsort matching `np.argsort(ch_idx, kind="stable")`
+    let mut order: Vec<usize> = (0..ca).collect();
+    order.sort_by_key(|&i| ch_idx[i]);
+    let mut group_of_active = vec![0usize; ca];
+    for g in 0..g_eff {
+        let lo = (g * ca) / g_eff;
+        let hi = ((g + 1) * ca) / g_eff;
+        for &idx in &order[lo..hi] {
+            group_of_active[idx] = g;
+        }
+    }
+
+    let ch_table = build_zd_image_ch_table();
+    let sp_table = build_zd_image_sp_table();
+    let mut stds = Vec::with_capacity(ca * hw);
+    for ai in 0..ca {
+        let ch_s = ch_table[usize::from(ch_idx[ai])];
+        let g_base = group_of_active[ai] * hw;
+        for k in 0..hw {
+            let sp_q = usize::from(sp_q_groups[g_base + k]).min(31);
+            stds.push((ch_s * sp_table[sp_q]).clamp(DCVC_SCALE_MIN, 128.0));
+        }
+    }
+    let zeros = vec![0.0f64; ca * hw];
+    let syms = decode_quantized_gaussian_rans(rans_b, -max_sym, max_sym, &zeros, &stds)?;
+    for (ai, &c_idx) in active.iter().enumerate() {
+        let dst = &mut out[c_idx * hw..(c_idx + 1) * hw];
+        dst.copy_from_slice(&syms[ai * hw..(ai + 1) * hw]);
+    }
+    Ok(out)
+}
+
+/// Bit-exact decode of OmniVideo-V4 DCVC-UF HT-L v2 zero-drift residual tensor `(256, yh, yw)`.
+/// Matches `omnicodec/neural/video_dcvc_uf.py::_decode_rans_chunk_v2_cpu` byte-for-byte.
+pub fn decode_zd_video_v2_y_rans(y_bytes: &[u8], yh: usize, yw: usize) -> Result<Vec<i32>> {
+    let hw = yh * yw;
+    let mut out = vec![0i32; HTL_CH_Y * hw];
+    if y_bytes.is_empty() || y_bytes[0] == 0 {
+        return Ok(out);
+    }
+    if y_bytes[0] != 1 || y_bytes.len() < 5 {
+        return Err(OmniError::Rans("Invalid DCVC-UF v2 zero-drift video residual tag".into()));
+    }
+    let hdr_len = u32::from_be_bytes([y_bytes[1], y_bytes[2], y_bytes[3], y_bytes[4]]) as usize;
+    if 5 + hdr_len > y_bytes.len() {
+        return Err(OmniError::Rans("Truncated DCVC-UF v2 video header".into()));
+    }
+    let hdr_raw = zstd::stream::decode_all(&y_bytes[5..5 + hdr_len])
+        .map_err(|e| OmniError::Zstd(e.to_string()))?;
+    let rans_b = &y_bytes[5 + hdr_len..];
+    if hdr_raw.len() < 32 {
+        return Err(OmniError::Rans("Truncated DCVC-UF v2 active-channel bitmask".into()));
+    }
+    let mut active = Vec::with_capacity(HTL_CH_Y);
+    for c in 0..HTL_CH_Y {
+        if ((hdr_raw[c / 8] >> (7 - (c % 8))) & 1) != 0 {
+            active.push(c);
+        }
+    }
+    let ca = active.len();
+    if ca == 0 {
+        return Ok(out);
+    }
+    if hdr_raw.len() < 32 + ca + hw {
+        return Err(OmniError::Rans("Truncated DCVC-UF v2 spatial envelope".into()));
+    }
+    let ch_idx = &hdr_raw[32..32 + ca];
+    let sp_q = &hdr_raw[32 + ca..32 + ca + hw];
+
+    let ch_grid = build_zd_video_ch_table();
+    let sp_lut = build_zd_video_sp_table();
+    let mut sp_m = Vec::with_capacity(hw);
+    let mut sp_sum = 0.0f64;
+    for &q in sp_q {
+        let v = sp_lut[usize::from(q).min(15)];
+        sp_m.push(v);
+        sp_sum += v;
+    }
+    let sp_mean = (sp_sum / (hw.max(1) as f64)).max(1e-6);
+    for v in &mut sp_m {
+        *v /= sp_mean;
+    }
+
+    let mut stds = Vec::with_capacity(ca * hw);
+    for &ci in ch_idx {
+        let c_scale = ch_grid[usize::from(ci)];
+        for &sm in &sp_m {
+            stds.push((c_scale * sm).clamp(0.05, 16.0));
+        }
+    }
+    let zeros = vec![0.0f64; ca * hw];
+    let syms = decode_quantized_gaussian_rans(rans_b, -VIDEO_MAX_Y_SYM, VIDEO_MAX_Y_SYM, &zeros, &stds)?;
+    for (ai, &c_idx) in active.iter().enumerate() {
+        let dst = &mut out[c_idx * hw..(c_idx + 1) * hw];
+        dst.copy_from_slice(&syms[ai * hw..(ai + 1) * hw]);
+    }
+    Ok(out)
+}
+
+/// Unpack bit-tight 10-bit OmniAudio-V4 (`MOSS-Audio-Tokenizer-v2`) token stream `(n_q, t_len)` in `[0..1023]`.
+/// Matches `omnicodec/neural/audio_moss_v4.py::_unpack_10bit_codes` byte-for-byte.
+pub fn unpack_audio_v4_10bit_codes(blob: &[u8], n_q: usize, t_len: usize) -> Result<Vec<i32>> {
+    let n = n_q * t_len;
+    let n_groups = (n + 3) / 4;
+    if blob.len() < n_groups * 5 {
+        return Err(OmniError::Rans(format!(
+            "10-bit OA4 token payload too short: {} < {}",
+            blob.len(),
+            n_groups * 5
+        )));
+    }
+    let mut out = Vec::with_capacity(n);
+    for g in 0..n_groups {
+        let off = g * 5;
+        let packed40 = u64::from(blob[off])
+            | (u64::from(blob[off + 1]) << 8)
+            | (u64::from(blob[off + 2]) << 16)
+            | (u64::from(blob[off + 3]) << 24)
+            | (u64::from(blob[off + 4]) << 32);
+        for k in 0..4 {
+            if out.len() < n {
+                out.push(((packed40 >> (10 * k)) & 0x3FF) as i32);
+            }
+        }
     }
     Ok(out)
 }

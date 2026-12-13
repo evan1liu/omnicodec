@@ -1,9 +1,11 @@
-"""Production Cross-Device Decoder Exporter for OmniCodec (.omni).
+"""Production Cross-Device Decoder Exporter for OmniCodec (.omni) — Pure 2026 Frontier Stack.
 
-Exports zero-VLM System-1 decoders (Image HiFiC + Sparse 8x Residual + Prior, Audio DAC,
-Video DCVC-UF HT-S) to ONNX (FP32, FP16, INT8 dynamic/static QDQ, WebGPU-ready inline),
-CoreML (.mlpackage when coremltools is installed, else validated MLProgram spec), with
-automated PyTorch-vs-ORT parity checks and SHA-256 `omni_runtime_manifest.json` generation.
+Exports zero-VLM System-1 decoders:
+  - Image: Microsoft CVPR 2026 DCVC-UF-Intra (DMCI.dec) + Sparse 8x Detail Residual + Prior
+  - Audio: OmniAudio-V4 Causal Audio Token Predictor (for April 2026 MOSS-Audio-Tokenizer-v2 48 kHz Stereo)
+  - Video: Microsoft CVPR 2026 DCVC-UF HT-L (120.5M) 8-Frame Chunk Decoder
+to ONNX (FP32, FP16, INT8 dynamic/static QDQ, WebGPU-ready inline), CoreML (.mlpackage or
+validated MLProgram spec), with automated PyTorch-vs-ORT parity checks and SHA-256 manifest.
 """
 
 from __future__ import annotations
@@ -28,13 +30,16 @@ import torch
 import torch.nn as nn
 
 from omnicodec.container import FORMAT_VERSION
-from omnicodec.neural.image_dcvc_uf import DMCI_CH_Y, OmniImageV4Codec, find_omni_image_v4_checkpoint
-from omnicodec.neural.msillm import HiFiCGenerator
-from omnicodec.neural.omni_image_v3 import (
-    OmniImageV3Codec,
-    RES8_CHANNELS,
-    Sparse8xDetailResidual,
-    find_omni_image_v3_checkpoint,
+from omnicodec.neural.audio_moss_v4 import (
+    AUDIO_V4_SAMPLE_RATE,
+    OmniAudioPredictorV4,
+    find_audio_v4_predictor_checkpoint,
+)
+from omnicodec.neural.image_dcvc_uf import (
+    DMCI_CH_Y,
+    OmniImageV4Codec,
+    find_dcvc_intra_base_checkpoint,
+    find_omni_image_v4_checkpoint,
 )
 from omnicodec.neural.video_dcvc_uf import (
     HT_CH_D,
@@ -43,6 +48,7 @@ from omnicodec.neural.video_dcvc_uf import (
     find_video_dcvc_uf_checkpoint,
     ycbcr_to_rgb,
 )
+from omnicodec.neural.vision_qwen4 import RES8_CHANNELS, Sparse8xDetailResidual
 
 MANIFEST_SCHEMA_VERSION = "2.0.0"
 DEFAULT_FROZEN_TAG = "omni-runtime-v2.0.0"
@@ -64,15 +70,6 @@ COREML_MLPROGRAM_SUPPORTED_OPS: frozenset[str] = WEBGPU_SUPPORTED_OPS | frozense
 # ---------------------------------------------------------------------------
 # Pure System-1 Decoder Wrappers (ZERO VLM / ZERO Encoder Weights)
 # ---------------------------------------------------------------------------
-
-
-class OmniImageBaseDecoderWrapper(nn.Module):
-    def __init__(self, generator: HiFiCGenerator) -> None:
-        super().__init__()
-        self.generator = generator
-
-    def forward(self, y_hat_16: torch.Tensor) -> torch.Tensor:
-        return self.generator(y_hat_16).clamp(0.0, 1.0)
 
 
 class OmniImageV4BaseDecoderWrapper(nn.Module):
@@ -106,20 +103,16 @@ class OmniImageRes8PriorWrapper(nn.Module):
         return mu.clamp(-8.0, 8.0), torch.exp(log_s.clamp(-2.2, 3.0)).clamp(min=0.11, max=20.0)
 
 
-class OmniAudioDACDecoderWrapper(nn.Module):
-    def __init__(self, dac_model: nn.Module, n_codebooks: int | None = None) -> None:
+class OmniAudioV4PredictorWrapper(nn.Module):
+    """Pure System-1 Causal Audio Predictor for MOSS-Audio-Tokenizer-v2 12.5 Hz Stereo Tokens."""
+
+    def __init__(self, predictor: OmniAudioPredictorV4) -> None:
         super().__init__()
-        self.quantizer = dac_model.quantizer  # type: ignore[attr-defined]
-        self.decoder = dac_model.decoder  # type: ignore[attr-defined]
-        self.n_codebooks = int(n_codebooks or len(self.quantizer.quantizers))
+        self.predictor = predictor
 
     def forward(self, audio_codes: torch.Tensor) -> torch.Tensor:
-        q0 = self.quantizer.quantizers[0]
-        quantized = q0.out_proj(q0.codebook(audio_codes[:, 0, :]).transpose(1, 2))
-        for i in range(1, self.n_codebooks):
-            qi = self.quantizer.quantizers[i]
-            quantized = quantized + qi.out_proj(qi.codebook(audio_codes[:, i, :]).transpose(1, 2))
-        return self.decoder(quantized)
+        h_t = self.predictor.forward_temporal(audio_codes)
+        return self.predictor.forward_depth_logits(h_t, audio_codes)
 
 
 class OmniVideoDCVCUFDecoderWrapper(nn.Module):
@@ -555,100 +548,67 @@ def export_single_decoder(
 def _build_jobs(modalities: tuple[str, ...], lightweight: bool) -> list[dict[str, Any]]:
     jobs: list[dict[str, Any]] = []
     if "image" in modalities:
-        v4_ckpt = None if lightweight else find_omni_image_v4_checkpoint()
-        if v4_ckpt is not None:
-            v4 = OmniImageV4Codec.from_checkpoint(v4_ckpt, device="cpu", load_encoder_vlm=False)
-            assert v4.system2 is None, "Image V4 decoder export must never load System 2 VLM"
-            torch.manual_seed(101)
-            y16 = torch.randn(1, DMCI_CH_Y, 4, 4)
-            q_dec = v4.dmci.q_scale_dec[38:39, :, None, None].detach().clone().float()
-            y8 = torch.randn(1, RES8_CHANNELS, 8, 8)
-            gain = torch.ones(1, 1, 4, 4)
-            jobs.extend([
-                dict(name="image_base_decoder", modality="image", model=OmniImageV4BaseDecoderWrapper(v4.dmci.dec),
-                     inputs=(y16, q_dec), input_names=["y_hat_16", "q_dec"], output_names=["rgb_16"],
-                     dynamic_axes={"y_hat_16": {0: "batch", 2: "h16", 3: "w16"}, "q_dec": {0: "batch"}, "rgb_16": {0: "batch", 2: "h", 3: "w"}},
-                     peak_value=1.0, checkpoint_path=v4_ckpt, extra_meta={"architecture": "DCVC-UF-Intra-DMCI", "stride": 16}),
-                dict(name="image_res8_decoder", modality="image", model=OmniImageRes8DecoderWrapper(v4.res8), inputs=(y8,),
-                     input_names=["y8_hat"], output_names=["delta_rgb"],
-                     dynamic_axes={"y8_hat": {0: "batch", 2: "h8", 3: "w8"}, "delta_rgb": {0: "batch", 2: "h", 3: "w"}},
-                     peak_value=1.3, checkpoint_path=v4_ckpt, extra_meta={"architecture": "Sparse8xDetailResidual.dec", "stride": 8}),
-                dict(name="image_res8_prior", modality="image", model=OmniImageRes8PriorWrapper(v4.res8), inputs=(y16, gain),
-                     input_names=["y_hat_16", "gain_map"], output_names=["mu_8", "sigma_8"],
-                     dynamic_axes={"y_hat_16": {0: "batch", 2: "h16", 3: "w16"}, "gain_map": {0: "batch", 2: "h16", 3: "w16"},
-                                   "mu_8": {0: "batch", 2: "h8", 3: "w8"}, "sigma_8": {0: "batch", 2: "h8", 3: "w8"}},
-                     peak_value=20.0, checkpoint_path=v4_ckpt, extra_meta={"architecture": "Sparse8xDetailResidual.prior_net"}),
-            ])
-        else:
-            ckpt = None if lightweight else find_omni_image_v3_checkpoint()
-            if ckpt is not None:
-                v3 = OmniImageV3Codec.from_checkpoint(ckpt, device="cpu", load_encoder_vlm=False)
-                assert v3.system2 is None, "Image decoder export must never load System 2 VLM"
-                gen, res8 = v3.msillm.decoder, v3.res8
-            else:
-                gen = HiFiCGenerator(3, 220, n_residual_blocks=1 if lightweight else 9)
-                res8 = Sparse8xDetailResidual(res_ch=RES8_CHANNELS, lat16_ch=220)
-            torch.manual_seed(101)
-            y16, y8, gain = torch.randn(1, 220, 4, 4), torch.randn(1, RES8_CHANNELS, 8, 8), torch.ones(1, 1, 4, 4)
-            jobs.extend([
-                dict(name="image_base_decoder", modality="image", model=OmniImageBaseDecoderWrapper(gen), inputs=(y16,),
-                     input_names=["y_hat_16"], output_names=["rgb_16"],
-                     dynamic_axes={"y_hat_16": {0: "batch", 2: "h16", 3: "w16"}, "rgb_16": {0: "batch", 2: "h", 3: "w"}},
-                     peak_value=1.0, checkpoint_path=ckpt, extra_meta={"architecture": "HiFiCGenerator", "stride": 16}),
-                dict(name="image_res8_decoder", modality="image", model=OmniImageRes8DecoderWrapper(res8), inputs=(y8,),
-                     input_names=["y8_hat"], output_names=["delta_rgb"],
-                     dynamic_axes={"y8_hat": {0: "batch", 2: "h8", 3: "w8"}, "delta_rgb": {0: "batch", 2: "h", 3: "w"}},
-                     peak_value=1.3, checkpoint_path=ckpt, extra_meta={"architecture": "Sparse8xDetailResidual.dec", "stride": 8}),
-                dict(name="image_res8_prior", modality="image", model=OmniImageRes8PriorWrapper(res8), inputs=(y16, gain),
-                     input_names=["y_hat_16", "gain_map"], output_names=["mu_8", "sigma_8"],
-                     dynamic_axes={"y_hat_16": {0: "batch", 2: "h16", 3: "w16"}, "gain_map": {0: "batch", 2: "h16", 3: "w16"},
-                                   "mu_8": {0: "batch", 2: "h8", 3: "w8"}, "sigma_8": {0: "batch", 2: "h8", 3: "w8"}},
-                     peak_value=20.0, checkpoint_path=ckpt, extra_meta={"architecture": "Sparse8xDetailResidual.prior_net"}),
-            ])
+        v4_ckpt = None if lightweight else (find_omni_image_v4_checkpoint() or find_dcvc_intra_base_checkpoint())
+        v4 = (
+            OmniImageV4Codec.from_checkpoint(v4_ckpt, device="cpu", load_encoder_vlm=False)
+            if v4_ckpt is not None
+            else OmniImageV4Codec(load_encoder_vlm=False).eval()
+        )
+        assert v4.system2 is None, "Image V4 decoder export must never load System 2 VLM"
+        torch.manual_seed(101)
+        y16 = torch.randn(1, DMCI_CH_Y, 4, 4)
+        q_dec = v4.dmci.q_scale_dec[38:39, :, None, None].detach().clone().float()
+        y8 = torch.randn(1, RES8_CHANNELS, 8, 8)
+        gain = torch.ones(1, 1, 4, 4)
+        jobs.extend([
+            dict(name="image_base_decoder", modality="image", model=OmniImageV4BaseDecoderWrapper(v4.dmci.dec),
+                 inputs=(y16, q_dec), input_names=["y_hat_16", "q_dec"], output_names=["rgb_16"],
+                 dynamic_axes={"y_hat_16": {0: "batch", 2: "h16", 3: "w16"}, "q_dec": {0: "batch"}, "rgb_16": {0: "batch", 2: "h", 3: "w"}},
+                 peak_value=1.0, checkpoint_path=v4_ckpt, extra_meta={"architecture": "DCVC-UF-Intra-DMCI", "stride": 16}),
+            dict(name="image_res8_decoder", modality="image", model=OmniImageRes8DecoderWrapper(v4.res8), inputs=(y8,),
+                 input_names=["y8_hat"], output_names=["delta_rgb"],
+                 dynamic_axes={"y8_hat": {0: "batch", 2: "h8", 3: "w8"}, "delta_rgb": {0: "batch", 2: "h", 3: "w"}},
+                 peak_value=1.3, checkpoint_path=v4_ckpt, extra_meta={"architecture": "Sparse8xDetailResidual.dec", "stride": 8}),
+            dict(name="image_res8_prior", modality="image", model=OmniImageRes8PriorWrapper(v4.res8), inputs=(y16, gain),
+                 input_names=["y_hat_16", "gain_map"], output_names=["mu_8", "sigma_8"],
+                 dynamic_axes={"y_hat_16": {0: "batch", 2: "h16", 3: "w16"}, "gain_map": {0: "batch", 2: "h16", 3: "w16"},
+                               "mu_8": {0: "batch", 2: "h8", 3: "w8"}, "sigma_8": {0: "batch", 2: "h8", 3: "w8"}},
+                 peak_value=20.0, checkpoint_path=v4_ckpt, extra_meta={"architecture": "Sparse8xDetailResidual.prior_net"}),
+        ])
 
     if "audio" in modalities:
-        from transformers import DacConfig, DacModel
-
-        ckpt, use_lw = None, lightweight
-        if not use_lw:
-            from omnicodec.codecs.audio import _find_audio_v2_checkpoint, _load_dac_from_official_pth
-
-            dac_pth = Path("models/dac/dac_44khz_16kbps.pth")
-            if not dac_pth.exists():
-                dac_pth = Path(__file__).resolve().parents[2] / "models/dac/dac_44khz_16kbps.pth"
-            if dac_pth.exists() and dac_pth.stat().st_size > 100_000_000:
-                dac_model, ckpt = _load_dac_from_official_pth(dac_pth), dac_pth
-                v2 = _find_audio_v2_checkpoint()
-                if v2 is not None:
-                    raw_v2 = torch.load(str(v2), map_location="cpu", weights_only=False)
-                    if "dac_state_dict" in raw_v2:
-                        dac_model.load_state_dict({k: v.float() for k, v in raw_v2["dac_state_dict"].items()}, strict=True)
-                        ckpt = v2
-            else:
-                use_lw = True
-        if use_lw:
-            dac_model = DacModel(DacConfig(
-                encoder_hidden_size=16, decoder_hidden_size=32, downsampling_ratios=[2, 2], upsampling_ratios=[2, 2],
-                n_codebooks=4, codebook_size=64, codebook_dim=8, hidden_size=64, hop_length=4, sampling_rate=44100,
-            )).eval()
-        n_cb, vocab = int(dac_model.config.n_codebooks), int(dac_model.config.codebook_size)
+        ckpt = None if lightweight else find_audio_v4_predictor_checkpoint()
+        if ckpt is not None:
+            pred = OmniAudioPredictorV4.from_checkpoint(ckpt, device="cpu")
+        else:
+            pred = OmniAudioPredictorV4(
+                n_q=4 if lightweight else 32,
+                vocab_size=64 if lightweight else 1024,
+                d_temp=32 if lightweight else 768,
+                n_temp_layers=1 if lightweight else 12,
+                n_temp_heads=2 if lightweight else 12,
+                d_depth=32 if lightweight else 512,
+                n_depth_layers=1 if lightweight else 4,
+                n_depth_heads=2 if lightweight else 8,
+                max_ctx_frames=32 if lightweight else 256,
+            ).eval()
         torch.manual_seed(202)
-        codes = torch.randint(0, vocab, (1, n_cb, 16), dtype=torch.long)
+        codes = torch.randint(0, pred.vocab_size, (1, pred.n_q, 8), dtype=torch.long)
         jobs.append(dict(
-            name="audio_dac_decoder", modality="audio", model=OmniAudioDACDecoderWrapper(dac_model, n_codebooks=n_cb),
-            inputs=(codes,), input_names=["audio_codes"], output_names=["waveform"],
-            dynamic_axes={"audio_codes": {0: "batch", 2: "frames"}, "waveform": {0: "batch", 2: "samples"}},
-            peak_value=2.0, checkpoint_path=ckpt,
-            extra_meta={"architecture": "DescriptDAC", "sample_rate": int(dac_model.config.sampling_rate), "n_codebooks": n_cb},
+            name="audio_v4_predictor", modality="audio", model=OmniAudioV4PredictorWrapper(pred),
+            inputs=(codes,), input_names=["audio_codes"], output_names=["token_logits"],
+            dynamic_axes={"audio_codes": {0: "batch", 2: "frames"}, "token_logits": {0: "batch", 1: "frames"}},
+            peak_value=10.0, checkpoint_path=ckpt,
+            extra_meta={"architecture": "OmniAudioPredictorV4-MOSSv2", "sample_rate": AUDIO_V4_SAMPLE_RATE, "n_codebooks": pred.n_q},
         ))
 
     if "video" in modalities:
         ckpt = None if lightweight else find_video_dcvc_uf_checkpoint()
-        vid = OmniVideoDCVCUF.load_checkpoint(ckpt, device="cpu") if ckpt else OmniVideoDCVCUF("hts").eval()
+        vid = OmniVideoDCVCUF.load_checkpoint(ckpt, device="cpu") if ckpt else OmniVideoDCVCUF("htl").eval()
         torch.manual_seed(303)
         y_hat, ctx = torch.randn(1, HT_CH_Y, 4, 4), torch.randn(1, HT_CH_D, 8, 8)
         q_dec = vid.q_decoder[44:45, :, None, None].detach().clone().float()
-        vid_struct = str(getattr(vid, "model_structure", "hts")).upper()
+        vid_struct = str(getattr(vid, "model_structure", "htl")).upper()
         vid_params_m = round(sum(p.numel() for p in vid.parameters()) / 1e6, 2)
         jobs.append(dict(
             name="video_dcvc_uf_decoder", modality="video", model=OmniVideoDCVCUFDecoderWrapper(vid),

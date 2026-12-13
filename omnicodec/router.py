@@ -2,9 +2,9 @@
 
 ZERO hand-coded content classifiers or subcategory splitters!
 Dispatches strictly by physical media modality (Image / Audio / Video):
-  - All Images -> ONE Generalized Dual-System Neural Image Codec (`IMAGE_PHOTO`)
-  - All Audio  -> ONE Generalized 44.1 kHz Stereo Neural Audio Codec (`AUDIO_MUSIC`)
-  - All Video  -> ONE Generalized Neural Video Codec (`VIDEO_GENERAL`)
+  - All Images -> ONE Generalized Dual-System Neural Image Codec (`OmniImage-V4`: Microsoft 2026 DCVC-UF-Intra + Dec-2026 Qwen4 Vision)
+  - All Audio  -> ONE Generalized 48 kHz Stereo Neural Audio Codec (`OmniAudio-V4`: April 2026 OpenMOSS MOSS-Audio-Tokenizer-v2 + Pretrained Causal Predictor)
+  - All Video  -> ONE Generalized Neural Video Codec (`OmniVideo-V4`: Microsoft 2026 DCVC-UF HT-L + Equal Paused-Frame Fix + Dec-2026 Qwen4 3D Vision)
 """
 
 from __future__ import annotations
@@ -65,14 +65,14 @@ def route_audio(
     sample_rate: int,
     override: str | None = None,
 ) -> RouteDecision:
-    """All audio dispatches to ONE generalized 44.1 kHz Stereo neural audio codec."""
+    """All audio dispatches to ONE generalized 48 kHz Stereo neural audio codec."""
     _ = (waveform, sample_rate)
     if override and override.lower().strip() not in {"speech", "music", "ambient", "sfx", "auto"}:
         raise ValueError(f"Unknown audio override: {override!r}")
     return RouteDecision(
         route=OmniRoute.AUDIO_MUSIC,
         confidence=1.0,
-        reason="Unified 44.1 kHz Stereo Neural Audio Codec",
+        reason="Unified 48 kHz Stereo Neural Audio Codec (OmniAudio-V4)",
     )
 
 
@@ -98,10 +98,10 @@ def route_video(
 ) -> RouteDecision:
     """All video dispatches to ONE generalized neural video codec (zero scene-category splitters)."""
     _ = video_path
-    if override and override.lower().strip() not in {"talking_head", "screen", "static", "general", "neural_n1", "auto"}:
+    if override and override.lower().strip() not in {"talking_head", "screen", "static", "general", "auto"}:
         raise ValueError(f"Unknown video override: {override!r}")
     return RouteDecision(
         route=OmniRoute.VIDEO_GENERAL,
         confidence=1.0,
-        reason="Unified Dual-System Neural Video Codec",
+        reason="Unified Dual-System Neural Video Codec (OmniVideo-V4 HT-L)",
     )

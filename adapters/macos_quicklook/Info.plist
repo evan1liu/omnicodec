@@ -5,7 +5,7 @@
     <key>CFBundleDevelopmentRegion</key>
     <string>en</string>
     <key>CFBundleDisplayName</key>
-    <string>OmniCodec QuickLook Preview</string>
+    <string>OmniCodec V4 QuickLook Preview</string>
     <key>CFBundleExecutable</key>
     <string>$(EXECUTABLE_NAME)</string>
     <key>CFBundleIdentifier</key>
@@ -17,7 +17,7 @@
     <key>CFBundlePackageType</key>
     <string>XPC!</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.2.0</string>
+    <string>0.4.0</string>
     <key>CFBundleVersion</key>
     <string>1</string>
     <key>LSMinimumSystemVersion</key>
@@ -50,7 +50,7 @@
                 <string>public.content</string>
             </array>
             <key>UTTypeDescription</key>
-            <string>OmniCodec Neural Media File</string>
+            <string>OmniCodec V4 Neural Media File</string>
             <key>UTTypeIconFile</key>
             <string>OmniDocumentIcon</string>
             <key>UTTypeIdentifier</key>

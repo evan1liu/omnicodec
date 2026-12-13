@@ -1,4 +1,4 @@
-//! Panic-safe C-ABI bindings matching `include/omni_runtime.h`.
+//! Panic-safe C-ABI bindings matching `include/omni_runtime.h` (Pure 2026 OmniCodec V4).
 
 use std::cell::RefCell;
 use std::ffi::{CStr, CString};
@@ -66,14 +66,31 @@ pub struct OmniSeekResultC {
 }
 
 #[repr(C)]
-pub struct OmniV3HeaderC {
+pub struct OmniV4ImageHeaderC {
+    pub format_v4: u8,
+    pub qp: u8,
+    pub flags: u8,
+    pub reserved: u8,
     pub orig_h: u16,
     pub orig_w: u16,
     pub gain_bytes: u32,
     pub z_bytes: u32,
     pub y_bytes: u32,
-    pub res8_mask_bytes: u32,
     pub res8_bytes: u32,
+}
+
+#[repr(C)]
+pub struct OmniAudioV4HeaderC {
+    pub n_codebooks: u8,
+    pub coded_with_predictor: u8,
+    pub channels: u8,
+    pub reserved: u8,
+    pub window_frames: u16,
+    pub rans_chunks_count: u16,
+    pub total_frames_12_5hz: u32,
+    pub sample_rate: u32,
+    pub orig_samples_48k: u32,
+    pub headroom_scale: f32,
 }
 
 #[no_mangle]
@@ -286,27 +303,62 @@ pub unsafe extern "C" fn omni_seek_ms(
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn omni_parse_v3_header(
+pub unsafe extern "C" fn omni_parse_v4_image_header(
     handle: *const OmniHandle,
-    out_v3: *mut OmniV3HeaderC,
+    out_v4: *mut OmniV4ImageHeaderC,
 ) -> i32 {
     catch_unwind(AssertUnwindSafe(|| {
-        if handle.is_null() || out_v3.is_null() {
-            set_last_error("Invalid NULL pointer in omni_parse_v3_header");
+        if handle.is_null() || out_v4.is_null() {
+            set_last_error("Invalid NULL pointer in omni_parse_v4_image_header");
             return OMNI_ERR_INVALID_ARG;
         }
-        let Some(v3) = &(*handle).inner.index.image_v3 else {
-            set_last_error("Container does not hold an OmniImage-V3 ('O3') bitstream");
+        let Some(v4) = &(*handle).inner.index.image_v4 else {
+            set_last_error("Container does not hold an OmniImage-V4 ('OMV4') bitstream");
             return OMNI_ERR_FORMAT;
         };
-        *out_v3 = OmniV3HeaderC {
-            orig_h: v3.orig_h,
-            orig_w: v3.orig_w,
-            gain_bytes: v3.gain_bytes,
-            z_bytes: v3.z_bytes,
-            y_bytes: v3.y_bytes,
-            res8_mask_bytes: v3.res8_mask_bytes,
-            res8_bytes: v3.res8_bytes,
+        *out_v4 = OmniV4ImageHeaderC {
+            format_v4: v4.format_v4,
+            qp: v4.qp,
+            flags: v4.flags,
+            reserved: 0,
+            orig_h: v4.orig_h,
+            orig_w: v4.orig_w,
+            gain_bytes: v4.gain_bytes,
+            z_bytes: v4.z_bytes,
+            y_bytes: v4.y_bytes,
+            res8_bytes: v4.res8_bytes,
+        };
+        clear_last_error();
+        OMNI_OK
+    }))
+    .unwrap_or(OMNI_ERR_INTERNAL)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn omni_parse_v4_audio_header(
+    handle: *const OmniHandle,
+    out_aud4: *mut OmniAudioV4HeaderC,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() || out_aud4.is_null() {
+            set_last_error("Invalid NULL pointer in omni_parse_v4_audio_header");
+            return OMNI_ERR_INVALID_ARG;
+        }
+        let Some(a4) = &(*handle).inner.index.audio_v4 else {
+            set_last_error("Container does not hold an OmniAudio-V4 ('OA4\\x01') stream");
+            return OMNI_ERR_FORMAT;
+        };
+        *out_aud4 = OmniAudioV4HeaderC {
+            n_codebooks: a4.n_codebooks,
+            coded_with_predictor: u8::from(a4.coded_with_predictor),
+            channels: a4.channels,
+            reserved: 0,
+            window_frames: a4.window_frames,
+            rans_chunks_count: a4.rans_chunks_count,
+            total_frames_12_5hz: a4.total_frames_12_5hz,
+            sample_rate: a4.sample_rate,
+            orig_samples_48k: a4.orig_samples_48k,
+            headroom_scale: a4.headroom_scale,
         };
         clear_last_error();
         OMNI_OK

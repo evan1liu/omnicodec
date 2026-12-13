@@ -1,4 +1,4 @@
-"""Unit tests for OmniVideo-UF (pretrained MIT Microsoft DCVC-UF HT-S + pure-PyTorch + bit-exact Rust rANS)."""
+"""Unit tests for OmniVideo-V4 (Microsoft CVPR 2026 DCVC-UF HT-L + pure-PyTorch + Universal Zero-Drift Rust rANS)."""
 
 from __future__ import annotations
 
@@ -32,9 +32,9 @@ def test_ycbcr_rgb_roundtrip_and_replicate_padding() -> None:
     assert float((x - x_rec).abs().max()) < 1e-5
 
 
-def test_dcvc_uf_hts_rust_rans_bit_exact_roundtrip() -> None:
+def test_dcvc_uf_htl_rust_rans_bit_exact_roundtrip() -> None:
     torch.manual_seed(123)
-    model = OmniVideoDCVCUF("hts").eval()
+    model = OmniVideoDCVCUF("htl").eval()
     # Non-multiple-of-64 dimensions to verify mode="replicate" padding + cropping
     kf = torch.rand(1, 3, 70, 90)
     frames = [torch.clamp(kf + 0.02 * i * torch.randn_like(kf), 0.0, 1.0) for i in range(1, HT_FRAME_DELAY + 1)]

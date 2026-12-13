@@ -1,20 +1,18 @@
-"""OmniCodec Unified End-to-End Neural Architectures:
-  - Image: OmniMSILLMCodec + OmniPhotoPriorMSILLM (0-ULP Rust rANS)
-  - Audio: OmniAudioPriorDAC44k + Studio 44.1 kHz DAC (0-ULP Rust rANS)
-  - Video: OmniVideoN1 (From-Scratch DCVC-DC Motion & Contextual Codec, 0-ULP Rust rANS)
+"""OmniCodec 2026 Frontier Dual-System End-to-End Neural Architectures (ZERO legacy models):
+  - Image: OmniImageV4Codec (Microsoft CVPR 2026 DCVC-UF-Intra + Dec-2026 Qwen4 Vision + Sparse 8x + Zero-Drift rANS)
+  - Audio: OmniAudioV4Codec (April 2026 OpenMOSS MOSS-Audio-Tokenizer-v2 48 kHz Stereo + Pretrained Causal Predictor + Zero-Drift rANS)
+  - Video: OmniVideoDCVCUF (Microsoft CVPR 2026 DCVC-UF HT-L 120.5M + Equal Paused-Frame Fix + Dec-2026 Qwen4 3D Vision + Zero-Drift rANS)
 """
 
-from omnicodec.neural.audio_prior_dac import OmniAudioPriorDAC44k
-from omnicodec.neural.entropy import FactorizedPrior, GaussianConditional
-from omnicodec.neural.msillm import OmniMSILLMCodec
-from omnicodec.neural.photo_prior_msillm import OmniPhotoPriorMSILLM
-from omnicodec.neural.video_n1 import OmniVideoN1
+from omnicodec.neural.audio_moss_v4 import OmniAudioPredictorV4, OmniAudioV4Codec
+from omnicodec.neural.image_dcvc_uf import OmniImageV4Codec
+from omnicodec.neural.video_dcvc_uf import OmniVideoDCVCUF
+from omnicodec.neural.vision_qwen4 import System2Qwen4Vision
 
 __all__ = [
-    "FactorizedPrior",
-    "GaussianConditional",
-    "OmniAudioPriorDAC44k",
-    "OmniMSILLMCodec",
-    "OmniPhotoPriorMSILLM",
-    "OmniVideoN1",
+    "OmniAudioPredictorV4",
+    "OmniAudioV4Codec",
+    "OmniImageV4Codec",
+    "OmniVideoDCVCUF",
+    "System2Qwen4Vision",
 ]

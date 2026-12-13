@@ -27,17 +27,20 @@ tags:
   - omnicodec
 ---
 
-# OmniCodec (`.omni`) — Trained Unified Neural Codec Weights
+# OmniCodec (`.omni`) — Trained 2026 Frontier Neural Codec Weights
 
-Official trained checkpoints for **OmniCodec (`.omni`)**:
+Official trained checkpoints for **OmniCodec V4 (`.omni`)**:
 
-1. **Dual-System Image Codec (`omni_image_v3_dual.pt`)**:
-   - System 2 encoder-only frozen `SigLIP-2 NaFlex` vision guide + System 1 spatially-adaptive `MS-ILLM` + `SpatialImportanceController` + `Sparse8xDetailResidual` + `11.9M` checkerboard Gaussian prior + bit-exact Rust `rANS` (**zero VLM loaded on decode**).
-   - Trained on pure open-world real media (`DIV2K` + `COCO` + `FineVision`) with `ColorVideoVDP` (normal & zoomed), distilled `DeepGazeIIE` human eye-tracking, and `TOPIQ-FR-PIPAL` (1.13M human ratings).
-2. **44.1 kHz Studio Audio Codec (`omni_audio_v2_dac44k.pt`, `omni_audio_prior_dac44k.pt`)**:
-   - `16.5M`-param 11-stage bi-directional Gated Dilated 1D ConvNet hierarchical prior (`int64` fixed-point `65,536` CDF, zero-ULP cross-platform `rANS`) + end-to-end variable-bitrate 44.1 kHz 18-codebook stereo DAC trained with `CDPAM` human audio JND + `WavLM-Base+`.
-3. **Pretrained MIT Neural Video Codec (`omni_video_dcvc_uf.pt`)**:
-   - Pretrained MIT-licensed Microsoft `DCVC-UF (HT-S)` (CVPR 2026, `81.2M` weights, `~162 MB` fp16, 8-frame joint spatiotemporal chunks, native 64-level continuous QP quality knob, pure PyTorch + bit-exact Rust `rANS`) paired directly with `OmniImage-V3` keyframes and `OmniAudio-V3` soundtracks, fine-tuned end-to-end with 30 fps `ColorVideoVDP` spatiotemporal flicker/blur loss + `SigLIP-2` + worst-patch detail minimax on everyday developed-country video (YouTube/tutorials/gaming, handheld phone, real Chrome/mobile screen recordings, Pexels, Vimeo).
+1. **Images (`OmniImage-V4`, `omni_image_v4_dcvc.pt`)**:
+   - **System 2 (Encode-Only, NEVER loaded on decode):** Frozen Dec-2026 Alibaba `Qwen4-35B-A3B` Vision Tower (`446.6M`, 27 layers, `1152`-dim).
+   - **System 1 (Fast Zero-VLM Decoder):** Microsoft CVPR 2026 `DCVC-UF-Intra` (`42.2M`, `~21 MB` 8-bit decoder) + `SpatialImportanceController` + `Sparse8xDetailResidual` + Universal Zero-Drift Rust `rANS`.
+   - Trained on pure open-world real media (`DIV2K` + `COCO` + `Flickr2K` + `FineVision`) with `ColorVideoVDP` (normal & 1:1 zoom), distilled `DeepGazeIIE -> Qwen4` fixations, `TOPIQ-FR-PIPAL`, and evaluated with `DeQA-Score` / `VisualQuality-R1` / `Qwen4` critic.
+2. **Audio (`OmniAudio-V4`, `omni_audio_v4_predictor.pt`)**:
+   - April 2026 OpenMOSS `MOSS-Audio-Tokenizer-v2` (48 kHz Native Stereo, 12.5 Hz, 32-layer RLFQ, Apache 2.0) + `OmniAudioPredictorV4` causal audio predictor warm-started from pretrained `MOSS-TTS-Nano-100M` + Universal Zero-Drift Rust `rANS`.
+   - Validated with Meta 2025 `Audiobox Aesthetics` (PQ/PC/CE/CU) + `Fraunhofer-IIS ODAQ` / `SongEval` / `Qwen3-Omni`.
+3. **Video (`OmniVideo-V4`, `omni_video_dcvc_uf.pt`)**:
+   - Microsoft CVPR 2026 `DCVC-UF HT-L` (`120.54M` flagship, 8-frame joint spatiotemporal chunks, native 64-level continuous QP quality dial, Equal Paused-Frame Fix eliminating Issue #167, Universal Zero-Drift Rust `rANS`) + Dec-2026 `Qwen4` 3D Vision anchor + `OmniImage-V4` keyframes + `OmniAudio-V4` 48 kHz stereo soundtracks.
+   - Fine-tuned end-to-end with 30 fps `ColorVideoVDP` spatiotemporal & paused-frame JOD, `TOPIQ-FR-PIPAL`, `FineVQ`, and `Qwen4` paused-frame critic on broad everyday real video.
 
 - **Codebase & Interactive Studio:** https://github.com/evan1liu/omnicodec
 """
@@ -63,7 +66,7 @@ def publish_weights(
         folder_path=str(weights_dir),
         repo_id=repo_id,
         repo_type="model",
-        ignore_patterns=["*.tar.gz", "*.tmp", "*.best.pt", "*backup*.pt", "training_status.json", "*.stage_done", "*.marker", "dac/**", "msillm/**"],
+        ignore_patterns=["*.tar.gz", "*.tmp", "*.best.pt", "*backup*.pt", "training_status.json", "*.stage_done", "*.marker"],
         commit_message="Upload trained unified OmniCodec Image, Audio, and Video weights",
     )
     urls = {"model_url": f"https://huggingface.co/{repo_id}"}

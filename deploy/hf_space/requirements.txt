@@ -12,11 +12,11 @@ soundfile>=0.12.1
 zstandard>=0.23.0
 msgpack>=1.0.8
 constriction>=0.5.0
-descript-audio-codec
+safetensors>=0.4.0
 transformers>=4.50.0
 sentencepiece
 einops
 lpips>=0.1.4
 scikit-image>=0.24.0
 huggingface-hub>=0.25.0
-git+https://github.com/evan1liu/omnicodec.git@7a8f6d6
+git+https://github.com/evan1liu/omnicodec.git@main

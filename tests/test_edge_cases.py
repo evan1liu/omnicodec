@@ -1,10 +1,11 @@
-"""Regression tests for true container metadata & bit-exact OmniImage-V3 neural coding."""
+"""Regression tests for true container metadata & bit-exact OmniImage-V4 neural coding."""
 
 from __future__ import annotations
 
 from pathlib import Path
 
 import numpy as np
+import pytest
 import torch
 from PIL import Image
 
@@ -14,9 +15,11 @@ from omnicodec.codecs.edge_guards import (
 )
 from omnicodec.engine import compress_file, decompress_file
 from omnicodec.neural.entropy import FactorizedPrior, GaussianConditional
-from omnicodec.neural.msillm import OmniMSILLMCodec
-from omnicodec.neural.omni_image_v3 import OmniImageV3Codec
-from omnicodec.neural.photo_prior_msillm import OmniPhotoPriorMSILLM
+from omnicodec.neural.image_dcvc_uf import (
+    OmniImageV4Codec,
+    find_dcvc_intra_base_checkpoint,
+    find_omni_image_v4_checkpoint,
+)
 
 
 def test_deterministic_rans_bit_exact() -> None:
@@ -37,6 +40,10 @@ def test_deterministic_rans_bit_exact() -> None:
     assert torch.allclose(yh1, yh2, atol=1e-5)
 
 
+@pytest.mark.skipif(
+    find_omni_image_v4_checkpoint() is None and find_dcvc_intra_base_checkpoint() is None,
+    reason="Requires local OmniImage-V4 checkpoint",
+)
 def test_rgba_alpha_preservation(tmp_path: Path) -> None:
     src = tmp_path / "sticker.png"
     rgba = Image.new("RGBA", (256, 256), (0, 0, 0, 0))
@@ -71,21 +78,21 @@ def test_magic_byte_sniffing_and_exif_transpose(tmp_path: Path) -> None:
     assert loaded.size == (64, 128)
 
 
-def test_omni_image_v3_dual_system_bit_exact_and_zero_vlm_decode() -> None:
-    """Verify OmniImage-V3 has live gradients, 0-ULP bit-exact Rust rANS, and zero-VLM decode."""
+def test_omni_image_v4_dual_system_bit_exact_and_zero_vlm_decode() -> None:
+    """Verify OmniImage-V4 has live gradients, Universal Zero-Drift Rust rANS, and zero-VLM decode."""
     torch.manual_seed(7)
-    codec = OmniImageV3Codec(OmniMSILLMCodec(), OmniPhotoPriorMSILLM(), use_siglip2=False)
+    codec = OmniImageV4Codec(load_encoder_vlm=False)
     x = torch.rand(1, 3, 128, 128)
-    out = codec.forward_train(x, gumbel_temp=0.75, enable_res8=True)
-    loss = out["bpp_gain"] + out["bpp_y16"] + out["bpp_res8"] + (out["x_hat"] - x).abs().mean() * 10.0
+    out = codec.forward_train(x, qp=torch.tensor([36]), enable_res8=True)
+    loss = out["bpp_total"].mean() + (out["x_hat"] - x).abs().mean() * 10.0
     loss.backward()
-    assert sum(p.grad.norm().item() for p in codec.importance.parameters() if p.grad is not None) > 0
+    assert sum(p.grad.norm().item() for p in codec.controller.parameters() if p.grad is not None) > 0
     assert sum(p.grad.norm().item() for p in codec.res8.dec.parameters() if p.grad is not None) > 0
 
-    codec._sync_cpu_entropy_copies()
-    img = Image.fromarray(np.random.randint(0, 256, (99, 147, 3), dtype=np.uint8))
-    bs, meta = codec.compress_pil(img)
-    assert meta["used_v3_dual_system"] is True
+    codec.eval()
+    img = Image.fromarray(np.random.default_rng(1).integers(0, 256, (99, 147, 3), dtype=np.uint8))
+    bs, meta = codec.compress_pil(img, quality=32)
+    assert meta["codec"] == "omni_image_v4_dcvc_uf_intra"
     rec1 = codec.decompress_pil(bs)
     rec2 = codec.decompress_pil(bs)
     assert rec1.size == img.size

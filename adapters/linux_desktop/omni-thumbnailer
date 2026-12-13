@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+# omni-thumbnailer — Freedesktop thumbnailer for Pure 2026 V4 `.omni` files
+# Invoked by GNOME Files (Nautilus), KDE Dolphin (via KIO thumbnailer), XFCE Thunar, and MATE Caja:
+#   omni-thumbnailer <input.omni> <output.png> [size_px]
+
+set -euo pipefail
+
+if [[ $# -lt 2 ]]; then
+  echo "Usage: omni-thumbnailer <input.omni> <output.png> [size_px]" >&2
+  exit 2
+fi
+
+INPUT_OMNI="$1"
+OUTPUT_PNG="$2"
+SIZE_PX="${3:-256}"
+
+OMNI_DECODE="${OMNI_DECODE_BIN:-$(command -v omni_decode || true)}"
+if [[ -z "${OMNI_DECODE}" ]]; then
+  for cand in "${HOME}/.local/bin/omni_decode" "/usr/local/bin/omni_decode" "/usr/bin/omni_decode"; do
+    if [[ -x "${cand}" ]]; then
+      OMNI_DECODE="${cand}"
+      break
+    fi
+  done
+fi
+
+if [[ -z "${OMNI_DECODE}" || ! -x "${OMNI_DECODE}" ]]; then
+  echo "omni-thumbnailer: native omni_decode CLI not found in PATH" >&2
+  exit 1
+fi
+
+# 1. Verify container CRC-32 and inspect V4 header metadata in <1 ms (zero Python, zero VLM)
+META_JSON="$("${OMNI_DECODE}" inspect "${INPUT_OMNI}" --json)"
+
+# 2. If native ONNX Runtime System-1 renderer (`omni-render`) is installed, decode actual image/keyframe
+OMNI_RENDER="${OMNI_RENDER_BIN:-$(command -v omni-render || true)}"
+if [[ -n "${OMNI_RENDER}" && -x "${OMNI_RENDER}" ]]; then
+  if "${OMNI_RENDER}" decode "${INPUT_OMNI}" --thumbnail "${SIZE_PX}" -o "${OUTPUT_PNG}" 2>/dev/null; then
+    [[ -s "${OUTPUT_PNG}" ]] && exit 0
+  fi
+fi
+
+# 3. Fast fallback: render crisp modality badge card from verified omni_decode metadata
+MEDIA_TYPE="$(printf '%s' "${META_JSON}" | sed -n 's/.*"media_type"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+MEDIA_TYPE="${MEDIA_TYPE:-media}"
+case "${MEDIA_TYPE}" in
+  audio) ACCENT="#10b981"; SUB="48 kHz Stereo · MOSS-v2" ;;
+  video) ACCENT="#f97316"; SUB="DCVC-UF HT-L · 2s GOP" ;;
+  *)     ACCENT="#3b82f6"; SUB="DCVC-UF-Intra · OMV4" ;;
+esac
+
+TMP_SVG="$(mktemp "${TMPDIR:-/tmp}/omni_thumb_XXXXXX.svg")"
+trap 'rm -f "${TMP_SVG}"' EXIT
+
+cat > "${TMP_SVG}" <<SVG
+<svg xmlns="http://www.w3.org/2000/svg" width="${SIZE_PX}" height="${SIZE_PX}" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#1e293b"/>
+    </linearGradient>
+  </defs>
+  <rect width="256" height="256" rx="20" fill="url(#bg)"/>
+  <rect x="0" y="0" width="256" height="14" fill="${ACCENT}"/>
+  <text x="24" y="122" fill="#f8fafc" font-family="DejaVu Sans, sans-serif" font-size="38" font-weight="700">.OMNI</text>
+  <text x="24" y="156" fill="${ACCENT}" font-family="DejaVu Sans, sans-serif" font-size="18" font-weight="700">V4 ${MEDIA_TYPE^^}</text>
+  <text x="24" y="196" fill="#cbd5e1" font-family="DejaVu Sans Mono, monospace" font-size="14">${SUB}</text>
+  <text x="24" y="226" fill="#94a3b8" font-family="DejaVu Sans Mono, monospace" font-size="12">CRC-32 Verified</text>
+</svg>
+SVG
+
+if command -v rsvg-convert >/dev/null 2>&1; then
+  rsvg-convert -w "${SIZE_PX}" -h "${SIZE_PX}" "${TMP_SVG}" -o "${OUTPUT_PNG}"
+elif command -v magick >/dev/null 2>&1; then
+  magick "${TMP_SVG}" -resize "${SIZE_PX}x${SIZE_PX}" "${OUTPUT_PNG}"
+elif command -v convert >/dev/null 2>&1; then
+  convert "${TMP_SVG}" -resize "${SIZE_PX}x${SIZE_PX}" "${OUTPUT_PNG}"
+else
+  cp "${TMP_SVG}" "${OUTPUT_PNG}"
+fi

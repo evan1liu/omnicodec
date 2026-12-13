@@ -32,7 +32,7 @@ import torch.nn.functional as F
 import zstandard as zstd
 from PIL import Image
 
-from omnicodec.neural.omni_image_v3 import (
+from omnicodec.neural.vision_qwen4 import (
     GAIN_LUT,
     NUM_GAIN_LEVELS,
     QWEN4_VISION_DIM,
@@ -40,8 +40,8 @@ from omnicodec.neural.omni_image_v3 import (
     SpatialImportanceController,
     Sparse8xDetailResidual,
     System2Qwen4Vision,
-    _decode_gain_map_rans,
-    _encode_gain_map_rans,
+    decode_gain_map_rans,
+    encode_gain_map_rans,
 )
 
 _INV_SQRT2 = 1.0 / math.sqrt(2.0)
@@ -439,7 +439,7 @@ class OmniImageV4Codec(nn.Module):
         self.dmci = DMCI()
         self.s2_backend = "qwen4"
         self.s2_dim = QWEN4_VISION_DIM
-        self.controller = SpatialImportanceController(siglip_dim=self.s2_dim, lat_ch=DMCI_CH_Y, hid=128)
+        self.controller = SpatialImportanceController(s2_dim=self.s2_dim, lat_ch=DMCI_CH_Y, hid=128)
         self.res8 = Sparse8xDetailResidual(res_ch=RES8_CHANNELS, lat16_ch=DMCI_CH_Y, s2_compact_ch=96)
         self.register_buffer("gain_levels", torch.tensor(GAIN_LUT, dtype=torch.float32))
         self.system2: System2Qwen4Vision | None = System2Qwen4Vision() if load_encoder_vlm else None
@@ -667,7 +667,7 @@ class OmniImageV4Codec(nn.Module):
         # 1. Encode gain_idx map (only ~0.002 bpp, or 0 bytes when uniform index 2!)
         gain_np = gain_idx[0].cpu().numpy().astype(np.uint8)
         uniform_g = bool(np.all(gain_np == 2))
-        g_bytes = b"" if uniform_g else _encode_gain_map_rans(gain_np)
+        g_bytes = b"" if uniform_g else encode_gain_map_rans(gain_np)
 
         # 2. Encode z_hat via deterministic CPU float64 BitEstimatorZ Rust rANS
         z_np = z_hat[0].to(torch.int16).cpu().numpy().astype(np.int32) + DCVC_MAX_Z_SYM
@@ -752,7 +752,7 @@ class OmniImageV4Codec(nn.Module):
         if (flags & 0x02) or g_len == 0:
             gain_map = torch.ones((1, 1, yh, yw), dtype=torch.float32, device=dev)
         else:
-            gain_np = _decode_gain_map_rans(g_bytes, yh, yw)
+            gain_np = decode_gain_map_rans(g_bytes, yh, yw)
             gain_idx = torch.from_numpy(gain_np.astype(np.int64)).to(dev)
             gain_map = self.gain_levels[gain_idx].unsqueeze(0).unsqueeze(0).float()
 
@@ -829,14 +829,20 @@ class OmniImageV4Codec(nn.Module):
         return Image.fromarray(np.clip(np.round(x_hat * 255.0), 0, 255).astype(np.uint8))
 
     def save_checkpoint(self, path: str | Path, extra_meta: dict[str, Any] | None = None) -> None:
-        """Save System 1 weights ONLY (DMCI + Controller + Sparse 8x) in fp16 (~88 MB!). Never duplicates Qwen4."""
+        """Save System 1 weights ONLY (DMCI + Controller + Sparse 8x) in fp16 (~88 MB!).
+        Keeps tiny entropy/quantization tables (`bit_estimator_z`, `q_scale_*`, `gain_levels`) in fp32
+        so rANS CDFs never drift across save/reload! Never duplicates Qwen4."""
         p = Path(path)
         p.parent.mkdir(parents=True, exist_ok=True)
-        sd_s1 = {
-            k: v.detach().cpu().half() if v.is_floating_point() else v.detach().cpu()
-            for k, v in self.state_dict().items()
-            if not k.startswith("system2.")
-        }
+        sd_s1: dict[str, torch.Tensor] = {}
+        for k, v in self.state_dict().items():
+            if k.startswith("system2."):
+                continue
+            keep_fp32 = ("bit_estimator" in k) or ("q_scale" in k) or ("gain_levels" in k)
+            if v.is_floating_point() and not keep_fp32:
+                sd_s1[k] = v.detach().cpu().half()
+            else:
+                sd_s1[k] = v.detach().cpu().float() if v.is_floating_point() else v.detach().cpu()
         payload = {
             "version": 4,
             "arch": "omni_image_v4_dcvc_uf_intra",

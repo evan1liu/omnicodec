@@ -1,11 +1,14 @@
-//! Dynamic ONNX Runtime (`ort`) execution bridge for standalone native decoding.
+//! Dynamic ONNX Runtime (`ort`) execution bridge for standalone Pure 2026 V4 decoding.
 //!
 //! Uses `ort` in `load-dynamic` mode so the compiled Rust binary/library stays tiny (~2 MB)
-//! and links at runtime to platform-accelerated ONNX Runtime libraries:
+//! and links at runtime to platform-accelerated ONNX Runtime libraries for System-1 V4 decoders
+//! (`image_base_decoder` DCVC-UF-Intra, `image_res8_decoder`, `image_res8_prior`,
+//! `audio_v4_predictor` for 48 kHz Stereo MOSS-Audio-Tokenizer-v2, and `video_dcvc_uf_decoder`
+//! DCVC-UF HT-L — ZERO VLM on decode):
 //!   - macOS / iOS:   CoreML Execution Provider (Apple Neural Engine + Metal GPU)
 //!   - Windows:       DirectML Execution Provider (DX12 GPU / NPU)
-//!   - Linux:         CUDA / CPU Execution Provider
-//!   - Universal:     CPU Execution Provider fallback
+//!   - Linux:         CUDA / ROCm / XNNPACK / CPU Execution Provider
+//!   - Android:       NNAPI / QNN / XNNPACK Execution Provider
 
 use std::env;
 use std::path::{Path, PathBuf};
@@ -16,9 +19,54 @@ use ort::session::Session;
 use ort::value::Tensor;
 use serde::Serialize;
 
-use crate::container::{OmniError, Result};
+use crate::container::{
+    OmniError, Result, MODEL_AUDIO_V4_PREDICTOR, MODEL_IMAGE_BASE_DECODER,
+    MODEL_IMAGE_RES8_DECODER, MODEL_IMAGE_RES8_PRIOR, MODEL_VIDEO_DCVC_UF_DECODER,
+};
 
 static ORT_INIT: OnceLock<std::result::Result<String, String>> = OnceLock::new();
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct V4DecoderModelSpec {
+    pub name: &'static str,
+    pub modality: &'static str,
+    pub architecture: &'static str,
+    pub requires_vlm_on_decode: bool,
+}
+
+/// Registry of all Pure 2026 V4 System-1 decoder models (ZERO VLM on decode).
+pub const V4_DECODER_MODELS: &[V4DecoderModelSpec] = &[
+    V4DecoderModelSpec {
+        name: MODEL_IMAGE_BASE_DECODER,
+        modality: "image",
+        architecture: "DCVC-UF-Intra-DMCI",
+        requires_vlm_on_decode: false,
+    },
+    V4DecoderModelSpec {
+        name: MODEL_IMAGE_RES8_DECODER,
+        modality: "image",
+        architecture: "Sparse8xDetailResidual.dec",
+        requires_vlm_on_decode: false,
+    },
+    V4DecoderModelSpec {
+        name: MODEL_IMAGE_RES8_PRIOR,
+        modality: "image",
+        architecture: "Sparse8xDetailResidual.prior_net",
+        requires_vlm_on_decode: false,
+    },
+    V4DecoderModelSpec {
+        name: MODEL_AUDIO_V4_PREDICTOR,
+        modality: "audio",
+        architecture: "OmniAudioPredictorV4-MOSSv2",
+        requires_vlm_on_decode: false,
+    },
+    V4DecoderModelSpec {
+        name: MODEL_VIDEO_DCVC_UF_DECODER,
+        modality: "video",
+        architecture: "OmniVideoDCVCUF-HTL",
+        requires_vlm_on_decode: false,
+    },
+];
 
 #[derive(Debug, Clone, Serialize)]
 pub struct OrtInferenceSummary {
@@ -86,7 +134,9 @@ pub fn discover_ort_dylib(explicit: Option<&Path>) -> Option<PathBuf> {
                     if let Ok(files) = std::fs::read_dir(&capi) {
                         for f in files.flatten() {
                             let name = f.file_name().to_string_lossy().to_string();
-                            if name.starts_with("libonnxruntime.") && (name.ends_with(".dylib") || name.ends_with(".so")) {
+                            if name.starts_with("libonnxruntime.")
+                                && (name.ends_with(".dylib") || name.ends_with(".so"))
+                            {
                                 candidates.push(f.path());
                             } else if name.eq_ignore_ascii_case("onnxruntime.dll") {
                                 candidates.push(f.path());
@@ -121,39 +171,14 @@ pub fn ensure_ort_initialized(explicit_dylib: Option<&Path>) -> Result<String> {
     }
 }
 
-/// Load an exported OmniCodec `.onnx` decoder and run a real float32 tensor inference pass.
-pub fn run_onnx_f32_inference(
+fn summarize_ort_output(
+    dylib_path: String,
     model_path: &Path,
-    input_name: Option<&str>,
-    input_shape: &[usize],
-    input_data: Vec<f32>,
-    explicit_dylib: Option<&Path>,
+    input_names: Vec<String>,
+    output_names: Vec<String>,
+    outputs: ort::session::SessionOutputs<'_>,
+    elapsed_ms: f64,
 ) -> Result<OrtInferenceSummary> {
-    let dylib_path = ensure_ort_initialized(explicit_dylib)?;
-
-    let mut session = Session::builder()
-        .map_err(|e| OmniError::Ort(format!("Session::builder failed: {e}")))?
-        .with_intra_threads(4)
-        .map_err(|e| OmniError::Ort(format!("with_intra_threads failed: {e}")))?
-        .commit_from_file(model_path)
-        .map_err(|e| OmniError::Ort(format!("Failed loading ONNX model {}: {e}", model_path.display())))?;
-
-    let input_names: Vec<String> = session.inputs().iter().map(|i| i.name().to_string()).collect();
-    let output_names: Vec<String> = session.outputs().iter().map(|o| o.name().to_string()).collect();
-    let chosen_in = input_name
-        .map(|s| s.to_string())
-        .or_else(|| input_names.first().cloned())
-        .ok_or_else(|| OmniError::Ort("ONNX model has no inputs".into()))?;
-
-    let tensor = Tensor::from_array((input_shape.to_vec(), input_data))
-        .map_err(|e| OmniError::Ort(format!("Tensor creation failed: {e}")))?;
-
-    let t0 = Instant::now();
-    let outputs = session
-        .run(ort::inputs![chosen_in.as_str() => tensor])
-        .map_err(|e| OmniError::Ort(format!("ONNX inference failed: {e}")))?;
-    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-
     let first_out = outputs
         .values()
         .next()
@@ -193,4 +218,71 @@ pub fn run_onnx_f32_inference(
         output_sample: data.iter().take(16).copied().collect(),
         elapsed_ms,
     })
+}
+
+fn create_session(model_path: &Path, explicit_dylib: Option<&Path>) -> Result<(String, Session)> {
+    let dylib_path = ensure_ort_initialized(explicit_dylib)?;
+    let session = Session::builder()
+        .map_err(|e| OmniError::Ort(format!("Session::builder failed: {e}")))?
+        .with_intra_threads(4)
+        .map_err(|e| OmniError::Ort(format!("with_intra_threads failed: {e}")))?
+        .commit_from_file(model_path)
+        .map_err(|e| OmniError::Ort(format!("Failed loading ONNX model {}: {e}", model_path.display())))?;
+    Ok((dylib_path, session))
+}
+
+/// Load an exported OmniCodec V4 `.onnx` decoder and run a float32 tensor inference pass.
+pub fn run_onnx_f32_inference(
+    model_path: &Path,
+    input_name: Option<&str>,
+    input_shape: &[usize],
+    input_data: Vec<f32>,
+    explicit_dylib: Option<&Path>,
+) -> Result<OrtInferenceSummary> {
+    let (dylib_path, mut session) = create_session(model_path, explicit_dylib)?;
+    let input_names: Vec<String> = session.inputs().iter().map(|i| i.name().to_string()).collect();
+    let output_names: Vec<String> = session.outputs().iter().map(|o| o.name().to_string()).collect();
+    let chosen_in = input_name
+        .map(|s| s.to_string())
+        .or_else(|| input_names.first().cloned())
+        .ok_or_else(|| OmniError::Ort("ONNX model has no inputs".into()))?;
+
+    let tensor = Tensor::from_array((input_shape.to_vec(), input_data))
+        .map_err(|e| OmniError::Ort(format!("Tensor creation failed: {e}")))?;
+
+    let t0 = Instant::now();
+    let outputs = session
+        .run(ort::inputs![chosen_in.as_str() => tensor])
+        .map_err(|e| OmniError::Ort(format!("ONNX inference failed: {e}")))?;
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    summarize_ort_output(dylib_path, model_path, input_names, output_names, outputs, elapsed_ms)
+}
+
+/// Load an exported OmniAudio-V4 `audio_v4_predictor` `.onnx` model and run an int64 token inference pass.
+pub fn run_onnx_i64_inference(
+    model_path: &Path,
+    input_name: Option<&str>,
+    input_shape: &[usize],
+    input_data: Vec<i64>,
+    explicit_dylib: Option<&Path>,
+) -> Result<OrtInferenceSummary> {
+    let (dylib_path, mut session) = create_session(model_path, explicit_dylib)?;
+    let input_names: Vec<String> = session.inputs().iter().map(|i| i.name().to_string()).collect();
+    let output_names: Vec<String> = session.outputs().iter().map(|o| o.name().to_string()).collect();
+    let chosen_in = input_name
+        .map(|s| s.to_string())
+        .or_else(|| input_names.first().cloned())
+        .ok_or_else(|| OmniError::Ort("ONNX model has no inputs".into()))?;
+
+    let tensor = Tensor::from_array((input_shape.to_vec(), input_data))
+        .map_err(|e| OmniError::Ort(format!("Int64 tensor creation failed: {e}")))?;
+
+    let t0 = Instant::now();
+    let outputs = session
+        .run(ort::inputs![chosen_in.as_str() => tensor])
+        .map_err(|e| OmniError::Ort(format!("ONNX int64 inference failed: {e}")))?;
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    summarize_ort_output(dylib_path, model_path, input_names, output_names, outputs, elapsed_ms)
 }

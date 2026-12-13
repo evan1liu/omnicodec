@@ -1,0 +1,13 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=OmniCodec V4 Viewer
+GenericName=Universal Neural Media Viewer
+Comment=Open and play Pure 2026 V4 OmniCodec (.omni) images, 48 kHz stereo audio, and video
+Exec=omni-viewer %F
+Icon=video-x-generic
+Terminal=false
+Categories=AudioVideo;Graphics;Viewer;Player;
+MimeType=application/vnd.omnicodec.omni;
+Keywords=omni;omnicodec;neural;image;audio;video;
+StartupNotify=true

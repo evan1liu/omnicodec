@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build and install the native macOS QuickLook Preview & Thumbnail Extension for `.omni` files.
+# Build and install the native macOS QuickLook Preview & Thumbnail Extension for Pure 2026 V4 `.omni` files.
 
 set -euo pipefail
 
@@ -11,7 +11,7 @@ PREVIEW_APPEX="${APP_DIR}/Contents/PlugIns/OmniQuickLookPreview.appex"
 THUMB_APPEX="${APP_DIR}/Contents/PlugIns/OmniQuickLookThumbnail.appex"
 SIGN_IDENTITY="${OMNI_CODESIGN_IDENTITY:--}"
 
-echo "==> [1/5] Building native Rust omni_runtime & omni_decode (release)"
+echo "==> [1/5] Building native Rust V4 omni_runtime & omni_decode (release)"
 (cd "${RUST_DIR}" && cargo build --release)
 OMNI_DECODE_BIN="${RUST_DIR}/target/release/omni_decode"
 OMNI_DYLIB="${RUST_DIR}/target/release/libomni_runtime.dylib"
@@ -33,7 +33,7 @@ cat > "${APP_DIR}/Contents/Info.plist" <<'PLIST'
   <key>CFBundleIdentifier</key><string>dev.omnicodec.quicklook.host</string>
   <key>CFBundleName</key><string>OmniQuickLookHost</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>0.2.0</string>
+  <key>CFBundleShortVersionString</key><string>0.4.0</string>
   <key>LSUIElement</key><true/>
 </dict></plist>
 PLIST
@@ -48,7 +48,7 @@ compile_appex() {
   chmod +x "${appex_dir}/Contents/Resources/omni_decode"
   [[ -f "${OMNI_DYLIB}" ]] && cp "${OMNI_DYLIB}" "${appex_dir}/Contents/Resources/libomni_runtime.dylib"
   swiftc -O -target "${TARGET}" -sdk "${SDK_PATH}" -module-name "${mod_name}" -application-extension \
-    -framework AppKit -framework CoreGraphics -framework ImageIO -framework QuickLookUI \
+    -framework AppKit -framework CoreGraphics -framework CoreML -framework ImageIO -framework QuickLookUI \
     -framework QuickLookThumbnailing -framework UniformTypeIdentifiers \
     -Xlinker -e -Xlinker _NSExtensionMain \
     "${SCRIPT_DIR}/OmniQuickLookExtension.swift" -o "${appex_dir}/Contents/MacOS/${mod_name}"
@@ -69,4 +69,4 @@ pluginkit -a "${PREVIEW_APPEX}" || true
 pluginkit -a "${THUMB_APPEX}" || true
 qlmanage -r || true
 qlmanage -r cache || true
-echo "SUCCESS: OmniCodec QuickLook installed at ${APP_DIR} (test: qlmanage -p sample.omni)"
+echo "SUCCESS: OmniCodec V4 QuickLook installed at ${APP_DIR} (test: qlmanage -p sample.omni)"

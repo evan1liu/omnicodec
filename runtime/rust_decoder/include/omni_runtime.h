@@ -8,7 +8,18 @@
 extern "C" {
 #endif
 
-#define OMNI_RUNTIME_ABI_VERSION 1u
+#define OMNI_RUNTIME_ABI_VERSION 2u
+
+/** Canonical Pure 2026 V4 System-1 decoder model identifiers (ZERO VLM on decode). */
+#define OMNI_MODEL_IMAGE_BASE_DECODER   "image_base_decoder"
+#define OMNI_MODEL_IMAGE_RES8_DECODER   "image_res8_decoder"
+#define OMNI_MODEL_IMAGE_RES8_PRIOR     "image_res8_prior"
+#define OMNI_MODEL_AUDIO_V4_PREDICTOR   "audio_v4_predictor"
+#define OMNI_MODEL_VIDEO_DCVC_DECODER   "video_dcvc_uf_decoder"
+
+#define OMNI_AUDIO_V4_SAMPLE_RATE       48000u
+#define OMNI_AUDIO_V4_CHANNELS          2u
+#define OMNI_AUDIO_V4_FRAME_MS          80u
 
 /** Status codes returned by OmniCodec native runtime C-ABI calls. */
 typedef enum OmniStatus {
@@ -43,7 +54,7 @@ typedef enum OmniChunkType {
 /** Opaque handle to a parsed, CRC-verified, indexed .omni container. */
 typedef struct OmniHandle OmniHandle;
 
-/** Random-access seek result for streaming audio chunks or video GOPs. */
+/** Random-access seek result for streaming 48 kHz stereo audio windows or ~2s video GOPs. */
 typedef struct OmniSeekResult {
     uint32_t found;
     uint32_t chunk_index;
@@ -55,16 +66,33 @@ typedef struct OmniSeekResult {
     uint64_t byte_length;
 } OmniSeekResult;
 
-/** Parsed OmniImage-V3 ("O3") System-1 bitstream sub-header. */
-typedef struct OmniV3Header {
+/** Parsed OmniImage-V4 ("OMV4", Microsoft CVPR 2026 DCVC-UF-Intra + Sparse 8x) bitstream header. */
+typedef struct OmniV4ImageHeader {
+    uint8_t format_v4;
+    uint8_t qp;
+    uint8_t flags;
+    uint8_t reserved;
     uint16_t orig_h;
     uint16_t orig_w;
     uint32_t gain_bytes;
     uint32_t z_bytes;
     uint32_t y_bytes;
-    uint32_t res8_mask_bytes;
     uint32_t res8_bytes;
-} OmniV3Header;
+} OmniV4ImageHeader;
+
+/** Parsed OmniAudio-V4 ("OA4\x01", April 2026 MOSS-Audio-Tokenizer-v2 48 kHz Native Stereo) header. */
+typedef struct OmniAudioV4Header {
+    uint8_t n_codebooks;
+    uint8_t coded_with_predictor;
+    uint8_t channels;
+    uint8_t reserved;
+    uint16_t window_frames;
+    uint16_t rans_chunks_count;
+    uint32_t total_frames_12_5hz;
+    uint32_t sample_rate;
+    uint32_t orig_samples_48k;
+    float headroom_scale;
+} OmniAudioV4Header;
 
 /** Return static semantic version string of the native OmniCodec runtime. */
 const char *omni_runtime_version(void);
@@ -84,7 +112,7 @@ void omni_close(OmniHandle *handle);
 /** Serialize the parsed OmniHeader to a newly allocated UTF-8 JSON string. Free via omni_free_string. */
 int32_t omni_get_header_json(const OmniHandle *handle, char **out_json);
 
-/** Serialize the full chunk + audio/video streaming index to JSON. Free via omni_free_string. */
+/** Serialize the full chunk + V4 image/audio/video streaming index to JSON. Free via omni_free_string. */
 int32_t omni_get_index_json(const OmniHandle *handle, char **out_json);
 
 /** Return the total number of typed payload chunks in the container. */
@@ -102,11 +130,14 @@ int32_t omni_read_chunk(
     uint8_t *out_chunk_type
 );
 
-/** Seek to `target_ms` in an audio chunk stream or video GOP stream. */
+/** Seek to `target_ms` in an OmniAudio-V4 window stream or OmniVideo-V4 DCVC-UF HT-L GOP stream. */
 int32_t omni_seek_ms(const OmniHandle *handle, uint64_t target_ms, OmniSeekResult *out_result);
 
-/** Parse the OmniImage-V3 ("O3") header from BASE_SCAFFOLD if present. */
-int32_t omni_parse_v3_header(const OmniHandle *handle, OmniV3Header *out_v3);
+/** Parse the OmniImage-V4 ("OMV4") header from BASE_SCAFFOLD if present. */
+int32_t omni_parse_v4_image_header(const OmniHandle *handle, OmniV4ImageHeader *out_v4);
+
+/** Parse the OmniAudio-V4 ("OA4\x01") header from AUDIO_TOKENS if present. */
+int32_t omni_parse_v4_audio_header(const OmniHandle *handle, OmniAudioV4Header *out_aud4);
 
 /** Free a NUL-terminated string allocated by omni_get_header_json / omni_get_index_json. */
 void omni_free_string(char *s);

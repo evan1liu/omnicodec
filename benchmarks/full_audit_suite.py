@@ -30,10 +30,24 @@ import numpy as np
 import soundfile as sf
 from PIL import Image, ImageOps
 
-from omnicodec.codecs.audio import _detect_true_stereo, _resample_np, _to_mono, load_audio_file
+from omnicodec.codecs.audio import _resample_np, load_audio_file
 from omnicodec.codecs.edge_guards import load_image_with_edge_metadata
 from omnicodec.engine import compress_file, decompress_file, make_matched_size_baseline
 from omnicodec.metrics import compute_audio_metrics, compute_lpips, compute_psnr, compute_ssim
+
+
+def _to_mono(wav: np.ndarray) -> np.ndarray:
+    arr = np.asarray(wav, dtype=np.float32)
+    return np.mean(arr, axis=1) if arr.ndim > 1 else arr
+
+
+def _detect_true_stereo(wav: np.ndarray) -> bool:
+    arr = np.asarray(wav, dtype=np.float32)
+    if arr.ndim < 2 or arr.shape[1] < 2:
+        return False
+    diff_rms = float(np.sqrt(np.mean((arr[:, 0] - arr[:, 1]) ** 2) + 1e-12))
+    sig_rms = float(np.sqrt(np.mean(arr**2) + 1e-12))
+    return (diff_rms / max(1e-6, sig_rms)) > 0.03
 
 OUT_ROOT = Path("benchmark_results/audit_outputs")
 OUT_IMG = OUT_ROOT / "images"
@@ -173,7 +187,7 @@ def audit_audio() -> list[dict[str, Any]]:
         comp = compress_file(p, omni_p, quality=50)
         dec = decompress_file(omni_p, dec_p)
 
-        sr_dec = int(dec.extra.get("sample_rate", 44100))
+        sr_dec = int(dec.extra.get("sample_rate", 48000))
         ref, sr = load_audio_file(p, target_sr=sr_dec, preserve_stereo=True)
         est, _ = load_audio_file(dec_p, target_sr=sr, preserve_stereo=True)
         am = compute_audio_metrics(ref, est, sr, comp.omni_bytes, comp.original_bytes)

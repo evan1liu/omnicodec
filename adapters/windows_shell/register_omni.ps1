@@ -1,7 +1,8 @@
 <#
 .SYNOPSIS
-    Registers or unregisters OmniCodec (.omni) Windows Explorer Thumbnail Provider,
-    Shell Preview Handler, file associations, and ONNX Runtime DirectML acceleration.
+    Registers or unregisters OmniCodec V4 (.omni) Windows Explorer Thumbnail Provider,
+    Shell Preview Handler, file associations, and ONNX Runtime DirectML GPU/NPU acceleration
+    (Pure 2026 V4: DCVC-UF-Intra, 48 kHz Stereo MOSS-Audio-Tokenizer-v2, DCVC-UF HT-L).
 
 .EXAMPLE
     .\register_omni.ps1 -Install -PerUser
@@ -60,7 +61,7 @@ if (-not $Install -and -not $Uninstall) {
 }
 
 if ($Uninstall) {
-    Write-Host "==> Unregistering OmniCodec (.omni) Windows Explorer Shell Handlers ($RootHive)"
+    Write-Host "==> Unregistering OmniCodec V4 (.omni) Windows Explorer Shell Handlers ($RootHive)"
     foreach ($p in @(
         "$RootHive\.omni",
         "$RootHive\$ProgId",
@@ -73,7 +74,7 @@ if ($Uninstall) {
         Remove-ItemProperty -Path $PreviewHandlersKey -Name $CLSID_Preview -ErrorAction SilentlyContinue
     }
     Notify-ExplorerShell
-    Write-Host "SUCCESS: OmniCodec Windows Shell handlers unregistered."
+    Write-Host "SUCCESS: OmniCodec V4 Windows Shell handlers unregistered."
     exit 0
 }
 
@@ -82,7 +83,7 @@ if (-not (Test-Path $ResolvedDll)) {
     throw "OmniShellHandler.dll not found at '$ResolvedDll'. Build with CMake first (cmake --build build --config Release)."
 }
 
-Write-Host "==> Installing OmniCodec (.omni) Windows Explorer Thumbnail & Preview Handlers"
+Write-Host "==> Installing OmniCodec V4 (.omni) Windows Explorer Thumbnail & Preview Handlers"
 Write-Host "    DLL:      $ResolvedDll"
 Write-Host "    Scope:    $(if ($PerUser) { 'Per-User (HKCU)' } else { 'Machine (HKLM)' })"
 Write-Host "    DirectML: $EnableDirectML"
@@ -100,7 +101,7 @@ Ensure-Key "$RootHive\.omni\ShellEx\$IID_PrevShell"
 Set-ItemProperty -Path "$RootHive\.omni\ShellEx\$IID_PrevShell" -Name "(Default)" -Value $CLSID_Preview
 
 Ensure-Key "$RootHive\$ProgId"
-Set-ItemProperty -Path "$RootHive\$ProgId" -Name "(Default)" -Value "OmniCodec Neural Media (.omni)"
+Set-ItemProperty -Path "$RootHive\$ProgId" -Name "(Default)" -Value "OmniCodec V4 Neural Media (.omni)"
 
 # 2. COM InprocServer32 registrations
 foreach ($clsid in @($CLSID_Thumbnail, $CLSID_Preview)) {
@@ -109,14 +110,14 @@ foreach ($clsid in @($CLSID_Thumbnail, $CLSID_Preview)) {
     Set-ItemProperty -Path "$RootHive\CLSID\$clsid\InprocServer32" -Name "(Default)" -Value $ResolvedDll
     Set-ItemProperty -Path "$RootHive\CLSID\$clsid\InprocServer32" -Name "ThreadingModel" -Value "Apartment"
 }
-Set-ItemProperty -Path "$RootHive\CLSID\$CLSID_Thumbnail" -Name "(Default)" -Value "OmniCodec Explorer Thumbnail Provider"
-Set-ItemProperty -Path "$RootHive\CLSID\$CLSID_Preview"   -Name "(Default)" -Value "OmniCodec Explorer Preview Handler"
-Set-ItemProperty -Path "$RootHive\CLSID\$CLSID_Preview"   -Name "DisplayName" -Value "OmniCodec Neural Media Preview"
+Set-ItemProperty -Path "$RootHive\CLSID\$CLSID_Thumbnail" -Name "(Default)" -Value "OmniCodec V4 Explorer Thumbnail Provider"
+Set-ItemProperty -Path "$RootHive\CLSID\$CLSID_Preview"   -Name "(Default)" -Value "OmniCodec V4 Explorer Preview Handler"
+Set-ItemProperty -Path "$RootHive\CLSID\$CLSID_Preview"   -Name "DisplayName" -Value "OmniCodec V4 Neural Media Preview"
 Set-ItemProperty -Path "$RootHive\CLSID\$CLSID_Preview"   -Name "AppID" -Value $APPID_PrevHost
 
 # 3. Authorize Preview Handler in Windows Explorer
 Ensure-Key $PreviewHandlersKey
-Set-ItemProperty -Path $PreviewHandlersKey -Name $CLSID_Preview -Value "OmniCodec Neural Media Preview"
+Set-ItemProperty -Path $PreviewHandlersKey -Name $CLSID_Preview -Value "OmniCodec V4 Neural Media Preview"
 
 # 4. Copy sibling runtime & DirectML DLLs alongside OmniShellHandler.dll when present
 $DllDir = Split-Path -Parent $ResolvedDll
@@ -129,4 +130,4 @@ foreach ($dep in @("omni_runtime.dll", "onnxruntime.dll", "DirectML.dll")) {
 }
 
 Notify-ExplorerShell
-Write-Host "SUCCESS: OmniCodec (.omni) Explorer thumbnails & preview pane registered."
+Write-Host "SUCCESS: OmniCodec V4 (.omni) Explorer thumbnails & preview pane registered."

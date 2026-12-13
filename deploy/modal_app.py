@@ -31,7 +31,7 @@ image = (
         "torch>=2.3.0",
         "torchvision>=0.18.0",
         "transformers>=4.50.0",
-        "descript-audio-codec",
+        "safetensors>=0.4.0",
         "huggingface-hub>=0.25.0",
         "lpips>=0.1.4",
         "soundfile>=0.12.1",

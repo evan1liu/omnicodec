@@ -615,13 +615,13 @@ class _HTTemporalPriorEncoder(CkptModule):
 
 
 class OmniVideoDCVCUF(nn.Module):
-    """Pretrained Microsoft DCVC-UF (HT-S, CVPR 2026) with pure-PyTorch + bit-exact Rust rANS.
+    """Pretrained Microsoft DCVC-UF (HT-L 120.5M, CVPR 2026) with pure-PyTorch + bit-exact Rust rANS.
 
-    Encodes/decodes 8-frame chunks conditioned on any keyframe (OmniImage-V3!) or
+    Encodes/decodes 8-frame chunks conditioned on any keyframe (OmniImage-V4!) or
     previous chunk memory with 64 continuous QP levels (`qp=0..63`).
     """
 
-    def __init__(self, model_structure: str = "hts") -> None:
+    def __init__(self, model_structure: str = "htl") -> None:
         super().__init__()
         assert model_structure in ("hts", "htl"), f"Unsupported HT structure: {model_structure}"
         self.model_structure = model_structure

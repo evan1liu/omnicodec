@@ -1,6 +1,7 @@
 /**
  * omni_container.js — Pure-JS `.omni` Binary Container Parser, IEEE CRC-32 Validator,
- * Image V3 Header Parser, and Audio/Video GOP Streaming Seeker.
+ * Pure 2026 V4 Header Parsers (`OMV4`, `OA4\x01`, `DCVC-UF HT-L` v2 zero-drift chunks),
+ * and Audio/Video GOP Streaming Seeker.
  * Matches `omnicodec/container.py` and `runtime/rust_decoder/src/container.rs` byte-for-byte.
  */
 
@@ -9,7 +10,16 @@ import { decodeMsgPack, decompressZstd } from "./zstd_msgpack.js";
 export { decodeMsgPack, decompressZstd };
 export const OMNI_MAGIC = "OMNI";
 export const OMNI_FORMAT_VERSION = 1;
-export const DEFAULT_AUDIO_HOP_LENGTH = 512;
+export const MAGIC_V4 = "OMV4";
+export const FORMAT_V4 = 1;
+export const MAGIC_AUD4 = Object.freeze([0x4f, 0x41, 0x34, 0x01]);
+export const AUDIO_V4_SAMPLE_RATE = 48000;
+export const AUDIO_V4_CHANNELS = 2;
+export const AUDIO_V4_DOWNSAMPLE = 3840; // 48000 / 3840 = 12.5 Hz (80 ms per frame)
+export const AUDIO_V4_FRAME_MS = 80;
+export const AUDIO_V4_DEFAULT_WINDOW_FRAMES = 128;
+export const VIDEO_V2_ZERO_DRIFT_FLAG = 0x80;
+export const VIDEO_HTL_FRAME_DELAY = 8;
 
 export const OmniRoute = Object.freeze({
   IMAGE_VECTOR: 10, IMAGE_DOCUMENT_UI: 11, IMAGE_PHOTO: 12, IMAGE_ILLUSTRATION: 13,
@@ -44,42 +54,108 @@ export function crc32(bytes, start = 0, end = bytes.length) {
   return (c ^ 0xffffffff) >>> 0;
 }
 
-export function parseV3BitstreamHeader(blob) {
-  if (!blob || blob.length < 26 || blob[0] !== 0x4f || blob[1] !== 0x33) return null;
+/** Parse OmniImage-V4 (`OMV4`) 27-byte header (`>4sBHHBBIIII`) for Microsoft CVPR 2026 DCVC-UF-Intra. */
+export function parseV4BitstreamHeader(blob) {
+  if (!blob || blob.length < 27) return null;
+  if (blob[0] !== 0x4f || blob[1] !== 0x4d || blob[2] !== 0x56 || blob[3] !== 0x34) return null;
+  const formatV4 = blob[4];
+  if (formatV4 !== FORMAT_V4) return null;
   const dv = new DataView(blob.buffer, blob.byteOffset, blob.byteLength);
-  const origH = dv.getUint16(2, false), origW = dv.getUint16(4, false);
-  const [gainBytes, zBytes, yBytes, res8MaskBytes, res8Bytes] = [6, 10, 14, 18, 22].map((o) => dv.getUint32(o, false));
-  const gainOffset = 26, zOffset = gainOffset + gainBytes, yOffset = zOffset + zBytes;
-  const res8MaskOffset = yOffset + yBytes, res8Offset = res8MaskOffset + res8MaskBytes;
+  const origH = dv.getUint16(5, false), origW = dv.getUint16(7, false);
+  const qp = blob[9], flags = blob[10];
+  const [gainBytes, zBytes, yBytes, res8Bytes] = [11, 15, 19, 23].map((o) => dv.getUint32(o, false));
+  const gainOffset = 27, zOffset = gainOffset + gainBytes, yOffset = zOffset + zBytes, res8Offset = yOffset + yBytes;
   if (res8Offset + res8Bytes > blob.length) return null;
   return {
-    origH, origW,
-    paddedH: origH + ((64 - (origH % 64)) % 64), paddedW: origW + ((64 - (origW % 64)) % 64),
-    gainBytes, zBytes, yBytes, res8MaskBytes, res8Bytes,
-    gainOffset, zOffset, yOffset, res8MaskOffset, res8Offset,
+    formatV4, origH, origW,
+    paddedH: Math.ceil(origH / 64) * 64, paddedW: Math.ceil(origW / 64) * 64,
+    qp, flags, hasRes8: (flags & 0x01) !== 0, uniformGain: (flags & 0x02) !== 0,
+    gainBytes, zBytes, yBytes, res8Bytes,
+    gainOffset, zOffset, yOffset, res8Offset,
   };
 }
 
-function indexChunkedAudioStream(blob, baseOffset, channelStream, sampleRate, hopLength) {
-  if (!blob || blob.length < 4) return [];
-  const dv = new DataView(blob.buffer, blob.byteOffset, blob.byteLength);
-  const nChunks = dv.getUint32(0, false), sr = Math.max(1, sampleRate || 44100), out = [];
-  let off = 4, curFrame = 0;
-  for (let i = 0; i < nChunks; i++) {
-    if (off + 4 > blob.length) return [];
-    const clen = dv.getUint32(off, false); off += 4;
-    if (off + clen > blob.length || clen < 9) return [];
-    const tFrames = dv.getUint32(off + 1, false), nextFrame = curFrame + tFrames;
-    out.push({
-      subIndex: i, channelStream, numCodebooks: blob[off], tFrames,
-      ransSubchunkFrames: dv.getUint32(off + 5, false), startFrame: curFrame,
-      startMs: Math.floor((curFrame * hopLength * 1000) / sr),
-      endMs: Math.floor((nextFrame * hopLength * 1000) / sr),
-      byteOffset: baseOffset + off, byteLen: clen,
-    });
-    curFrame = nextFrame; off += clen;
+/** Parse OmniAudio-V4 (`OA4\x01`) 20-byte header (`>4sBBHIfI`) and index seekable 12.5 Hz stereo windows. */
+export function parseAudioV4Stream(blob) {
+  if (!blob || blob.length < 20) return null;
+  if (blob[0] !== MAGIC_AUD4[0] || blob[1] !== MAGIC_AUD4[1] || blob[2] !== MAGIC_AUD4[2] || blob[3] !== MAGIC_AUD4[3]) {
+    return null;
   }
-  return off === blob.length ? out : [];
+  const dv = new DataView(blob.buffer, blob.byteOffset, blob.byteLength);
+  const nCodebooks = blob[4];
+  const codedFlag = blob[5];
+  const rawWin = dv.getUint16(6, false);
+  const windowFrames = rawWin === 0 ? AUDIO_V4_DEFAULT_WINDOW_FRAMES : rawWin;
+  const totalFrames12_5Hz = dv.getUint32(8, false);
+  const headroomScale = dv.getFloat32(12, false);
+  const origSamples48k = dv.getUint32(16, false);
+  const durationMs = Math.floor((origSamples48k * 1000 + AUDIO_V4_SAMPLE_RATE / 2) / AUDIO_V4_SAMPLE_RATE);
+
+  const chunks = [];
+  let ransChunksCount = 0;
+
+  if (codedFlag === 1) {
+    if (blob.length < 22) return null;
+    ransChunksCount = dv.getUint16(20, false);
+    let off = 22;
+    for (let ci = 0; ci < ransChunksCount; ci++) {
+      if (off + 4 > blob.length) return null;
+      const clen = dv.getUint32(off, false);
+      off += 4;
+      if (off + clen > blob.length) return null;
+      const startFrame = ci * windowFrames;
+      const tFrames = Math.min(windowFrames, Math.max(0, totalFrames12_5Hz - startFrame));
+      chunks.push({
+        subIndex: ci, channelStream: "stereo_48k", numCodebooks: nCodebooks,
+        tFrames, windowFrames, codedWithPredictor: true, startFrame,
+        startMs: startFrame * AUDIO_V4_FRAME_MS,
+        endMs: (startFrame + tFrames) * AUDIO_V4_FRAME_MS,
+        byteOffset: off, byteLen: clen,
+      });
+      off += clen;
+    }
+  } else {
+    const nWindows = totalFrames12_5Hz === 0 ? 0 : Math.ceil(totalFrames12_5Hz / windowFrames);
+    const payloadLen = Math.max(0, blob.length - 20);
+    for (let wi = 0; wi < nWindows; wi++) {
+      const startFrame = wi * windowFrames;
+      const tFrames = Math.min(windowFrames, Math.max(0, totalFrames12_5Hz - startFrame));
+      chunks.push({
+        subIndex: wi, channelStream: "stereo_48k", numCodebooks: nCodebooks,
+        tFrames, windowFrames, codedWithPredictor: false, startFrame,
+        startMs: startFrame * AUDIO_V4_FRAME_MS,
+        endMs: (startFrame + tFrames) * AUDIO_V4_FRAME_MS,
+        byteOffset: 20, byteLen: payloadLen,
+      });
+    }
+  }
+
+  return {
+    header: {
+      nCodebooks, codedWithPredictor: codedFlag === 1, windowFrames,
+      totalFrames12_5Hz, headroomScale, origSamples48k,
+      sampleRate: AUDIO_V4_SAMPLE_RATE, channels: AUDIO_V4_CHANNELS,
+      durationMs, ransChunksCount,
+    },
+    chunks,
+  };
+}
+
+/** Parse 13-byte header (`>HHBII`) of an OmniVideo-V4 DCVC-UF HT-L 8-frame v2 zero-drift chunk. */
+export function parseVideoChunkV2Header(blob) {
+  if (!blob || blob.length < 13) return null;
+  const dv = new DataView(blob.buffer, blob.byteOffset, blob.byteLength);
+  const origH = dv.getUint16(0, false), origW = dv.getUint16(2, false);
+  const qpFlag = blob[4];
+  const isV2ZeroDrift = (qpFlag & VIDEO_V2_ZERO_DRIFT_FLAG) !== 0;
+  const qp = qpFlag & 0x7f;
+  const zBytes = dv.getUint32(5, false), yBytes = dv.getUint32(9, false);
+  const zOffset = 13, yOffset = zOffset + zBytes;
+  if (yOffset + yBytes > blob.length) return null;
+  return {
+    origH, origW, paddedH: Math.ceil(origH / 64) * 64, paddedW: Math.ceil(origW / 64) * 64,
+    qp, isV2ZeroDrift, zBytes, yBytes, zOffset, yOffset,
+  };
 }
 
 function indexVideoDcvcGops(blob, fps) {
@@ -87,12 +163,25 @@ function indexVideoDcvcGops(blob, fps) {
   try { rec = decodeMsgPack(blob); } catch { return { encodedSize: null, gops: [] }; }
   const ew = Number(rec?.ew || 0), eh = Number(rec?.eh || 0);
   const encodedSize = ew > 0 && eh > 0 ? [ew, eh] : null;
-  const rawGops = Array.isArray(rec?.gops) ? rec.gops : [], fpsSafe = fps > 0 ? fps : 24.0;
+  const streamQp = Number.isFinite(rec?.qp) ? Number(rec.qp) : null;
+  const rawGops = Array.isArray(rec?.gops) ? rec.gops : [], fpsSafe = fps > 0 ? fps : 30.0;
   let curFrame = 0;
   const gops = rawGops.map((g, gi) => {
     const chunkList = Array.isArray(g?.chunks) ? g.chunks : [];
-    const dcvcChunkBytes = chunkList.map((c) => (c instanceof Uint8Array ? c.length : 0));
-    const pFrames = Array.isArray(g?.valids) ? g.valids.reduce((a, v) => a + Number(v || 0), 0) : dcvcChunkBytes.length * 8;
+    let v2ZeroDriftChunks = 0;
+    let gopQp = streamQp;
+    const dcvcChunkBytes = chunkList.map((c) => {
+      if (!(c instanceof Uint8Array)) return 0;
+      const ch = parseVideoChunkV2Header(c);
+      if (ch) {
+        if (ch.isV2ZeroDrift) v2ZeroDriftChunks++;
+        if (gopQp === null) gopQp = ch.qp;
+      }
+      return c.length;
+    });
+    const pFrames = Array.isArray(g?.valids)
+      ? g.valids.reduce((a, v) => a + Number(v || 0), 0)
+      : dcvcChunkBytes.length * VIDEO_HTL_FRAME_DELAY;
     const frameCount = 1 + pFrames;
     const entry = {
       gopIndex: gi, startFrame: curFrame, frameCount,
@@ -100,6 +189,7 @@ function indexVideoDcvcGops(blob, fps) {
       endMs: Math.round(((curFrame + frameCount) * 1000) / fpsSafe),
       iFrameBytes: g?.i_frame instanceof Uint8Array ? g.i_frame.length : 0,
       dcvcChunkCount: dcvcChunkBytes.length, dcvcChunkBytes,
+      v2ZeroDriftChunks, qp: gopQp,
       iFrameBlob: g?.i_frame instanceof Uint8Array ? g.i_frame : null,
       chunkBlobs: chunkList, resets: Array.isArray(g?.resets) ? g.resets : [], valids: Array.isArray(g?.valids) ? g.valids : [],
     };
@@ -113,7 +203,7 @@ export class OmniContainer {
   constructor(raw, version, flags, header, chunks, headerBytes, storedChunkSizes) {
     Object.assign(this, {
       raw, version, flags, header, chunks, headerBytes, storedChunkSizes,
-      totalBytes: raw.length, imageV3: null, audioChunks: [], videoGops: [], videoEncodedSize: null,
+      totalBytes: raw.length, imageV4: null, audioV4: null, audioChunks: [], videoGops: [], videoEncodedSize: null,
     });
     this._buildModalityIndex();
   }
@@ -137,22 +227,13 @@ export class OmniContainer {
 
   _buildModalityIndex() {
     const base = this.getChunk(ChunkType.BASE_SCAFFOLD);
-    if (base) this.imageV3 = parseV3BitstreamHeader(base);
-    if (this.header.media_type === "audio" && String(this.header.extra?.entropy_coder || "").endsWith("_rans")) {
-      const blob = this.getChunk(ChunkType.AUDIO_TOKENS);
-      if (blob) {
-        const sr = this.header.sample_rate || 44100;
-        if (this.header.extra?.stereo && Number.isFinite(this.header.extra?.mid_bytes)) {
-          const mid = Number(this.header.extra.mid_bytes);
-          if (mid <= blob.length) {
-            this.audioChunks = [
-              ...indexChunkedAudioStream(blob.subarray(0, mid), 0, "left", sr, DEFAULT_AUDIO_HOP_LENGTH),
-              ...indexChunkedAudioStream(blob.subarray(mid), mid, "right", sr, DEFAULT_AUDIO_HOP_LENGTH),
-            ];
-          }
-        } else {
-          this.audioChunks = indexChunkedAudioStream(blob, 0, "mono", sr, DEFAULT_AUDIO_HOP_LENGTH);
-        }
+    if (base) this.imageV4 = parseV4BitstreamHeader(base);
+    const audBlob = this.getChunk(ChunkType.AUDIO_TOKENS);
+    if (audBlob) {
+      const parsedAudio = parseAudioV4Stream(audBlob);
+      if (parsedAudio) {
+        this.audioV4 = parsedAudio.header;
+        this.audioChunks = parsedAudio.chunks;
       }
     }
     if (this.header.media_type === "video" && this.header.extra?.codec === "omni_video_dcvc_uf") {
@@ -176,16 +257,13 @@ export class OmniContainer {
       };
     }
     if (this.header.media_type === "audio" && this.audioChunks.length > 0) {
-      const primary = this.audioChunks.filter((c) => c.channelStream === "mono" || c.channelStream === "left");
-      if (primary.length > 0) {
-        let chosen = primary[0];
-        for (const c of primary) if (t >= c.startMs) chosen = c; else break;
-        return {
-          found: true, mediaType: "audio", chunkIndex: Math.max(0, this.findChunkIndex(ChunkType.AUDIO_TOKENS)),
-          subIndex: chosen.subIndex, startMs: chosen.startMs, endMs: chosen.endMs, frameIndex: chosen.startFrame,
-          byteOffset: chosen.byteOffset, byteLength: chosen.byteLen,
-        };
-      }
+      let chosen = this.audioChunks[0];
+      for (const c of this.audioChunks) if (t >= c.startMs) chosen = c; else break;
+      return {
+        found: true, mediaType: "audio", chunkIndex: Math.max(0, this.findChunkIndex(ChunkType.AUDIO_TOKENS)),
+        subIndex: chosen.subIndex, startMs: chosen.startMs, endMs: chosen.endMs, frameIndex: chosen.startFrame,
+        byteOffset: chosen.byteOffset, byteLength: chosen.byteLen,
+      };
     }
     const f = this.chunks[0];
     return f

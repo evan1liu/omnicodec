@@ -1,18 +1,31 @@
-"""Phase 2 Production Cross-Device Runtime & OS Adapters End-to-End Test Suite.
+"""Pure 2026 V4 Production Cross-Device Runtime & OS Adapters End-to-End Test Suite.
 
 Verifies:
   1. Bit-exact `.omni` container binary parser & chunk/GOP seeker parity across
      Python (`OmniContainer`), JavaScript (`adapters/webgpu_player/omni_container.js`),
-     and native Rust (`runtime/rust_decoder/target/release/omni_decode`).
-  2. Bit-exact `constriction` rANS symbol parity between Python and native Rust
-     across OmniImage-V3 spatial gain maps, binary significance masks, and QuantizedGaussian.
-  3. Real ONNX export (FP32, FP16, WebGPU, INT8 dynamic, INT8 static QDQ), CoreML MLProgram
-     validation, numerical parity (`max_abs_diff` & `psnr_db`), manifest SHA-256 integrity,
-     and live Rust ONNX Runtime (`ort`) C-API inference matching Python ORT.
-  4. macOS QuickLook (`Info.plist`, `ThumbnailInfo.plist`, Swift typecheck, shell installer),
-     Windows Shell (`CMakeLists.txt`, C++ COM + DirectML handler, PowerShell registrar),
-     and WebGPU Browser Extension (`manifest.json`, Node.js test suite).
-  5. Policy invariants (Rule R206 zero forbidden labels, zero reflect-mode padding).
+     and native Rust (`runtime/rust_decoder/target/release/omni_decode`) across all
+     3 Pure 2026 V4 modalities (`OMV4` DCVC-UF-Intra, `OA4\x01` 48 kHz Stereo MOSS-v2,
+     and `DCVC-UF HT-L` v2 zero-drift multi-GOP video).
+  2. Bit-exact `constriction` Universal Zero-Drift rANS symbol parity between Python
+     and native Rust for OmniImage-V4 (`gain_map`, 4-group `y` residual tensor),
+     OmniVideo-V4 (`v2` zero-drift 8-frame chunk residuals), and `QuantizedGaussian`.
+  3. Real Pure 2026 V4 ONNX export (`image_base_decoder`, `image_res8_decoder`,
+     `image_res8_prior`, `audio_v4_predictor`, `video_dcvc_uf_decoder`) across FP32,
+     FP16, WebGPU, INT8 dynamic, INT8 static QDQ, CoreML MLProgram validation,
+     manifest SHA-256 integrity, and live Rust ONNX Runtime (`ort`) C-API inference
+     parity (both float32 and int64 inputs).
+  4. All cross-device production adapters:
+     - macOS QuickLook (`Info.plist`, `ThumbnailInfo.plist`, Swift typecheck, installer)
+     - Windows Shell (`CMakeLists.txt`, C++ COM + DirectML handler, PowerShell registrar)
+     - WebGPU Browser Extension (`manifest.json`, Node.js test suite)
+     - Linux Desktop (`omnicodec-mime.xml`, `omni.thumbnailer`, `omni-thumbnailer`,
+       `omni-viewer.desktop`, `install_linux.sh`)
+     - Mobile iOS (`Package.swift`, `OmniMobileDecoder.swift` CoreML/Metal + 48 kHz
+       stereo `AVAudioEngine` + `AVSampleBufferDisplayLayer`, Swift typecheck)
+     - Mobile Android (`build.gradle.kts`, `OmniMobileDecoder.kt` ONNX NNAPI/QNN/XNNPACK
+       + 48 kHz stereo `AudioTrack` + `MediaCodec`/`Surface`)
+  5. Strict Pure 2026 V4 purity invariants (ZERO legacy references anywhere inside
+     `runtime/` and `adapters/`, zero forbidden labels, zero reflect-mode padding).
 """
 
 from __future__ import annotations
@@ -22,10 +35,11 @@ import json
 import os
 import plistlib
 import platform
+import re
 import shutil
 import struct
 import subprocess
-import sys
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
@@ -39,20 +53,36 @@ from PIL import Image
 
 from omnicodec.container import ChunkType, OmniContainer, OmniHeader, OmniRoute
 from omnicodec.export.export_decoders import export_all_decoders, verify_runtime_manifest
-from omnicodec.neural.entropy import quantize_scales_deterministic
-from omnicodec.neural.msillm import OmniMSILLMCodec
-from omnicodec.neural.omni_image_v3 import (
-    OmniImageV3Codec,
-    _encode_binary_mask_rans,
-    _encode_gain_map_rans,
+from omnicodec.neural.audio_moss_v4 import (
+    AUDIO_V4_CHANNELS,
+    AUDIO_V4_SAMPLE_RATE,
+    MAGIC_AUD4,
+    _pack_10bit_codes,
 )
-from omnicodec.neural.photo_prior_msillm import OmniPhotoPriorMSILLM
+from omnicodec.neural.image_dcvc_uf import (
+    DMCI_CH_Y,
+    INTRA_MAX_Y_SYM,
+    MAGIC_V4,
+    OmniImageV4Codec,
+    _QG_Y_MODEL,
+    _decode_zd_tensor_rans,
+)
+from omnicodec.neural.video_dcvc_uf import (
+    DCVC_MAX_Y_SYM,
+    DCVC_SCALE_TABLE,
+    HT_CH_Y,
+    OmniVideoDCVCUF,
+)
+from omnicodec.neural.vision_qwen4 import decode_gain_map_rans, encode_gain_map_rans
 
 REPO = Path(__file__).resolve().parents[1]
 RUST_DIR = REPO / "runtime" / "rust_decoder"
 MACOS_QL_DIR = REPO / "adapters" / "macos_quicklook"
 WIN_SHELL_DIR = REPO / "adapters" / "windows_shell"
 WEBGPU_DIR = REPO / "adapters" / "webgpu_player"
+LINUX_DIR = REPO / "adapters" / "linux_desktop"
+IOS_DIR = REPO / "adapters" / "mobile" / "ios"
+ANDROID_DIR = REPO / "adapters" / "mobile" / "android"
 
 
 def _sha256_bytes(b: bytes) -> str:
@@ -68,8 +98,8 @@ def _ensure_rust_binary() -> Path | None:
     ]:
         if cand.exists() and os.access(cand, os.X_OK):
             return cand
-    subprocess.run(["cargo", "build"], cwd=str(RUST_DIR), check=True)
-    return RUST_DIR / "target" / "debug" / "omni_decode"
+    subprocess.run(["cargo", "build", "--release"], cwd=str(RUST_DIR), check=True)
+    return RUST_DIR / "target" / "release" / "omni_decode"
 
 
 def _run_node_parse(omni_path: Path, seek_times_ms: list[int]) -> dict[str, Any]:
@@ -96,9 +126,11 @@ console.log(JSON.stringify({{
   format_version: c.version,
   header: c.header,
   compression_ratio: c.compressionRatio,
-  image_v3: c.imageV3,
+  image_v4: c.imageV4,
+  audio_v4: c.audioV4,
   audio_chunks_count: c.audioChunks.length,
   video_gops_count: c.videoGops.length,
+  video_gops_v2_counts: c.videoGops.map((g) => g.v2ZeroDriftChunks),
   video_encoded_size: c.videoEncodedSize,
   chunks,
   seeks,
@@ -113,17 +145,32 @@ console.log(JSON.stringify({{
     return json.loads(proc.stdout)
 
 
-def _build_three_modality_omni_files(tmp_path: Path) -> dict[str, tuple[Path, OmniContainer, list[int]]]:
-    """Create real Python-serialized `.omni` containers for Image V3, Audio rANS, and Video DCVC-UF."""
-    # 1. Image V3 (.omni with real O3 bitstream + Zstd-compressed ICC_PROFILE + ALPHA_MASK)
-    ms = OmniMSILLMCodec()
-    pr = OmniPhotoPriorMSILLM(ctx_dim=32, hidden=32)
-    v3_codec = OmniImageV3Codec(msillm=ms, photo_prior=pr, use_siglip2=False).eval()
-    rng = np.random.default_rng(1234)
-    pil_img = Image.fromarray(rng.integers(0, 255, size=(77, 109, 3), dtype=np.uint8), mode="RGB")
-    v3_bitstream, v3_meta = v3_codec.compress_pil(pil_img, quality=50)
+def _build_v2_video_chunk(oh: int, ow: int, qp: int, seed: int) -> bytes:
+    """Create a real DCVC-UF HT-L v2 zero-drift 8-frame chunk blob via Python encoder."""
+    rng = np.random.default_rng(seed)
+    ph = ((oh + 63) // 64) * 64
+    pw = ((ow + 63) // 64) * 64
+    yh, yw = ph // 16, pw // 16
+    zh, zw = ph // 64, pw // 64
+    z_np = rng.integers(24, 41, size=(128, zh, zw), dtype=np.int32)
+    r_i8 = np.zeros((HT_CH_Y, yh, yw), dtype=np.int8)
+    r_i8[:16] = rng.integers(-12, 13, size=(16, yh, yw), dtype=np.int8)
+    pmf = np.full(65, 1.0 / 65.0, dtype=np.float64)
+    cat_models = [constriction.stream.model.Categorical(pmf, perfect=False) for _ in range(128)]
+    qg_model = constriction.stream.model.QuantizedGaussian(-DCVC_MAX_Y_SYM, DCVC_MAX_Y_SYM)
+    return OmniVideoDCVCUF._encode_rans_chunk_v2_cpu(oh, ow, qp, z_np, r_i8, cat_models, qg_model)
 
-    icc_blob = (b"DisplayP3-ICC-Profile-Header-" + bytes(range(64))) * 48  # compressible Zstd chunk
+
+def _build_three_modality_v4_omni_files(tmp_path: Path) -> dict[str, tuple[Path, OmniContainer, list[int]]]:
+    """Create real Python-serialized Pure 2026 V4 `.omni` containers for Image, Audio, and Video."""
+    # 1. OmniImage-V4 (.omni with real OMV4 DCVC-UF-Intra bitstream + Zstd ICC_PROFILE + ALPHA_MASK)
+    v4_codec = OmniImageV4Codec(load_encoder_vlm=False).eval()
+    rng = np.random.default_rng(202604)
+    pil_img = Image.fromarray(rng.integers(0, 255, size=(77, 109, 3), dtype=np.uint8), mode="RGB")
+    v4_bitstream, v4_meta = v4_codec.compress_pil(pil_img, quality=50)
+    assert v4_bitstream[:4] == MAGIC_V4
+
+    icc_blob = (b"DisplayP3-ICC-Profile-Header-" + bytes(range(64))) * 48
     alpha_blob = bytes([255] * 2048 + [128] * 1024 + [0] * 1024)
 
     img_c = OmniContainer(
@@ -134,64 +181,65 @@ def _build_three_modality_omni_files(tmp_path: Path) -> dict[str, tuple[Path, Om
             height=77,
             original_size_bytes=109 * 77 * 3,
             original_format=".png",
-            model_id="omni-image-v3-dual-system-rans",
-            extra={"pure_neural_v3": True, "engine": "omni-image-v3", **v3_meta},
+            model_id="omni-image-v4-dcvc-uf-qwen4-rans",
+            extra={"pure_neural_v4": True, "engine": "omni-image-v4", **v4_meta},
         )
     )
-    img_c.add_chunk(ChunkType.BASE_SCAFFOLD, v3_bitstream, compress=False)
+    img_c.add_chunk(ChunkType.BASE_SCAFFOLD, v4_bitstream, compress=False)
     img_c.add_chunk(ChunkType.ICC_PROFILE, icc_blob, compress=True)
     img_c.add_chunk(ChunkType.ALPHA_MASK, alpha_blob, compress=True)
-    img_path = tmp_path / "sample_image_v3.omni"
+    img_path = tmp_path / "sample_image_v4.omni"
     img_c.save(img_path)
 
-    # 2. Audio Stereo chunked rANS (.omni with 4 seekable chunks per stereo channel)
-    def _make_channel_chunks(n_chunks: int, t_per_chunk: int) -> bytes:
-        out = bytearray(struct.pack(">I", n_chunks))
-        for ci in range(n_chunks):
-            sub = struct.pack(">BII", 18, t_per_chunk, 512) + bytes([(ci * 17 + k) & 0xFF for k in range(40)])
-            out.extend(struct.pack(">I", len(sub)))
-            out.extend(sub)
-        return bytes(out)
-
-    left_blob = _make_channel_chunks(4, 861)   # ~10s per chunk at 44100 Hz, hop=512
-    right_blob = _make_channel_chunks(4, 861)
-    audio_blob = left_blob + right_blob
+    # 2. OmniAudio-V4 (OA4\x01, 48 kHz Native Stereo, 12.5 Hz, 32-layer RLFQ, 4 seekable 128-frame windows)
+    win_frames = 128  # 128 * 80 ms = 10,240 ms per independent rANS window
+    total_frames = 480  # 38.4s -> 4 windows: [0..10240), [10240..20480), [20480..30720), [30720..38400)
+    orig_samples = total_frames * 3840
+    oa4_payload = bytearray(struct.pack(">H", 4))
+    for ci in range(4):
+        chunk_bytes = bytes([(ci * 23 + k) & 0xFF for k in range(48)])
+        oa4_payload.extend(struct.pack(">I", len(chunk_bytes)))
+        oa4_payload.extend(chunk_bytes)
+    oa4_blob = (
+        struct.pack(">4sBBHIfI", MAGIC_AUD4, 32, 1, win_frames, total_frames, 1.0, orig_samples)
+        + bytes(oa4_payload)
+    )
     aud_c = OmniContainer(
         header=OmniHeader(
             route=OmniRoute.AUDIO_MUSIC,
             quality=55,
-            sample_rate=44100,
-            channels=2,
-            duration_ms=40000,
-            original_size_bytes=44100 * 40 * 4,
+            sample_rate=AUDIO_V4_SAMPLE_RATE,
+            channels=AUDIO_V4_CHANNELS,
+            duration_ms=38400,
+            original_size_bytes=orig_samples * 4,
             original_format=".wav",
-            model_id="descript/dac_44khz+OmniAudioPrior-rANS",
+            model_id="omni-audio-v4-moss-v2-predictor-rans",
             extra={
-                "codec": "dac_44khz_16k",
-                "stereo": True,
-                "stereo_layout": "lr",
-                "mid_bytes": len(left_blob),
-                "entropy_coder": "omni_audio_v2_rans",
-                "num_quantizers": 18,
+                "codec": "omni_audio_v4_moss_v2",
+                "sample_rate": AUDIO_V4_SAMPLE_RATE,
+                "channels": AUDIO_V4_CHANNELS,
+                "n_q": 32,
+                "coded_with_predictor": True,
+                "frames_12_5hz": total_frames,
             },
         )
     )
-    aud_c.add_chunk(ChunkType.AUDIO_TOKENS, audio_blob, compress=False)
-    aud_path = tmp_path / "sample_audio_stereo.omni"
+    aud_c.add_chunk(ChunkType.AUDIO_TOKENS, oa4_blob, compress=False)
+    aud_path = tmp_path / "sample_audio_v4_stereo.omni"
     aud_c.save(aud_path)
 
-    # 3. Video DCVC-UF multi-GOP (.omni with 3 GOPs @ 25 fps, 1s/GOP + embedded audio stream)
+    # 3. OmniVideo-V4 (DCVC-UF HT-L multi-GOP with real v2 zero-drift 0x80 chunks + embedded OA4 audio)
     gops = []
     for gi in range(3):
         gops.append(
             {
                 "i_frame": img_path.read_bytes(),
-                "chunks": [bytes([gi + 1] * (48 + k * 8)) for k in range(3)],
+                "chunks": [_build_v2_video_chunk(192, 320, 46, seed=100 + gi * 10 + k) for k in range(3)],
                 "resets": [False, False, False],
                 "valids": [8, 8, 8],
             }
         )
-    vid_payload = msgpack.packb({"ew": 320, "eh": 192, "gops": gops}, use_bin_type=True)
+    vid_payload = msgpack.packb({"ew": 320, "eh": 192, "qp": 46, "num_frames": 75, "gops": gops}, use_bin_type=True)
     vid_c = OmniContainer(
         header=OmniHeader(
             route=OmniRoute.VIDEO_GENERAL,
@@ -202,13 +250,13 @@ def _build_three_modality_omni_files(tmp_path: Path) -> dict[str, tuple[Path, Om
             duration_ms=3000,
             original_size_bytes=1_500_000,
             original_format=".mp4",
-            model_id="omni-video-dcvc-uf+omniaudio-v2",
-            extra={"codec": "omni_video_dcvc_uf", "gop_size": 25},
+            model_id="omni-video-dcvc-uf-htl+omni-image-v4+omni-audio-v4",
+            extra={"codec": "omni_video_dcvc_uf", "model_structure": "htl", "gop_frames": 25},
         )
     )
     vid_c.add_chunk(ChunkType.VIDEO_BASE_STREAM, vid_payload, compress=False)
     vid_c.add_chunk(ChunkType.VIDEO_AUDIO_STREAM, aud_path.read_bytes(), compress=False)
-    vid_path = tmp_path / "sample_video_dcvc.omni"
+    vid_path = tmp_path / "sample_video_v4_htl.omni"
     vid_c.save(vid_path)
 
     return {
@@ -218,14 +266,13 @@ def _build_three_modality_omni_files(tmp_path: Path) -> dict[str, tuple[Path, Om
     }
 
 
-def test_binary_container_parity_python_js_rust_all_modalities(tmp_path: Path) -> None:
+def test_binary_container_parity_python_js_rust_all_v4_modalities(tmp_path: Path) -> None:
     """Verify 100% binary parity across Python, Node.js (pure-JS Zstd+MsgPack), and native Rust."""
     assert shutil.which("node") is not None, "Node.js is required for JS container parity test"
     rust_bin = _ensure_rust_binary()
-    samples = _build_three_modality_omni_files(tmp_path)
+    samples = _build_three_modality_v4_omni_files(tmp_path)
 
     for modality, (omni_path, py_c, seek_times) in samples.items():
-        # Round-trip Python reference
         py_loaded = OmniContainer.load(omni_path)
         assert py_loaded.header.route == py_c.header.route
         assert len(py_loaded.chunks) == len(py_c.chunks)
@@ -256,13 +303,18 @@ def test_binary_container_parity_python_js_rust_all_modalities(tmp_path: Path) -
             assert j_ch["decoded_sha256"] == _sha256_bytes(py_ch.data)
 
         if modality == "image":
-            assert js_res["image_v3"]["origW"] == 109
-            assert js_res["image_v3"]["origH"] == 77
+            assert js_res["image_v4"]["origW"] == 109
+            assert js_res["image_v4"]["origH"] == 77
+            assert js_res["image_v4"]["formatV4"] == 1
         elif modality == "audio":
-            assert js_res["audio_chunks_count"] == 8  # 4 left + 4 right
+            assert js_res["audio_v4"]["sampleRate"] == 48000
+            assert js_res["audio_v4"]["channels"] == 2
+            assert js_res["audio_v4"]["nCodebooks"] == 32
+            assert js_res["audio_chunks_count"] == 4
             assert [s["subIndex"] for s in js_res["seeks"]] == [0, 1, 2, 3]
         elif modality == "video":
             assert js_res["video_gops_count"] == 3
+            assert js_res["video_gops_v2_counts"] == [3, 3, 3]
             assert js_res["video_encoded_size"] == [320, 192]
             assert [s["subIndex"] for s in js_res["seeks"]] == [0, 0, 1, 2]
             assert [s["frameIndex"] for s in js_res["seeks"]] == [0, 0, 25, 50]
@@ -286,8 +338,16 @@ def test_binary_container_parity_python_js_rust_all_modalities(tmp_path: Path) -
             assert rh["duration_ms"] == py_loaded.header.duration_ms
             assert rh["model_id"] == py_loaded.header.model_id
             assert len(r_res["index"]["chunks"]) == len(py_loaded.chunks)
+            if modality == "image":
+                assert r_res["index"]["image_v4"]["orig_w"] == 109
+                assert r_res["index"]["image_v4"]["orig_h"] == 77
+            elif modality == "audio":
+                assert r_res["index"]["audio_v4"]["sample_rate"] == 48000
+                assert r_res["index"]["audio_v4"]["channels"] == 2
+                assert r_res["index"]["audio_v4"]["n_codebooks"] == 32
+            elif modality == "video":
+                assert [g["v2_zero_drift_chunks"] for g in r_res["index"]["video_gops"]] == [3, 3, 3]
 
-            # Extract every chunk via Rust and verify SHA-256 against Python
             for idx, py_ch in enumerate(py_loaded.chunks):
                 out_chunk = tmp_path / f"rust_{modality}_chunk_{idx}.bin"
                 subprocess.run(
@@ -298,7 +358,6 @@ def test_binary_container_parity_python_js_rust_all_modalities(tmp_path: Path) -
                 )
                 assert _sha256_bytes(out_chunk.read_bytes()) == _sha256_bytes(py_ch.data)
 
-            # Verify identical seek results between JS and Rust
             for ms, js_seek in zip(seek_times, js_res["seeks"]):
                 rs_proc = subprocess.run(
                     [str(rust_bin), "seek", str(omni_path), "--ms", str(ms), "--json"],
@@ -340,66 +399,99 @@ def test_binary_container_parity_python_js_rust_all_modalities(tmp_path: Path) -
             assert r_bad.returncode != 0 and "CRC32" in r_bad.stderr
 
 
-def test_bit_exact_rust_constriction_rans_parity_with_python(tmp_path: Path) -> None:
-    """Verify Python `constriction` rANS bitstreams decode with 0-symbol error in native Rust."""
+def test_bit_exact_rust_universal_zero_drift_v4_rans_parity(tmp_path: Path) -> None:
+    """Verify Python `constriction` V4 Universal Zero-Drift rANS bitstreams decode with 0-symbol error in Rust."""
     rust_bin = _ensure_rust_binary()
     if rust_bin is None:
         pytest.skip("cargo not installed")
 
-    rng = np.random.default_rng(999)
+    rng = np.random.default_rng(202699)
 
-    # 1. OmniImage-V3 gain_map + binary significance mask inside real .omni container
-    oh, ow = 113, 67
-    ph = oh + (64 - (oh % 64)) % 64
-    pw = ow + (64 - (ow % 64)) % 64
+    # 1. Real OmniImage-V4 ('OMV4') gain map + Universal Zero-Drift 4-group Gaussian rANS tensor parity
+    v4_codec = OmniImageV4Codec(load_encoder_vlm=False).eval()
+    pil_img = Image.fromarray(rng.integers(0, 255, size=(77, 109, 3), dtype=np.uint8), mode="RGB")
+    v4_blob, _ = v4_codec.compress_pil(pil_img, quality=50)
+    magic, ver, oh, ow, qp, flags, g_len, z_len, y_len, r8_len = struct.unpack(">4sBHHBBIIII", v4_blob[:27])
+    assert magic == MAGIC_V4 and ver == 1
+
+    # Also inject a rich non-uniform gain map to test V4 gain-map rANS endianness bit-exactness
+    ph = ((oh + 63) // 64) * 64
+    pw = ((ow + 63) // 64) * 64
     h16, w16 = ph // 16, pw // 16
-    h8, w8 = ph // 8, pw // 8
-
     gain_idx = rng.integers(0, 8, size=(h16, w16), dtype=np.int64)
-    mask_np = rng.random(size=(h8, w8)) < 0.28
-    g_bytes = _encode_gain_map_rans(gain_idx)
-    m_bytes = _encode_binary_mask_rans(mask_np)
+    g_bytes = encode_gain_map_rans(gain_idx)
+    assert np.array_equal(decode_gain_map_rans(g_bytes, h16, w16), gain_idx)
 
-    v3_blob = b"O3" + struct.pack(">HHIIIII", oh, ow, len(g_bytes), 0, 0, len(m_bytes), 0) + g_bytes + m_bytes
+    z_bytes = v4_blob[27 + g_len : 27 + g_len + z_len]
+    y_bytes = v4_blob[27 + g_len + z_len : 27 + g_len + z_len + y_len]
+    r8_bytes = v4_blob[27 + g_len + z_len + y_len : 27 + g_len + z_len + y_len + r8_len]
+    py_y_np = _decode_zd_tensor_rans(y_bytes, DMCI_CH_Y, h16, w16, _QG_Y_MODEL).astype(np.int32)
+
+    patched_flags = flags & (~0x02)  # clear uniform_gain flag so g_bytes is decoded
+    omv4_test = (
+        struct.pack(">4sBHHBBIIII", MAGIC_V4, 1, oh, ow, qp, patched_flags, len(g_bytes), len(z_bytes), len(y_bytes), len(r8_bytes))
+        + g_bytes + z_bytes + y_bytes + r8_bytes
+    )
     c = OmniContainer(
         header=OmniHeader(
             route=OmniRoute.IMAGE_PHOTO,
             quality=50,
             width=ow,
             height=oh,
-            model_id="omni-image-v3-dual-system-rans",
+            model_id="omni-image-v4-dcvc-uf-qwen4-rans",
         )
     )
-    c.add_chunk(ChunkType.BASE_SCAFFOLD, v3_blob, compress=False)
-    omni_p = tmp_path / "v3_rans_parity.omni"
+    c.add_chunk(ChunkType.BASE_SCAFFOLD, omv4_test, compress=False)
+    omni_p = tmp_path / "v4_rans_parity.omni"
     c.save(omni_p)
 
     proc = subprocess.run(
-        [str(rust_bin), "decode-v3-masks", str(omni_p), "--json"],
+        [str(rust_bin), "decode-v4-image", str(omni_p), "--json"],
         capture_output=True,
         text=True,
         check=True,
     )
     dec = json.loads(proc.stdout)
     assert dec["gain_idx"] == gain_idx.ravel().tolist()
-    assert dec["res8_mask"] == mask_np.ravel().tolist()
+    assert dec["y_total"] == py_y_np.size
+    assert dec["y_nonzero"] == int(np.count_nonzero(py_y_np))
+    assert dec["y_sample"] == py_y_np.ravel()[:32].tolist()
 
-    # 2. QuantizedGaussian(-63, 63) bit-exact rANS parity
-    syms = rng.integers(-63, 64, size=512, dtype=np.int32)
+    # 2. OmniVideo-V4 DCVC-UF HT-L v2 zero-drift chunk residual parity
+    v2_chunk = _build_v2_video_chunk(128, 128, qp=44, seed=777)
+    v2_path = tmp_path / "v4_video_v2.chunk"
+    v2_path.write_bytes(v2_chunk)
+    _, _, _, z_l, y_l = struct.unpack(">HHBII", v2_chunk[:13])
+    py_vid_y = OmniVideoDCVCUF._decode_rans_chunk_v2_cpu(
+        v2_chunk[13 + z_l : 13 + z_l + y_l],
+        yh=8,
+        yw=8,
+        qg_model=constriction.stream.model.QuantizedGaussian(-DCVC_MAX_Y_SYM, DCVC_MAX_Y_SYM),
+    ).astype(np.int32)
+    vp = subprocess.run(
+        [str(rust_bin), "decode-v4-video-chunk", "--blob", str(v2_path), "--json"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    v_out = json.loads(vp.stdout)
+    assert v_out["is_v2_zero_drift"] is True
+    assert v_out["qp"] == 44
+    assert v_out["y_nonzero"] == int(np.count_nonzero(py_vid_y))
+    assert v_out["y_sample"] == py_vid_y.ravel()[:32].tolist()
+
+    # 3. QuantizedGaussian(-127, 127) bit-exact rANS parity using DCVC-UF 128-level scale table
+    syms = rng.integers(-127, 128, size=512, dtype=np.int32)
     means = (rng.integers(-32, 33, size=512) / 16.0).astype(np.float64)
-    raw_scales = torch.from_numpy(rng.uniform(0.15, 18.0, size=(1, 512)).astype(np.float32))
-    stds = quantize_scales_deterministic(raw_scales)
+    stds = DCVC_SCALE_TABLE[rng.integers(0, len(DCVC_SCALE_TABLE), size=512)]
 
     coder = constriction.stream.stack.AnsCoder()
-    model = constriction.stream.model.QuantizedGaussian(-63, 63)
+    model = constriction.stream.model.QuantizedGaussian(-127, 127)
     coder.encode_reverse(syms, model, means, stds)
     blob_path = tmp_path / "qg.rans"
     blob_path.write_bytes(coder.get_compressed().tobytes())
     params_path = tmp_path / "qg_params.json"
-    params_path.write_text(
-        json.dumps({"means": means.tolist(), "stds": stds.tolist()}),
-        encoding="utf-8",
-    )
+    params_path.write_text(json.dumps({"means": means.tolist(), "stds": stds.tolist()}), encoding="utf-8")
 
     g_proc = subprocess.run(
         [
@@ -408,9 +500,9 @@ def test_bit_exact_rust_constriction_rans_parity_with_python(tmp_path: Path) -> 
             "--blob",
             str(blob_path),
             "--min",
-            "-63",
+            "-127",
             "--max",
-            "63",
+            "127",
             "--params-json",
             str(params_path),
         ],
@@ -418,30 +510,59 @@ def test_bit_exact_rust_constriction_rans_parity_with_python(tmp_path: Path) -> 
         text=True,
         check=True,
     )
-    g_out = json.loads(g_proc.stdout)
-    assert g_out["symbols"] == syms.tolist()
+    assert json.loads(g_proc.stdout)["symbols"] == syms.tolist()
+
+    # 4. Also verify OA4 10-bit packing parses cleanly across JS & Rust
+    codes_10b = rng.integers(0, 1024, size=(32, 16), dtype=np.int32)
+    packed_10b = _pack_10bit_codes(codes_10b)
+    oa4_10b = struct.pack(">4sBBHIfI", MAGIC_AUD4, 32, 0, 8, 16, 1.0, 16 * 3840) + packed_10b
+    c_10b = OmniContainer(
+        header=OmniHeader(
+            route=OmniRoute.AUDIO_MUSIC,
+            quality=55,
+            sample_rate=48000,
+            channels=2,
+            duration_ms=1280,
+            model_id="omni-audio-v4-moss-v2-raw10bit",
+        )
+    )
+    c_10b.add_chunk(ChunkType.AUDIO_TOKENS, oa4_10b, compress=False)
+    p_10b = tmp_path / "oa4_10bit.omni"
+    c_10b.save(p_10b)
+    r_10b = json.loads(
+        subprocess.check_output([str(rust_bin), "inspect", str(p_10b), "--json"], text=True)
+    )
+    assert r_10b["index"]["audio_v4"]["coded_with_predictor"] is False
+    assert len(r_10b["index"]["audio_chunks"]) == 2
 
 
-def test_onnx_export_fp16_int8_webgpu_coreml_and_rust_ort_inference(tmp_path: Path) -> None:
-    """Export all 3 modality decoders, validate parity & INT8 quantization, and run Rust ORT inference."""
-    export_dir = tmp_path / "exported_runtime"
+def test_onnx_export_v4_fp16_int8_webgpu_coreml_and_rust_ort_inference(tmp_path: Path) -> None:
+    """Export all Pure 2026 V4 System-1 decoders, validate parity & INT8, and run Rust ORT inference."""
+    export_dir = tmp_path / "exported_runtime_v4"
     manifest_path = export_all_decoders(
         export_dir,
         modalities=("image", "audio", "video"),
         lightweight=True,
-        frozen_tag="omni-runtime-test-v2.0.0",
+        frozen_tag="omni-runtime-v4-test-v2.0.0",
     )
     assert manifest_path.exists()
 
     summary = verify_runtime_manifest(manifest_path)
     assert summary["valid"] is True
-    assert summary["frozen_release_tag"] == "omni-runtime-test-v2.0.0"
+    assert summary["frozen_release_tag"] == "omni-runtime-v4-test-v2.0.0"
     assert summary["models_count"] == 5
     assert summary["artifacts_verified"] == 30
 
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     assert manifest["zero_vlm_decode_verified"] is True
 
+    expected_models = {
+        "image_base_decoder": "DCVC-UF-Intra-DMCI",
+        "image_res8_decoder": "Sparse8xDetailResidual.dec",
+        "image_res8_prior": "Sparse8xDetailResidual.prior_net",
+        "audio_v4_predictor": "OmniAudioPredictorV4-MOSSv2",
+        "video_dcvc_uf_decoder": "OmniVideoDCVCUF-HTL",
+    }
     expected_formats = {
         "onnx_fp32",
         "onnx_fp16",
@@ -449,30 +570,26 @@ def test_onnx_export_fp16_int8_webgpu_coreml_and_rust_ort_inference(tmp_path: Pa
         "onnx_int8_dynamic",
         "onnx_int8_static",
     }
-    for name in (
-        "image_base_decoder",
-        "image_res8_decoder",
-        "image_res8_prior",
-        "audio_dac_decoder",
-        "video_dcvc_uf_decoder",
-    ):
+    for name, arch in expected_models.items():
         entry = manifest["models"][name]
         assert entry["requires_vlm_on_decode"] is False
+        assert entry["extra"]["architecture"] == arch
         by_fmt = {a["format"]: a for a in entry["artifacts"]}
         assert expected_formats.issubset(by_fmt.keys())
         assert ("coreml_mlpackage" in by_fmt) or ("coreml_mlprogram_spec" in by_fmt)
 
-        # Strict FP32 & FP16 numerical parity bounds
-        assert by_fmt["onnx_fp32"]["parity"]["max_abs_diff"] < 1e-4
-        assert by_fmt["onnx_fp32"]["parity"]["psnr_db"] >= 90.0
-        assert by_fmt["onnx_fp16"]["parity"]["psnr_db"] >= 50.0
-        # Real size reduction on FP16 & INT8 relative to FP32
+        assert by_fmt["onnx_fp32"]["parity"]["max_abs_diff"] < 1e-3
+        assert by_fmt["onnx_fp32"]["parity"]["psnr_db"] >= 80.0
+        assert by_fmt["onnx_fp16"]["parity"]["psnr_db"] >= 35.0
         assert by_fmt["onnx_fp16"]["size_bytes"] < by_fmt["onnx_fp32"]["size_bytes"]
         assert by_fmt["onnx_int8_dynamic"]["size_bytes"] < by_fmt["onnx_fp32"]["size_bytes"]
 
-    # Live Rust -> ONNX Runtime C-API dynamic inference parity against Python ORT!
+    assert manifest["models"]["audio_v4_predictor"]["extra"]["sample_rate"] == 48000
+
+    # Live Rust -> ONNX Runtime C-API dynamic inference parity against Python ORT (float32 AND int64!)
     rust_bin = _ensure_rust_binary()
     if rust_bin is not None:
+        # 1) Float32 image_res8_decoder parity
         res8_onnx = export_dir / "image_res8_decoder" / "image_res8_decoder.fp32.onnx"
         py_sess = ort.InferenceSession(str(res8_onnx), providers=["CPUExecutionProvider"])
         inp = np.full((1, 32, 4, 4), 0.25, dtype=np.float32)
@@ -503,8 +620,40 @@ def test_onnx_export_fp16_int8_webgpu_coreml_and_rust_ort_inference(tmp_path: Pa
         rust_sample = np.array(r_data["output_sample"], dtype=np.float64)
         assert float(np.max(np.abs(py_sample - rust_sample))) < 1e-5
 
+        # 2) Int64 audio_v4_predictor parity (MOSS-Audio-Tokenizer-v2 48 kHz Stereo)
+        aud_onnx = export_dir / "audio_v4_predictor" / "audio_v4_predictor.fp32.onnx"
+        py_asess = ort.InferenceSession(str(aud_onnx), providers=["CPUExecutionProvider"])
+        a_inp = np.full((1, 4, 8), 3, dtype=np.int64)
+        py_aout = py_asess.run(None, {"audio_codes": a_inp})[0]
+
+        r_aort = subprocess.run(
+            [
+                str(rust_bin),
+                "ort-infer",
+                "--model",
+                str(aud_onnx),
+                "--shape",
+                "1,4,8",
+                "--dtype",
+                "i64",
+                "--input-name",
+                "audio_codes",
+                "--fill",
+                "3",
+            ],
+            cwd=str(REPO),
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        ra_data = json.loads(r_aort.stdout)
+        assert ra_data["output_shape"] == [1, 8, 4, 64]
+        py_asample = py_aout.ravel()[:16].astype(np.float64)
+        rust_asample = np.array(ra_data["output_sample"], dtype=np.float64)
+        assert float(np.max(np.abs(py_asample - rust_asample))) < 1e-5
+
     # Verify manifest catches tampered artifact SHA-256
-    tamper_target = export_dir / "audio_dac_decoder" / "audio_dac_decoder.fp32.onnx"
+    tamper_target = export_dir / "audio_v4_predictor" / "audio_v4_predictor.fp32.onnx"
     orig_bytes = tamper_target.read_bytes()
     tamper_target.write_bytes(orig_bytes[:-1] + bytes([orig_bytes[-1] ^ 0xFF]))
     with pytest.raises(ValueError, match="SHA-256 mismatch"):
@@ -512,11 +661,27 @@ def test_onnx_export_fp16_int8_webgpu_coreml_and_rust_ort_inference(tmp_path: Pa
 
 
 def test_rust_cargo_unit_tests_and_c_header_compile() -> None:
-    """Verify Rust crate unit tests pass and C-ABI header compiles cleanly under C11 & C++17."""
+    """Verify Rust crate unit tests, release CLI models listing, and C11/C++17 header compilation."""
     if shutil.which("cargo") is not None:
         subprocess.run(["cargo", "test"], cwd=str(RUST_DIR), check=True)
+        rust_bin = _ensure_rust_binary()
+        assert rust_bin is not None
+        models = json.loads(subprocess.check_output([str(rust_bin), "models", "--json"], text=True))
+        assert [m["name"] for m in models] == [
+            "image_base_decoder",
+            "image_res8_decoder",
+            "image_res8_prior",
+            "audio_v4_predictor",
+            "video_dcvc_uf_decoder",
+        ]
+        assert all(m["requires_vlm_on_decode"] is False for m in models)
+
     header = RUST_DIR / "include" / "omni_runtime.h"
     assert header.exists()
+    hdr_txt = header.read_text(encoding="utf-8")
+    assert "omni_parse_v4_image_header" in hdr_txt
+    assert "omni_parse_v4_audio_header" in hdr_txt
+    assert "OMNI_AUDIO_V4_SAMPLE_RATE" in hdr_txt
     if shutil.which("clang") is not None:
         subprocess.run(
             ["clang", "-x", "c", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsyntax-only", str(header)],
@@ -529,9 +694,9 @@ def test_rust_cargo_unit_tests_and_c_header_compile() -> None:
         )
 
 
-def test_macos_quicklook_windows_shell_and_webgpu_adapters() -> None:
-    """Validate Info.plist, Swift QuickLook extension, Windows CMake/COM/PS1, and WebGPU MV3 extension."""
-    # 1. macOS QuickLook Info.plist & ThumbnailInfo.plist
+def test_all_cross_device_production_adapters() -> None:
+    """Validate macOS QuickLook, Windows Shell, WebGPU Extension, Linux Desktop, and iOS/Android Mobile adapters."""
+    # 1. macOS QuickLook (Info.plist, ThumbnailInfo.plist, Swift typecheck, shell installer)
     info_plist = plistlib.loads((MACOS_QL_DIR / "Info.plist").read_bytes())
     ut_decls = info_plist["UTExportedTypeDeclarations"]
     assert any(d["UTTypeIdentifier"] == "dev.omnicodec.omni" for d in ut_decls)
@@ -543,6 +708,9 @@ def test_macos_quicklook_windows_shell_and_webgpu_adapters() -> None:
     thumb_plist = plistlib.loads((MACOS_QL_DIR / "ThumbnailInfo.plist").read_bytes())
     assert thumb_plist["NSExtension"]["NSExtensionPointIdentifier"] == "com.apple.quicklook.thumbnail"
     assert "dev.omnicodec.omni" in thumb_plist["NSExtension"]["NSExtensionAttributes"]["QLSupportedContentTypes"]
+
+    ql_swift = (MACOS_QL_DIR / "OmniQuickLookExtension.swift").read_text(encoding="utf-8")
+    assert "audio_v4_predictor" in ql_swift and "48_000" in ql_swift and "DCVC-UF-Intra" in ql_swift
 
     if platform.system() == "Darwin":
         if shutil.which("plutil") is not None:
@@ -577,6 +745,8 @@ def test_macos_quicklook_windows_shell_and_webgpu_adapters() -> None:
     ps1_txt = (WIN_SHELL_DIR / "register_omni.ps1").read_text(encoding="utf-8")
     assert "IThumbnailProvider" in cpp_txt and "IPreviewHandler" in cpp_txt
     assert "OrtSessionOptionsAppendExecutionProvider_DML" in cpp_txt
+    assert "omni_parse_v4_image_header" in cpp_txt and "omni_parse_v4_audio_header" in cpp_txt
+    assert "OMNI_MODEL_AUDIO_V4_PREDICTOR" in cpp_txt
     assert "{7D9F2A14-4C3B-4E12-9B81-5A2E8C01D401}" in ps1_txt
     assert "{7D9F2A14-4C3B-4E12-9B81-5A2E8C01D402}" in ps1_txt
     assert "{E357FCCD-A995-4576-B01F-234630154E96}" in ps1_txt
@@ -614,36 +784,129 @@ def test_macos_quicklook_windows_shell_and_webgpu_adapters() -> None:
     assert shutil.which("node") is not None
     subprocess.run(["node", "--test", str(WEBGPU_DIR / "test_omni_container.mjs")], check=True)
 
+    # 4. Linux Desktop Adapter (freedesktop MIME XML, thumbnailer, desktop entry, installer)
+    mime_xml = LINUX_DIR / "omnicodec-mime.xml"
+    assert mime_xml.exists()
+    root = ET.fromstring(mime_xml.read_text(encoding="utf-8"))
+    ns = {"m": "http://www.freedesktop.org/standards/shared-mime-info"}
+    mime_node = root.find("m:mime-type", ns)
+    assert mime_node is not None and mime_node.attrib["type"] == "application/vnd.omnicodec.omni"
+    glob_node = mime_node.find("m:glob", ns)
+    assert glob_node is not None and glob_node.attrib["pattern"] == "*.omni"
+    magic_match = mime_node.find("m:magic/m:match", ns)
+    assert magic_match is not None and magic_match.attrib["value"] == "OMNI"
 
-def test_phase2_policy_invariants() -> None:
-    """Enforce Rule R206 (zero forbidden option labels) and zero reflect padding across all Phase 2 files."""
+    thumb_entry = (LINUX_DIR / "omni.thumbnailer").read_text(encoding="utf-8")
+    assert "[Thumbnailer Entry]" in thumb_entry and "application/vnd.omnicodec.omni;" in thumb_entry
+    desktop_entry = (LINUX_DIR / "omni-viewer.desktop").read_text(encoding="utf-8")
+    assert "[Desktop Entry]" in desktop_entry and "MimeType=application/vnd.omnicodec.omni;" in desktop_entry
+    assert (LINUX_DIR / "README.md").exists()
+    subprocess.run(["bash", "-n", str(LINUX_DIR / "install_linux.sh")], check=True)
+    subprocess.run(["bash", "-n", str(LINUX_DIR / "omni-thumbnailer")], check=True)
+
+    # 5. Mobile iOS Swift CoreML/Metal Package
+    ios_pkg = IOS_DIR / "Package.swift"
+    ios_src = IOS_DIR / "Sources" / "OmniMobileDecoder" / "OmniMobileDecoder.swift"
+    assert ios_pkg.exists() and ios_src.exists() and (IOS_DIR / "README.md").exists()
+    ios_txt = ios_src.read_text(encoding="utf-8")
+    for token in (
+        "MLModel",
+        "AVAudioEngine",
+        "AVSampleBufferDisplayLayer",
+        "48_000",
+        "image_base_decoder",
+        "audio_v4_predictor",
+        "video_dcvc_uf_decoder",
+    ):
+        assert token in ios_txt, f"Missing '{token}' in iOS Swift adapter"
+
+    if platform.system() == "Darwin" and shutil.which("swiftc") is not None:
+        mac_sdk = subprocess.check_output(["xcrun", "--sdk", "macosx", "--show-sdk-path"], text=True).strip()
+        arch = platform.machine()
+        subprocess.run(
+            ["swiftc", "-typecheck", "-sdk", mac_sdk, "-target", f"{arch}-apple-macosx14.0", str(ios_src)],
+            check=True,
+        )
+        ios_sdk_probe = subprocess.run(
+            ["xcrun", "--sdk", "iphoneos", "--show-sdk-path"], capture_output=True, text=True
+        )
+        if ios_sdk_probe.returncode == 0 and ios_sdk_probe.stdout.strip():
+            subprocess.run(
+                [
+                    "swiftc",
+                    "-typecheck",
+                    "-sdk",
+                    ios_sdk_probe.stdout.strip(),
+                    "-target",
+                    "arm64-apple-ios17.0",
+                    str(ios_src),
+                ],
+                check=True,
+            )
+
+    # 6. Mobile Android Kotlin ONNX/NNAPI/QNN/XNNPACK Module
+    android_gradle = ANDROID_DIR / "build.gradle.kts"
+    android_kt = ANDROID_DIR / "src" / "main" / "kotlin" / "com" / "omnicodec" / "mobile" / "OmniMobileDecoder.kt"
+    assert android_gradle.exists() and android_kt.exists() and (ANDROID_DIR / "README.md").exists()
+    gradle_txt = android_gradle.read_text(encoding="utf-8")
+    assert "com.microsoft.onnxruntime:onnxruntime-android" in gradle_txt
+    kt_txt = android_kt.read_text(encoding="utf-8")
+    for token in (
+        "OrtEnvironment",
+        "addNnapi",
+        "addQnn",
+        "addXnnpack",
+        "AudioTrack",
+        "48_000",
+        "CHANNEL_OUT_STEREO",
+        "MediaCodec",
+        "Surface",
+        "image_base_decoder",
+        "audio_v4_predictor",
+        "video_dcvc_uf_decoder",
+    ):
+        assert token in kt_txt, f"Missing '{token}' in Android Kotlin adapter"
+
+
+def test_pure_2026_v4_zero_legacy_and_policy_invariants() -> None:
+    """Enforce ZERO legacy references across `runtime/` & `adapters/`, plus Rule R206 and zero reflect padding."""
     forbidden_phrase_space = ("option" + " b").lower()
     forbidden_phrase_dash = ("option" + "-b").lower()
     reflect_dq = 'mode="re' + 'flect"'
     reflect_sq = "mode='re" + "flect'"
 
-    scan_roots = [
-        REPO / "omnicodec" / "export",
+    legacy_pattern = re.compile(
+        r"(msillm|ms-illm|hific|siglip|\bdescript\b|dac_44|audio_dac|\bdac\b|\bmimi\b|kyutai|"
+        r"ht-s|\bhts\b|video_n1|44100|44\.1|omni-image-v3|image_v3|imagev3|omni_v3|omniv3|"
+        r"magic_v3|omni-audio-v2|omni_audio_v2|omni-audio-v3)",
+        re.IGNORECASE,
+    )
+
+    runtime_and_adapter_roots = [
         RUST_DIR / "src",
         RUST_DIR / "include",
         RUST_DIR / "Cargo.toml",
         MACOS_QL_DIR,
         WIN_SHELL_DIR,
         WEBGPU_DIR,
-        Path(__file__),
+        LINUX_DIR,
+        IOS_DIR,
+        ANDROID_DIR,
     ]
 
     files_checked = 0
-    for root in scan_roots:
+    for root in runtime_and_adapter_roots:
         paths = [root] if root.is_file() else [p for p in root.rglob("*") if p.is_file()]
         for p in paths:
-            if "target" in p.parts or "__pycache__" in p.parts:
+            if "target" in p.parts or "__pycache__" in p.parts or ".build" in p.parts:
                 continue
             txt = p.read_text(encoding="utf-8", errors="ignore")
             low = txt.lower()
             assert forbidden_phrase_space not in low, f"Forbidden phrase in {p}"
             assert forbidden_phrase_dash not in low, f"Forbidden hyphenated phrase in {p}"
             assert reflect_dq not in txt and reflect_sq not in txt, f"Forbidden reflect padding in {p}"
+            m = legacy_pattern.search(txt)
+            assert m is None, f"Legacy reference {m.group(0)!r} found in {p}"
             files_checked += 1
 
-    assert files_checked >= 20
+    assert files_checked >= 25

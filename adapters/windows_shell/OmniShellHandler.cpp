@@ -1,12 +1,16 @@
 // OmniShellHandler.cpp
 // Production Windows Explorer Thumbnail Provider (IThumbnailProvider) + Preview Handler
-// (IPreviewHandler) for `.omni` files with DirectML GPU/NPU + ONNX Runtime acceleration.
+// (IPreviewHandler) for Pure 2026 V4 `.omni` files with DirectML GPU/NPU + ONNX Runtime acceleration.
 //
-// Zero Python / Zero PyTorch on end-user Windows machines:
+// Zero Python / Zero PyTorch / Zero VLM on decode on end-user Windows machines:
 //   - Parses .omni binary containers & verifies CRC-32 via native `omni_runtime.h` (Rust C-ABI).
-//   - Accelerates exported ONNX decoders via ONNX Runtime DirectML Execution Provider
-//     (DX12 GPU/NPU: NVIDIA, AMD, Intel Arc, Qualcomm Snapdragon X), falling back cleanly to CPU EP.
+//   - Accelerates exported Pure 2026 V4 System-1 ONNX decoders via ONNX Runtime DirectML EP
+//     (DX12 GPU/NPU: NVIDIA, AMD, Intel Arc, Qualcomm Snapdragon X), falling back cleanly to CPU EP:
+//       * Image (`OMV4`): Microsoft CVPR 2026 `DCVC-UF-Intra` (`image_base_decoder`) + `image_res8_decoder` + `image_res8_prior`
+//       * Audio (`OA4\x01`): April 2026 `MOSS-Audio-Tokenizer-v2` (48 kHz Native Stereo, 12.5 Hz, 32-layer RLFQ, `audio_v4_predictor`)
+//       * Video: Microsoft CVPR 2026 `DCVC-UF HT-L` (120.54M, `video_dcvc_uf_decoder`, ~2s GOP streaming seek)
 
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -17,6 +21,29 @@
 
 namespace omnicodec::shell {
 
+struct V4DecoderDescriptor {
+    const char *model_name;
+    const char *modality;
+    const char *architecture;
+};
+
+static constexpr std::array<V4DecoderDescriptor, 5> kV4System1Decoders = {{
+    {OMNI_MODEL_IMAGE_BASE_DECODER, "image", "DCVC-UF-Intra-DMCI"},
+    {OMNI_MODEL_IMAGE_RES8_DECODER, "image", "Sparse8xDetailResidual.dec"},
+    {OMNI_MODEL_IMAGE_RES8_PRIOR,   "image", "Sparse8xDetailResidual.prior_net"},
+    {OMNI_MODEL_AUDIO_V4_PREDICTOR, "audio", "OmniAudioPredictorV4-MOSSv2"},
+    {OMNI_MODEL_VIDEO_DCVC_DECODER, "video", "OmniVideoDCVCUF-HTL"},
+}};
+
+inline const char *select_v4_decoder_for_modality(const std::string &media_type) {
+    for (const auto &d : kV4System1Decoders) {
+        if (media_type == d.modality) {
+            return d.model_name;
+        }
+    }
+    return OMNI_MODEL_IMAGE_BASE_DECODER;
+}
+
 // Portable minimal JSON string/integer extractor for OmniHeader JSON returned by omni_runtime.
 struct ParsedOmniMeta {
     std::string route_name = "UNKNOWN";
@@ -26,8 +53,13 @@ struct ParsedOmniMeta {
     int64_t height = 0;
     int64_t duration_ms = 0;
     int64_t sample_rate = 0;
+    int64_t channels = 0;
     int64_t quality = 50;
     int64_t original_size_bytes = 0;
+    bool has_v4_image = false;
+    uint8_t v4_image_qp = 0;
+    bool has_v4_audio = false;
+    uint8_t v4_audio_codebooks = 0;
 };
 
 static std::string extract_json_string(const std::string &json, const char *key) {
@@ -78,6 +110,7 @@ inline ParsedOmniMeta parse_header_json(const std::string &json) {
     m.height = extract_json_int(json, "height");
     m.duration_ms = extract_json_int(json, "duration_ms");
     m.sample_rate = extract_json_int(json, "sample_rate");
+    m.channels = extract_json_int(json, "channels");
     m.quality = extract_json_int(json, "quality");
     m.original_size_bytes = extract_json_int(json, "original_size_bytes");
     return m;
@@ -93,9 +126,9 @@ inline void render_bgra_card(
     // Modality accent color (B, G, R)
     uint8_t acc_b = 250, acc_g = 138, acc_r = 61; // image: cobalt blue
     if (meta.media_type == "audio") {
-        acc_b = 148; acc_g = 184; acc_r = 41;     // audio: emerald
+        acc_b = 148; acc_g = 184; acc_r = 41;     // audio: emerald (48 kHz Stereo MOSS-v2)
     } else if (meta.media_type == "video") {
-        acc_b = 64; acc_g = 108; acc_r = 242;     // video: vermilion
+        acc_b = 64; acc_g = 108; acc_r = 242;     // video: vermilion (DCVC-UF HT-L)
     }
 
     const uint32_t stripe_h = (h / 14 > 4) ? (h / 14) : 4;
@@ -120,7 +153,7 @@ inline void render_bgra_card(
         }
     }
 
-    // Audio waveform bars or video play triangle glyph
+    // Audio stereo waveform bars for OmniAudio-V4
     if (meta.media_type == "audio" && w >= 32 && h >= 32) {
         const uint32_t bars = 12;
         const uint32_t pad_x = w / 8;
@@ -175,7 +208,7 @@ static HINSTANCE g_hInstance = nullptr;
 
 namespace {
 
-/// Optional ONNX Runtime + DirectML GPU/NPU session helper for full neural decoding on Windows.
+/// Optional ONNX Runtime + DirectML GPU/NPU session helper for Pure 2026 V4 decoding on Windows.
 class DirectMLRuntime {
 public:
     static bool ConfigureDirectML(void *session_options_ptr) {
@@ -237,6 +270,19 @@ static bool LoadMetaFromHandle(OmniHandle *h, omnicodec::shell::ParsedOmniMeta &
     }
     meta_out = omnicodec::shell::parse_header_json(std::string(json_cstr));
     omni_free_string(json_cstr);
+
+    OmniV4ImageHeader img4 = {};
+    if (omni_parse_v4_image_header(h, &img4) == OMNI_OK) {
+        meta_out.has_v4_image = true;
+        meta_out.v4_image_qp = img4.qp;
+    }
+    OmniAudioV4Header aud4 = {};
+    if (omni_parse_v4_audio_header(h, &aud4) == OMNI_OK) {
+        meta_out.has_v4_audio = true;
+        meta_out.v4_audio_codebooks = aud4.n_codebooks;
+        meta_out.sample_rate = static_cast<int64_t>(aud4.sample_rate);
+        meta_out.channels = static_cast<int64_t>(aud4.channels);
+    }
     return true;
 }
 
@@ -463,16 +509,24 @@ public:
 
 private:
     std::wstring BuildSummaryText() const {
-        std::string s = "OmniCodec (.omni) Native Preview\r\n";
+        std::string s = "OmniCodec V4 (.omni) Native Preview\r\n";
         s += "Media: " + meta_.media_type + " (" + meta_.route_name + ")\r\n";
         if (meta_.width > 0 && meta_.height > 0) {
             s += "Dimensions: " + std::to_string(meta_.width) + " x " + std::to_string(meta_.height) + "\r\n";
         }
+        if (meta_.has_v4_image) {
+            s += "Codec: OmniImage-V4 DCVC-UF-Intra (QP=" + std::to_string(meta_.v4_image_qp) + ")\r\n";
+        }
+        if (meta_.has_v4_audio) {
+            s += "Audio: OmniAudio-V4 MOSS-v2 " + std::to_string(meta_.sample_rate) + " Hz Stereo (" +
+                 std::to_string(meta_.v4_audio_codebooks) + "-layer RLFQ)\r\n";
+        }
         if (meta_.duration_ms > 0) {
             s += "Duration: " + std::to_string(meta_.duration_ms) + " ms\r\n";
         }
+        s += "Decoder: " + std::string(omnicodec::shell::select_v4_decoder_for_modality(meta_.media_type)) + "\r\n";
         s += "Model: " + meta_.model_id + "\r\n";
-        s += "CRC-32: Verified\r\n";
+        s += "CRC-32: Verified (Zero-VLM System-1 Decode)\r\n";
         s += "Acceleration: DirectML GPU/NPU (ONNX Runtime)\r\n";
         return std::wstring(s.begin(), s.end());
     }

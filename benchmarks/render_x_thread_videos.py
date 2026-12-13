@@ -6,7 +6,7 @@
   03_head_to_head_vs_all_codecs.mp4  ~55 s  quality-matched JPEG/WebP/AVIF, MP3/Opus, H.264/H.265
 
 Honesty law: every size and every decoded image / audio / video on screen comes from actually running omnicodec
-(newest A100 weights, frozen in demo_stocks/viral_media/work/model_snapshot) and real Pillow / ffmpeg
+(newest V4 frontier weights, frozen in demo_stocks/viral_media/work/model_snapshot) and real Pillow / ffmpeg
 (libmp3lame, libopus, libx264, libx265) on the free stock media listed in SOURCES.
 
   .venv/bin/python benchmarks/render_x_thread_videos.py --stage all
@@ -39,7 +39,7 @@ from scipy.ndimage import minimum_filter1d, uniform_filter1d
 REPO = Path(__file__).resolve().parents[1]
 MEDIA = REPO / "demo_stocks" / "viral_media"
 RAW, IMG, AUD, VID, WORK = (MEDIA / d for d in ("raw", "images", "audio", "video", "work"))
-SNAPSHOT = WORK / "model_snapshot"  # clone of models/ holding the newest trained A100 checkpoints
+SNAPSHOT = WORK / "model_snapshot"  # clone of models/ holding the newest trained V4 checkpoints
 CALIB = WORK / "calib"
 OUT_DIR = REPO / "x_demo_videos"
 VERIFY_DIR = Path("/tmp/verify_x_demos")

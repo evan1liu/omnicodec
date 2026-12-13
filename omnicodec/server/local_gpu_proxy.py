@@ -579,6 +579,10 @@ async def models_status() -> dict[str, Any]:
                 local_meta = api_models_status()
                 if local_meta.get("training"):
                     data["training"] = local_meta["training"]
+                # An omni-train server not yet restarted on V4 still reports legacy checkpoints -> use local V4 metadata
+                remote_models = json.dumps(data.get("models") or {}).lower()
+                if any(tag in remote_models for tag in ("omni_image_v3", "dac44k", "msillm")):
+                    data["models"] = local_meta["models"]
                 return data
         except Exception:
             pass

@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>OmniCodec (.omni) — Zero-Server WebGPU Player</title>
+  <title>OmniCodec V4 (.omni) — Zero-Server WebGPU Player</title>
   <style>
     :root {
       --bg: #0b0f17;
@@ -93,8 +93,8 @@
       <div class="brand">
         <span class="dot"></span>
         <div>
-          <h1>OmniCodec WebGPU Player</h1>
-          <p>100% Client-Side `.omni` Container Parser · WebGPU/WASM · Web Audio · MSE</p>
+          <h1>OmniCodec V4 WebGPU Player</h1>
+          <p>100% Client-Side Pure 2026 V4 · DCVC-UF-Intra · 48 kHz Stereo MOSS-v2 · DCVC-UF HT-L</p>
         </div>
       </div>
       <div class="pills">
@@ -105,8 +105,8 @@
 
     <label id="dropzone" class="dropzone">
       <input id="file-input" type="file" accept=".omni,application/vnd.omnicodec.omni" />
-      <div style="font-size:15px;font-weight:600;">Drop any <code>.omni</code> photo, audio, or video file here</div>
-      <div style="font-size:12px;color:var(--muted);margin-top:4px;">Zero server uploads — CRC-32 verification, Zstd/MessagePack decoding, and chunk/GOP seeking run locally in your browser.</div>
+      <div style="font-size:15px;font-weight:600;">Drop any <code>.omni</code> photo, 48 kHz stereo audio, or video file here</div>
+      <div style="font-size:12px;color:var(--muted);margin-top:4px;">Zero server uploads &amp; zero VLM on decode — CRC-32 verification, Zstd/MessagePack decoding, and chunk/GOP seeking run locally in your browser.</div>
       <span class="btn">Choose .omni File</span>
     </label>
 
@@ -187,11 +187,13 @@
       document.getElementById("m-route").textContent = `${h.media_type.toUpperCase()} · ${h.route_name}`;
       document.getElementById("m-ratio").textContent =
         c.compressionRatio > 0 ? `${c.compressionRatio}x (${fmtBytes(c.totalBytes)})` : fmtBytes(c.totalBytes);
+      const sr = c.audioV4?.sampleRate || h.sample_rate;
+      const ch = c.audioV4?.channels || h.channels;
       document.getElementById("m-dims").textContent =
         h.width > 0
           ? `${h.width}×${h.height}${h.fps ? ` @ ${h.fps.toFixed(1)}fps` : ""}`
-          : h.sample_rate > 0
-            ? `${h.sample_rate} Hz · ${h.channels}ch`
+          : sr > 0
+            ? `${sr} Hz · ${ch}ch Stereo`
             : "—";
       document.getElementById("m-parse").textContent = `${loaded.parseMs} ms (client-side)`;
 
@@ -209,16 +211,20 @@
           `Model: ${h.model_id || "unknown"}`,
           `Format: ${h.original_format || "n/a"} | Quality: Q${h.quality}`,
         ];
-        if (c.imageV3) {
+        if (c.imageV4) {
           lines.push(
-            `OmniImage-V3 ('O3'): ${c.imageV3.origW}x${c.imageV3.origH} | gain=${c.imageV3.gainBytes}B z=${c.imageV3.zBytes}B y=${c.imageV3.yBytes}B res8=${c.imageV3.res8Bytes}B`
+            `OmniImage-V4 ('OMV4', DCVC-UF-Intra): ${c.imageV4.origW}x${c.imageV4.origH} QP=${c.imageV4.qp} | gain=${c.imageV4.gainBytes}B z=${c.imageV4.zBytes}B y=${c.imageV4.yBytes}B res8=${c.imageV4.res8Bytes}B`
           );
         }
-        if (c.audioChunks.length > 0) {
-          lines.push(`Audio Streaming Index: ${c.audioChunks.length} seekable rANS chunks ready for Web Audio API`);
+        if (c.audioV4) {
+          lines.push(
+            `OmniAudio-V4 ('OA4\\x01', MOSS-v2): ${c.audioV4.sampleRate} Hz ${c.audioV4.channels}ch Stereo | ${c.audioV4.nCodebooks}-layer RLFQ | ${c.audioChunks.length} seekable 12.5 Hz windows`
+          );
         }
         if (c.videoGops.length > 0) {
-          lines.push(`Video DCVC-UF Index: ${c.videoGops.length} seekable GOPs ready for WebGPU + MSE`);
+          lines.push(
+            `OmniVideo-V4 (DCVC-UF HT-L): ${c.videoGops.length} seekable GOPs ready for WebGPU + MSE`
+          );
         }
         placeholder.textContent = lines.join("\n");
       }
@@ -240,10 +246,10 @@
 
       chunkTbody.innerHTML = c.chunks
         .map(
-          (ch) =>
-            `<tr><td>#${ch.index}</td><td><code>${ch.chunkTypeName}</code></td><td>${
-              ch.compressed ? "Zstd" : "Raw"
-            }</td><td>${ch.payloadOffset}</td><td>${fmtBytes(ch.payloadLen)}</td></tr>`
+          (chItem) =>
+            `<tr><td>#${chItem.index}</td><td><code>${chItem.chunkTypeName}</code></td><td>${
+              chItem.compressed ? "Zstd" : "Raw"
+            }</td><td>${chItem.payloadOffset}</td><td>${fmtBytes(chItem.payloadLen)}</td></tr>`
         )
         .join("");
     }

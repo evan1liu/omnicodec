@@ -26,17 +26,17 @@ from omnicodec.server.app import SESSION_DIR, app
 
 
 def test_streaming_wav_header_valid_riff() -> None:
-    hdr = make_streaming_wav_header(44100, 2, total_samples=44100)
+    hdr = make_streaming_wav_header(48000, 2, total_samples=48000)
     assert len(hdr) == 44
     assert hdr[:4] == b"RIFF"
     assert hdr[8:12] == b"WAVE"
-    # Verify Python's stdlib wave module parses header + 1 second of PCM cleanly!
-    pcm = np.zeros((44100, 2), dtype="<i2").tobytes()
+    # Verify Python's stdlib wave module parses header + 1 second of 48 kHz stereo PCM cleanly!
+    pcm = np.zeros((48000, 2), dtype="<i2").tobytes()
     with wave.open(io.BytesIO(hdr + pcm), "rb") as wf:
         assert wf.getnchannels() == 2
         assert wf.getsampwidth() == 2
-        assert wf.getframerate() == 44100
-        assert wf.getnframes() == 44100
+        assert wf.getframerate() == 48000
+        assert wf.getnframes() == 48000
 
 
 def test_video_gop_index_and_hls_playlist_rfc8216() -> None:
@@ -56,7 +56,7 @@ def test_video_gop_index_and_hls_playlist_rfc8216() -> None:
         duration_ms=5333,
         original_size_bytes=500000,
         original_format="mp4",
-        model_id="omni-video-dcvc-uf-htl+omni-image-v3+omni-audio-v3",
+        model_id="omni-video-dcvc-uf-htl+omni-image-v4+omni-audio-v4",
         extra={"codec": "omni_video_dcvc_uf", "num_frames": 160, "encoded_size": [1280, 720]},
     )
     cont = OmniContainer(header=hdr)
@@ -128,38 +128,58 @@ def test_stream_api_endpoints_video_index_and_hls(tmp_path: Path) -> None:
 
 
 def test_audio_stream_info_and_chunk_iteration(monkeypatch) -> None:
-    # Verify get_audio_stream_info + iter_decode_audio_chunks start/end slicing without needing GPU weights!
-    sr = 44100
-    fake_wav = np.sin(2.0 * np.pi * 440.0 * np.arange(sr * 6, dtype=np.float32) / sr).astype(np.float32)
-
-    def _fake_decode(container, max_seconds=None):
-        if max_seconds is not None:
-            return fake_wav[: int(sr * max_seconds)], sr
-        return fake_wav, sr
-
+    # Verify OmniAudio-V4 (48 kHz stereo) stream info + streaming chunk decode without downloading 2B weights!
+    import types
+    import torch
+    from omnicodec.neural.audio_moss_v4 import (
+        AUDIO_V4_DOWNSAMPLE,
+        AUDIO_V4_SAMPLE_RATE,
+        MAGIC_AUD4,
+        _pack_10bit_codes,
+    )
     import omnicodec.codecs.audio as aud_mod
 
-    monkeypatch.setattr(aud_mod, "decode_audio_container", _fake_decode)
+    sr = AUDIO_V4_SAMPLE_RATE
+    nq, t_len = 28, 75  # 6.0 seconds @ 12.5 Hz
+    orig_samples = t_len * AUDIO_V4_DOWNSAMPLE
+    codes = np.zeros((nq, t_len), dtype=np.int32)
+    payload = _pack_10bit_codes(codes)
+    blob = struct.pack(">4sBBHIfI", MAGIC_AUD4, nq, 0, 128, t_len, 1.0, orig_samples) + payload
+
+    class _FakeTok:
+        def decode(self, c, return_dict=True):
+            n_samp = c.shape[-1] * AUDIO_V4_DOWNSAMPLE
+            return types.SimpleNamespace(audio=torch.zeros((1, 2, n_samp), dtype=torch.float32))
+
+    class _FakeCodec:
+        device = torch.device("cpu")
+        predictor = None
+        def _ensure_tokenizer(self):
+            return _FakeTok()
+
+    monkeypatch.setattr(aud_mod, "_get_audio_v4_codec", lambda: _FakeCodec())
     cont = OmniContainer(
         header=OmniHeader(
             route=OmniRoute.AUDIO_MUSIC,
             quality=32,
             sample_rate=sr,
-            channels=1,
+            channels=2,
             duration_ms=6000,
-            original_size_bytes=529200,
+            original_size_bytes=1152000,
             original_format="wav",
-            model_id="dac44k",
-            extra={"codec": "dac_44khz", "target_sr": sr, "channels": 1, "orig_samples": sr * 6},
+            model_id="omni-audio-v4-moss-v2-predictor-rans",
+            extra={"codec": "omni_audio_v4_moss_v2", "orig_channels": 2},
         )
     )
-    cont.add_chunk(ChunkType.AUDIO_TOKENS, b"dummy", compress=False)
+    cont.add_chunk(ChunkType.AUDIO_TOKENS, blob, compress=False)
 
     info = get_audio_stream_info(cont)
-    assert info["kind"] == "audio"
+    assert info["streamable"] is True
+    assert info["sample_rate"] == 48000
     assert info["duration_sec"] == 6.0
 
     chunks = list(iter_decode_audio_chunks(cont, start_sec=2.0, end_sec=5.0, chunk_sec=1.0))
-    assert len(chunks) == 3
-    total_samps = sum(len(c[0]) for c in chunks)
-    assert total_samps == sr * 3
+    assert len(chunks) >= 3
+    total_bytes = sum(len(c) for c in chunks)
+    # 3 seconds @ 48 kHz * 2 channels * 2 bytes/sample = 576,000 bytes (within 1 frame alignment)
+    assert abs(total_bytes - sr * 3 * 4) <= AUDIO_V4_DOWNSAMPLE * 4

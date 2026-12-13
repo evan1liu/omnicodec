@@ -32,7 +32,8 @@ from omnicodec.neural.image_dcvc_uf import (
     find_dcvc_intra_base_checkpoint,
     find_omni_image_v4_checkpoint,
 )
-from training.train_image_v3_dual import (
+from training.datasets_open_world import (
+    RandomCropPhotoDataset,
     _edge_grad,
     _worst_patch_minimax_loss,
     _worst_tile_psnr_pil,
@@ -40,7 +41,6 @@ from training.train_image_v3_dual import (
     distill_deepgaze_teacher,
     ensure_open_world_datasets,
 )
-from training.train_photo_v2_e2e import RandomCropPhotoDataset
 
 OUT_CKPT = Path("models/omni_image_v4_dcvc.pt")
 
@@ -179,7 +179,7 @@ def train_omni_image_v4(
     print(f">>> OmniImage-V4 System 1 trainable params: {s1_params:.2f}M (+ frozen Dec-2026 Qwen4 Vision 446.6M encoder-only!)", flush=True)
 
     full_train, kodak_val, ui_val, zeroshot_val = ensure_open_world_datasets()
-    ds = RandomCropPhotoDataset(full_train, crop=crop_size)
+    ds = RandomCropPhotoDataset(full_train, crop_size=crop_size)
     loader = DataLoader(ds, batch_size=batch_size, shuffle=True, num_workers=6, pin_memory=True, drop_last=True)
 
     # Distill or load DeepGazeIIE -> Qwen4 (1152-dim) human eye-tracking fixation teacher!

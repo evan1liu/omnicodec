@@ -1,12 +1,12 @@
 cmake_minimum_required(VERSION 3.20)
-project(OmniShellHandler VERSION 0.2.0 LANGUAGES CXX)
+project(OmniShellHandler VERSION 0.4.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-option(OMNI_ENABLE_DIRECTML "Enable ONNX Runtime DirectML GPU/NPU Execution Provider on Windows" ON)
-set(OMNI_RUNTIME_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../runtime/rust_decoder" CACHE PATH "Path to OmniCodec Rust runtime")
+option(OMNI_ENABLE_DIRECTML "Enable ONNX Runtime DirectML GPU/NPU Execution Provider for Pure 2026 V4 decoders on Windows" ON)
+set(OMNI_RUNTIME_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../runtime/rust_decoder" CACHE PATH "Path to OmniCodec V4 Rust runtime")
 set(ONNXRUNTIME_ROOT "" CACHE PATH "Optional root path containing include/ and lib/ for ONNX Runtime DirectML")
 
 add_library(OmniShellHandler SHARED
@@ -55,7 +55,7 @@ if(WIN32)
             if(ORT_LIB)
                 target_compile_definitions(OmniShellHandler PRIVATE OMNI_ENABLE_DIRECTML=1)
                 target_link_libraries(OmniShellHandler PRIVATE "${ORT_LIB}" d3d12 dxgi)
-                message(STATUS "DirectML + ONNX Runtime enabled: ${ORT_LIB}")
+                message(STATUS "DirectML + ONNX Runtime V4 enabled: ${ORT_LIB}")
             endif()
         else()
             message(STATUS "Set -DONNXRUNTIME_ROOT=<path-to-Microsoft.ML.OnnxRuntime.DirectML> to link DirectML GPU/NPU acceleration.")

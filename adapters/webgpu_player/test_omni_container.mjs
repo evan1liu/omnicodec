@@ -1,10 +1,11 @@
 /**
- * test_omni_container.mjs — Node.js unit test suite verifying:
+ * test_omni_container.mjs — Node.js unit test suite verifying Pure 2026 V4 WebGPU Runtime:
  *   1. IEEE CRC-32 bit-exactness
  *   2. Pure-JS RFC 8878 Zstandard decompression (Raw, RLE, 1-stream & 4-stream Huffman + FSE)
  *   3. Pure-JS MessagePack decoding across all primitive & nested types
- *   4. `.omni` binary container parsing, CRC corruption rejection, Image V3 header,
- *      Audio rANS chunk seeking, and Video DCVC-UF GOP seeking.
+ *   4. `.omni` binary container parsing, CRC corruption rejection, OmniImage-V4 (`OMV4`) header,
+ *      OmniAudio-V4 (`OA4\x01`, 48 kHz Stereo MOSS-v2) window seeking & 10-bit unpacking,
+ *      and OmniVideo-V4 (`DCVC-UF HT-L` v2 zero-drift chunks) GOP seeking.
  */
 
 import test from "node:test";
@@ -12,15 +13,19 @@ import assert from "node:assert/strict";
 import zlib from "node:zlib";
 
 import {
+  AUDIO_V4_SAMPLE_RATE,
   ChunkCompression,
   ChunkType,
   OmniRoute,
+  VIDEO_V2_ZERO_DRIFT_FLAG,
   crc32,
-  decodeMsgPack,
   decompressZstd,
+  parseAudioV4Stream,
   parseOmniContainer,
-  parseV3BitstreamHeader,
+  parseV4BitstreamHeader,
+  parseVideoChunkV2Header,
 } from "./omni_container.js";
+import { V4_DECODER_MODELS, unpackAudioV410BitCodes } from "./omni_webgpu_player.js";
 
 test("IEEE CRC-32 matches standard RFC check value", () => {
   const bytes = new TextEncoder().encode("123456789");
@@ -30,8 +35,8 @@ test("IEEE CRC-32 matches standard RFC check value", () => {
 test("Pure-JS RFC 8878 Zstd decompressor matches native Node zlib.zstdCompressSync across small, medium, and large payloads", () => {
   const cases = [
     new Uint8Array(0),
-    new TextEncoder().encode("short omni header"),
-    new Uint8Array(4096).fill(0x42), // RLE block
+    new TextEncoder().encode("short omni v4 header"),
+    new Uint8Array(4096).fill(0x42),
     new TextEncoder().encode(
       JSON.stringify({
         route: 12,
@@ -40,14 +45,13 @@ test("Pure-JS RFC 8878 Zstd decompressor matches native Node zlib.zstdCompressSy
         quality: 50,
         w: 1920,
         h: 1080,
-        model: "omni-image-v3-dual-system-rans",
+        model: "omni-image-v4-dcvc-uf-qwen4-rans",
         extra: { tags: Array.from({ length: 40 }, (_, i) => `layer_${i}_metadata_entry`) },
       })
     ),
-    // Large structured payload triggering 4-stream Huffman + multi-sequence FSE + repeat offsets
     (() => {
       const out = new Uint8Array(48 * 1024);
-      const phrase = new TextEncoder().encode("OmniCodec-Unified-Neural-Media-Codec-Zstd-RFC8878-Test-");
+      const phrase = new TextEncoder().encode("OmniCodec-V4-Unified-Neural-Media-Codec-Zstd-RFC8878-Test-");
       let seed = 0x12345678;
       for (let i = 0; i < out.length; i++) {
         if ((i % 97) < phrase.length) {
@@ -68,7 +72,6 @@ test("Pure-JS RFC 8878 Zstd decompressor matches native Node zlib.zstdCompressSy
   }
 });
 
-// Minimal MessagePack encoder helper for self-contained Node tests
 function encodeMsgPackMap(entries) {
   const parts = [];
   const pushU8 = (v) => parts.push(Uint8Array.of(v & 0xff));
@@ -144,24 +147,28 @@ function buildTestOmni(headerObj, chunkList) {
   return full;
 }
 
-test("MessagePack decoder & Image V3 .omni container parsing + CRC rejection", () => {
-  // Build synthetic OmniImage-V3 ('O3') bitstream header + payload
-  const v3 = new Uint8Array(26 + 4 + 8 + 12 + 1 + 0);
-  v3[0] = 0x4f; v3[1] = 0x33; // "O3"
-  const dv = new DataView(v3.buffer);
-  dv.setUint16(2, 113, false);
-  dv.setUint16(4, 67, false);
-  dv.setUint32(6, 4, false);
-  dv.setUint32(10, 8, false);
-  dv.setUint32(14, 12, false);
-  dv.setUint32(18, 1, false);
-  dv.setUint32(22, 0, false);
+test("OmniImage-V4 ('OMV4', DCVC-UF-Intra) .omni container parsing + CRC rejection", () => {
+  // 27-byte OMV4 header (>4sBHHBBIIII) + gain(4) + z(8) + y(12) + res8(6)
+  const v4 = new Uint8Array(27 + 4 + 8 + 12 + 6);
+  v4.set(new TextEncoder().encode("OMV4"), 0);
+  v4[4] = 1; // FORMAT_V4
+  const dv = new DataView(v4.buffer);
+  dv.setUint16(5, 113, false); // origH
+  dv.setUint16(7, 67, false);  // origW
+  v4[9] = 38;                  // QP
+  v4[10] = 0x01;               // has_res8 = true, uniform_gain = false
+  dv.setUint32(11, 4, false);  // gain_bytes
+  dv.setUint32(15, 8, false);  // z_bytes
+  dv.setUint32(19, 12, false); // y_bytes
+  dv.setUint32(23, 6, false);  // res8_bytes
 
-  const parsedV3 = parseV3BitstreamHeader(v3);
-  assert.equal(parsedV3.origH, 113);
-  assert.equal(parsedV3.origW, 67);
-  assert.equal(parsedV3.paddedH, 128);
-  assert.equal(parsedV3.paddedW, 128);
+  const parsedV4 = parseV4BitstreamHeader(v4);
+  assert.equal(parsedV4.origH, 113);
+  assert.equal(parsedV4.origW, 67);
+  assert.equal(parsedV4.paddedH, 128);
+  assert.equal(parsedV4.paddedW, 128);
+  assert.equal(parsedV4.qp, 38);
+  assert.equal(parsedV4.hasRes8, true);
 
   const rawOmni = buildTestOmni(
     {
@@ -177,80 +184,107 @@ test("MessagePack decoder & Image V3 .omni container parsing + CRC rejection", (
       dur: 0,
       orig_sz: 50000,
       orig_fmt: ".png",
-      model: "omni-image-v3-dual-system-rans",
-      extra: { pure_neural_v3: true },
+      model: "omni-image-v4-dcvc-uf-qwen4-rans",
+      extra: { pure_neural_v4: true, codec: "omni_image_v4_dcvc_uf_intra" },
     },
-    [{ type: ChunkType.BASE_SCAFFOLD, data: v3, compress: false }]
+    [{ type: ChunkType.BASE_SCAFFOLD, data: v4, compress: false }]
   );
 
   const container = parseOmniContainer(rawOmni);
   assert.equal(container.header.width, 67);
   assert.equal(container.header.height, 113);
-  assert.equal(container.imageV3.origW, 67);
-  assert.deepEqual(container.readChunk(0), v3);
+  assert.equal(container.imageV4.origW, 67);
+  assert.equal(container.imageV4.qp, 38);
+  assert.deepEqual(container.readChunk(0), v4);
 
-  // Flip 1 bit -> CRC mismatch MUST throw
   const bad = rawOmni.slice();
   bad[15] ^= 0x01;
   assert.throws(() => parseOmniContainer(bad), /CRC32 mismatch/);
 });
 
-test("Audio rANS chunked container parsing and timestamp seeking", () => {
-  // Build 3 audio chunks of 861 frames each (~10 seconds per chunk at 44100 Hz, hop=512)
-  const chunkParts = [];
-  const header4 = new Uint8Array(4);
-  new DataView(header4.buffer).setUint32(0, 3, false);
-  chunkParts.push(header4);
-  for (let i = 0; i < 3; i++) {
-    const sub = new Uint8Array(9 + 16);
-    sub[0] = 18; // num_q
-    const sdv = new DataView(sub.buffer);
-    sdv.setUint32(1, 861, false); // t_total frames (~9996 ms)
-    sdv.setUint32(5, 512, false); // chunk_frames
-    const lenBuf = new Uint8Array(4);
-    new DataView(lenBuf.buffer).setUint32(0, sub.length, false);
-    chunkParts.push(lenBuf, sub);
+test("OmniAudio-V4 ('OA4\\x01', 48 kHz Stereo MOSS-v2) parsing, seeking, and 10-bit token unpacking", () => {
+  // 20-byte OA4\x01 header (>4sBBHIfI) + 3 predictor rANS windows (128 frames each @ 12.5 Hz = 10.24s/window)
+  const chunkLen = 24;
+  const oa4 = new Uint8Array(20 + 2 + 3 * (4 + chunkLen));
+  oa4.set([0x4f, 0x41, 0x34, 0x01], 0);
+  oa4[4] = 32; // 32-layer RLFQ
+  oa4[5] = 1;  // coded_with_predictor = true
+  const dv = new DataView(oa4.buffer);
+  dv.setUint16(6, 128, false);            // window_frames
+  dv.setUint32(8, 350, false);            // total_frames_12_5hz (28.0s)
+  dv.setFloat32(12, 1.0, false);          // headroom scale
+  dv.setUint32(16, 48000 * 28, false);    // orig_samples_48k
+  dv.setUint16(20, 3, false);             // n_chunks
+  let off = 22;
+  for (let ci = 0; ci < 3; ci++) {
+    dv.setUint32(off, chunkLen, false);
+    off += 4;
+    oa4.fill(ci + 1, off, off + chunkLen);
+    off += chunkLen;
   }
-  const totalLen = chunkParts.reduce((a, b) => a + b.length, 0);
-  const audioBlob = new Uint8Array(totalLen);
-  let off = 0;
-  for (const p of chunkParts) { audioBlob.set(p, off); off += p.length; }
+
+  const parsed = parseAudioV4Stream(oa4);
+  assert.equal(parsed.header.sampleRate, AUDIO_V4_SAMPLE_RATE);
+  assert.equal(parsed.header.channels, 2);
+  assert.equal(parsed.header.nCodebooks, 32);
+  assert.equal(parsed.chunks.length, 3);
 
   const rawOmni = buildTestOmni(
     {
       route: OmniRoute.AUDIO_MUSIC,
       media_type: "audio",
       route_name: "AUDIO_MUSIC",
-      quality: 50,
+      quality: 55,
       w: 0,
       h: 0,
       fps: 0,
-      sr: 44100,
-      ch: 1,
-      dur: 30000,
-      orig_sz: 2646000,
+      sr: 48000,
+      ch: 2,
+      dur: 28000,
+      orig_sz: 48000 * 28 * 4,
       orig_fmt: ".wav",
-      model: "descript/dac_44khz+OmniAudioPrior-rANS",
-      extra: { entropy_coder: "omni_audio_v2_rans", stereo: false },
+      model: "omni-audio-v4-moss-v2-predictor-rans",
+      extra: { codec: "omni_audio_v4_moss_v2", n_q: 32 },
     },
-    [{ type: ChunkType.AUDIO_TOKENS, data: audioBlob, compress: false }]
+    [{ type: ChunkType.AUDIO_TOKENS, data: oa4, compress: false }]
   );
 
   const c = parseOmniContainer(rawOmni);
+  assert.equal(c.audioV4.sampleRate, 48000);
   assert.equal(c.audioChunks.length, 3);
   assert.equal(c.seekMs(0).subIndex, 0);
   assert.equal(c.seekMs(12500).subIndex, 1);
-  assert.equal(c.seekMs(25000).subIndex, 2);
+  assert.equal(c.seekMs(24000).subIndex, 2);
+
+  // Verify 10-bit packing round-trip for 4 tokens: [513, 1023, 7, 256]
+  const p40 = 513n | (1023n << 10n) | (7n << 20n) | (256n << 30n);
+  const packed = Uint8Array.from([0, 8, 16, 24, 32].map((s) => Number((p40 >> BigInt(s)) & 0xffn)));
+  assert.deepEqual(Array.from(unpackAudioV410BitCodes(packed, 2, 2)), [513, 1023, 7, 256]);
+  assert.equal(V4_DECODER_MODELS.AUDIO_V4_PREDICTOR, "audio_v4_predictor");
 });
 
-test("Video DCVC-UF multi-GOP container parsing and GOP seeking", () => {
-  // 2 GOPs at 25 fps, each 1 I-frame + 3 chunks * 8 P-frames = 25 frames = 1000 ms/GOP
+test("OmniVideo-V4 (DCVC-UF HT-L + v2 zero-drift chunks) multi-GOP parsing and GOP seeking", () => {
+  const makeV2Chunk = (qp) => {
+    const ch = new Uint8Array(13 + 8 + 12);
+    const dv = new DataView(ch.buffer);
+    dv.setUint16(0, 192, false);
+    dv.setUint16(2, 320, false);
+    ch[4] = qp | VIDEO_V2_ZERO_DRIFT_FLAG;
+    dv.setUint32(5, 8, false);
+    dv.setUint32(9, 12, false);
+    return ch;
+  };
+  const chHdr = parseVideoChunkV2Header(makeV2Chunk(46));
+  assert.equal(chHdr.isV2ZeroDrift, true);
+  assert.equal(chHdr.qp, 46);
+
   const videoPayload = encodeMsgPackMap({
     ew: 320,
     eh: 192,
+    qp: 46,
     gops: [
-      { i_frame: new Uint8Array(64), chunks: [new Uint8Array(32), new Uint8Array(30), new Uint8Array(28)], resets: [false, false, false], valids: [8, 8, 8] },
-      { i_frame: new Uint8Array(70), chunks: [new Uint8Array(35), new Uint8Array(31), new Uint8Array(29)], resets: [false, false, false], valids: [8, 8, 8] },
+      { i_frame: new Uint8Array(64), chunks: [makeV2Chunk(46), makeV2Chunk(46), makeV2Chunk(46)], resets: [false, false, false], valids: [8, 8, 8] },
+      { i_frame: new Uint8Array(70), chunks: [makeV2Chunk(46), makeV2Chunk(46), makeV2Chunk(46)], resets: [false, false, false], valids: [8, 8, 8] },
     ],
   });
 
@@ -268,14 +302,15 @@ test("Video DCVC-UF multi-GOP container parsing and GOP seeking", () => {
       dur: 2000,
       orig_sz: 900000,
       orig_fmt: ".mp4",
-      model: "omni-video-dcvc-uf",
-      extra: { codec: "omni_video_dcvc_uf" },
+      model: "omni-video-dcvc-uf-htl+omni-image-v4+omni-audio-v4",
+      extra: { codec: "omni_video_dcvc_uf", model_structure: "htl" },
     },
     [{ type: ChunkType.VIDEO_BASE_STREAM, data: videoPayload, compress: false }]
   );
 
   const c = parseOmniContainer(rawOmni);
   assert.equal(c.videoGops.length, 2);
+  assert.equal(c.videoGops[0].v2ZeroDriftChunks, 3);
   assert.deepEqual(c.videoEncodedSize, [320, 192]);
   const s0 = c.seekMs(400);
   assert.equal(s0.subIndex, 0);

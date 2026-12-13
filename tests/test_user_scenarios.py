@@ -6,6 +6,7 @@ import io
 from pathlib import Path
 
 import numpy as np
+import pytest
 import torch
 from fastapi.testclient import TestClient
 from PIL import Image, ImageDraw, ImageFilter
@@ -13,11 +14,19 @@ from PIL import Image, ImageDraw, ImageFilter
 from omnicodec.container import OmniRoute
 from omnicodec.engine import compress_file, decompress_file, load_image_rgb_clean
 from omnicodec.metrics import compute_lpips, compute_psnr, compute_ssim
-from omnicodec.neural.video_n1 import OmniVideoN1
+from omnicodec.neural.image_dcvc_uf import (
+    find_dcvc_intra_base_checkpoint,
+    find_omni_image_v4_checkpoint,
+)
+from omnicodec.neural.video_dcvc_uf import HT_FRAME_DELAY, OmniVideoDCVCUF
 from omnicodec.router import route_audio
 from omnicodec.server.app import app
 
 
+_HAS_IMG_V4 = (find_omni_image_v4_checkpoint() is not None) or (find_dcvc_intra_base_checkpoint() is not None)
+
+
+@pytest.mark.skipif(not _HAS_IMG_V4, reason="Requires local OmniImage-V4 checkpoint")
 def test_dark_mode_email_and_apple_weather_unified_neural(tmp_path: Path) -> None:
     """Real screenshots & hybrid frosted-glass UI route cleanly through ONE unified neural image codec."""
     em = Image.new("RGB", (960, 1280), (15, 16, 19))
@@ -80,16 +89,17 @@ def test_studio_special_filename_and_min_size_and_stage2_audio(tmp_path: Path) -
     ImageDraw.Draw(im).rounded_rectangle((32, 32, 224, 224), radius=32, fill=(52, 211, 153))
     buf = io.BytesIO()
     im.save(buf, format="PNG")
-    r1 = client.post(
-        "/api/compress",
-        files={"file": ("Screenshot #1 (2026) 测试.png", buf.getvalue(), "image/png")},
-        data={"include_preview": "false"},
-    )
-    assert r1.status_code == 200, r1.text
-    d1 = r1.json()
-    dl = client.get(d1["download_url"])
-    assert dl.status_code == 200
-    assert dl.content.startswith(b"OMNI")
+    if _HAS_IMG_V4:
+        r1 = client.post(
+            "/api/compress",
+            files={"file": ("Screenshot #1 (2026) 测试.png", buf.getvalue(), "image/png")},
+            data={"include_preview": "false"},
+        )
+        assert r1.status_code == 200, r1.text
+        d1 = r1.json()
+        dl = client.get(d1["download_url"])
+        assert dl.status_code == 200
+        assert dl.content.startswith(b"OMNI")
 
     a1 = Image.new("RGB", (1, 1), (10, 20, 30))
     assert compute_ssim(a1, a1) >= 0.99
@@ -97,7 +107,7 @@ def test_studio_special_filename_and_min_size_and_stage2_audio(tmp_path: Path) -
 
 
 def test_short_80ms_audio_unified_and_16bit_clean_load(tmp_path: Path) -> None:
-    sr = 44100
+    sr = 48000
     wav = 0.4 * np.sin(2 * np.pi * 440.0 * np.linspace(0, 0.08, int(sr * 0.08), dtype=np.float32))
     dec = route_audio(wav, sr)
     assert dec.route == OmniRoute.AUDIO_MUSIC
@@ -110,14 +120,16 @@ def test_short_80ms_audio_unified_and_16bit_clean_load(tmp_path: Path) -> None:
     assert int(arr8.min()) < 10 and int(arr8.max()) > 245 and int(np.median(arr8)) < 200
 
 
-def test_video_n1_bit_exact_roundtrip() -> None:
-    m = OmniVideoN1().cpu().float().eval()
-    ref = torch.rand(1, 3, 128, 192)
-    cur = (ref + 0.04 * torch.randn_like(ref)).clamp(0, 1)
-    blob, x_enc, f_enc = m.compress_p_frame(cur, ref)
-    x_dec, f_dec = m.decompress_p_frame(blob, ref)
-    assert float((x_enc - x_dec).abs().max().item()) < 1e-5
-    assert float((f_enc - f_dec).abs().max().item()) < 1e-5
+def test_video_htl_zero_drift_roundtrip() -> None:
+    torch.manual_seed(5)
+    m = OmniVideoDCVCUF("htl").cpu().float().eval()
+    kf = torch.rand(1, 3, 64, 64)
+    frames = [(kf + 0.02 * i * torch.randn_like(kf)).clamp(0, 1) for i in range(1, HT_FRAME_DELAY + 1)]
+    m.set_keyframe_rgb(kf)
+    blob, enc_rec = m.compress_chunk(frames, qp=44)
+    m.set_keyframe_rgb(kf)
+    dec_rec = m.decompress_chunk(blob)
+    assert max(float((a - b).abs().max().item()) for a, b in zip(enc_rec, dec_rec)) < 1e-5
 
 
 def test_public_studio_safari_picker_and_zero_dev_clutter() -> None:
@@ -140,30 +152,16 @@ def test_public_studio_safari_picker_and_zero_dev_clutter() -> None:
         assert dev_tok not in html, f"Public Studio index.html must not contain dev panel token: {dev_tok}"
 
 
-def test_audio_v2_checkpoint_gate_and_local_ab_toggle(tmp_path: Path, monkeypatch) -> None:
-    """Verify Audio v2 metrics gate parses JSON cleanly (zero silent NameError) and Studio uses zero-download local Originals."""
-    import json
-    from omnicodec.codecs import audio as audio_mod
+def test_audio_v4_predictor_discovery_and_local_ab_toggle(tmp_path: Path, monkeypatch) -> None:
+    """Verify OmniAudio-V4 predictor discovery works cleanly and Studio uses zero-download local Originals."""
+    from omnicodec.neural.audio_moss_v4 import find_audio_v4_predictor_checkpoint
 
     monkeypatch.chdir(tmp_path)
     mdir = tmp_path / "models"
     mdir.mkdir()
-    ckpt = mdir / "omni_audio_v2_dac44k.pt"
-    ckpt.write_bytes(b"\x00" * 21_000_000)
-    mp = mdir / "omni_audio_v2_dac44k.metrics.json"
-    mp.write_text(json.dumps({
-        "epoch": 22, "real_rans_kbps": 14.4, "log_spec_l1": 0.0229, "si_sdr_db": 14.77,
-        "baseline": {"si_sdr_db": 13.91, "log_spec_l1": 0.0229},
-    }), encoding="utf-8")
-    assert audio_mod._find_audio_v2_checkpoint() == Path("models/omni_audio_v2_dac44k.pt")
-
-    # Degraded checkpoint must be rejected by the 99%-indistinguishable clarity floor
-    mp.write_text(json.dumps({
-        "epoch": 1, "real_rans_kbps": 14.0, "log_spec_l1": 0.0229, "si_sdr_db": 11.0,
-        "baseline": {"si_sdr_db": 13.91, "log_spec_l1": 0.0229},
-    }), encoding="utf-8")
-    res_bad = audio_mod._find_audio_v2_checkpoint()
-    assert res_bad is None or res_bad.resolve() != ckpt.resolve()
+    ckpt = mdir / "omni_audio_v4_predictor.pt"
+    ckpt.write_bytes(b"\x00" * 12_000_000)
+    assert find_audio_v4_predictor_checkpoint() == Path("models/omni_audio_v4_predictor.pt")
 
     repo_root = Path(__file__).resolve().parents[1]
     html = (repo_root / "omnicodec/server/static/index.html").read_text(encoding="utf-8")

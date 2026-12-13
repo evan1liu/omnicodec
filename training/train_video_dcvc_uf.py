@@ -1,24 +1,25 @@
-"""Stage 3: Perceptual Fine-Tuning of Pretrained MIT-Licensed Microsoft DCVC-UF (HT-S, CVPR 2026).
+"""Stage 3: Perceptual Fine-Tuning of OmniVideo-V4 — Microsoft CVPR 2026 DCVC-UF HT-L (120.54M).
 
-Architecture & Strategy (Rule R195 + R196 + R197):
-  - Starts from official pretrained MIT `cvpr2026_video_hts.pth.tar` (81.16M params, -31.6% BD-rate
-    vs H.266/VVC, -58.8% on video conferencing, 8-frame joint spatiotemporal chunks, 64 QPs).
-  - Accepts OmniImage-V3 keyframes directly as starting reference (`pixel_unshuffle(kf, 8)`).
-  - Immediately validates & saves Pass 0 fp16 checkpoint (`models/omni_video_dcvc_uf.pt`, ~162 MB)
-    so Studio serves real 81M DCVC-UF video immediately!
-  - Fine-tunes end-to-end across our true developed-country everyday video corpus (`train_cache_video_v2/`):
+Architecture & Strategy (Equal Paused-Frame Fix eliminating Issue #167):
+  - Starts from official pretrained MIT `cvpr2026_video_htl.pth.tar` (120.54M params, 8-frame joint
+    spatiotemporal chunks, native 64-level continuous QP quality dial, Universal Zero-Drift Rust rANS).
+  - Accepts `OmniImage-V4` keyframes directly as starting reference (`pixel_unshuffle(kf, 8)`),
+    paired with `OmniAudio-V4` 48 kHz native stereo soundtracks.
+  - Immediately validates & saves Pass 0 fp16 checkpoint (`models/omni_video_dcvc_uf.pt`)
+    so Studio serves real 120.54M DCVC-UF HT-L video immediately.
+  - Fine-tunes end-to-end across our broad open-world everyday video corpus (`train_cache_video_v2/`):
       * Everyday YouTube / tutorials / vlogs / gaming (`llava_youtube_everyday`)
       * Everyday handheld phone / Ego4D (`llava_handheld_everyday`)
       * Real Chrome / mobile app screen recordings (`real_screen_recordings`)
       * Everyday Pexels & Vimeo-90k motion clips
-  - Perceptual Loss (Zero category routers / zero synthetic edge patches):
-      1. Native 64-QP Multi-Rate R-D Anchor (`lambda(qp) * mse_8 + bpp_chunk`) across qp in [20..58]
+  - 2025-2026 Human Perceptual Loss (Zero category routers / zero synthetic edge patches):
+      1. Equal Paused-Frame 64-QP Multi-Rate R-D + Worst-Frame Minimax Anchor (eliminates Issue #167)
       2. True 8-Frame 30 fps ColorVideoVDP Spatiotemporal Human JND Loss (flicker + motion blur + detail)
-      3. System 2 SigLIP-2 Semantic Feature Anchor (preserves text, faces, UI icons, objects)
-      4. Top-5% Worst 32x32 Patch Minimax Loss (keeps tiny UI fonts & sharp edges crisp)
-  - Rule R197: ALWAYS saves the newest checkpoint every epoch (`models/omni_video_dcvc_uf.pt` +
+      3. Dec-2026 Alibaba Qwen4 3D Vision Tower (`System2Qwen4Vision`) Spatiotemporal Semantic Anchor
+      4. Paused-Frame Human Artifact Judge (`TOPIQ-FR-PIPAL`) + Top-5% Worst 32x32 Patch Minimax Loss
+  - Always saves the newest checkpoint every epoch (`models/omni_video_dcvc_uf.pt` +
     `.metrics.json` with exact `epoch`) AND keeps `models/omni_video_dcvc_uf.best.pt` backup.
-  - Rule R187: Shared 75% monthly Colab CU budget guard (`1,810 CUs` soft-stop / `1,869 CUs` cap).
+  - Shared 75% monthly Colab CU budget guard (`1,810 CUs` soft-stop / `1,869 CUs` cap).
 """
 
 from __future__ import annotations
@@ -44,55 +45,53 @@ from omnicodec.neural.video_dcvc_uf import (
     OmniVideoDCVCUF,
     quality_to_dcvc_qp,
 )
-from training.train_video_n1 import VIDEO_CACHE_DIR, prepare_video_corpus
+from omnicodec.neural.vision_qwen4 import System2Qwen4Vision
+from training.datasets_open_world import (
+    MAX_SAFE_CU,
+    VIDEO_CACHE_DIR,
+    check_cu_budget_ok,
+    prepare_video_corpus,
+)
 
 OUT_CKPT = Path("models/omni_video_dcvc_uf.pt")
-BUDGET_FILE = Path(".cu_budget.json")
-MAX_SAFE_CU_SPENT = 1810.0
-
-HF_DCVC_UF_HTS_URL = (
+HF_DCVC_UF_HTL_URL = (
     "https://huggingface.co/LittleYang0531/DCVC-family/resolve/main/"
-    "DCVC-UF/checkpoints/cvpr2026_video_hts.pth.tar"
+    "DCVC-UF/checkpoints/cvpr2026_video_htl.pth.tar"
 )
 HF_WEIGHTS_REPO = "evan1liu/omnicodec-weights"
 
 
-def _spent_cus() -> float:
-    try:
-        if BUDGET_FILE.exists():
-            return float(json.loads(BUDGET_FILE.read_text()).get("compute_spent_units", 0.0))
-    except Exception:
-        pass
-    return 0.0
-
-
 def ensure_pretrained_dcvc_uf(model_structure: str = "htl") -> Path:
-    """Locate or download official MIT Microsoft DCVC-UF (`htl` 120.5M flagship or `hts` 81.2M) weights."""
-    fn = "cvpr2026_video_htl.pth.tar" if model_structure == "htl" else "cvpr2026_video_hts.pth.tar"
-    min_sz = 400_000_000 if model_structure == "htl" else 200_000_000
+    """Locate or download official MIT Microsoft CVPR 2026 DCVC-UF HT-L (120.54M flagship) weights."""
+    if model_structure != "htl":
+        raise ValueError(f"OmniVideo-V4 supports strictly 'htl' (120.54M flagship); got {model_structure!r}")
+    fn = "cvpr2026_video_htl.pth.tar"
+    min_sz = 400_000_000
     candidates = [
+        Path(f"models/base_weights/{fn}"),
+        Path(f"models/{fn}"),
         Path(f"/tmp/dcvc_eval/DCVC-UF/checkpoints/{fn}"),
         Path(f"/workspace/dcvc_probe/{fn}"),
-        Path(f"models/{fn}"),
         Path.home() / ".cache" / "omnicodec" / fn,
     ]
     for p in candidates:
         if p.exists() and p.stat().st_size > min_sz:
             return p
-    dst = Path.home() / ".cache" / "omnicodec" / fn
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    if model_structure == "htl":
+    try:
         from huggingface_hub import hf_hub_download
 
         print(f">>> Downloading official MIT Microsoft DCVC-UF HT-L (120.54M, 482 MB) from {HF_WEIGHTS_REPO}...", flush=True)
         src = hf_hub_download(HF_WEIGHTS_REPO, f"base_weights/{fn}")
         return Path(src)
-    print(f">>> Downloading MIT pretrained DCVC-UF (HT-S, CVPR 2026, 325 MB) -> {dst}...", flush=True)
-    tmp = dst.with_suffix(".tmp")
-    urllib.request.urlretrieve(HF_DCVC_UF_HTS_URL, tmp)
-    tmp.replace(dst)
-    print(f">>> Downloaded {dst} ({dst.stat().st_size / 1e6:.1f} MB)", flush=True)
-    return dst
+    except Exception:
+        dst = Path.home() / ".cache" / "omnicodec" / fn
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        print(f">>> Downloading official MIT DCVC-UF HT-L (120.54M) from DCVC-family mirror -> {dst}...", flush=True)
+        tmp = dst.with_suffix(".tmp")
+        urllib.request.urlretrieve(HF_DCVC_UF_HTL_URL, tmp)
+        tmp.replace(dst)
+        print(f">>> Downloaded {dst} ({dst.stat().st_size / 1e6:.1f} MB)", flush=True)
+        return dst
 
 
 def _worst_patch_32_loss(x: torch.Tensor, x_hat: torch.Tensor, top_frac: float = 0.05) -> torch.Tensor:
@@ -270,8 +269,8 @@ def evaluate_dcvc_uf_on_stocks(
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--model-structure", type=str, default="htl", choices=["htl", "hts"])
+    ap = argparse.ArgumentParser(description="Train OmniVideo-V4 (Microsoft CVPR 2026 DCVC-UF HT-L + Dec-2026 Qwen4 3D Vision)")
+    ap.add_argument("--model-structure", type=str, default="htl", choices=["htl"])
     ap.add_argument("--epochs", type=int, default=32)
     ap.add_argument("--steps-per-epoch", type=int, default=1800)
     ap.add_argument("--batch-size", type=int, default=4)
@@ -287,22 +286,22 @@ def main() -> None:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     # 1. Load official MIT Microsoft DCVC-UF HT-L (120.54M flagship) or resume matching checkpoint
-    model = OmniVideoDCVCUF(args.model_structure).to(device)
+    model = OmniVideoDCVCUF("htl").to(device)
     start_ep = 1
     resumed_ok = False
     if args.resume and OUT_CKPT.exists():
         ck = torch.load(str(OUT_CKPT), map_location="cpu", weights_only=False)
-        ck_struct = str((ck.get("config") or {}).get("model_structure", "hts")).lower()
-        if ck_struct == args.model_structure:
-            print(f">>> Resuming OmniVideo-UF ({args.model_structure.upper()}) from {OUT_CKPT}...", flush=True)
+        ck_struct = str((ck.get("config") or {}).get("model_structure", "htl")).lower()
+        if ck_struct == "htl":
+            print(f">>> Resuming OmniVideo-V4 (HT-L) from {OUT_CKPT}...", flush=True)
             model.load_state_dict({k: v.float() for k, v in ck["state_dict"].items()}, strict=True)
             start_ep = int((ck.get("extra") or {}).get("epoch", 0)) + 1
             resumed_ok = True
         else:
-            print(f">>> Existing checkpoint is {ck_struct.upper()}; starting fresh from official MIT {args.model_structure.upper()}!", flush=True)
+            print(f">>> Existing checkpoint is {ck_struct.upper()}; starting fresh from official MIT HT-L!", flush=True)
     if not resumed_ok:
-        pre_p = ensure_pretrained_dcvc_uf(args.model_structure)
-        print(f">>> Loading official MIT pretrained DCVC-UF ({args.model_structure.upper()}) from {pre_p}...", flush=True)
+        pre_p = ensure_pretrained_dcvc_uf("htl")
+        print(f">>> Loading official MIT pretrained DCVC-UF (HT-L) from {pre_p}...", flush=True)
         model.load_pretrained_microsoft(pre_p)
     model.set_use_ckpt(True)
 
@@ -344,8 +343,6 @@ def main() -> None:
     # 4. Initialize Dec-2026 Qwen4 3D Vision Tower as System 2 Spatiotemporal Semantic Anchor!
     qwen4_s2 = None
     try:
-        from omnicodec.neural.omni_image_v3 import System2Qwen4Vision
-
         qwen4_s2 = System2Qwen4Vision(max_patches=1024).to(device)
         qwen4_s2._ensure_loaded(device)
         print(">>> Enabled Dec-2026 Qwen4 3D Vision Tower (446.6M) as System 2 Video Semantic Anchor!", flush=True)
@@ -383,9 +380,7 @@ def main() -> None:
     t_start = time.perf_counter()
 
     for ep in range(start_ep, args.epochs + 1):
-        spent = _spent_cus()
-        if spent >= MAX_SAFE_CU_SPENT:
-            print(f">>> [75% BUDGET GUARD] Spent {spent:.1f} >= {MAX_SAFE_CU_SPENT:.0f} CUs — stopping cleanly!", flush=True)
+        if not check_cu_budget_ok(MAX_SAFE_CU):
             break
 
         model.train()

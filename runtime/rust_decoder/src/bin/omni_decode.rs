@@ -1,12 +1,14 @@
-//! Standalone Native OmniCodec CLI (`omni_decode`) — zero Python, zero PyTorch required.
+//! Standalone Native OmniCodec V4 CLI (`omni_decode`) — zero Python, zero PyTorch, zero VLM on decode.
 //!
 //! Commands:
 //!   omni_decode inspect <file.omni> [--json]
 //!   omni_decode seek <file.omni> --ms <timestamp_ms> [--json]
 //!   omni_decode extract-chunk <file.omni> --index <idx> -o <out_path>
-//!   omni_decode decode-v3-masks <file.omni> [--json]
+//!   omni_decode decode-v4-image <file.omni> [--json]
+//!   omni_decode decode-v4-video-chunk --blob <path> [--json]
 //!   omni_decode rans-decode-gaussian --blob <path> --min <i32> --max <i32> --params-json <path>
-//!   omni_decode ort-infer --model <path.onnx> --shape <d0,d1,...> [--dylib <path>] [--input-name <name>] [--fill <f32>]
+//!   omni_decode ort-infer --model <path.onnx> --shape <d0,d1,...> [--dtype f32|i64] [--dylib <path>] [--input-name <name>] [--fill <val>]
+//!   omni_decode models [--json]
 
 use std::env;
 use std::fs;
@@ -14,21 +16,25 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use omni_runtime::{
-    decode_quantized_gaussian_rans, decode_v3_binary_mask, decode_v3_gain_map,
-    run_onnx_f32_inference, ChunkType, OmniContainer,
+    decode_quantized_gaussian_rans, decode_v4_gain_map, decode_zd_image_tensor_rans,
+    decode_zd_video_v2_y_rans, parse_video_chunk_v2_header, run_onnx_f32_inference,
+    run_onnx_i64_inference, ChunkType, OmniContainer, DMCI_CH_Y, INTRA_MAX_R8_SYM,
+    INTRA_MAX_Y_SYM, RES8_CHANNELS, V4_DECODER_MODELS,
 };
 use serde_json::json;
 
 fn usage() {
     eprintln!(
-        "omni_decode v{} — Native Rust OmniCodec (.omni) Runtime CLI\n\n\
+        "omni_decode v{} — Native Rust OmniCodec V4 (.omni) Runtime CLI\n\n\
          USAGE:\n\
            omni_decode inspect <file.omni> [--json]\n\
            omni_decode seek <file.omni> --ms <ms> [--json]\n\
            omni_decode extract-chunk <file.omni> --index <idx> -o <out_file>\n\
-           omni_decode decode-v3-masks <file.omni> [--json]\n\
+           omni_decode decode-v4-image <file.omni> [--json]\n\
+           omni_decode decode-v4-video-chunk --blob <path> [--json]\n\
            omni_decode rans-decode-gaussian --blob <path> --min <i32> --max <i32> --params-json <path>\n\
-           omni_decode ort-infer --model <file.onnx> --shape <1,32,4,4> [--dylib <path>] [--input-name <name>] [--fill <f32>]",
+           omni_decode ort-infer --model <file.onnx> --shape <1,32,4,4> [--dtype f32|i64] [--dylib <path>] [--input-name <name>] [--fill <val>]\n\
+           omni_decode models [--json]",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -39,6 +45,17 @@ fn arg_val(args: &[String], flag: &str) -> Option<String> {
 
 fn has_flag(args: &[String], flag: &str) -> bool {
     args.iter().any(|a| a == flag)
+}
+
+fn cmd_models(args: &[String]) -> Result<(), String> {
+    if has_flag(args, "--json") {
+        println!("{}", serde_json::to_string_pretty(&V4_DECODER_MODELS).unwrap());
+    } else {
+        for m in V4_DECODER_MODELS {
+            println!("{} ({}) -> {} [vlm_on_decode={}]", m.name, m.modality, m.architecture, m.requires_vlm_on_decode);
+        }
+    }
+    Ok(())
 }
 
 fn cmd_inspect(args: &[String]) -> Result<(), String> {
@@ -56,12 +73,14 @@ fn cmd_inspect(args: &[String]) -> Result<(), String> {
         println!("{}", serde_json::to_string_pretty(&payload).unwrap());
     } else {
         println!(
-            "OmniCodec {} | route={} ({}) | {}x{} | {} ms | {} chunks | {} B ({:.2}x)",
+            "OmniCodec {} | route={} ({}) | {}x{} | {} Hz {}ch | {} ms | {} chunks | {} B ({:.2}x)",
             c.header.model_id,
             c.header.route_name,
             c.header.media_type,
             c.header.width,
             c.header.height,
+            c.header.sample_rate,
+            c.header.channels,
             c.header.duration_ms,
             c.chunk_count(),
             c.index.total_bytes,
@@ -100,41 +119,92 @@ fn cmd_extract_chunk(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_decode_v3_masks(args: &[String]) -> Result<(), String> {
+fn cmd_decode_v4_image(args: &[String]) -> Result<(), String> {
     let path = args.first().ok_or("Missing <file.omni> path")?;
     let c = OmniContainer::from_file(path).map_err(|e| e.to_string())?;
-    let v3 = c
+    let v4 = c
         .index
-        .image_v3
+        .image_v4
         .as_ref()
-        .ok_or("Container does not contain an OmniImage-V3 ('O3') bitstream")?;
+        .ok_or("Container does not contain an OmniImage-V4 ('OMV4') bitstream")?;
     let blob = c
         .get_chunk(ChunkType::BaseScaffold)
         .map_err(|e| e.to_string())?
         .ok_or("Missing BASE_SCAFFOLD chunk")?;
 
-    let h16 = (v3.padded_h / 16) as usize;
-    let w16 = (v3.padded_w / 16) as usize;
-    let h8 = (v3.padded_h / 8) as usize;
-    let w8 = (v3.padded_w / 8) as usize;
+    let h16 = (v4.padded_h / 16) as usize;
+    let w16 = (v4.padded_w / 16) as usize;
+    let h8 = (v4.padded_h / 8) as usize;
+    let w8 = (v4.padded_w / 8) as usize;
 
-    let g_slice = &blob[v3.gain_offset..v3.gain_offset + v3.gain_bytes as usize];
-    let m_slice = &blob[v3.res8_mask_offset..v3.res8_mask_offset + v3.res8_mask_bytes as usize];
+    let gain_idx = if v4.uniform_gain || v4.gain_bytes == 0 {
+        vec![2usize; h16 * w16]
+    } else {
+        let g_slice = &blob[v4.gain_offset..v4.gain_offset + v4.gain_bytes as usize];
+        decode_v4_gain_map(g_slice, h16, w16).map_err(|e| e.to_string())?
+    };
 
-    let gain_idx = decode_v3_gain_map(g_slice, h16, w16).map_err(|e| e.to_string())?;
-    let res8_mask = decode_v3_binary_mask(m_slice, h8, w8).map_err(|e| e.to_string())?;
-    let active_blocks = res8_mask.iter().filter(|&&b| b).count();
+    let y_slice = &blob[v4.y_offset..v4.y_offset + v4.y_bytes as usize];
+    let y_syms = decode_zd_image_tensor_rans(y_slice, DMCI_CH_Y, h16, w16, INTRA_MAX_Y_SYM)
+        .map_err(|e| e.to_string())?;
+    let y_nonzero = y_syms.iter().filter(|&&v| v != 0).count();
+
+    let (res8_nonzero, res8_sample): (usize, Vec<i32>) = if v4.has_res8 && v4.res8_bytes > 0 {
+        let r8_slice = &blob[v4.res8_offset..v4.res8_offset + v4.res8_bytes as usize];
+        let r8_syms = decode_zd_image_tensor_rans(r8_slice, RES8_CHANNELS, h8, w8, INTRA_MAX_R8_SYM)
+            .map_err(|e| e.to_string())?;
+        let nz = r8_syms.iter().filter(|&&v| v != 0).count();
+        (nz, r8_syms.iter().take(16).copied().collect())
+    } else {
+        (0, Vec::new())
+    };
 
     let out = json!({
-        "orig_h": v3.orig_h,
-        "orig_w": v3.orig_w,
+        "format_v4": v4.format_v4,
+        "orig_h": v4.orig_h,
+        "orig_w": v4.orig_w,
+        "qp": v4.qp,
+        "flags": v4.flags,
+        "has_res8": v4.has_res8,
+        "uniform_gain": v4.uniform_gain,
         "h16": h16,
         "w16": w16,
         "h8": h8,
         "w8": w8,
         "gain_idx": gain_idx,
-        "res8_mask": res8_mask,
-        "active_res8_blocks": active_blocks,
+        "y_total": y_syms.len(),
+        "y_nonzero": y_nonzero,
+        "y_sample": y_syms.iter().take(32).copied().collect::<Vec<i32>>(),
+        "res8_nonzero": res8_nonzero,
+        "res8_sample": res8_sample,
+    });
+    println!("{}", serde_json::to_string(&out).unwrap());
+    Ok(())
+}
+
+fn cmd_decode_v4_video_chunk(args: &[String]) -> Result<(), String> {
+    let blob_path = arg_val(args, "--blob").ok_or("Missing --blob <path>")?;
+    let blob = fs::read(&blob_path).map_err(|e| format!("Failed reading video chunk blob: {e}"))?;
+    let hdr = parse_video_chunk_v2_header(&blob)
+        .ok_or("Invalid OmniVideo-V4 DCVC-UF HT-L chunk header")?;
+    if !hdr.is_v2_zero_drift {
+        return Err("Chunk does not have v2 zero-drift flag (0x80) set".into());
+    }
+    let yh = (hdr.padded_h / 16) as usize;
+    let yw = (hdr.padded_w / 16) as usize;
+    let y_slice = &blob[hdr.y_offset..hdr.y_offset + hdr.y_bytes as usize];
+    let y_syms = decode_zd_video_v2_y_rans(y_slice, yh, yw).map_err(|e| e.to_string())?;
+    let y_nonzero = y_syms.iter().filter(|&&v| v != 0).count();
+    let out = json!({
+        "orig_h": hdr.orig_h,
+        "orig_w": hdr.orig_w,
+        "qp": hdr.qp,
+        "is_v2_zero_drift": hdr.is_v2_zero_drift,
+        "yh": yh,
+        "yw": yw,
+        "y_total": y_syms.len(),
+        "y_nonzero": y_nonzero,
+        "y_sample": y_syms.iter().take(32).copied().collect::<Vec<i32>>(),
     });
     println!("{}", serde_json::to_string(&out).unwrap());
     Ok(())
@@ -153,7 +223,8 @@ fn cmd_rans_decode_gaussian(args: &[String]) -> Result<(), String> {
     let params_path = arg_val(args, "--params-json").ok_or("Missing --params-json <path>")?;
 
     let blob = fs::read(&blob_path).map_err(|e| format!("Failed reading blob: {e}"))?;
-    let params_txt = fs::read_to_string(&params_path).map_err(|e| format!("Failed reading params: {e}"))?;
+    let params_txt =
+        fs::read_to_string(&params_path).map_err(|e| format!("Failed reading params: {e}"))?;
     let params: serde_json::Value =
         serde_json::from_str(&params_txt).map_err(|e| format!("Invalid params JSON: {e}"))?;
 
@@ -184,24 +255,29 @@ fn cmd_ort_infer(args: &[String]) -> Result<(), String> {
         .map(|s| s.trim().parse::<usize>())
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(|e| format!("Invalid --shape: {e}"))?;
-    let fill: f32 = arg_val(args, "--fill")
-        .map(|s| s.parse::<f32>())
-        .transpose()
-        .map_err(|e| format!("Invalid --fill: {e}"))?
-        .unwrap_or(0.25);
+    let dtype = arg_val(args, "--dtype").unwrap_or_else(|| "f32".into());
     let dylib = arg_val(args, "--dylib").map(PathBuf::from);
     let in_name = arg_val(args, "--input-name");
-
     let n: usize = shape.iter().product();
-    let data = vec![fill; n];
-    let summary = run_onnx_f32_inference(
-        &model,
-        in_name.as_deref(),
-        &shape,
-        data,
-        dylib.as_deref(),
-    )
-    .map_err(|e| e.to_string())?;
+
+    let summary = if dtype == "i64" || dtype == "int64" {
+        let fill: i64 = arg_val(args, "--fill")
+            .map(|s| s.parse::<i64>())
+            .transpose()
+            .map_err(|e| format!("Invalid --fill i64: {e}"))?
+            .unwrap_or(1);
+        run_onnx_i64_inference(&model, in_name.as_deref(), &shape, vec![fill; n], dylib.as_deref())
+            .map_err(|e| e.to_string())?
+    } else {
+        let fill: f32 = arg_val(args, "--fill")
+            .map(|s| s.parse::<f32>())
+            .transpose()
+            .map_err(|e| format!("Invalid --fill f32: {e}"))?
+            .unwrap_or(0.25);
+        run_onnx_f32_inference(&model, in_name.as_deref(), &shape, vec![fill; n], dylib.as_deref())
+            .map_err(|e| e.to_string())?
+    };
+
     println!("{}", serde_json::to_string_pretty(&summary).unwrap());
     Ok(())
 }
@@ -218,9 +294,11 @@ fn main() -> ExitCode {
         "inspect" => cmd_inspect(rest),
         "seek" => cmd_seek(rest),
         "extract-chunk" => cmd_extract_chunk(rest),
-        "decode-v3-masks" => cmd_decode_v3_masks(rest),
+        "decode-v4-image" => cmd_decode_v4_image(rest),
+        "decode-v4-video-chunk" => cmd_decode_v4_video_chunk(rest),
         "rans-decode-gaussian" => cmd_rans_decode_gaussian(rest),
         "ort-infer" => cmd_ort_infer(rest),
+        "models" => cmd_models(rest),
         "-h" | "--help" | "help" => {
             usage();
             Ok(())

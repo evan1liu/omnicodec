@@ -1,8 +1,8 @@
-"""Massive 2,500+ File Rigorous Multi-Modality Indistinguishable Audit (A100 GPU).
+"""Massive 2,500+ File Rigorous Multi-Modality Indistinguishable Audit (H100 / G4 GPU).
 
-Tests OmniCodec (.omni) systematically across >= 2,500 real & adversarial media scenarios
-(119x our 21-file local audit) with uncompromising pixel, color, spectral, stereo, and
-frame-by-frame perceptual verification:
+Tests OmniCodec V4 (.omni) systematically across >= 2,500 real & adversarial media scenarios
+with uncompromising pixel, color, spectral, stereo, frame-by-frame, and 2025-2026 human
+perceptual judge verification (`benchmarks.human_judges_2026`):
 
   1. 1,650+ IMAGES (24 distinct real-world families):
      - Real Photos: Kodak24 (24) + DIV2K Val (100) + COCO val2017/train2017 (350)
@@ -17,29 +17,28 @@ frame-by-frame perceptual verification:
        CAD 1px hairlines, high-ISO noisy night shots, flat geometric logos.
      * Metrics on EVERY image: exact file size & ratio, bit-exact ICC profile match, true float32
        CIELAB Delta-E (mean + p99), max per-channel RGB bias, worst 128x128 tile PSNR, global PSNR,
-       SSIM, LPIPS, Sobel edge sharpness retention, QR scannability, RGBA alpha check, AND
-       standard-default JPEG (q85) & WebP (q80) size/quality comparisons!
+       SSIM, LPIPS, Sobel edge sharpness retention, ColorVideoVDP (std + 1:1 zoom), TOPIQ-FR-PIPAL,
+       optional DeQA-Score / VisualQuality-R1, AND standard JPEG (q85) & WebP (q80) comparisons!
      * Automatically exports Top 24 WORST images' 1:1 zoomed crops + 5x amplified error heatmaps!
 
-  2. 600+ AUDIO CLIPS (12 distinct real-world families):
-     - Real 44.1 kHz Studio Music (MUSDB18-HQ + JamendoMaxCaps, stereo & mono: 180 clips)
-     - Real Human Speech (LibriSpeech clean/other: 140 clips)
+  2. 600+ AUDIO CLIPS (12 distinct real-world families, 48 kHz Native Stereo):
+     - Real Studio Music (MUSDB18-HQ + JamendoMaxCaps, stereo & mono: 180 clips)
+     - Real Human Speech & Meetings (LibriSpeech + AMI + MINDS-14: 170 clips)
      - Real Nature, Foley & SFX (ESC-50 incl. applause, rain, waves, birds, drums, glass: 150 clips)
-     - Speech-Over-Music & Voice-Over-Ambience Hybrids (50 clips)
-     - Extreme Real-World Audio Stress (80 clips): wide hard-panned stereo, pure sine/DTMF/chiptune,
+     - Extreme Real-World Audio Stress (100+ clips): wide hard-panned stereo, pure sine/DTMF/chiptune,
        dynamic silence floors, 0 dBFS clipped masters, quiet -35 dBFS acoustics, sharp bell/drum transients.
      * Metrics on EVERY clip: bitrate, ratio, SI-SDR, Multi-Scale Log-Mel L1, 4-band STFT error
        (Bass 20-250Hz, Mids 250-4kHz, Presence 4-12kHz, Air 12-20kHz), transient envelope corr,
-       stereo Side-channel corr & width retention!
+       stereo Side-channel corr & width retention, Meta 2025 Audiobox Aesthetics (PQ/PC/CE/CU), & ODAQ proxy!
      * Automatically exports Top 15 WORST original + decoded WAV pairs for native listening!
 
-  3. 250+ VIDEOS (8 distinct real-world families):
-     - Real Cinema & Action Clips (Open-Sora Pexels + Pexels-Videos + Vimeo-90k sequences: 150 clips)
+  3. 250+ VIDEOS (8 distinct real-world families, DCVC-UF HT-L 120.5M):
+     - Real Everyday & Action Clips (LLaVA-Video + Open-Sora Pexels + Pexels + Screen Recordings: 150 clips)
      - Screen Recordings, Scrolling Code, Text Fades & Talking Head / Static Cam (50 clips)
      - Extreme Video Stress (50 clips): high-motion particle/confetti chaos, optical illusions,
        abrupt scene flash cuts, dark low-light, vertical 9:16, 60fps high-motion, animated GIFs.
      * Metrics on EVERY video (FRAME-BY-FRAME): mean PSNR, worst-frame PSNR, mean SSIM,
-       worst-frame SSIM, mean & worst-frame CIELAB Delta-E, temporal flicker, BT.709 color tags!
+       mean CIELAB Delta-E, ColorVideoVDP (30fps + paused-frame min/mean), optional FineVQ, BT.709 tags!
      * Automatically exports Top 12 WORST videos' 1:1 worst-frame crops + decoded MP4s!
 """
 
@@ -60,6 +59,7 @@ import numpy as np
 import soundfile as sf
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
+from benchmarks.human_judges_2026 import HumanJudges2026
 from omnicodec.codecs.audio import load_audio_file, save_audio_file
 from omnicodec.codecs.edge_guards import load_image_with_edge_metadata
 
@@ -351,7 +351,7 @@ def run_image_audit() -> dict[str, Any]:
         for p in es_imgs[:772]:
             pool.append(("eval_stocks_img", p))
 
-    # Pull from all cached real multi-domain corpora (already on A100 SSD!)
+    # Pull from all cached real multi-domain corpora (already on local/Colab SSD!)
     for cat, glob_dir, lim in [
         ("kodak24", Path("train_cache_photo/kodak24"), 24),
         ("div2k_val", Path("train_cache_photo/DIV2K_valid_HR"), 100),
@@ -435,19 +435,12 @@ def run_image_audit() -> dict[str, Any]:
     td = Path(tempfile.mkdtemp(prefix="omni_audit2500_img_"))
     t0 = time.perf_counter()
 
-    # Optional Real Human Psychophysics Judges on CUDA (ColorVideoVDP zoomed ppd=24 + TOPIQ-FR-PIPAL)
-    cv_zoom_fn, topiq_fn, eval_dev = None, None, None
+    # Optional 2025-2026 Human Perceptual Judges (ColorVideoVDP std+zoom, TOPIQ-FR-PIPAL, optional DeQA/VisualQuality-R1)
+    judges_2026: HumanJudges2026 | None = None
     try:
-        import pycvvdp
-        import pyiqa
-        import torch
-
-        if torch.cuda.is_available():
-            eval_dev = torch.device("cuda")
-            disp_z = pycvvdp.vvdp_display_geometry([3840, 2160], ppd=24.0)
-            cv_zoom_fn = pycvvdp.cvvdp(display_name="standard_4k", display_geometry=disp_z, device=eval_dev)
-            topiq_fn = pyiqa.create_metric("topiq_fr-pipal", device=eval_dev)
-            print(">>> Audit enabled CUDA ColorVideoVDP (zoom ppd=24) + TOPIQ-FR-PIPAL!", flush=True)
+        import os as _os
+        judges_2026 = HumanJudges2026(enable_heavy_vlm=_os.environ.get("OMNI_ENABLE_HEAVY_VLM_JUDGES", "0") == "1")
+        print(f">>> Audit enabled 2025-2026 Human Judges (image): {judges_2026.availability_report()}", flush=True)
     except Exception:
         pass
 
@@ -496,20 +489,15 @@ def run_image_audit() -> dict[str, Any]:
                 jpeg_def_kb = round(len(jb) / 1024.0, 2)
                 webp_def_kb = round(len(wb) / 1024.0, 2)
 
-            cvvdp_jod_zoom, topiq_pipal = None, None
-            if cv_zoom_fn is not None and (cat.startswith("zeroshot_") or cat == "kodak24" or idx % 10 == 0):
+            cvvdp_jod_std, cvvdp_jod_zoom, topiq_pipal, deqa_dec, vqr1_dec = None, None, None, None, None
+            if judges_2026 is not None and (cat.startswith("zeroshot_") or cat == "kodak24" or idx % 10 == 0):
                 try:
-                    import torch
-
-                    to = torch.from_numpy(np.asarray(orig_img, dtype=np.float32) / 255.0).permute(2, 0, 1).unsqueeze(0).to(eval_dev)
-                    td_t = torch.from_numpy(np.asarray(dec_img, dtype=np.float32) / 255.0).permute(2, 0, 1).unsqueeze(0).to(eval_dev)
-                    with torch.no_grad():
-                        cvvdp_jod_zoom = round(float(cv_zoom_fn.predict(td_t, to, dim_order="BCHW")[0].item()), 3)
-                        if topiq_fn is not None:
-                            import torch.nn.functional as _F
-                            tr1 = _F.interpolate(to, size=(384, 384), mode="bilinear", align_corners=False) if max(to.shape[-2:]) > 512 else to
-                            tr2 = _F.interpolate(td_t, size=(384, 384), mode="bilinear", align_corners=False) if max(td_t.shape[-2:]) > 512 else td_t
-                            topiq_pipal = round(float(topiq_fn(tr2, tr1).item()), 4)
+                    jm = judges_2026.evaluate_image(orig_img, dec_img)
+                    cvvdp_jod_std = jm.get("cvvdp_jod_std")
+                    cvvdp_jod_zoom = jm.get("cvvdp_jod_zoom")
+                    topiq_pipal = jm.get("topiq_pipal")
+                    deqa_dec = jm.get("deqa_score_dec")
+                    vqr1_dec = jm.get("visualquality_r1_dec")
                 except Exception:
                     pass
 
@@ -544,8 +532,11 @@ def run_image_audit() -> dict[str, Any]:
                 "delta_e_p99": round(de_p99, 2),
                 "max_rgb_bias": round(ch_bias, 3),
                 "edge_retention": round(edge_ret, 3),
+                "cvvdp_jod_std": cvvdp_jod_std,
                 "cvvdp_jod_zoom": cvvdp_jod_zoom,
                 "topiq_pipal": topiq_pipal,
+                "deqa_score_dec": deqa_dec,
+                "visualquality_r1_dec": vqr1_dec,
                 "fail_flag": fail,
             }
             results.append(rec)
@@ -592,7 +583,7 @@ def run_image_audit() -> dict[str, Any]:
             canvas.paste(co, (0, y_off + 26))
             canvas.paste(cd, (tw + 6, y_off + 26))
             canvas.paste(diff, (tw * 2 + 12, y_off + 26))
-            # Also save individual 1:1 crop for Qwen3-VL Perceptual Critic & native read_file inspection!
+            # Also save individual 1:1 crop for Dec-2026 Qwen4 Perceptual Critic & native read_file inspection!
             indiv = Image.new("RGB", (tw * 3 + 12, th + 28), (16, 20, 28))
             ImageDraw.Draw(indiv).text(
                 (8, 6),
@@ -702,12 +693,12 @@ def run_audio_audit(target_clips: int = 600) -> dict[str, Any]:
             return arr.astype(np.float32), int(sm.sample_rate)
         return None
 
-    # 1. Real 44.1 kHz Stereo Studio Music (MUSDB18-HQ + JamendoMaxCaps)
+    # 1. Real Studio Music (MUSDB18-HQ + JamendoMaxCaps, resampled to native 48 kHz Stereo)
     try:
         from datasets import Audio, load_dataset
         for ds_name, cat, lim in [("danjacobellis/musdb18HQ", "musdb18_hq_stereo", 90), ("amaai-lab/JamendoMaxCaps", "jamendo_music", 90)]:
             try:
-                ds = load_dataset(ds_name, split="train", streaming=True).cast_column("audio", Audio(sampling_rate=44100, mono=False))
+                ds = load_dataset(ds_name, split="train", streaming=True).cast_column("audio", Audio(sampling_rate=48000, mono=False))
                 cnt = 0
                 for ex in ds:
                     got = _unpack_hf_audio(ex.get("audio"))
@@ -792,9 +783,9 @@ def run_audio_audit(target_clips: int = 600) -> dict[str, Any]:
         except Exception as e:
             print(f"  [{cat} note] {e}", flush=True)
 
-    # 4. Extreme Real-World Audio Stress (wide hard-panned stereo, pure tones/DTMF/chiptune, silence floor, clipped, sharp bell/drum transients, speech-over-music)
+    # 4. Extreme Real-World Audio Stress (48 kHz native stereo, pure tones/DTMF, silence floor, clipped, transients)
     rng = np.random.default_rng(777)
-    sr = 44100
+    sr = 48000
     t = np.linspace(0, 3.0, sr * 3, dtype=np.float32)
     n_needed = max(130, target_clips - len(pool))
     for k in range(n_needed):
@@ -836,6 +827,7 @@ def run_audio_audit(target_clips: int = 600) -> dict[str, Any]:
         pool.append((cat, wp))
 
     print(f">>> Total rigorous audio scenarios: {len(pool)}", flush=True)
+    aud_judges = HumanJudges2026(enable_heavy_vlm=False)
     results: list[dict[str, Any]] = []
     worst_aud: list[tuple[float, dict[str, Any], Path, Path]] = []
     t0 = time.perf_counter()
@@ -850,6 +842,18 @@ def run_audio_audit(target_clips: int = 600) -> dict[str, Any]:
             ref_w, _ = load_audio_file(p, target_sr=sr_out, preserve_stereo=True)
             m = compute_audio_metrics(ref_w, est_w, sr_out, comp.omni_bytes, comp.original_bytes)
             detail = _audio_band_and_stereo_analysis(ref_w, est_w, sr_out)
+            hj_aud: dict[str, Any] = {}
+            if cat == "stock_audio" or idx % 10 == 0:
+                try:
+                    hj_aud = aud_judges.evaluate_audio(
+                        ref_w,
+                        est_w,
+                        sr_out,
+                        log_spec_l1=m["log_spec_l1"],
+                        stereo_side_corr=detail["stereo_side_corr"],
+                    )
+                except Exception:
+                    hj_aud = {}
             fail = (m["log_spec_l1"] > 0.16) or (detail["stereo_side_corr"] < 0.85) or (detail["transient_corr"] < 0.94)
             rec = {
                 "idx": idx,
@@ -862,6 +866,10 @@ def run_audio_audit(target_clips: int = 600) -> dict[str, Any]:
                 "log_spec_l1": m["log_spec_l1"],
                 "si_sdr_db": m["si_sdr_db"],
                 **detail,
+                "audiobox_pq": hj_aud.get("audiobox_pq"),
+                "audiobox_ce": hj_aud.get("audiobox_ce"),
+                "audiobox_delta_pq": hj_aud.get("audiobox_delta_pq"),
+                "odaq_mushra_proxy": hj_aud.get("odaq_mushra_proxy"),
                 "enc_s": round(comp.encode_seconds, 2),
                 "fail_flag": fail,
             }
@@ -1004,6 +1012,8 @@ def run_video_audit(target_videos: int = 250) -> dict[str, Any]:
         pool.append((cat, vp))
 
     print(f">>> Total rigorous video scenarios: {len(pool)}", flush=True)
+    import os as _os
+    vid_judges = HumanJudges2026(enable_heavy_vlm=_os.environ.get("OMNI_ENABLE_HEAVY_VLM_JUDGES", "0") == "1")
     results: list[dict[str, Any]] = []
     worst_vids: list[tuple[float, dict[str, Any], Path, Image.Image | None, Image.Image | None]] = []
     t0 = time.perf_counter()
@@ -1017,6 +1027,8 @@ def run_video_audit(target_videos: int = 250) -> dict[str, Any]:
 
             cap_o, cap_d = cv2.VideoCapture(str(p)), cv2.VideoCapture(str(dec_p))
             psnrs, ssims, des = [], [], []
+            ref_eval_frs: list[Image.Image] = []
+            dec_eval_frs: list[Image.Image] = []
             wf_psnr = 99.0
             wf_pair: tuple[Image.Image | None, Image.Image | None] = (None, None)
             fidx = 0
@@ -1036,12 +1048,22 @@ def run_video_audit(target_videos: int = 250) -> dict[str, Any]:
                     psnrs.append(pv)
                     ssims.append(sv)
                     des.append(dv)
+                    if len(ref_eval_frs) < 12:
+                        ref_eval_frs.append(io_im)
+                        dec_eval_frs.append(id_im)
                     if pv < wf_psnr:
                         wf_psnr = pv
                         wf_pair = (io_im, id_im)
                 fidx += 1
             cap_o.release()
             cap_d.release()
+
+            hj_vid: dict[str, Any] = {}
+            if ref_eval_frs and (cat == "stock_vid" or idx % 8 == 0):
+                try:
+                    hj_vid = vid_judges.evaluate_video(ref_eval_frs, dec_eval_frs, fps=30.0)
+                except Exception:
+                    hj_vid = {}
 
             mpsnr = round(float(np.mean(psnrs)), 2) if psnrs else 0.0
             mssim = round(float(np.mean(ssims)), 4) if ssims else 0.0
@@ -1058,6 +1080,9 @@ def run_video_audit(target_videos: int = 250) -> dict[str, Any]:
                 "worst_frame_psnr_db": round(wf_psnr, 2),
                 "mean_ssim": mssim,
                 "mean_delta_e": mde,
+                "cvvdp_video_jod_30fps": hj_vid.get("cvvdp_video_jod_30fps"),
+                "cvvdp_paused_jod_min": hj_vid.get("cvvdp_paused_jod_min"),
+                "finevq_score": hj_vid.get("finevq_score"),
                 "enc_s": round(comp.encode_seconds, 2),
                 "dec_s": round(dec.decode_seconds, 2),
                 "fail_flag": fail,

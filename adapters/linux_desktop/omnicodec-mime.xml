@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/vnd.omnicodec.omni">
+    <comment>OmniCodec V4 Neural Media File</comment>
+    <acronym>OMNI</acronym>
+    <expanded-acronym>OmniCodec V4 Universal Neural Media Container</expanded-acronym>
+    <sub-class-of type="application/octet-stream"/>
+    <generic-icon name="video-x-generic"/>
+    <magic priority="80">
+      <match value="OMNI" type="string" offset="0"/>
+    </magic>
+    <glob pattern="*.omni"/>
+  </mime-type>
+</mime-info>

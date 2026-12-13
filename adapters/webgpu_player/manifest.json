@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "OmniCodec WebGPU Player (.omni)",
-  "version": "0.2.0",
-  "description": "Zero-server native browser viewer and streaming WebGPU player for OmniCodec (.omni) images, audio, and video.",
+  "name": "OmniCodec V4 WebGPU Player (.omni)",
+  "version": "0.4.0",
+  "description": "Zero-server, zero-VLM native browser viewer and streaming WebGPU player for OmniCodec V4 (.omni) images (DCVC-UF-Intra), 48 kHz stereo audio (MOSS-Audio-Tokenizer-v2), and video (DCVC-UF HT-L).",
   "permissions": [
     "activeTab",
     "storage"
@@ -11,7 +11,7 @@
     "<all_urls>"
   ],
   "action": {
-    "default_title": "Open OmniCodec (.omni) WebGPU Player",
+    "default_title": "Open OmniCodec V4 (.omni) WebGPU Player",
     "default_popup": "player.html"
   },
   "background": {

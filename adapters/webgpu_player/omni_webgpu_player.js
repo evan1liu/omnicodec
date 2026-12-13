@@ -1,16 +1,56 @@
 /**
- * omni_webgpu_player.js — Zero-Server Browser WebGPU / WASM `.omni` Player Engine.
+ * omni_webgpu_player.js — Zero-Server Browser WebGPU / WASM `.omni` Pure 2026 V4 Player Engine.
  *
  * Uses `onnxruntime-web` (WebGPU Execution Provider with automatic WASM SIMD fallback),
- * Web Audio API (gapless chunk streaming + scrubbing), MediaSource Extensions (MSE),
- * and Display P3 `<canvas>` rendering to play `.omni` images, audio, and video
- * directly inside Chrome / Edge / Arc / Safari with ZERO backend server!
+ * Web Audio API (48 kHz Native Stereo 80 ms streaming + scrubbing), MediaSource Extensions (MSE),
+ * and Display P3 `<canvas>` rendering to play `.omni` files directly inside Chrome / Edge / Arc /
+ * Firefox / Safari with ZERO backend server and ZERO VLM on decode:
+ *   - Image (`OMV4`): Microsoft CVPR 2026 `DCVC-UF-Intra` (`image_base_decoder`) + `image_res8_decoder`
+ *   - Audio (`OA4\x01`): April 2026 `MOSS-Audio-Tokenizer-v2` (48 kHz Stereo, 12.5 Hz, 32-layer RLFQ, `audio_v4_predictor`)
+ *   - Video: Microsoft CVPR 2026 `DCVC-UF HT-L` (`video_dcvc_uf_decoder`, ~2s GOP streaming seek)
  */
 
-import { ChunkType, parseOmniContainer } from "./omni_container.js";
+import {
+  AUDIO_V4_CHANNELS,
+  AUDIO_V4_SAMPLE_RATE,
+  ChunkType,
+  parseOmniContainer,
+} from "./omni_container.js";
 
-const IDB_NAME = "omnicodec_webgpu_models_v2";
+const IDB_NAME = "omnicodec_webgpu_models_v4";
 const IDB_STORE = "onnx_artifacts";
+
+export const V4_DECODER_MODELS = Object.freeze({
+  IMAGE_BASE_DECODER: "image_base_decoder",       // DCVC-UF-Intra-DMCI (y_hat_16, q_dec -> rgb_16)
+  IMAGE_RES8_DECODER: "image_res8_decoder",       // Sparse8xDetailResidual.dec (y8_hat -> delta_rgb)
+  IMAGE_RES8_PRIOR: "image_res8_prior",           // Sparse8xDetailResidual.prior_net
+  AUDIO_V4_PREDICTOR: "audio_v4_predictor",       // OmniAudioPredictorV4 (MOSS-v2 48 kHz Stereo)
+  VIDEO_DCVC_UF_DECODER: "video_dcvc_uf_decoder", // DCVC-UF HT-L (y_hat, ctx, q_dec -> frames_rgb, next_feature)
+});
+
+/** Unpack bit-tight 10-bit OmniAudio-V4 (MOSS-v2) token payload `(n_q, t_len)` in `[0..1023]`. */
+export function unpackAudioV410BitCodes(blob, nq, tLen) {
+  const n = nq * tLen;
+  const nGroups = Math.ceil(n / 4);
+  if (blob.length < nGroups * 5) {
+    throw new Error(`OA4 10-bit token payload too short: ${blob.length} < ${nGroups * 5}`);
+  }
+  const out = new Int32Array(n);
+  let outIdx = 0;
+  for (let g = 0; g < nGroups; g++) {
+    const o = g * 5;
+    const b0 = BigInt(blob[o]);
+    const b1 = BigInt(blob[o + 1]);
+    const b2 = BigInt(blob[o + 2]);
+    const b3 = BigInt(blob[o + 3]);
+    const b4 = BigInt(blob[o + 4]);
+    const packed40 = b0 | (b1 << 8n) | (b2 << 16n) | (b3 << 24n) | (b4 << 32n);
+    for (let k = 0; k < 4 && outIdx < n; k++) {
+      out[outIdx++] = Number((packed40 >> BigInt(10 * k)) & 0x3ffn);
+    }
+  }
+  return out;
+}
 
 /** Compute SHA-256 hex digest using WebCrypto for runtime manifest verification. */
 export async function sha256Hex(arrayBuffer) {
@@ -87,7 +127,7 @@ class ModelCacheDB {
 }
 
 /**
- * Manages `onnxruntime-web` WebGPU/WASM sessions backed by `omni_runtime_manifest.json`.
+ * Manages `onnxruntime-web` WebGPU/WASM sessions backed by `omni_runtime_manifest.json` (Pure 2026 V4).
  */
 export class OmniWebGPURuntime {
   constructor({ manifestUrl = null, preferWebGPU = true } = {}) {
@@ -121,7 +161,7 @@ export class OmniWebGPURuntime {
     return ort;
   }
 
-  /** Fetch, SHA-256 verify, IndexedDB-cache, and instantiate an exported `.webgpu.onnx` decoder. */
+  /** Fetch, SHA-256 verify, IndexedDB-cache, and instantiate an exported `.webgpu.onnx` V4 decoder. */
   async getSession(modelName) {
     if (this.sessions.has(modelName)) return this.sessions.get(modelName);
     const ort = this._resolveOrt();
@@ -129,6 +169,9 @@ export class OmniWebGPURuntime {
       throw new Error(`Model '${modelName}' missing from omni_runtime_manifest.json`);
     }
     const entry = this.manifest.models[modelName];
+    if (entry.requires_vlm_on_decode) {
+      throw new Error(`Model '${modelName}' must never require VLM on decode`);
+    }
     const art =
       entry.artifacts.find((a) => a.format === "onnx_webgpu") ||
       entry.artifacts.find((a) => a.format === "onnx_fp32");
@@ -160,19 +203,20 @@ export class OmniWebGPURuntime {
     return session;
   }
 
-  /** Execute `image_base_decoder` (+ optional sparse `image_res8_decoder`) on WebGPU/WASM. */
-  async decodeImageLatentsToRGBA(yHat16Float32, h16, w16, y8Float32 = null) {
+  /** Execute `image_base_decoder` (DCVC-UF-Intra: y_hat_16 + q_dec) + optional `image_res8_decoder`. */
+  async decodeImageLatentsToRGBA(yHat16Float32, qDecFloat32, h16, w16, y8Float32 = null) {
     const ort = this._resolveOrt();
-    const baseSess = await this.getSession("image_base_decoder");
-    const yTensor = new ort.Tensor("float32", yHat16Float32, [1, 220, h16, w16]);
-    const baseOut = await baseSess.run({ y_hat_16: yTensor });
+    const baseSess = await this.getSession(V4_DECODER_MODELS.IMAGE_BASE_DECODER);
+    const yTensor = new ort.Tensor("float32", yHat16Float32, [1, 256, h16, w16]);
+    const qTensor = new ort.Tensor("float32", qDecFloat32, [1, 384, 1, 1]);
+    const baseOut = await baseSess.run({ y_hat_16: yTensor, q_dec: qTensor });
     const rgbTensor = baseOut.rgb_16 || Object.values(baseOut)[0];
     const [_, __, H, W] = rgbTensor.dims;
     const rgb = rgbTensor.data;
 
     let delta = null;
     if (y8Float32) {
-      const resSess = await this.getSession("image_res8_decoder");
+      const resSess = await this.getSession(V4_DECODER_MODELS.IMAGE_RES8_DECODER);
       const y8Tensor = new ort.Tensor("float32", y8Float32, [1, 32, h16 * 2, w16 * 2]);
       const resOut = await resSess.run({ y8_hat: y8Tensor });
       delta = (resOut.delta_rgb || Object.values(resOut)[0]).data;
@@ -192,20 +236,20 @@ export class OmniWebGPURuntime {
     return { rgba, width: W, height: H };
   }
 
-  /** Execute `audio_dac_decoder` on WebGPU/WASM to synthesize float32 PCM from integer RVQ tokens. */
-  async decodeAudioTokensToPCM(codesInt64, numCodebooks, numFrames) {
+  /** Execute `audio_v4_predictor` (OmniAudioPredictorV4 for MOSS-Audio-Tokenizer-v2 48 kHz Stereo). */
+  async predictAudioV4Logits(codesInt64, numCodebooks, numFrames) {
     const ort = this._resolveOrt();
-    const sess = await this.getSession("audio_dac_decoder");
+    const sess = await this.getSession(V4_DECODER_MODELS.AUDIO_V4_PREDICTOR);
     const tensor = new ort.Tensor("int64", codesInt64, [1, numCodebooks, numFrames]);
     const out = await sess.run({ audio_codes: tensor });
-    const wav = out.waveform || Object.values(out)[0];
-    return new Float32Array(wav.data);
+    const logits = out.token_logits || Object.values(out)[0];
+    return { logits: new Float32Array(logits.data), dims: logits.dims };
   }
 
-  /** Execute `video_dcvc_uf_decoder` on WebGPU/WASM to synthesize an 8-frame RGB block. */
+  /** Execute `video_dcvc_uf_decoder` (DCVC-UF HT-L) on WebGPU/WASM to synthesize an 8-frame RGB block. */
   async decodeVideoChunk8Frames(yHat, ctx, qDec, h16, w16) {
     const ort = this._resolveOrt();
-    const sess = await this.getSession("video_dcvc_uf_decoder");
+    const sess = await this.getSession(V4_DECODER_MODELS.VIDEO_DCVC_UF_DECODER);
     const out = await sess.run({
       y_hat: new ort.Tensor("float32", yHat, [1, 256, h16, w16]),
       ctx: new ort.Tensor("float32", ctx, [1, 512, h16 * 2, w16 * 2]),
@@ -219,7 +263,7 @@ export class OmniWebGPURuntime {
 }
 
 /**
- * Gapless Web Audio API streaming player with instant chunk seeking for `.omni` audio.
+ * Gapless Web Audio API 48 kHz Native Stereo streaming player with instant 80 ms window seeking.
  */
 export class OmniWebAudioStreamer {
   constructor(runtime) {
@@ -241,7 +285,8 @@ export class OmniWebAudioStreamer {
   _ensureContext() {
     if (!this.audioCtx) {
       const Ctx = globalThis.AudioContext || globalThis.webkitAudioContext;
-      this.audioCtx = new Ctx({ sampleRate: this.container?.header?.sample_rate || 44100 });
+      const sr = this.container?.audioV4?.sampleRate || this.container?.header?.sample_rate || AUDIO_V4_SAMPLE_RATE;
+      this.audioCtx = new Ctx({ sampleRate: sr });
       this.analyser = this.audioCtx.createAnalyser();
       this.analyser.fftSize = 256;
       this.analyser.connect(this.audioCtx.destination);
@@ -249,10 +294,10 @@ export class OmniWebAudioStreamer {
     return this.audioCtx;
   }
 
-  /** Schedule a decoded mono/stereo Float32Array PCM chunk with sample-accurate startTime. */
-  schedulePCMChunk(pcmLeft, pcmRight, sampleRate, startTimeSec) {
+  /** Schedule a decoded 48 kHz stereo Float32Array PCM chunk with sample-accurate startTime. */
+  schedulePCMChunk(pcmLeft, pcmRight, sampleRate = AUDIO_V4_SAMPLE_RATE, startTimeSec = 0) {
     const ctx = this._ensureContext();
-    const channels = pcmRight ? 2 : 1;
+    const channels = pcmRight ? AUDIO_V4_CHANNELS : 1;
     const buf = ctx.createBuffer(channels, pcmLeft.length, sampleRate);
     buf.copyToChannel(pcmLeft, 0);
     if (pcmRight) buf.copyToChannel(pcmRight, 1);
@@ -284,7 +329,7 @@ export class OmniWebAudioStreamer {
 }
 
 /**
- * MediaSource Extensions (MSE) + WebCodecs `<canvas>` video controller for `.omni` video.
+ * MediaSource Extensions (MSE) + WebCodecs `<canvas>` video controller for DCVC-UF HT-L `.omni` video.
  */
 export class OmniVideoMSEPlayer {
   constructor(runtime, videoElement = null, canvasElement = null) {
@@ -348,8 +393,8 @@ export class OmniVideoMSEPlayer {
 }
 
 /**
- * High-level controller wiring `.omni` file loading, CRC-32 parsing, WebGPU runtime,
- * Web Audio streaming, MSE video streaming, and SVG/Canvas image rendering.
+ * High-level controller wiring `.omni` file loading, CRC-32 parsing, WebGPU V4 runtime,
+ * 48 kHz Stereo Web Audio streaming, MSE video streaming, and Display P3 Canvas rendering.
  */
 export class OmniPlayer {
   constructor({ manifestUrl = null, canvas = null, video = null } = {}) {
@@ -375,7 +420,6 @@ export class OmniPlayer {
       this.video.attachContainer(this.container);
     }
 
-    // If vector SVG chunk exists, render instantaneously to canvas with zero model latency
     let svgMarkup = null;
     const svgBytes = this.container.getChunk(ChunkType.VECTOR_SVG);
     if (svgBytes) {

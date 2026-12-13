@@ -6,8 +6,8 @@ G4 (96 GB Blackwell) GPU without ever spawning stray CPU/A100/L4 VMs.
 The instant an H100 or G4 is acquired:
   1. Verifies `/tmp/omni_train_ctl` SSH ControlMaster connects cleanly.
   2. Streams a lightweight (<500 KB) code tarball to `/workspace/omni_codec` and links `/content/omnicodec`.
-  3. Copies local base prior checkpoints (for fast warm-start) and installs pinned perceptual judges.
-  4. Launches Studio API (`uvicorn`) + `training/colab_master_runner.py` via `setsid`.
+  3. Installs pinned 2026 perceptual judges (`ColorVideoVDP`, `pyiqa`, `DeepGaze`, `audiobox-aesthetics`, `constriction`).
+  4. Launches Studio API (`uvicorn`) + V4 frontier trainers (`train_image_v4_dcvc.py` / `train_audio_v4_moss.py` / `train_video_dcvc_uf.py`) via `setsid`.
   5. Writes `/tmp/omni_gpu_acquired.json` and exits 0 to wake up the coordinator immediately.
 """
 
@@ -80,10 +80,10 @@ def _post_waiting_status(attempt: int, last_msg: str) -> None:
         "compute_budget_cap_units": cap,
         "compute_budget_used_pct": round(min(100.0, (spent / cap) * 100.0), 1) if spent is not None else None,
         "stages": [
-            {"id": "2C", "label": "Open-World Image V3 (SigLIP-2 + Sparse 8x + ColorVideoVDP/DeepGaze/PIPAL · 512px · 24 passes)", "status": "pending", "progress": "Waiting for H100/G4", "est_time": "~10 hr (H100)", "est_cu": "~120 units"},
-            {"id": "1C", "label": "Neural Audio V3 (40k studio clips + CDPAM Human JND + WavLM · 18 passes)", "status": "pending", "progress": "Queued", "est_time": "~3.5 hr (H100)", "est_cu": "~42 units"},
-            {"id": "3", "label": "Neural Video N2 (27M DCVC-DC + ColorVideoVDP Flicker + SigLIP-2 · 40 passes)", "status": "pending", "progress": "Queued", "est_time": "~8 hr (H100)", "est_cu": "~95 units"},
-            {"id": "5", "label": "2,500+ File Zero-Shot Multi-Modal Audit + Qwen3-VL Perceptual Critic", "status": "pending", "progress": "Queued", "est_time": "~1 hr (H100)", "est_cu": "~12 units"},
+            {"id": "IMG4", "label": "OmniImage-V4 (Microsoft CVPR 2026 DCVC-UF-Intra + Dec-2026 Qwen4 Vision + Sparse 8x · 640px)", "status": "pending", "progress": "Waiting for H100/G4", "est_time": "~10 hr (H100)", "est_cu": "~120 units"},
+            {"id": "AUD4", "label": "OmniAudio-V4 (MOSS-Audio-Tokenizer-v2 48 kHz Stereo + Pretrained Causal Predictor + Audiobox Aesthetics)", "status": "pending", "progress": "Queued", "est_time": "~4 hr (H100)", "est_cu": "~48 units"},
+            {"id": "VID4", "label": "OmniVideo-V4 (Microsoft CVPR 2026 DCVC-UF HT-L 120.5M + Equal Paused-Frame Fix + Qwen4 3D Vision)", "status": "pending", "progress": "Queued", "est_time": "~8 hr (H100)", "est_cu": "~95 units"},
+            {"id": "EVAL", "label": "Zero-Shot Multi-Modal Audit + 2025-2026 Human Judges (ColorVideoVDP, DeQA/VisualQuality-R1, Audiobox, FineVQ, Qwen4)", "status": "pending", "progress": "Queued", "est_time": "~1 hr (H100)", "est_cu": "~12 units"},
         ],
     }
     try:
@@ -166,17 +166,7 @@ def _bootstrap_and_launch(gpu: str, session: str = SESSION, ctl: Path = CTL, run
     )
     subprocess.run(tar_cmd, shell=True, check=True)
 
-    # Upload lightweight pretrained prior checkpoints so Stage 2C/1C start cleanly without re-training Phase 1A/2A!
-    for ck in ["omni_photo_prior_msillm_0.14bpp.pt", "omni_audio_prior_dac44k.pt"]:
-        p = LOCAL_MODELS / ck
-        if p.exists():
-            print(f">>> Uploading warm-start prior {ck} ({p.stat().st_size/1e6:.1f} MB)...", flush=True)
-            subprocess.run(
-                ["scp", "-q", "-o", f"ControlPath={ctl}", str(p), f"root@{session}:/workspace/omni_codec/models/{ck}"],
-                check=True,
-            )
-
-    print(">>> Installing pinned Perceptual judges & codec deps on remote GPU...", flush=True)
+    print(">>> Installing pinned 2026 perceptual judges & codec deps on remote GPU...", flush=True)
     install_script = r"""
 set -e
 cd /workspace/omni_codec
@@ -190,12 +180,11 @@ print(open("/tmp/torch_constraints.txt").read())
 PY
 pip install -q -c /tmp/torch_constraints.txt \
   constriction pillow-heif pillow-avif-plugin lpips timm einops soundfile resampy \
-  descript-audio-codec transformers datasets accelerate pyiqa cdpam \
-  fastapi uvicorn python-multipart opencv-python-headless \
+  safetensors huggingface_hub transformers datasets accelerate pyiqa audiobox_aesthetics \
+  fastapi uvicorn python-multipart opencv-python-headless zstandard msgpack \
   git+https://github.com/gfxdisp/ColorVideoVDP.git \
-  git+https://github.com/matthias-k/DeepGaze.git \
-  git+https://github.com/openai/CLIP.git
-python3 -c "import torch, pycvvdp, pyiqa, cdpam, deepgaze_pytorch, constriction, transformers; print('DEPS OK on', torch.cuda.get_device_name(0), round(torch.cuda.get_device_properties(0).total_memory/1e9,1), 'GB')"
+  git+https://github.com/matthias-k/DeepGaze.git
+python3 -c "import torch, pycvvdp, pyiqa, deepgaze_pytorch, constriction, transformers; print('DEPS OK on', torch.cuda.get_device_name(0), round(torch.cuda.get_device_properties(0).total_memory/1e9,1), 'GB')"
 """
     subprocess.run(
         ["ssh", "-S", str(ctl), "-o", "BatchMode=yes", f"root@{session}", "bash", "-s"],
@@ -205,28 +194,29 @@ python3 -c "import torch, pycvvdp, pyiqa, cdpam, deepgaze_pytorch, constriction,
     )
 
     if runner == "audio_video":
-        print(">>> Launching Parallel Audio V3 -> Video N2 Runner via setsid...", flush=True)
+        print(">>> Launching OmniAudio-V4 -> OmniVideo-V4 HT-L Runner via setsid...", flush=True)
         launch_script = r"""
 set -e
 cd /workspace/omni_codec
 export PYTHONPATH=/workspace/omni_codec
-export TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1
-setsid /usr/bin/python3 -u training/colab_audio_video_runner.py > /workspace/train_av.log 2>&1 < /dev/null &
+setsid bash -lc '
+  /usr/bin/python3 -u training/train_audio_v4_moss.py && \
+  /usr/bin/python3 -u training/train_video_dcvc_uf.py --model-structure htl --resume
+' > /workspace/train_av.log 2>&1 < /dev/null &
 sleep 2
-ps aux | grep -E "colab_audio_video_runner" | grep -v grep
+ps aux | grep -E "train_audio_v4_moss|train_video_dcvc_uf" | grep -v grep
 """
     else:
-        print(">>> Launching Studio API (:8000) + Master Open-World Trainer via setsid...", flush=True)
+        print(">>> Launching Studio API (:8000) + OmniImage-V4 Trainer via setsid...", flush=True)
         launch_script = r"""
 set -e
 cd /workspace/omni_codec
 export PYTHONPATH=/workspace/omni_codec
-export TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1
 setsid /usr/bin/python3 /usr/local/bin/uvicorn omnicodec.server.app:app --host 127.0.0.1 --port 8000 --log-level info > /workspace/studio_uvicorn.log 2>&1 < /dev/null &
 sleep 1
-setsid /usr/bin/python3 -u training/colab_master_runner.py > /workspace/train_master.log 2>&1 < /dev/null &
+setsid /usr/bin/python3 -u training/train_image_v4_dcvc.py > /workspace/train_image_v4.log 2>&1 < /dev/null &
 sleep 2
-ps aux | grep -E "colab_master_runner|uvicorn" | grep -v grep
+ps aux | grep -E "train_image_v4_dcvc|uvicorn" | grep -v grep
 """
     subprocess.run(
         ["ssh", "-S", str(ctl), "-o", "BatchMode=yes", f"root@{session}", "bash", "-s"],

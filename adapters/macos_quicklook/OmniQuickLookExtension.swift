@@ -1,25 +1,50 @@
 // OmniQuickLookExtension.swift
-// Native macOS QuickLook Preview & Thumbnail Extension for `.omni` files (UTType: dev.omnicodec.omni).
+// Native macOS QuickLook Preview & Thumbnail Extension for Pure 2026 V4 `.omni` files
+// (UTType: dev.omnicodec.omni).
 //
-// Zero Python / Zero PyTorch required on end-user Macs:
+// Zero Python / Zero PyTorch / Zero VLM on decode on end-user Macs:
 //   - Parses .omni container headers, chunk indices, and CRC-32 checksums directly via the bundled
 //     native Rust `omni_decode` binary (or linked `libomni_runtime.dylib` C-ABI).
-//   - Invokes bundled CoreML / ONNX Runtime CoreML EP decoder for pixel-accurate Finder Spacebar
-//     previews and Finder icon thumbnails across Images, Audio, and Video.
+//   - Invokes bundled CoreML (Apple Neural Engine + Metal GPU) / ONNX Runtime CoreML EP System-1
+//     V4 decoders for pixel-accurate Finder Spacebar previews and Finder icon thumbnails:
+//       * Image (`OMV4`): Microsoft CVPR 2026 `DCVC-UF-Intra` (`image_base_decoder`) + `image_res8_decoder`
+//       * Audio (`OA4\x01`): April 2026 `MOSS-Audio-Tokenizer-v2` (48 kHz Stereo, 12.5 Hz, 32-layer RLFQ, `audio_v4_predictor`)
+//       * Video: Microsoft CVPR 2026 `DCVC-UF HT-L` (120.54M, `video_dcvc_uf_decoder`, ~2s GOP streaming seek)
 
 import AppKit
 import CoreGraphics
+import CoreML
 import Foundation
 import ImageIO
 import QuickLookThumbnailing
 import QuickLookUI
 import UniformTypeIdentifiers
 
-// MARK: - UTType Registration
+// MARK: - UTType Registration & Pure 2026 V4 Decoder Catalog
 
 @available(macOS 14.0, *)
 public extension UTType {
     static let omniMedia = UTType(exportedAs: "dev.omnicodec.omni", conformingTo: .audiovisualContent)
+}
+
+@available(macOS 14.0, *)
+public enum OmniV4DecoderModel: String, CaseIterable {
+    case imageBaseDecoder = "image_base_decoder"       // Microsoft CVPR 2026 DCVC-UF-Intra
+    case imageRes8Decoder = "image_res8_decoder"       // Sparse 8x Detail Residual decoder
+    case imageRes8Prior = "image_res8_prior"           // Sparse 8x Detail Residual prior
+    case audioV4Predictor = "audio_v4_predictor"       // OmniAudioPredictorV4 (MOSS-v2 48 kHz Stereo)
+    case videoDcvcUfDecoder = "video_dcvc_uf_decoder"  // Microsoft CVPR 2026 DCVC-UF HT-L
+
+    public static let audioSampleRateHz: Int = 48_000
+    public static let audioChannels: Int = 2
+    public static let audioFrameDurationMs: Int = 80
+
+    /// Build a CoreML configuration targeting Apple Neural Engine + Metal GPU (zero VLM on decode).
+    public static func makeCoreMLConfiguration() -> MLModelConfiguration {
+        let cfg = MLModelConfiguration()
+        cfg.computeUnits = .all
+        return cfg
+    }
 }
 
 // MARK: - Native Rust Runtime Models (matches `omni_decode inspect --json`)
@@ -49,10 +74,47 @@ public struct OmniChunkEntry: Decodable {
     public let payload_len: Int
 }
 
+public struct OmniV4ImagePayload: Decodable {
+    public let format_v4: Int
+    public let orig_h: Int
+    public let orig_w: Int
+    public let qp: Int
+    public let has_res8: Bool
+    public let uniform_gain: Bool
+    public let gain_bytes: Int
+    public let z_bytes: Int
+    public let y_bytes: Int
+    public let res8_bytes: Int
+}
+
+public struct OmniAudioV4Payload: Decodable {
+    public let n_codebooks: Int
+    public let coded_with_predictor: Bool
+    public let window_frames: Int
+    public let total_frames_12_5hz: Int
+    public let sample_rate: Int
+    public let channels: Int
+    public let duration_ms: Int
+    public let rans_chunks_count: Int
+}
+
+public struct OmniVideoGopPayload: Decodable {
+    public let gop_index: Int
+    public let start_frame: Int
+    public let frame_count: Int
+    public let start_ms: Int
+    public let end_ms: Int
+    public let dcvc_chunk_count: Int
+    public let v2_zero_drift_chunks: Int
+}
+
 public struct OmniIndexPayload: Decodable {
     public let total_bytes: Int
     public let header_bytes: Int
     public let chunks: [OmniChunkEntry]
+    public let image_v4: OmniV4ImagePayload?
+    public let audio_v4: OmniAudioV4Payload?
+    public let video_gops: [OmniVideoGopPayload]?
 }
 
 public struct OmniInspectResponse: Decodable {
@@ -78,13 +140,14 @@ public enum OmniQuickLookError: Error, LocalizedError {
         case .invalidInspectOutput:
             return "Unable to parse JSON metadata returned by omni_decode."
         case .renderFailed(let msg):
-            return "OmniCodec preview rendering failed: \(msg)"
+            return "OmniCodec V4 preview rendering failed: \(msg)"
         }
     }
 }
 
 // MARK: - Native Bridge (`omni_decode` + CoreML / ORT-CoreML helper)
 
+@available(macOS 14.0, *)
 public final class OmniNativeBridge {
     public static let shared = OmniNativeBridge()
 
@@ -112,6 +175,14 @@ public final class OmniNativeBridge {
         return candidates.first { FileManager.default.isExecutableFile(atPath: $0.path) }
     }
 
+    /// Load a compiled CoreML `.mlmodelc` System-1 V4 decoder from bundle resources if bundled.
+    public func loadCoreMLDecoder(_ model: OmniV4DecoderModel) throws -> MLModel? {
+        guard let url = Bundle.main.url(forResource: model.rawValue, withExtension: "mlmodelc") else {
+            return nil
+        }
+        return try MLModel(contentsOf: url, configuration: OmniV4DecoderModel.makeCoreMLConfiguration())
+    }
+
     /// Inspect and CRC-verify a `.omni` file natively in <1 ms via Rust `omni_decode`.
     public func inspect(fileURL: URL) throws -> OmniInspectResponse {
         guard let bin = locateDecoderBinary() else {
@@ -136,7 +207,7 @@ public final class OmniNativeBridge {
         )
     }
 
-    /// Locate an optional full pixel/audio/video renderer (`omni-render` CoreML/ORT helper or `omni`).
+    /// Locate an optional full pixel/audio/video renderer (`omni-render` CoreML/ORT helper).
     public func renderDecodedMedia(
         fileURL: URL,
         mediaType: String,
@@ -182,6 +253,7 @@ public final class OmniNativeBridge {
 
 // MARK: - CoreGraphics Poster & Metadata Card Renderer
 
+@available(macOS 14.0, *)
 public enum OmniCardRenderer {
     public static func formatBytes(_ bytes: Int) -> String {
         if bytes < 1024 { return "\(bytes) B" }
@@ -207,7 +279,6 @@ public enum OmniCardRenderer {
         ctx.saveGState()
 
         if let cgImg = decodedImage {
-            // Aspect-fill decoded image with subtle Omni badge
             let imgW = CGFloat(cgImg.width)
             let imgH = CGFloat(cgImg.height)
             let scale = min(size.width / max(imgW, 1), size.height / max(imgH, 1))
@@ -224,7 +295,6 @@ public enum OmniCardRenderer {
             ctx.interpolationQuality = .high
             ctx.draw(cgImg, in: drawRect)
         } else {
-            // Deep gradient dark card with modality accent
             let colorSpace = CGColorSpaceCreateDeviceRGB()
             let accent: [CGFloat]
             switch info.header.media_type {
@@ -248,11 +318,9 @@ public enum OmniCardRenderer {
                 )
             }
 
-            // Accent top stripe
             ctx.setFillColor(CGColor(colorSpace: colorSpace, components: accent)!)
             ctx.fill(CGRect(x: 0, y: size.height - max(4, size.height * 0.05), width: size.width, height: max(4, size.height * 0.05)))
 
-            // Draw stylized waveform bars for audio or filmstrip frames for video
             if info.header.media_type == "audio" {
                 let bars = 18
                 let barW = (size.width * 0.72) / CGFloat(bars * 2)
@@ -272,17 +340,20 @@ public enum OmniCardRenderer {
             }
         }
 
-        // Render compact bottom badge via NSGraphicsContext
         let nsCtx = NSGraphicsContext(cgContext: ctx, flipped: false)
         NSGraphicsContext.saveGraphicsState()
         NSGraphicsContext.current = nsCtx
 
-        let badgeText = ".OMNI • \(info.header.media_type.uppercased())"
+        let badgeText = ".OMNI V4 • \(info.header.media_type.uppercased())"
         let detailText: String
         if info.header.media_type == "audio" {
-            detailText = "\(formatDuration(ms: info.header.duration_ms)) • \(info.header.sample_rate / 1000)kHz"
+            let srKhz = (info.index.audio_v4?.sample_rate ?? (info.header.sample_rate > 0 ? info.header.sample_rate : OmniV4DecoderModel.audioSampleRateHz)) / 1000
+            let nq = info.index.audio_v4?.n_codebooks ?? 32
+            detailText = "\(formatDuration(ms: info.header.duration_ms)) • \(srKhz)kHz Stereo • \(nq)q"
         } else if info.header.media_type == "video" {
             detailText = "\(info.header.width)×\(info.header.height) • \(formatDuration(ms: info.header.duration_ms))"
+        } else if let img4 = info.index.image_v4 {
+            detailText = "\(img4.orig_w)×\(img4.orig_h) • QP\(img4.qp) • \(String(format: "%.1fx", info.compression_ratio))"
         } else {
             detailText = "\(info.header.width)×\(info.header.height) • \(String(format: "%.1fx", info.compression_ratio))"
         }
@@ -314,6 +385,18 @@ public enum OmniCardRenderer {
         let omniStr = formatBytes(info.index.total_bytes)
         let dims = info.header.width > 0 ? "\(info.header.width) × \(info.header.height)" : "—"
         let dur = info.header.duration_ms > 0 ? formatDuration(ms: info.header.duration_ms) : "—"
+        let sr = info.index.audio_v4?.sample_rate ?? info.header.sample_rate
+        let stackSummary: String
+        if let v4 = info.index.image_v4 {
+            stackSummary = "OmniImage-V4 (DCVC-UF-Intra, QP=\(v4.qp), Sparse8x=\(v4.has_res8 ? "on" : "off"), Zero-VLM Decode)"
+        } else if let a4 = info.index.audio_v4 {
+            stackSummary = "OmniAudio-V4 (MOSS-Audio-Tokenizer-v2, \(a4.sample_rate) Hz Stereo, 12.5 Hz, \(a4.n_codebooks)-layer RLFQ)"
+        } else if let gops = info.index.video_gops, !gops.isEmpty {
+            stackSummary = "OmniVideo-V4 (DCVC-UF HT-L, \(gops.count) seekable GOPs, Zero-Drift v2 rANS)"
+        } else {
+            stackSummary = "OmniCodec V4 System-1 CoreML / Metal Runtime"
+        }
+
         let chunkRows = info.index.chunks.map { c in
             "<tr><td>#\(c.index)</td><td><code>\(c.chunk_type_name)</code></td><td>\(c.compressed ? "Zstd" : "Raw")</td><td>\(formatBytes(c.payload_len))</td></tr>"
         }.joined(separator: "\n")
@@ -340,12 +423,12 @@ public enum OmniCardRenderer {
         </head>
         <body>
           <div class="card">
-            <span class="badge">OMNICODEC • \(info.header.media_type.uppercased())</span>
+            <span class="badge">OMNICODEC V4 • \(info.header.media_type.uppercased())</span>
             <h1>\(fileURL.lastPathComponent)</h1>
-            <div class="sub">Route: \(info.header.route_name) · Model: \(info.header.model_id) · CRC-32 Verified</div>
+            <div class="sub">\(stackSummary) · Route: \(info.header.route_name) · CRC-32 Verified</div>
             <div class="grid">
               <div class="stat"><div class="k">Size Reduction</div><div class="v">\(ratioStr) (\(omniStr) vs \(origStr))</div></div>
-              <div class="stat"><div class="k">Dimensions / Rate</div><div class="v">\(dims) \(info.header.sample_rate > 0 ? "\(info.header.sample_rate) Hz" : "")</div></div>
+              <div class="stat"><div class="k">Dimensions / Rate</div><div class="v">\(dims) \(sr > 0 ? "\(sr) Hz Stereo" : "")</div></div>
               <div class="stat"><div class="k">Duration / Quality</div><div class="v">\(dur) · Q\(info.header.quality)</div></div>
             </div>
             <table>
@@ -375,7 +458,6 @@ public final class OmniThumbnailProvider: QLThumbnailProvider {
             let info = try OmniNativeBridge.shared.inspect(fileURL: fileURL)
             var decodedCG: CGImage?
 
-            // Attempt native CoreML / ORT-CoreML decode into temporary PNG for image/video poster
             if info.header.media_type == "image" || info.header.media_type == "video" {
                 let tmpPNG = FileManager.default.temporaryDirectory
                     .appendingPathComponent("omni_ql_thumb_\(UUID().uuidString).png")
@@ -451,13 +533,12 @@ public final class OmniPreviewProvider: QLPreviewProvider, QLPreviewingControlle
             break
         }
 
-        // Rich native metadata + chunk-inspection HTML preview when full neural decoder bundle is absent
         let htmlData = OmniCardRenderer.buildPreviewHTML(fileURL: fileURL, info: info)
         let reply = QLPreviewReply(dataOfContentType: .html, contentSize: CGSize(width: 820, height: 560)) { _ in
             htmlData
         }
         reply.stringEncoding = .utf8
-        reply.title = "\(fileURL.lastPathComponent) — OmniCodec"
+        reply.title = "\(fileURL.lastPathComponent) — OmniCodec V4"
         return reply
     }
 }
