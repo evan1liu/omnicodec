@@ -75,13 +75,17 @@ def validate_audio_v5(
         rec32, _ = codec.decode_stereo_48k(b32)
         dt_ms = (time.perf_counter() - t0) * 1000.0
         nm = min(st.shape[1], rec32.shape[1])
-        odaq = float(odaq_cal.score(compute_audio_metrics(st[:, :nm].T, rec32[:, :nm].T, AUDIO_V4_SAMPLE_RATE))["odaq_mushra_proxy"])
-        pq_delta = 0.0
+        abx_pq_d: float | None = None
+        abx_ce_d: float | None = None
         if abx_judge is not None and abx_judge.available:
-            s_ref = abx_judge.score_waveform(st[:, :nm], AUDIO_V4_SAMPLE_RATE)
-            s_rec = abx_judge.score_waveform(rec32[:, :nm], AUDIO_V4_SAMPLE_RATE)
-            if s_ref.get("PQ") is not None and s_rec.get("PQ") is not None:
-                pq_delta = float(s_rec["PQ"]) - float(s_ref["PQ"])
+            pair = abx_judge.score_pair(st[:, :nm], rec32[:, :nm], AUDIO_V4_SAMPLE_RATE)
+            abx_pq_d = pair.get("audiobox_delta_pq")
+            abx_ce_d = pair.get("audiobox_delta_ce")
+        pq_delta = float(abx_pq_d) if abx_pq_d is not None else 0.0
+        am = compute_audio_metrics(st[:, :nm].T, rec32[:, :nm].T, AUDIO_V4_SAMPLE_RATE, len(b32), nm * 4)
+        rs, es = 0.5 * (st[0, :nm] - st[1, :nm]), 0.5 * (rec32[0, :nm] - rec32[1, :nm])
+        sc = float(np.corrcoef(rs, es)[0, 1]) if np.std(rs) > 1e-4 and np.std(es) > 1e-4 else 1.0
+        odaq = float(odaq_cal.estimate_mushra_proxy(abx_pq_d, abx_ce_d, float(am.get("log_spec_l1", 0.0)), sc)["odaq_mushra_proxy"])
         k16.append(float(m16["kbps"]))
         k32.append(float(m32["kbps"]))
         odaq_s.append(odaq)
