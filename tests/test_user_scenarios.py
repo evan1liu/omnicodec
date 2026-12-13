@@ -291,4 +291,29 @@ def test_v3_block_skip_rans_and_qp_and_lean_nvenc() -> None:
     assert "p4" in hdr_args and "-maxrate" in hdr_args and "p1" not in hdr_args
 
 
+def test_studio_and_dashboard_html_js_syntax() -> None:
+    """Every inline <script> in Studio and Dev Dashboard HTML must pass node --check syntax validation."""
+    import re, shutil, subprocess, tempfile
+    from pathlib import Path
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not installed")
+    static_dir = Path(__file__).resolve().parents[1] / "omnicodec" / "server" / "static"
+    for html_path in sorted(static_dir.glob("*.html")):
+        html = html_path.read_text(encoding="utf-8")
+        for idx, script in enumerate(re.findall(r"<script[^>]*>(.*?)</script>", html, re.S)):
+            if not script.strip():
+                continue
+            with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as tmp:
+                tmp.write(script)
+                tmp_path = Path(tmp.name)
+            try:
+                res = subprocess.run([node, "--check", str(tmp_path)], capture_output=True, text=True)
+                assert res.returncode == 0, f"{html_path.name} script#{idx} syntax error:\n{res.stderr}"
+            finally:
+                tmp_path.unlink(missing_ok=True)
+
+
+
 
