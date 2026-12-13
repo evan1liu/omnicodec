@@ -518,7 +518,7 @@ function makeUnifiedProgress(f, estCompSec, mode = 'compress') {
     phaseT0: performance.now(),
     upFrac: 0,
     upLoaded: 0,
-    upTotal: Number((file && file.size) || 0),
+    upTotal: Number((f && f.size) || 0),
     dlFrac: 0,
     dlLoaded: 0,
     dlTotal: 0,
