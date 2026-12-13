@@ -498,8 +498,12 @@ for fn in [
 # 2. Run 3,600+ Real-World Audit with Qwen4-35B-A3B + 2025-2026 Human Judges
 subprocess.run([sys.executable, '-u', 'benchmarks/stress_audit_1000_colab.py'], cwd=str(repo), check=False)
 
-# 3. Run Perceptual Curve Calibration
+# 3. Run Perceptual Curve Calibration & mirror into benchmark_results/ for HF upload
 subprocess.run([sys.executable, '-u', 'benchmarks/calibrate_perceptual_curve.py'], cwd=str(repo), check=False)
+cal_p = mdir / 'omni_image_v4_calibration.json'
+if cal_p.exists():
+    (repo / 'benchmark_results').mkdir(parents=True, exist_ok=True)
+    shutil.copy2(cal_p, repo / 'benchmark_results' / 'omni_image_v4_calibration.json')
 
 # 4. Re-export Final Frozen V4 Production Runtime Artifacts (ONNX FP32/FP16/INT8 + WebGPU + CoreML)
 subprocess.run([sys.executable, '-u', '-m', 'omnicodec.export.export_decoders', '--out-dir', 'models/exported_v4_runtime'], cwd=str(repo), check=False)

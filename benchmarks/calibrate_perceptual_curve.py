@@ -123,7 +123,7 @@ def evaluate_suite_at_quality(
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--ckpt", type=Path, default=OUT_CKPT)
-    ap.add_argument("--qualities", type=str, default="15,30,40,50,65,80,95")
+    ap.add_argument("--qualities", type=str, default="16,24,32,42,55,72,90")
     ap.add_argument("--max-images", type=int, default=16)
     args = ap.parse_args()
 
@@ -135,8 +135,15 @@ def main() -> None:
 
     _, kodak_val, ui_val, ml_val = ensure_open_world_datasets()
     cv_std = pycvvdp.cvvdp(display_name="standard_4k", device=device)
-    disp_zoom = pycvvdp.vvdp_display_geometry([3840, 2160], ppd=24.0)
-    cv_zoom = pycvvdp.cvvdp(display_name="standard_4k", display_geometry=disp_zoom, device=device)
+    try:
+        disp_zoom = pycvvdp.vvdp_display_geometry([3840, 2160], ppd=24.0)
+        cv_zoom = pycvvdp.cvvdp(display_name="standard_4k", display_geometry=disp_zoom, device=device)
+    except Exception:
+        cv_zoom = pycvvdp.cvvdp(display_name="standard_4k", device=device)
+        try:
+            cv_zoom.display_geometry.ppd = 24.0
+        except Exception:
+            pass
     topiq_fn = pyiqa.create_metric("topiq_fr-pipal", device=device, as_loss=False)
 
     baselines: dict[str, tuple[int, int]] = {}
