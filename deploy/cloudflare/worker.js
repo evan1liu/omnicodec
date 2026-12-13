@@ -16,7 +16,7 @@ export default {
         if (url.pathname === "/api/health") {
           return Response.json({
             status: "edge_frontend_only",
-            version: "0.3.0",
+            version: "0.4.0",
             device: "Cloudflare Edge (connect OMNI_BACKEND_URL for live GPU compression)",
           });
         }
