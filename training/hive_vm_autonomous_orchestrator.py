@@ -85,21 +85,49 @@ def get_colab_usage() -> dict[str, Any]:
     return {"ok": bal > 0, "bal": round(bal, 2), "rate": round(rate, 2), "active": act, "spent": round(spent, 2)}
 
 
-def get_colab_sessions() -> dict[str, str]:
-    """Return `{session_name: hardware_type}` for all active Colab sessions."""
+def get_colab_sessions() -> dict[str, dict[str, str]]:
+    """Return `{target_id: {"alias": alias, "endpoint": endpoint, "hw": hw}}` for all active Colab sessions.
+
+    Works identically on BOTH the creator laptop (`[omni-train] gpu-g4-...`) AND remote Hive VM
+    `badger-vm` where imported sessions appear as `[?] gpu-g4-... | Hardware: G4`!
+    """
     rc, out = _run(["colab", "--auth", "adc", "sessions"], timeout=25)
-    found: dict[str, str] = {}
+    found: dict[str, dict[str, str]] = {}
     if rc != 0:
         return found
     for ln in out.splitlines():
-        m = re.search(r"\[([A-Za-z0-9_-]+)\].*Hardware:\s*([A-Za-z0-9_-]+)", ln)
+        m = re.search(r"\[([^\]]+)\]\s+([A-Za-z0-9_.:-]+)\s*\|.*Hardware:\s*([A-Za-z0-9_-]+)", ln)
         if m:
-            found[m.group(1)] = m.group(2)
-        else:
-            m2 = re.search(r"\[([A-Za-z0-9_-]+)\]", ln)
-            if m2 and m2.group(1) not in found:
-                found[m2.group(1)] = "UNKNOWN"
+            alias, endpoint, hw = m.group(1).strip(), m.group(2).strip(), m.group(3).strip()
+            target = endpoint if alias in ("?", "", "unknown") else alias
+            found[target] = {"alias": alias, "endpoint": endpoint, "hw": hw}
+            continue
+        m2 = re.search(r"\[([^\]]+)\]\s+([A-Za-z0-9_.:-]+)", ln)
+        if m2:
+            alias, endpoint = m2.group(1).strip(), m2.group(2).strip()
+            target = endpoint if alias in ("?", "", "unknown") else alias
+            if target not in found:
+                found[target] = {"alias": alias, "endpoint": endpoint, "hw": "UNKNOWN"}
     return found
+
+
+def resolve_gpu_slots(sessions: dict[str, dict[str, str]]) -> tuple[str | None, str | None]:
+    """Map active G4/H100 sessions (named OR `[?]` endpoint IDs) onto logical `(slot1, slot2)`."""
+    valid = [t for t, info in sessions.items() if info.get("hw") in ALLOWED_GPUS or info.get("hw") == "UNKNOWN"]
+    slot1: str | None = None
+    slot2: str | None = None
+    if "omni-train" in valid:
+        slot1 = "omni-train"
+    if "omni-train-2" in valid:
+        slot2 = "omni-train-2"
+    for t in valid:
+        if t in (slot1, slot2):
+            continue
+        if slot1 is None:
+            slot1 = t
+        elif slot2 is None:
+            slot2 = t
+    return slot1, slot2
 
 
 def colab_exec_py(session: str, code: str, timeout: int = 60) -> tuple[int, str]:
@@ -137,6 +165,10 @@ class KeepaliveManager:
     def ensure(self, session: str) -> None:
         p = self.procs.get(session)
         if p is not None and p.poll() is None:
+            return
+        # Respect any pre-existing external keepalive for this exact session/endpoint (e.g. keepalive_gpu.sh)!
+        rc_ext, _ = _run(["pgrep", "-f", f"colab.*ssh.*proxy-mode.*{session}"], timeout=5)
+        if rc_ext == 0:
             return
         if not SSH_KEY.exists() or not SSH_PUB.exists():
             log(f"Keepalive warning: SSH key {SSH_KEY} missing on this host!")
@@ -181,7 +213,8 @@ def try_acquire_blackwell(session: str) -> str | None:
         log(f"Attempting to acquire {gpu} for session '{session}'...")
         rc, out = _run(["colab", "--auth", "adc", "start", "-s", session, "--gpu", gpu], timeout=85, env=env)
         sessions = get_colab_sessions()
-        hw = sessions.get(session)
+        info = sessions.get(session)
+        hw = info.get("hw") if info else None
         if hw in ALLOWED_GPUS:
             log(f"SUCCESS: Acquired {hw} for '{session}'!")
             return hw
@@ -631,7 +664,8 @@ def main() -> None:
     if args.dry_run:
         u = get_colab_usage()
         s = get_colab_sessions()
-        print(json.dumps({"usage": u, "sessions": s, "cap_cu": CAP_CU, "audit_start_cu": AUDIT_START_CU, "hard_stop_cu": HARD_STOP_CU}, indent=2))
+        s1, s2 = resolve_gpu_slots(s)
+        print(json.dumps({"usage": u, "sessions": s, "slot1": s1, "slot2": s2, "cap_cu": CAP_CU, "audit_start_cu": AUDIT_START_CU, "hard_stop_cu": HARD_STOP_CU}, indent=2))
         return
 
     ka = KeepaliveManager()
@@ -659,7 +693,8 @@ def main() -> None:
                 break
 
             # Keep SSH alive for every active allowed session; reject stray non-G4/H100 VMs
-            for s, hw in list(sessions.items()):
+            for s, info in list(sessions.items()):
+                hw = info.get("hw", "UNKNOWN")
                 if hw not in ALLOWED_GPUS and hw != "UNKNOWN":
                     log(f"Rule R189 guard: stopping unauthorized {hw} session '{s}'")
                     stop_session(s)
@@ -667,32 +702,43 @@ def main() -> None:
                 else:
                     ka.ensure(s)
 
+            slot1, slot2 = resolve_gpu_slots(sessions)
+
             # --- PHASE 1: DUAL-BLACKWELL FULL-POWER TRAINING (spent < 1,785 CUs) ---
             if state["phase"] == "train" and spent < AUDIT_START_CU:
-                # 1A. Ensure GPU #1 (`omni-train`) is online & bootstrapped
-                if "omni-train" not in sessions:
+                # 1A. Ensure GPU #1 (`slot1`, adopting live `[?]` G4 endpoint or creating `omni-train`) is online
+                if slot1 is None:
                     hw = try_acquire_blackwell("omni-train")
                     if hw:
-                        sessions["omni-train"] = hw
-                        ka.ensure("omni-train")
-                        state["bootstrapped"]["omni-train"] = False
-                if "omni-train" in sessions and not state["bootstrapped"].get("omni-train"):
-                    if bootstrap_colab_vm("omni-train", start_studio=True):
-                        state["bootstrapped"]["omni-train"] = True
+                        sessions = get_colab_sessions()
+                        slot1, slot2 = resolve_gpu_slots(sessions)
+                        if slot1:
+                            ka.ensure(slot1)
+                            state["bootstrapped"][slot1] = False
+                if slot1 and not state["bootstrapped"].get(slot1):
+                    # Check if live training is already running on slot1; never interrupt running training!
+                    p_check = probe_vm(slot1)
+                    if p_check.get("vid_running") or p_check.get("img_running") or p_check.get("aud_running"):
+                        log(f"Adopted live running training session on GPU #1 ('{slot1}') without interruption!")
+                        state["bootstrapped"][slot1] = True
+                    elif bootstrap_colab_vm(slot1, start_studio=True):
+                        state["bootstrapped"][slot1] = True
 
-                # 1B. Ensure GPU #2 (`omni-train-2`) is online & bootstrapped
-                if "omni-train-2" not in sessions:
+                # 1B. Ensure GPU #2 (`slot2` -> `omni-train-2`) is online & bootstrapped
+                if slot2 is None:
                     hw2 = try_acquire_blackwell("omni-train-2")
                     if hw2:
-                        sessions["omni-train-2"] = hw2
-                        ka.ensure("omni-train-2")
-                        state["bootstrapped"]["omni-train-2"] = False
-                if "omni-train-2" in sessions and not state["bootstrapped"].get("omni-train-2"):
-                    if bootstrap_colab_vm("omni-train-2", start_studio=False):
-                        state["bootstrapped"]["omni-train-2"] = True
+                        sessions = get_colab_sessions()
+                        slot1, slot2 = resolve_gpu_slots(sessions)
+                        if slot2:
+                            ka.ensure(slot2)
+                            state["bootstrapped"][slot2] = False
+                if slot2 and not state["bootstrapped"].get(slot2):
+                    if bootstrap_colab_vm(slot2, start_studio=False):
+                        state["bootstrapped"][slot2] = True
 
-                g1 = probe_vm("omni-train") if "omni-train" in sessions else {}
-                g2 = probe_vm("omni-train-2") if "omni-train-2" in sessions else {}
+                g1 = probe_vm(slot1) if slot1 else {}
+                g2 = probe_vm(slot2) if slot2 else {}
 
                 # Check OOM auto-recovery on both GPUs
                 if "OutOfMemoryError" in (g1.get("vid_tail") or ""):
@@ -714,68 +760,66 @@ def main() -> None:
                 img_busy_anywhere = bool(g1.get("img_running") or g2.get("img_running"))
                 aud_busy_anywhere = bool(g1.get("aud_running") or g2.get("aud_running"))
 
-                # --- GPU #1 (`omni-train`) DISPATCH: Video R1 -> Video R2 High-Res -> Audio V4 -> Fallback Images -> Video Polish ---
-                if "omni-train" in sessions and not (g1.get("vid_running") or g1.get("aud_running") or g1.get("img_running")):
+                # --- GPU #1 (`slot1`) DISPATCH: Video R1 -> Fallback Images -> Audio V4 -> Video R2 High-Res -> Video Polish ---
+                if slot1 and not (g1.get("vid_running") or g1.get("aud_running") or g1.get("img_running")):
                     vid_ep = int((g1.get("vid_metrics") or {}).get("epoch", 0))
                     if vid_ep < 32:
                         launch_detached_cmd(
-                            "omni-train",
+                            slot1,
                             f"python3 -u -m training.train_video_dcvc_uf --model-structure htl --epochs 32 --batch-size {state['vid_bs']} --crop-size 256 --steps-per-epoch 1800 --lr 2.5e-5 --resume",
                             "/workspace/train_master.log",
                         )
-                    elif img_ep_global < 30 and not img_busy_anywhere and "omni-train-2" not in sessions:
-                        # Single-GPU safety fallback: if GPU #2 couldn't be acquired yet, guarantee Images V4 R1 finishes!
+                    elif img_ep_global < 30 and not img_busy_anywhere and slot2 is None:
                         launch_detached_cmd(
-                            "omni-train",
+                            slot1,
                             f"python3 -u -m training.train_image_v4_dcvc --epochs 30 --batch-size {state['img_bs']} --grad-accum 2 --crop-size 640 --max-steps-per-epoch 4500 --lr-backbone 2.5e-5 --lr-heads 2.0e-4",
                             "/workspace/train_image_v4.log",
                         )
                     elif aud_ep_global < 36 and not aud_busy_anywhere:
                         launch_detached_cmd(
-                            "omni-train",
+                            slot1,
                             f"python3 -u -m training.train_audio_v4_moss --epochs 36 --batch-size {state['aud_bs']} --grad-accum 2 --target-clips 24000 --max-steps-per-epoch 1800 --lr 2.0e-4",
                             "/workspace/train_audio_v4.log",
                         )
                     elif vid_ep < 56:
                         launch_detached_cmd(
-                            "omni-train",
+                            slot1,
                             f"python3 -u -m training.train_video_dcvc_uf --model-structure htl --epochs 56 --batch-size {state['vid_hires_bs']} --crop-size 384 --steps-per-epoch 1600 --lr 1.2e-5 --resume",
                             "/workspace/train_master.log",
                         )
                     else:
-                        # Never let GPU #1 sit idle before AUDIT_START_CU — run +12 high-res video polish passes!
                         next_ep = vid_ep + 12
                         launch_detached_cmd(
-                            "omni-train",
+                            slot1,
                             f"python3 -u -m training.train_video_dcvc_uf --model-structure htl --epochs {next_ep} --batch-size {state['vid_hires_bs']} --crop-size 384 --steps-per-epoch 1600 --lr 6e-6 --resume",
                             "/workspace/train_master.log",
                         )
 
-                # --- GPU #2 (`omni-train-2`) DISPATCH: Images V4 R1 -> Images V4 R2 High-Res -> Fallback Audio -> Images Polish ---
-                if "omni-train-2" in sessions and not (g2.get("img_running") or g2.get("aud_running") or g2.get("vid_running")):
+                # --- GPU #2 (`slot2`) DISPATCH: Images V4 R1 -> Fallback Audio -> Images V4 R2 High-Res -> Images Polish ---
+                if slot2 and not (g2.get("img_running") or g2.get("aud_running") or g2.get("vid_running")):
                     img_ep = int((g2.get("img_metrics") or {}).get("epoch", 0))
                     if img_ep < 30:
                         launch_detached_cmd(
-                            "omni-train-2",
+                            slot2,
                             f"python3 -u -m training.train_image_v4_dcvc --epochs 30 --batch-size {state['img_bs']} --grad-accum 2 --crop-size 640 --max-steps-per-epoch 4500 --lr-backbone 2.5e-5 --lr-heads 2.0e-4",
                             "/workspace/train_image_v4.log",
                         )
                     elif aud_ep_global < 36 and not aud_busy_anywhere:
                         launch_detached_cmd(
-                            "omni-train-2",
+                            slot2,
                             f"python3 -u -m training.train_audio_v4_moss --epochs 36 --batch-size {state['aud_bs']} --grad-accum 2 --target-clips 24000 --max-steps-per-epoch 1800 --lr 2.0e-4",
                             "/workspace/train_audio_v4.log",
                         )
                     elif img_ep < 54:
                         launch_detached_cmd(
-                            "omni-train-2",
+                            slot2,
                             f"python3 -u -m training.train_image_v4_dcvc --epochs 54 --batch-size {state['img_hires_bs']} --grad-accum 4 --crop-size 768 --max-steps-per-epoch 4000 --lr-backbone 1.2e-5 --lr-heads 8.0e-5",
                             "/workspace/train_image_v4.log",
                         )
                     else:
                         next_ep = img_ep + 12
                         launch_detached_cmd(
-                            "omni-train-2",
+                            slot2,
                             f"python3 -u -m training.train_image_v4_dcvc --epochs {next_ep} --batch-size {state['img_hires_bs']} --grad-accum 4 --crop-size 768 --max-steps-per-epoch 4000 --lr-backbone 6e-6 --lr-heads 3e-5",
                             "/workspace/train_image_v4.log",
                         )
@@ -786,28 +830,31 @@ def main() -> None:
                     log(f"Reached AUDIT_START_CU ({spent:.1f} >= {AUDIT_START_CU}) -> transitioning to Stage-5 Final Audit & Export!")
                     for s in list(sessions.keys()):
                         promote_and_upload_all(s)
-                    if "omni-train-2" in sessions:
-                        ka.stop("omni-train-2")
-                        stop_session("omni-train-2")
-                        sessions.pop("omni-train-2", None)
+                    if slot2:
+                        ka.stop(slot2)
+                        stop_session(slot2)
+                        sessions.pop(slot2, None)
+                        slot2 = None
                     state["phase"] = "audit"
 
-                if "omni-train" not in sessions:
+                if slot1 is None:
                     hw = try_acquire_blackwell("omni-train")
                     if hw:
-                        sessions["omni-train"] = hw
-                        ka.ensure("omni-train")
-                        bootstrap_colab_vm("omni-train", start_studio=True)
+                        sessions = get_colab_sessions()
+                        slot1, _ = resolve_gpu_slots(sessions)
+                        if slot1:
+                            ka.ensure(slot1)
+                            bootstrap_colab_vm(slot1, start_studio=True)
 
-                g1 = probe_vm("omni-train") if "omni-train" in sessions else {}
+                g1 = probe_vm(slot1) if slot1 else {}
                 g2 = {}
 
-                if state["phase"] == "audit" and "omni-train" in sessions:
+                if state["phase"] == "audit" and slot1:
                     if not state["stage5_launched"]:
-                        # Stop any lingering training job on omni-train cleanly before starting Stage-5 Audit
-                        colab_exec_py("omni-train", "import subprocess; subprocess.run(['pkill', '-f', 'training.train_'], capture_output=True)", timeout=20)
-                        promote_and_upload_all("omni-train")
-                        if launch_stage5_audit_and_export("omni-train"):
+                        # Stop lingering training cleanly only after promoting & uploading best weights to HF
+                        promote_and_upload_all(slot1)
+                        colab_exec_py(slot1, "import subprocess; subprocess.run(['pkill', '-f', 'training.train_'], capture_output=True)", timeout=20)
+                        if launch_stage5_audit_and_export(slot1):
                             state["stage5_launched"] = True
                     elif "STAGE5_COMPLETE" in (g1.get("audit_tail") or "") or (g1.get("audit_done") and not g1.get("audit_running")):
                         state["stage5_done"] = True
@@ -823,9 +870,9 @@ def main() -> None:
                             publish_status(get_colab_usage(), g1, g2, "done", True)
                             break
 
-                elif state["phase"] == "topup" and "omni-train" in sessions:
+                elif state["phase"] == "topup" and slot1:
                     if spent >= TOPUP_TARGET_CU:
-                        promote_and_upload_all("omni-train")
+                        promote_and_upload_all(slot1)
                         ka.stop_all()
                         stop_all_sessions()
                         state["phase"] = "done"
@@ -835,7 +882,7 @@ def main() -> None:
                     if not (g1.get("img_running") or g1.get("vid_running") or g1.get("aud_running")):
                         img_ep = int((g1.get("img_metrics") or {}).get("epoch", 54))
                         launch_detached_cmd(
-                            "omni-train",
+                            slot1,
                             f"python3 -u -m training.train_image_v4_dcvc --epochs {img_ep + 4} --batch-size 4 --grad-accum 4 --crop-size 768 --max-steps-per-epoch 2500 --lr-backbone 5e-6 --lr-heads 2e-5",
                             "/workspace/train_image_v4.log",
                         )
