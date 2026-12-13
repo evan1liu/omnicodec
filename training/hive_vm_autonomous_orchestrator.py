@@ -291,6 +291,8 @@ needed = [
     ('httpx', 'httpx'),
     ('typer', 'typer'),
     ('audiobox_aesthetics', 'audiobox-aesthetics'),
+    ('resampy', 'resampy'),
+    ('cdpam', 'cdpam'),
     ('deepgaze_pytorch', 'git+https://github.com/matthias-k/deepgaze.git'),
 ]
 for mod, pkg in needed:

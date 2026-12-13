@@ -505,7 +505,8 @@ function stopEstTimer() { clearInterval(estTimer); estTimer = 0; }
 function makeUnifiedProgress(f, estCompSec, mode = 'compress') {
   const isRestore = mode === 'restore';
   const isVid = !isRestore && kindOf(f) === 'Video';
-  const upEst = Math.max(0.25, f.size / 26e6);
+  const fileBytes = Number((f && f.size) || 0);
+  const upEst = Math.max(0.3, fileBytes / 8e6);
   const compEst = isRestore ? 0 : Math.max(1.5, estCompSec || 3.5);
   const decEst = isRestore
     ? Math.max(2.0, estCompSec || 20.0)
@@ -518,7 +519,9 @@ function makeUnifiedProgress(f, estCompSec, mode = 'compress') {
     phaseT0: performance.now(),
     upFrac: 0,
     upLoaded: 0,
-    upTotal: Number((f && f.size) || 0),
+    upTotal: fileBytes,
+    upReal: false,
+    upSpeedBps: 0,
     dlFrac: 0,
     dlLoaded: 0,
     dlTotal: 0,
@@ -535,28 +538,37 @@ function makeUnifiedProgress(f, estCompSec, mode = 'compress') {
   const render = () => {
     const now = performance.now();
     const phSec = (now - st.phaseT0) / 1000;
-    const tot = Math.max(1.0, st.upEst + st.compEst + st.decEst + st.dlEst);
-    const wUp = st.upEst / tot;
-    const wComp = st.compEst / tot;
-    const wDec = st.decEst / tot;
-    const wDl = st.dlEst / tot;
+    // Honest visual phase allocation so uploading a large video visibly advances 0%->25% instead of freezing at 3%-4%!
+    const wUp = isRestore ? (fileBytes > 2e6 ? 0.15 : 0.05) : (fileBytes >= 10e6 ? 0.25 : 0.10);
+    const wDl = 0.07;
+    const remW = 1.0 - wUp - wDl;
+    const wComp = isRestore ? 0 : (isVid ? remW * 0.58 : remW * 0.65);
+    const wDec = isRestore ? remW : (remW - wComp);
 
     let frac = 0;
     let rem = 1.0;
     let xferTxt = '';
 
     if (st.phase === 'upload') {
-      // On localhost proxy (127.0.0.1), browser->proxy hits 100% in ~0.1s while proxy->cloud still streams chunks!
-      // Blend browser upload bytes with linear cloud-upload estimate so upload doesn't teleport to compress before cloud starts.
-      const estUpFrac = Math.min(0.95, phSec / Math.max(0.5, st.upEst));
-      const fUp = st.upFrac >= 0.995 ? estUpFrac : Math.min(st.upFrac, Math.max(estUpFrac, st.upFrac * 0.5));
-      frac = Math.max(0, Math.min(0.98, fUp)) * wUp;
-      const upRem = Math.max(0.2, st.upEst - phSec);
-      rem = upRem + st.compEst + st.decEst + st.dlEst;
-      if (st.upTotal > 0) {
-        const shownUp = st.upFrac >= 0.995 ? Math.round(fUp * st.upTotal) : Math.min(st.upTotal, st.upLoaded);
-        xferTxt = `${fmtB(shownUp)} / ${fmtB(st.upTotal)}`;
+      let fUp, upRem;
+      if (st.upReal && st.upTotal > 0) {
+        fUp = Math.min(0.99, st.upLoaded / st.upTotal);
+        upRem = st.upSpeedBps > 1000 ? Math.max(0.2, (st.upTotal - st.upLoaded) / st.upSpeedBps) : Math.max(0.5, st.upEst * (1 - fUp));
+        const spdTxt = st.upSpeedBps > 50000 ? ` · ${fmtB(st.upSpeedBps)}/s` : '';
+        xferTxt = `${fmtB(Math.min(st.upTotal, st.upLoaded))} / ${fmtB(st.upTotal)}${spdTxt}`;
+      } else {
+        // Fallback when direct remote server (no local proxy): smooth real XHR upload bytes
+        const isLocalProxy = location.hostname === '127.0.0.1' || location.hostname === 'localhost';
+        const estUpFrac = Math.min(0.95, phSec / Math.max(1.0, st.upEst));
+        fUp = (isLocalProxy && st.upFrac >= 0.99) ? estUpFrac : Math.min(0.99, st.upFrac);
+        upRem = Math.max(0.2, st.upEst * (1 - fUp));
+        if (st.upTotal > 0) {
+          const shown = Math.round(fUp * st.upTotal);
+          xferTxt = `${fmtB(shown)} / ${fmtB(st.upTotal)}`;
+        }
       }
+      frac = Math.max(0, Math.min(0.99, fUp)) * wUp;
+      rem = upRem + st.compEst + st.decEst + st.dlEst;
     } else if (st.phase === 'compress') {
       let cFrac, cRem;
       if (st.srvHasPct && st.srvPct >= 1) {
@@ -621,8 +633,17 @@ function makeUnifiedProgress(f, estCompSec, mode = 'compress') {
     st,
     start() { stopEstTimer(); render(); estTimer = setInterval(render, 200); },
     onUpload(loaded, total) {
+      if (st.upReal) return;
       if (total > 0) st.upTotal = total;
       st.upLoaded = Math.max(st.upLoaded, Number(loaded || 0));
+      st.upFrac = st.upTotal > 0 ? Math.min(1, st.upLoaded / st.upTotal) : 0;
+      render();
+    },
+    onCloudUpload(sent, total, speedBps) {
+      st.upReal = true;
+      if (total > 0) st.upTotal = total;
+      st.upLoaded = Math.max(st.upLoaded, Number(sent || 0));
+      if (speedBps > 0) st.upSpeedBps = speedBps;
       st.upFrac = st.upTotal > 0 ? Math.min(1, st.upLoaded / st.upTotal) : 0;
       render();
     },
@@ -865,10 +886,25 @@ async function runCompress(f) {
     let payload = null;
     let jobId = null;
     if (S.supportsAsync !== false) {
+      let upPoll = 0;
       try {
-        const start = await xhrPost('/api/compress_async', compressForm(f), 'json',
+        const upId = 'u' + Math.random().toString(36).slice(2, 12);
+        const isLocalProxy = location.hostname === '127.0.0.1' || location.hostname === 'localhost';
+        if (isLocalProxy && f.size >= 2e6) {
+          upPoll = setInterval(async () => {
+            try {
+              const r = await fetch(`/api/upload_progress/${upId}`, { cache: 'no-store' });
+              if (r.ok) {
+                const j = await r.json();
+                if (j.sent > 0 || j.total > 0) up.onCloudUpload(j.sent, j.total || f.size, j.speed_bps || 0);
+              }
+            } catch {}
+          }, 250);
+        }
+        const start = await xhrPost('/api/compress_async', compressForm(f, { client_upload_id: upId, file_size: String(f.size || 0) }), 'json',
           (l, t) => up.onUpload(l, t),
           null);
+        clearInterval(upPoll); upPoll = 0;
         up.enterCompress();
         if (start.response && Number(start.response.estimated_seconds) > 0) {
           up.updateServer({ estimated_seconds: Number(start.response.estimated_seconds) });
@@ -876,6 +912,7 @@ async function runCompress(f) {
         jobId = start.response && start.response.job_id;
         if (!jobId) throw httpError(500, 'The server did not return a job.');
       } catch (e) {
+        if (upPoll) { clearInterval(upPoll); upPoll = 0; }
         if (e.status !== 404 && e.status !== 405) throw e;
         S.supportsAsync = false;
         if (run !== S.run) return;
@@ -1147,6 +1184,7 @@ async function runDecompress(f, scale = 1) {
           asyncResult = await pollJob(start.response.job_id, run, up);
         }
       } catch (e) {
+        if (upPoll) { clearInterval(upPoll); upPoll = 0; }
         if (e.status !== 404 && e.status !== 405) throw e;
       }
     }

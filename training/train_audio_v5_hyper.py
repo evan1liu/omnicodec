@@ -26,7 +26,11 @@ from omnicodec.neural.audio_qwen3_omni import (
     extract_psychoacoustic_frame_features,
 )
 from omnicodec.neural.audio_v5_codec import OmniAudioV5Codec, OmniAudioV5Module, decode_latents_with_moss
-from training.audio_human_loss import DifferentiableAudioboxLoss, PsychoacousticMaskedAudioLoss
+from training.audio_human_loss import (
+    DifferentiableAudioboxLoss,
+    DifferentiableCDPAMJNDLoss,
+    PsychoacousticMaskedAudioLoss,
+)
 from training.audio_v5_data import AudioV5CachedDataset, T_FRAMES, build_or_load_v5_cache
 from training.datasets_open_world import check_cu_budget_ok
 
@@ -132,6 +136,7 @@ def main() -> None:
             print(f">>> Fresh OmniAudio-V5 init ({e})", flush=True)
 
     psycho_loss = PsychoacousticMaskedAudioLoss(AUDIO_V4_SAMPLE_RATE).to(device)
+    cdpam_jnd_loss = DifferentiableCDPAMJNDLoss(device, jnd_margin=0.095)
     abx_loss = DifferentiableAudioboxLoss(device)
     abx_judge, odaq_cal = AudioboxAestheticsJudge(), ODAQMushraCalibrator()
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
@@ -147,7 +152,7 @@ def main() -> None:
         rw_cur = args.rate_weight * min(1.0, ep / 4.0)
         opt.zero_grad(set_to_none=True)
         t_ep = time.perf_counter()
-        acc = {"psy": 0.0, "abx": 0.0, "kbps": 0.0, "ent": 0.0, "pqd": 0.0, "n": 0}
+        acc = {"psy": 0.0, "jnd": 0.0, "abx": 0.0, "kbps": 0.0, "ent": 0.0, "pqd": 0.0, "n": 0}
 
         for step, (wav, codes, s2_seq, hw) in enumerate(dl, 1):
             if step > args.max_steps_per_epoch:
@@ -166,13 +171,17 @@ def main() -> None:
             fc, flc, dr = model.hyper_editor(s2_seq, z_full, pf)
             wav_rec = decode_latents_with_moss(moss, model.decoder_adapter(z_base, fc, flc, dr, probs_st))[:, :, : wav.shape[2]]
 
-            l_psy = psycho_loss(wav_rec, wav) * hw.mean()
+            # Psychoacoustic masked hinge: stop burning bits once masked STFT error is already below audible threshold!
+            raw_psy = psycho_loss(wav_rec, wav)
+            l_psy = (F.relu(raw_psy - 0.55) + 0.12 * raw_psy) * hw.mean()
+            l_jnd, jnd_dist = cdpam_jnd_loss(wav_rec, wav)
             l_abx, abx_st = abx_loss(wav_rec, wav)
             exp_kbps = (soft_p * lut_t).sum(dim=-1).mean() * 0.125
-            l_rate = rw_cur * (exp_kbps + 0.40 * F.relu(exp_kbps - args.target_kbps))
+            # Stronger bitrate squeeze when human JND says indistinguishable -> actively discards inaudible layers!
+            l_rate = rw_cur * (1.25 * exp_kbps + 0.65 * F.relu(exp_kbps - args.target_kbps))
             l_ent, ent_kbps = model.entropy_predictor.forward_active_loss(codes, hard_idx.detach(), fc.detach())
 
-            loss = (l_psy + 0.65 * l_abx + l_rate + 0.25 * l_ent) / float(args.grad_accum)
+            loss = (l_psy + 1.25 * l_jnd + 0.85 * l_abx + l_rate + 0.25 * l_ent) / float(args.grad_accum)
             if torch.isfinite(loss).all():
                 loss.backward()
             if step % args.grad_accum == 0:
@@ -180,7 +189,8 @@ def main() -> None:
                 opt.step()
                 opt.zero_grad(set_to_none=True)
 
-            acc["psy"] += float(l_psy.detach().item())
+            acc["psy"] += float(raw_psy.detach().item())
+            acc["jnd"] += float(jnd_dist)
             acc["abx"] += float(l_abx.detach().item())
             acc["kbps"] += float(exp_kbps.detach().item())
             acc["ent"] += float(ent_kbps)
@@ -190,7 +200,7 @@ def main() -> None:
                 n = max(1, acc["n"])
                 print(
                     f"[AudioV5 Ep {ep}/{args.epochs}] step {step}/{min(len(dl), args.max_steps_per_epoch)} | "
-                    f"raw_kbps={acc['kbps']/n:.2f} ent_kbps={acc['ent']/n:.2f} | psy={acc['psy']/n:.3f} abx={acc['abx']/n:.3f} pq_d={acc['pqd']/n:+.3f}",
+                    f"raw_kbps={acc['kbps']/n:.2f} ent_kbps={acc['ent']/n:.2f} | jnd={acc['jnd']/n:.4f} psy={acc['psy']/n:.3f} abx={acc['abx']/n:.3f} pq_d={acc['pqd']/n:+.3f}",
                     flush=True,
                 )
 

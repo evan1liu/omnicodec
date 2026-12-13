@@ -62,6 +62,7 @@ _CF_CLIENTS: dict[int, httpx.AsyncClient] = {}
 _CF_URL: str | None = None
 _CF_CHECKED_AT: float = 0.0
 _CF_LOCK = threading.Lock()
+_UPLOAD_PROGRESS: dict[str, dict[str, Any]] = {}
 
 
 def _get_http_client() -> httpx.AsyncClient:
@@ -613,6 +614,20 @@ def dev_gpu_stop() -> JSONResponse:
     return JSONResponse({"ok": True, "state": "stopping"})
 
 
+@app.get("/api/upload_progress/{client_upload_id}")
+def api_upload_progress(client_upload_id: str) -> JSONResponse:
+    st = _UPLOAD_PROGRESS.get(client_upload_id)
+    if not st:
+        return JSONResponse({"sent": 0, "total": 0, "speed_bps": 0.0, "done": False})
+    dt = max(0.05, time.perf_counter() - float(st["t0"]))
+    return JSONResponse({
+        "sent": int(st["sent"]),
+        "total": int(st["total"]),
+        "speed_bps": float(st["sent"]) / dt,
+        "done": bool(st.get("done", False)),
+    })
+
+
 @app.post("/api/compress_async")
 async def proxy_compress_async_fast(
     file: UploadFile = File(...),
@@ -621,6 +636,8 @@ async def proxy_compress_async_fast(
     route: str = Form("auto"),
     engine: str = Form("auto"),
     prompt: str = Form(""),
+    client_upload_id: str = Form(""),
+    file_size: int = Form(0),
 ) -> Response:
     """High-speed 8-stream parallel chunked upload over direct cloudflared HTTP/2 (bypasses 2.3 MB/s SSH WebSocket!)."""
     http_client = _get_http_client()
@@ -642,6 +659,10 @@ async def proxy_compress_async_fast(
         tasks: list[asyncio.Task[None]] = []
         offset = 0
         t0 = time.perf_counter()
+        if client_upload_id:
+            _UPLOAD_PROGRESS[client_upload_id] = {"sent": 0, "total": int(file_size or 0), "t0": t0, "done": False}
+            if len(_UPLOAD_PROGRESS) > 64:
+                _UPLOAD_PROGRESS.pop(next(iter(_UPLOAD_PROGRESS)), None)
 
         async def _send_chunk(off: int, data: bytes) -> None:
             async with sem:
@@ -654,6 +675,8 @@ async def proxy_compress_async_fast(
                             timeout=60.0,
                         )
                         if r.status_code == 200:
+                            if client_upload_id and client_upload_id in _UPLOAD_PROGRESS:
+                                _UPLOAD_PROGRESS[client_upload_id]["sent"] += len(data)
                             return
                     except Exception:
                         pass
@@ -667,9 +690,15 @@ async def proxy_compress_async_fast(
                     break
                 cur_off = offset
                 offset += len(buf)
+                if client_upload_id and client_upload_id in _UPLOAD_PROGRESS and offset > _UPLOAD_PROGRESS[client_upload_id]["total"]:
+                    _UPLOAD_PROGRESS[client_upload_id]["total"] = offset
                 tasks.append(asyncio.create_task(_send_chunk(cur_off, buf)))
             if tasks:
                 await asyncio.gather(*tasks)
+            if client_upload_id and client_upload_id in _UPLOAD_PROGRESS:
+                _UPLOAD_PROGRESS[client_upload_id]["sent"] = offset
+                _UPLOAD_PROGRESS[client_upload_id]["total"] = max(offset, _UPLOAD_PROGRESS[client_upload_id]["total"])
+                _UPLOAD_PROGRESS[client_upload_id]["done"] = True
             dt_up = max(0.01, time.perf_counter() - t0)
             print(f"[gpu_proxy] Fast parallel upload {file.filename}: {offset/1e6:.1f} MB in {dt_up:.2f}s ({offset/1e6/dt_up:.1f} MB/s)", flush=True)
             r_go = await cf_client.post(
