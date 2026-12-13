@@ -313,3 +313,48 @@ def decode_photo_image(
         if gm_blob:
             img.info["hdr_gainmap"] = gm_blob
     return img, img
+
+
+def encode_video_keyframes_batch(
+    frames_rgb: list[np.ndarray],
+    quality: int = 32,
+    r_pool: Any | None = None,
+) -> tuple[list[bytes], torch.Tensor]:
+    """Encode a batch of equal-sized video keyframes on GPU in ONE BF16 pass + parallel Rust rANS."""
+    v4, v4_sha8 = _load_v4_codec(for_encode=False)
+    q = max(1, min(100, int(quality)))
+    arr = np.stack(frames_rgb, axis=0)
+    eh, ew = int(arr.shape[1]), int(arr.shape[2])
+    x_t = torch.from_numpy(arr).permute(0, 3, 1, 2).float().mul_(1.0 / 255.0)
+    blobs, recon_t = v4.compress_batch_rgb(x_t, quality=q, r_pool=r_pool)
+    out_bytes: list[bytes] = []
+    for bs in blobs:
+        hdr = OmniHeader(
+            route=OmniRoute.IMAGE_PHOTO, quality=q, width=ew, height=eh,
+            model_id="omni-image-v4-dcvc-uf-qwen4-rans",
+            extra={"engine": "omni-image-v4", "pure_neural_v4": True, "model_sha8": v4_sha8, "tiled": False},
+        )
+        c = OmniContainer(header=hdr)
+        c.add_chunk(ChunkType.BASE_SCAFFOLD, bs, compress=False)
+        out_bytes.append(c.to_bytes())
+    return out_bytes, recon_t
+
+
+def decode_video_keyframes_batch(
+    kf_omni_bytes: list[bytes],
+    r_pool: Any | None = None,
+) -> torch.Tensor:
+    """Decode a batch of equal-sized video keyframes on GPU in ONE BF16 pass + parallel Rust rANS."""
+    containers = [OmniContainer.from_bytes(b) for b in kf_omni_bytes]
+    sha8s = {str(c.header.extra.get("model_sha8") or "").strip() for c in containers}
+    want_sha8 = next(iter(sha8s)) if len(sha8s) == 1 else None
+    tiled_any = any(bool(c.header.extra.get("tiled", False)) for c in containers)
+    v4_dec, _ = _load_v4_codec(for_encode=False, target_sha8=want_sha8 or None)
+    if tiled_any or len(sha8s) > 1:
+        ts = []
+        for c in containers:
+            im, _ = decode_photo_image(c)
+            ts.append(torch.from_numpy(np.asarray(im, dtype=np.float32) / 255.0).permute(2, 0, 1).unsqueeze(0))
+        return torch.cat(ts, dim=0)
+    blobs = [c.get_chunk(ChunkType.BASE_SCAFFOLD) or b"" for c in containers]
+    return v4_dec.decompress_batch_blobs(blobs, r_pool=r_pool)
