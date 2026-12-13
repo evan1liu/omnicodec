@@ -415,7 +415,7 @@ def _start_gpu_worker() -> None:
                 check=True, timeout=240,
             )
 
-        # Start uvicorn cleanly & wait for /api/health (prewarms MS-ILLM & DAC at 10Gbps in background!)
+        # Start uvicorn cleanly & wait for /api/health (loads pure 2026 V4 models on demand in background!)
         _set_state("starting", f"Booting Studio server on {gpu_clean}…", gpu_name=gpu_clean)
         subprocess.run(["ssh", "-S", STUDIO_CTL, f"root@{SESSION_NAME}", "pkill -9 -f '[u]vicorn omnicodec.server.app' || true"], capture_output=True, timeout=10)
         time.sleep(0.5)
