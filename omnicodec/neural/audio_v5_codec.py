@@ -131,6 +131,7 @@ class OmniAudioV5Codec:
         if ckpt is None or not ckpt.exists():
             raise FileNotFoundError("Missing models/omni_audio_v5_hyper.pt")
         self.module = OmniAudioV5Module.from_checkpoint(ckpt, device=self.device)
+        self.module.entropy_predictor.cpu()
         self.ckpt_path = ckpt
 
     def _ensure_tokenizer(self) -> Any:

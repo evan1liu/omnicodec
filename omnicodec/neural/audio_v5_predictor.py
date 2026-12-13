@@ -71,6 +71,8 @@ class FastVariableDepthPredictor(nn.Module):
         self.depth_ln = nn.LayerNorm(d_model)
         self.out_head = nn.Linear(d_model, vocab_size, bias=False)
         self._masks: dict[tuple[int, str], torch.Tensor] = {}
+        import threading
+        self._rans_lock = threading.Lock()
 
     def _causal_mask(self, length: int, device: torch.device) -> torch.Tensor:
         key = (length, str(device))
@@ -141,14 +143,25 @@ class FastVariableDepthPredictor(nn.Module):
             dx = blk(dx, dm)
         return self.out_head(self.depth_ln(dx)[:, k_len - 1, :])[0]
 
+    def _get_cpu_copy(self) -> "FastVariableDepthPredictor":
+        """Return a thread-safe CPU copy (only 11 MB) so rANS never mutates GPU module device in-place!"""
+        if next(self.parameters()).device.type == "cpu":
+            return self
+        with self._rans_lock:
+            cpu_m = FastVariableDepthPredictor(self.max_nq, self.vocab_size, self.d_model, len(self.temp_blocks), len(self.depth_blocks), 4, self.max_ctx)
+            cpu_m.load_state_dict({k: v.detach().cpu().float() for k, v in self.state_dict().items()}, strict=True)
+            return cpu_m.eval()
+
     @torch.no_grad()
     def encode_variable_rans(self, codes_np: np.ndarray, depth_idx_np: np.ndarray, file_code_np: np.ndarray, window_frames: int = 128) -> bytes:
+        from concurrent.futures import ThreadPoolExecutor
+
         self.eval()
-        orig_dev = next(self.parameters()).device
-        m = self if orig_dev.type == "cpu" else self.cpu()
+        m = self._get_cpu_copy()
         fc = torch.from_numpy(file_code_np.astype(np.float32)).unsqueeze(0)
-        blobs: list[bytes] = []
-        for s in range(0, int(depth_idx_np.shape[0]), window_frames):
+        starts = list(range(0, int(depth_idx_np.shape[0]), window_frames))
+
+        def _enc_win(s: int) -> bytes:
             d_sub, c_sub = depth_idx_np[s : s + window_frames], codes_np[:, s : s + window_frames]
             tw = int(d_sub.shape[0])
             ct = torch.from_numpy(c_sub.astype(np.int64)).unsqueeze(0)
@@ -166,9 +179,13 @@ class FastVariableDepthPredictor(nn.Module):
             for ti in range(tw - 1, -1, -1):
                 for ki in range(len(per_f[ti]) - 1, -1, -1):
                     coder.encode_reverse(np.array([int(c_sub[ki, ti])], dtype=np.int32), constriction.stream.model.Categorical(self._pmf(per_f[ti][ki]), perfect=False))
-            blobs.append(coder.get_compressed().tobytes())
-        if orig_dev.type != "cpu":
-            self.to(orig_dev)
+            return coder.get_compressed().tobytes()
+
+        if len(starts) > 1:
+            with ThreadPoolExecutor(max_workers=min(8, len(starts))) as pool:
+                blobs = list(pool.map(_enc_win, starts))
+        else:
+            blobs = [_enc_win(s) for s in starts]
         out = bytearray(struct.pack(">H", len(blobs)))
         for b in blobs:
             out.extend(struct.pack(">I", len(b)) + b)
@@ -176,9 +193,10 @@ class FastVariableDepthPredictor(nn.Module):
 
     @torch.no_grad()
     def decode_variable_rans(self, blob: bytes, depth_idx_np: np.ndarray, file_code_np: np.ndarray, window_frames: int = 128) -> np.ndarray:
+        from concurrent.futures import ThreadPoolExecutor
+
         self.eval()
-        orig_dev = next(self.parameters()).device
-        m = self if orig_dev.type == "cpu" else self.cpu()
+        m = self._get_cpu_copy()
         t_tot = int(depth_idx_np.shape[0])
         fc = torch.from_numpy(file_code_np.astype(np.float32)).unsqueeze(0)
         (n_c,) = struct.unpack(">H", blob[:2])
@@ -187,14 +205,16 @@ class FastVariableDepthPredictor(nn.Module):
             (cl,) = struct.unpack(">I", blob[pos : pos + 4])
             chunks.append(blob[pos + 4 : pos + 4 + cl])
             pos += 4 + cl
-        out = np.zeros((MAX_ACTIVE_NQ, t_tot), dtype=np.int32)
-        for ci, cb in enumerate(chunks):
+
+        def _dec_win(args: tuple[int, bytes]) -> tuple[int, np.ndarray]:
+            ci, cb = args
             s = ci * window_frames
             tw = min(window_frames, t_tot - s)
             d_sub = depth_idx_np[s : s + tw]
             dt = torch.from_numpy(d_sub.astype(np.int64)).unsqueeze(0)
             dec = constriction.stream.stack.AnsCoder(np.frombuffer(cb, dtype=np.uint32).copy())
             dec_t = torch.zeros((1, MAX_ACTIVE_NQ, tw), dtype=torch.long)
+            w_out = np.zeros((MAX_ACTIVE_NQ, tw), dtype=np.int32)
             for ti in range(tw):
                 km = DEPTH_LUT[int(d_sub[ti])]
                 if km == 0:
@@ -204,8 +224,16 @@ class FastVariableDepthPredictor(nn.Module):
                 for ki in range(km):
                     lg = m._depth_logits_step(hf, prev_syms)
                     sym = int(dec.decode(constriction.stream.model.Categorical(self._pmf(lg), perfect=False), 1)[0])
-                    dec_t[0, ki, ti] = out[ki, s + ti] = sym
+                    dec_t[0, ki, ti] = w_out[ki, ti] = sym
                     prev_syms.append(sym)
-        if orig_dev.type != "cpu":
-            self.to(orig_dev)
+            return s, w_out
+
+        out = np.zeros((MAX_ACTIVE_NQ, t_tot), dtype=np.int32)
+        if len(chunks) > 1:
+            with ThreadPoolExecutor(max_workers=min(8, len(chunks))) as pool:
+                parts = list(pool.map(_dec_win, enumerate(chunks)))
+        else:
+            parts = [_dec_win(x) for x in enumerate(chunks)]
+        for s, w_out in parts:
+            out[:, s : s + w_out.shape[1]] = w_out
         return out
