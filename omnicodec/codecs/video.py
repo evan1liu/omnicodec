@@ -130,7 +130,11 @@ def _optimal_gop_batch(dev: torch.device, ew: int, eh: int) -> int:
     return 1
 
 
-def _read_video_frames_fast(orig_p: Path, max_dim: int) -> tuple[list[np.ndarray], int, int, int, int, float]:
+def _read_video_frames_fast(
+    orig_p: Path,
+    max_dim: int,
+    color_meta: dict[str, Any] | None = None,
+) -> tuple[list[np.ndarray], int, int, int, int, float]:
     """Decode & resize video frames via multi-threaded ffmpeg pipe (10x faster than cv2 on 4K .mov!)."""
     cap = cv2.VideoCapture(str(orig_p))
     width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
@@ -153,12 +157,14 @@ def _read_video_frames_fast(orig_p: Path, max_dim: int) -> tuple[list[np.ndarray
         ew = max(64, (int(round(width * scale)) // 2) * 2)
         eh = max(64, (int(round(height * scale)) // 2) * 2)
 
+    cm = color_meta or {}
+    in_mat = ":in_color_matrix=bt2020" if str(cm.get("color_space", "")).startswith("bt2020") else ""
     frames_rgb: list[np.ndarray] = []
     frame_bytes = ew * eh * 3
     try:
         cmd = [
             "ffmpeg", "-v", "error", "-threads", "8", "-i", str(orig_p),
-            "-vf", f"scale={ew}:{eh}:flags=fast_bilinear",
+            "-vf", f"scale={ew}:{eh}{in_mat}:flags=fast_bilinear",
             "-vsync", "0", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
         ]
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
@@ -213,7 +219,8 @@ def encode_video_dcvc_uf(
     audio_pool = ThreadPoolExecutor(max_workers=1)
     audio_fut = audio_pool.submit(_extract_and_compress_audio, orig_p, quality, False)
 
-    frames_rgb, width, height, ew, eh, fps = _read_video_frames_fast(orig_p, max_dim=max_dim)
+    color_meta = _probe_video_color_info(orig_p)
+    frames_rgb, width, height, ew, eh, fps = _read_video_frames_fast(orig_p, max_dim=max_dim, color_meta=color_meta)
     n_total = len(frames_rgb)
     duration_ms = int(round((n_total / max(1.0, fps)) * 1000.0))
 
@@ -360,6 +367,7 @@ def encode_video_dcvc_uf(
             "dcvc_qp": qp,
             "num_frames": n_total,
             "has_audio": audio_omni is not None,
+            "color_meta": color_meta,
             "router_reason": dec.reason,
         },
     )
@@ -711,14 +719,15 @@ def decode_video_container(
                     return ap
                 audio_fut = audio_pool.submit(_dec_audio)
 
-            # Prefer NVIDIA NVENC hardware H.264 muxer on CUDA (10x faster than CPU libx264!), fallback to libx264 ultrafast
-            use_nvenc = False
+            # Prefer NVIDIA NVENC hardware muxer on CUDA (10x faster than CPU!); preserve HDR BT.2020/HLG/PQ & Display P3!
+            cm = extra.get("color_meta") or {}
+            is_hdr = bool(cm.get("is_hdr"))
+            enc_list = ""
             if dev.type == "cuda":
                 try:
                     enc_list = subprocess.check_output(["ffmpeg", "-hide_banner", "-encoders"], text=True, stderr=subprocess.DEVNULL, timeout=4)
-                    use_nvenc = "h264_nvenc" in enc_list
                 except Exception:
-                    use_nvenc = False
+                    enc_list = ""
 
             video_only_path = (tmp / "video_only.mp4") if audio_fut is not None else out_path
             cmd = [
@@ -727,22 +736,48 @@ def decode_video_container(
                 "-s", f"{ew}x{eh}", "-r", f"{fps:.6f}",
                 "-i", "pipe:0",
             ]
-            if use_nvenc:
-                cmd += [
-                    "-vf", "scale=in_range=full:out_range=tv:out_color_matrix=bt709",
-                    "-c:v", "h264_nvenc", "-preset", "p1", "-rc", "vbr", "-cq", "20",
-                    "-pix_fmt", "yuv420p", "-color_range", "tv",
-                    "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
-                    "-movflags", "+faststart", str(video_only_path),
-                ]
+            if is_hdr:
+                cs = str(cm.get("color_space") or "bt2020nc")
+                cp = str(cm.get("color_primaries") or "bt2020")
+                ct = str(cm.get("color_transfer") or "arib-std-b67")
+                mat = "bt2020" if "2020" in cs else "bt709"
+                if "hevc_nvenc" in enc_list:
+                    cmd += [
+                        "-vf", f"scale=in_range=full:out_range=tv:out_color_matrix={mat}",
+                        "-c:v", "hevc_nvenc", "-tag:v", "hvc1", "-preset", "p1", "-rc", "vbr", "-cq", "18",
+                        "-pix_fmt", "p010le", "-color_range", "tv",
+                        "-colorspace", cs, "-color_primaries", cp, "-color_trc", ct,
+                        "-movflags", "+faststart", str(video_only_path),
+                    ]
+                else:
+                    cmd += [
+                        "-vf", f"scale=in_range=full:out_range=tv:out_color_matrix={mat}",
+                        "-c:v", "libx265", "-tag:v", "hvc1", "-preset", "veryfast", "-crf", "16",
+                        "-x265-params", "log-level=error",
+                        "-pix_fmt", "yuv420p10le", "-color_range", "tv",
+                        "-colorspace", cs, "-color_primaries", cp, "-color_trc", ct,
+                        "-movflags", "+faststart", str(video_only_path),
+                    ]
             else:
-                cmd += [
-                    "-vf", "scale=in_range=full:out_range=tv:out_color_matrix=bt709",
-                    "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18",
-                    "-pix_fmt", "yuv420p", "-color_range", "tv",
-                    "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
-                    "-movflags", "+faststart", str(video_only_path),
-                ]
+                cs = str(cm.get("color_space") or "bt709")
+                cp = str(cm.get("color_primaries") or "bt709")
+                ct = str(cm.get("color_transfer") or "bt709")
+                if "h264_nvenc" in enc_list:
+                    cmd += [
+                        "-vf", "scale=in_range=full:out_range=tv:out_color_matrix=bt709",
+                        "-c:v", "h264_nvenc", "-preset", "p1", "-rc", "vbr", "-cq", "20",
+                        "-pix_fmt", "yuv420p", "-color_range", "tv",
+                        "-colorspace", cs, "-color_primaries", cp, "-color_trc", ct,
+                        "-movflags", "+faststart", str(video_only_path),
+                    ]
+                else:
+                    cmd += [
+                        "-vf", "scale=in_range=full:out_range=tv:out_color_matrix=bt709",
+                        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18",
+                        "-pix_fmt", "yuv420p", "-color_range", "tv",
+                        "-colorspace", cs, "-color_primaries", cp, "-color_trc", ct,
+                        "-movflags", "+faststart", str(video_only_path),
+                    ]
             proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
             assert proc.stdin is not None
 
@@ -1127,13 +1162,30 @@ def decode_video_gop_segment(
         ]
         if audio_wav is not None:
             cmd += ["-i", str(audio_wav), "-c:a", "aac", "-b:a", "128k"]
-        cmd += [
-            "-vf", "scale=in_range=full:out_range=tv:out_color_matrix=bt709",
-            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18",
-            "-g", str(max(1, len(frames_bytes))), "-keyint_min", str(max(1, len(frames_bytes))),
-            "-pix_fmt", "yuv420p", "-color_range", "tv",
-            "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
-        ]
+        cm = extra.get("color_meta") or {}
+        if cm.get("is_hdr"):
+            cs = str(cm.get("color_space") or "bt2020nc")
+            cp = str(cm.get("color_primaries") or "bt2020")
+            ct = str(cm.get("color_transfer") or "arib-std-b67")
+            mat = "bt2020" if "2020" in cs else "bt709"
+            cmd += [
+                "-vf", f"scale=in_range=full:out_range=tv:out_color_matrix={mat}",
+                "-c:v", "libx265", "-tag:v", "hvc1", "-preset", "veryfast", "-crf", "16",
+                "-x265-params", "log-level=error",
+                "-pix_fmt", "yuv420p10le", "-color_range", "tv",
+                "-colorspace", cs, "-color_primaries", cp, "-color_trc", ct,
+            ]
+        else:
+            cs = str(cm.get("color_space") or "bt709")
+            cp = str(cm.get("color_primaries") or "bt709")
+            ct = str(cm.get("color_transfer") or "bt709")
+            cmd += [
+                "-vf", "scale=in_range=full:out_range=tv:out_color_matrix=bt709",
+                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18",
+                "-g", str(max(1, len(frames_bytes))), "-keyint_min", str(max(1, len(frames_bytes))),
+                "-pix_fmt", "yuv420p", "-color_range", "tv",
+                "-colorspace", cs, "-color_primaries", cp, "-color_trc", ct,
+            ]
         if fmt == "ts":
             cmd += ["-output_ts_offset", f"{t_start:.6f}", "-f", "mpegts", str(out_p)]
         else:

@@ -517,7 +517,11 @@ function makeUnifiedProgress(f, estCompSec, mode = 'compress') {
     phase: 'upload', // upload | compress | decode | download
     phaseT0: performance.now(),
     upFrac: 0,
+    upLoaded: 0,
+    upTotal: Number((file && file.size) || 0),
     dlFrac: 0,
+    dlLoaded: 0,
+    dlTotal: 0,
     upEst,
     compEst,
     decEst,
@@ -539,6 +543,7 @@ function makeUnifiedProgress(f, estCompSec, mode = 'compress') {
 
     let frac = 0;
     let rem = 1.0;
+    let xferTxt = '';
 
     if (st.phase === 'upload') {
       // On localhost proxy (127.0.0.1), browser->proxy hits 100% in ~0.1s while proxy->cloud still streams chunks!
@@ -548,6 +553,10 @@ function makeUnifiedProgress(f, estCompSec, mode = 'compress') {
       frac = Math.max(0, Math.min(0.98, fUp)) * wUp;
       const upRem = Math.max(0.2, st.upEst - phSec);
       rem = upRem + st.compEst + st.decEst + st.dlEst;
+      if (st.upTotal > 0) {
+        const shownUp = st.upFrac >= 0.995 ? Math.round(fUp * st.upTotal) : Math.min(st.upTotal, st.upLoaded);
+        xferTxt = `${fmtB(shownUp)} / ${fmtB(st.upTotal)}`;
+      }
     } else if (st.phase === 'compress') {
       let cFrac, cRem;
       if (st.srvHasPct && st.srvPct >= 1) {
@@ -586,6 +595,8 @@ function makeUnifiedProgress(f, estCompSec, mode = 'compress') {
       const fDl = st.dlFrac > 0 ? Math.min(1, st.dlFrac) : Math.min(0.95, phSec / Math.max(0.8, st.dlEst));
       frac = wUp + wComp + wDec + fDl * wDl;
       rem = Math.max(0.3, st.dlEst * (1 - fDl));
+      if (st.dlTotal > 0) xferTxt = `${fmtB(Math.min(st.dlTotal, st.dlLoaded))} / ${fmtB(st.dlTotal)}`;
+      else if (st.dlLoaded > 0) xferTxt = `${fmtB(st.dlLoaded)} downloaded`;
     }
 
     const targetPct = Math.max(1, Math.min(99, frac * 100));
@@ -593,9 +604,10 @@ function makeUnifiedProgress(f, estCompSec, mode = 'compress') {
     st.maxPct = Math.max(st.maxPct, targetPct);
     st.lastRem = Number.isFinite(st.lastRem) ? (0.75 * st.lastRem + 0.25 * Math.max(0.4, rem)) : Math.max(0.4, rem);
     const totalElapsed = (now - st.t0) / 1000;
-    const detail = st.lastRem > 0.8
+    const etaTxt = st.lastRem > 0.8
       ? `${fmtEta(st.lastRem)} left`
       : `Almost done · ${totalElapsed.toFixed(0)}s`;
+    const detail = xferTxt ? `${xferTxt} · ${etaTxt}` : etaTxt;
     const phaseTitle = st.phase === 'upload'
       ? 'Uploading…'
       : st.phase === 'compress'
@@ -609,7 +621,9 @@ function makeUnifiedProgress(f, estCompSec, mode = 'compress') {
     st,
     start() { stopEstTimer(); render(); estTimer = setInterval(render, 200); },
     onUpload(loaded, total) {
-      st.upFrac = total > 0 ? Math.min(1, loaded / total) : 0;
+      if (total > 0) st.upTotal = total;
+      st.upLoaded = Math.max(st.upLoaded, Number(loaded || 0));
+      st.upFrac = st.upTotal > 0 ? Math.min(1, st.upLoaded / st.upTotal) : 0;
       render();
     },
     enterCompress() {
@@ -645,14 +659,18 @@ function makeUnifiedProgress(f, estCompSec, mode = 'compress') {
       st.srvAt = performance.now();
       render();
     },
-    enterDownload() {
+    enterDownload(totalBytes = 0) {
       st.phase = 'download';
       st.phaseT0 = performance.now();
       st.dlFrac = 0;
+      st.dlLoaded = 0;
+      st.dlTotal = Number(totalBytes || 0);
       render();
     },
-    onDownload(frac) {
-      st.dlFrac = Math.max(0, Math.min(1, frac));
+    onDownload(frac, loaded = 0, total = 0) {
+      if (total > 0) st.dlTotal = total;
+      if (loaded > 0) st.dlLoaded = Math.max(st.dlLoaded, loaded);
+      st.dlFrac = Math.max(0, Math.min(1, total > 0 ? loaded / total : frac));
       render();
     },
   };
@@ -1004,7 +1022,7 @@ async function runInspect(run, encodedPayload, up) {
     }
     if (run !== S.run || !d) return;
     up.enterDownload();
-    await renderCompared(d);
+    await renderCompared(d, up);
     up.onDownload(1);
     hideProg();
   } catch (e) {
@@ -1015,11 +1033,50 @@ async function runInspect(run, encodedPayload, up) {
   }
 }
 
-async function renderCompared(d) {
+async function fetchBlobUrlWithProgress(url, up) {
+  if (!url || String(url).startsWith('blob:')) return url;
+  const res = await fetch(url, { cache: 'no-store' });
+  if (!res.ok) return url;
+  const total = Number(res.headers.get('content-length') || 0);
+  if (up && total > 0) up.enterDownload(total);
+  if (!res.body || !res.body.getReader) {
+    const blob = await res.blob();
+    if (up) up.onDownload(1, blob.size, total || blob.size);
+    return URL.createObjectURL(blob);
+  }
+  const reader = res.body.getReader();
+  const chunks = [];
+  let loaded = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    loaded += value.byteLength;
+    if (up) up.onDownload(total > 0 ? loaded / total : 0.5, loaded, total);
+  }
+  const blob = new Blob(chunks, { type: res.headers.get('content-type') || 'application/octet-stream' });
+  if (up) up.onDownload(1, loaded || blob.size, total || blob.size);
+  return URL.createObjectURL(blob);
+}
+
+async function renderCompared(d, up) {
   hideViews();
-  if (d.media_type === 'image') await renderImage(d);
-  else if (d.media_type === 'audio') renderAudio(d);
-  else renderVideo(d);
+  if (d.media_type === 'image') {
+    if (d.decoded_url && !String(d.decoded_url).startsWith('blob:')) {
+      d.decoded_url = await fetchBlobUrlWithProgress(d.decoded_url, up);
+    }
+    await renderImage(d);
+  } else if (d.media_type === 'audio') {
+    if (d.decoded_media_url && !String(d.decoded_media_url).startsWith('blob:')) {
+      d.decoded_media_url = await fetchBlobUrlWithProgress(d.decoded_media_url, up);
+    }
+    renderAudio(d);
+  } else {
+    if (d.decoded_media_url && !String(d.decoded_media_url).startsWith('blob:')) {
+      d.decoded_media_url = await fetchBlobUrlWithProgress(d.decoded_media_url, up);
+    }
+    renderVideo(d);
+  }
 }
 
 /* Baseline formats returned by the server (audio/video) — shown only if present */

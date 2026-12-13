@@ -391,7 +391,7 @@ def api_models_status() -> dict[str, Any]:
         if "rans_bpp" in u24:
             score_parts.append(f"Screens {u24['rans_bpp']:.3f} bits per pixel")
         ep_num = m.get("epoch")
-        img_tot = _total_passes(("V4-IMG", "R2-IMG"), 30)
+        img_tot = _total_passes(("V4-IMG", "R2-IMG"), 54)
         ep_label = f"Pass {ep_num}/{img_tot}" if ep_num is not None else "Pass 0 (2026 Base)"
         img_active = {
             "name": "2026 Image Engine",
@@ -436,7 +436,7 @@ def api_models_status() -> dict[str, Any]:
         if m.get("audiobox_pq"):
             score_parts.append(f"Listening quality {float(m['audiobox_pq']):.2f}/10")
         aud_ep = m.get("epoch")
-        aud_tot = _total_passes(("V4-AUD", "R2-AUD"), 24)
+        aud_tot = _total_passes(("V4-AUD", "R2-AUD"), 36)
         aud_ep_label = f"Pass {aud_ep}/{aud_tot}" if aud_ep is not None else "Latest checkpoint"
         aud_active = {
             "name": "48 kHz Stereo Audio",
@@ -474,7 +474,7 @@ def api_models_status() -> dict[str, Any]:
     if vid_uf:
         m = vid_uf["metrics"]
         vid_ep = m.get("epoch")
-        vid_tot = _total_passes(("V4-VID", "R2-VID"), 32)
+        vid_tot = _total_passes(("V4-VID", "R2-VID"), 56)
         vid_ep_label = f"Pass {vid_ep}/{vid_tot}" if vid_ep is not None else "Pass 0"
         score_parts = []
         if "val_bpp" in m:
