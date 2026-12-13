@@ -550,8 +550,8 @@ def test_onnx_export_v4_fp16_int8_webgpu_coreml_and_rust_ort_inference(tmp_path:
     summary = verify_runtime_manifest(manifest_path)
     assert summary["valid"] is True
     assert summary["frozen_release_tag"] == "omni-runtime-v4-test-v2.0.0"
-    assert summary["models_count"] == 5
-    assert summary["artifacts_verified"] == 30
+    assert summary["models_count"] == 7
+    assert summary["artifacts_verified"] == 42
 
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     assert manifest["zero_vlm_decode_verified"] is True
@@ -561,6 +561,8 @@ def test_onnx_export_v4_fp16_int8_webgpu_coreml_and_rust_ort_inference(tmp_path:
         "image_res8_decoder": "Sparse8xDetailResidual.dec",
         "image_res8_prior": "Sparse8xDetailResidual.prior_net",
         "audio_v4_predictor": "OmniAudioPredictorV4-MOSSv2",
+        "audio_v5_decoder_adapter": "OmniAudioV5-Rank128WeightAdapter",
+        "audio_v5_temporal_predictor": "OmniAudioV5-FastVariableDepthPredictor",
         "video_dcvc_uf_decoder": "OmniVideoDCVCUF-HTL",
     }
     expected_formats = {
