@@ -29,7 +29,7 @@ from starlette.concurrency import run_in_threadpool
 
 from omnicodec import __version__
 from omnicodec.codecs.audio import decode_audio_container, load_audio_file, save_audio_file
-from omnicodec.container import OmniContainer
+from omnicodec.container import ChunkType, OmniContainer
 from omnicodec.engine import (
     compress_file,
     decompress_file,
