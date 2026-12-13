@@ -862,6 +862,12 @@ def main() -> None:
                             f"python3 -u -m training.train_video_dcvc_uf --model-structure htl --epochs 56 --batch-size {state['vid_hires_bs']} --crop-size 384 --steps-per-epoch 1600 --lr 1.2e-5 --rate-weight 1.45 --r2-tight-rate --resume",
                             "/workspace/train_master.log",
                         )
+                    elif aud_ep_global < 56 and not aud_busy_anywhere:
+                        launch_detached_cmd(
+                            slot1,
+                            f"python3 -u -m training.train_audio_v4_moss --epochs 56 --batch-size {state['aud_bs']} --grad-accum 2 --target-clips 24000 --max-steps-per-epoch 1800 --lr 6.0e-5",
+                            "/workspace/train_audio_v4.log",
+                        )
                     else:
                         next_ep = vid_ep + 12
                         launch_detached_cmd(
@@ -870,7 +876,7 @@ def main() -> None:
                             "/workspace/train_master.log",
                         )
 
-                # --- GPU #2 (`slot2`) DISPATCH: Images V4 R1 -> Fallback Audio -> Images V4 R2 High-Res -> Images Polish ---
+                # --- GPU #2 (`slot2`) DISPATCH: Images V4 R1 -> Fallback Audio -> Images V4 R2 High-Res Tight-Rate -> Images Polish ---
                 if slot2 and g2.get("ok") and not (g2.get("img_running") or g2.get("aud_running") or g2.get("vid_running")):
                     img_ep = img_ep_global
                     if img_ep < 30:
@@ -888,14 +894,14 @@ def main() -> None:
                     elif img_ep < 54:
                         launch_detached_cmd(
                             slot2,
-                            f"python3 -u -m training.train_image_v4_dcvc --epochs 54 --batch-size {state['img_hires_bs']} --grad-accum 4 --crop-size 768 --max-steps-per-epoch 4000 --lr-backbone 1.2e-5 --lr-heads 8.0e-5",
+                            f"python3 -u -m training.train_image_v4_dcvc --epochs 54 --batch-size {state['img_hires_bs']} --grad-accum 4 --crop-size 768 --max-steps-per-epoch 4000 --lambda-rate 5.20 --lr-backbone 1.2e-5 --lr-heads 8.0e-5",
                             "/workspace/train_image_v4.log",
                         )
                     else:
                         next_ep = img_ep + 12
                         launch_detached_cmd(
                             slot2,
-                            f"python3 -u -m training.train_image_v4_dcvc --epochs {next_ep} --batch-size {state['img_hires_bs']} --grad-accum 4 --crop-size 768 --max-steps-per-epoch 4000 --lr-backbone 6e-6 --lr-heads 3e-5",
+                            f"python3 -u -m training.train_image_v4_dcvc --epochs {next_ep} --batch-size {state['img_hires_bs']} --grad-accum 4 --crop-size 768 --max-steps-per-epoch 4000 --lambda-rate 5.60 --lr-backbone 6e-6 --lr-heads 3e-5",
                             "/workspace/train_image_v4.log",
                         )
 
@@ -958,7 +964,7 @@ def main() -> None:
                         img_ep = int((g1.get("img_metrics") or {}).get("epoch", 54))
                         launch_detached_cmd(
                             slot1,
-                            f"python3 -u -m training.train_image_v4_dcvc --epochs {img_ep + 4} --batch-size 4 --grad-accum 4 --crop-size 768 --max-steps-per-epoch 2500 --lr-backbone 5e-6 --lr-heads 2e-5",
+                            f"python3 -u -m training.train_image_v4_dcvc --epochs {img_ep + 4} --batch-size 4 --grad-accum 4 --crop-size 768 --max-steps-per-epoch 2500 --lambda-rate 5.60 --lr-backbone 5e-6 --lr-heads 2e-5",
                             "/workspace/train_image_v4.log",
                         )
 
