@@ -85,13 +85,35 @@ def find_video_stbl(moov: bytes) -> bytes | None:
     return None
 
 
-def extract_mp4_hdr_boxes(video_path: Path) -> tuple[dict[str, bytes], int]:
-    """Extract raw dvvC/dvcC/amve/mdcv/clli atoms and hvcC NAL length size from MP4/MOV."""
-    boxes, nal_len_size = {}, 4
+def _extract_hvcc_prefix_seis(hvcc: bytes) -> list[bytes]:
+    seis: list[bytes] = []
+    if len(hvcc) < 23:
+        return seis
+    pos, n_arr = 23, hvcc[22]
+    for _ in range(n_arr):
+        if pos + 3 > len(hvcc):
+            break
+        nt, cnt = hvcc[pos] & 0x3F, struct.unpack(">H", hvcc[pos + 1 : pos + 3])[0]
+        pos += 3
+        for _ in range(cnt):
+            if pos + 2 > len(hvcc):
+                break
+            nlen = struct.unpack(">H", hvcc[pos : pos + 2])[0]
+            pos += 2
+            nal = hvcc[pos : pos + nlen]
+            pos += nlen
+            if nt == 39 and is_static_hdr_prefix_sei(nal):
+                seis.append(nal)
+    return seis
+
+
+def extract_mp4_hdr_boxes(video_path: Path) -> tuple[dict[str, bytes], int, list[bytes]]:
+    """Extract raw dvvC/dvcC/amve/mdcv/clli atoms, hvcC NAL length size, and hvcC static HDR SEIs."""
+    boxes, nal_len_size, hvcc_seis = {}, 4, []
     moov = read_top_moov(video_path)
     stbl = find_video_stbl(moov) if moov else None
     if not stbl:
-        return boxes, nal_len_size
+        return boxes, nal_len_size, hvcc_seis
     for bt, pos, sz, hdr in iter_boxes(stbl, 0, len(stbl)):
         if bt != b"stsd":
             continue
@@ -107,8 +129,9 @@ def extract_mp4_hdr_boxes(video_path: Path) -> tuple[dict[str, bytes], int]:
                 boxes[sbt.decode("ascii")] = pl
             elif sbt == b"hvcC" and len(pl) >= 22:
                 nal_len_size = (pl[21] & 0x03) + 1
+                hvcc_seis = _extract_hvcc_prefix_seis(pl)
         break
-    return boxes, nal_len_size
+    return boxes, nal_len_size, hvcc_seis
 
 
 def extract_mp4_hevc_display_order_hdr(
