@@ -61,6 +61,7 @@ def _ensure_weights() -> None:
                 "omni_audio_v4_predictor*",
                 "omni_video_dcvc_uf*",
                 "base_weights/cvpr2026_image.pth.tar",
+                "base_weights/qwen4_vision_s2*",
             ],
         )
     except Exception:
