@@ -163,11 +163,11 @@ def evaluate_v6_real_rans(net: OmniAudioV6Net, val_ds: CachedStereoAudioDataset,
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--epochs", type=int, default=80)
+    ap.add_argument("--epochs", type=int, default=40)
     ap.add_argument("--batch-size", type=int, default=16)
-    ap.add_argument("--lr", type=float, default=4.0e-4)
-    ap.add_argument("--base-ch", type=int, default=192)
-    ap.add_argument("--rate-weight", type=float, default=0.015)
+    ap.add_argument("--lr", type=float, default=3.5e-4)
+    ap.add_argument("--base-ch", type=int, default=128)
+    ap.add_argument("--rate-weight", type=float, default=0.018)
     ap.add_argument("--resume", action="store_true")
     args = ap.parse_args()
 
@@ -188,8 +188,8 @@ def main() -> None:
         print(f">>> Resumed OmniAudio-V6 from Ep {start_ep} (best_score={best_score:.4f})", flush=True)
 
     n_tot = sum(p.numel() for p in net.parameters()) / 1e6
-    n_dec = sum(p.numel() for n, p in net.named_parameters() if n.startswith("dec_") or n.startswith("q_")) / 1e6
-    print(f">>> OmniAudio-V6: {n_tot:.2f}M total, {n_dec:.2f}M viewer decoder | train={len(train_ds)}, val={len(val_ds)}", flush=True)
+    n_dec = sum(p.numel() for n, p in net.named_parameters() if not n.startswith("s2_")) / 1e6
+    print(f">>> OmniAudio-V6.1 Residual MDCT: {n_tot:.2f}M total, {n_dec:.2f}M viewer decoder | train={len(train_ds)}, val={len(val_ds)}", flush=True)
 
     loss_fn = PsychoacousticReferenceLoss(device)
     opt = torch.optim.AdamW(net.parameters(), lr=args.lr, weight_decay=1e-4)

@@ -12,29 +12,29 @@ import numpy as np
 import torch
 
 from omnicodec.neural.audio_moss_v4 import AUDIO_V4_SAMPLE_RATE
-from omnicodec.neural.audio_v6_mdct import LATENT_CH, LATENT_F, MDCT_HOP, NUM_BARK_BANDS, V6_MAX_SYM, OmniAudioV6Net
+from omnicodec.neural.audio_v6_mdct import F_CODED, MDCT_HOP, NUM_BARK_BANDS, V6_MAX_SYM, OmniAudioV6Net
 
 MAGIC_AUD6 = b"OA6\x01"
 _OA6_HDR_FMT = ">4sBBHHfIIIIII"
 _OA6_HDR_SZ = struct.calcsize(_OA6_HDR_FMT)
-V6_BLOCK_SCALES = np.array([0.0, 0.25, 0.55, 1.05, 1.90, 3.30, 5.80, 11.0], dtype=np.float64)
+V6_BLOCK_SCALES = np.array([0.0, 0.30, 0.65, 1.25, 2.30, 4.20, 7.50, 14.0], dtype=np.float64)
 
 
 def find_audio_v6_checkpoint() -> Path | None:
     root = Path(__file__).resolve().parents[2]
     for p in (Path("models/omni_audio_v6_mdct.pt"), root / "models/omni_audio_v6_mdct.pt",
               Path("models/omni_audio_v6_mdct.best.pt"), root / "models/omni_audio_v6_mdct.best.pt"):
-        if p.exists() and p.stat().st_size > 1_000_000:
+        if p.exists() and p.stat().st_size > 500_000:
             return p
     return None
 
 
 def quality_to_audio_v6_qp(quality: int) -> int:
-    return int(round(float(np.interp(float(max(1, min(100, int(quality)))), [1.0, 32.0, 55.0, 80.0, 100.0], [8.0, 24.0, 38.0, 52.0, 63.0]))))
+    return int(round(float(np.interp(float(max(1, min(100, int(quality)))), [1.0, 32.0, 55.0, 80.0, 100.0], [10.0, 22.0, 36.0, 50.0, 63.0]))))
 
 
 def encode_v6_y_rans(y_i8: np.ndarray) -> bytes:
-    """Universal Zero-Drift 4x4 block-skip Rust rANS for `(C, H, W)` int8 audio latents."""
+    """Universal Zero-Drift 4x4 block-skip Rust rANS for `(2, F_CODED, T)` int8 MDCT symbols."""
     c, h, w = y_i8.shape
     bh, bw = (h + 3) // 4, (w + 3) // 4
     yp = np.zeros((c, bh * 4, bw * 4), dtype=np.int8)
@@ -68,19 +68,19 @@ def decode_v6_y_rans(blob: bytes, c: int, h: int, w: int) -> np.ndarray:
     return blocks.transpose(0, 1, 3, 2, 4).reshape(c, bh * 4, bw * 4)[:, :h, :w].copy()
 
 
-def _pack_env_idx(env_u8: np.ndarray) -> bytes:
-    arr = env_u8.astype(np.int16)
+def _pack_delta_u8(arr_u8: np.ndarray) -> bytes:
+    arr = arr_u8.astype(np.int16)
     d = np.empty_like(arr); d[:, :, 0], d[:, :, 1:] = arr[:, :, 0], arr[:, :, 1:] - arr[:, :, :-1]
     return zlib.compress(((d << 1) ^ (d >> 15)).astype(np.uint8).tobytes(), level=9)
 
 
-def _unpack_env_idx(blob: bytes, t2: int) -> np.ndarray:
-    zz = np.frombuffer(zlib.decompress(blob), dtype=np.uint8).reshape(2, NUM_BARK_BANDS, t2).astype(np.int16)
-    return np.clip(np.cumsum((zz >> 1) ^ -(zz & 1), axis=2), 0, 84).astype(np.uint8)
+def _unpack_delta_u8(blob: bytes, shape: tuple[int, int, int], vmax: int) -> np.ndarray:
+    zz = np.frombuffer(zlib.decompress(blob), dtype=np.uint8).reshape(shape).astype(np.int16)
+    return np.clip(np.cumsum((zz >> 1) ^ -(zz & 1), axis=2), 0, vmax).astype(np.uint8)
 
 
 class OmniAudioV6Codec:
-    """Production `OA6` Engine: 48 kHz True Stereo MDCT + Qwen3-Omni Masking + Zero-Drift Rust `rANS`."""
+    """Production `OA6` Engine: 48 kHz True Stereo Residual MDCT + Qwen3-Omni + Zero-Drift Rust `rANS`."""
 
     def __init__(self, device: str | torch.device = "cpu", checkpoint_path: str | Path | None = None, load_s2: bool = True) -> None:
         self.device = torch.device(device)
@@ -107,7 +107,7 @@ class OmniAudioV6Codec:
         scale = 1.0 if peak <= 0.98 else (0.98 / peak)
         w_in, qp_val = (wav_stereo * scale).astype(np.float32), quality_to_audio_v6_qp(quality)
         qp_t, chunk_n, s2 = torch.tensor([qp_val], device=self.device, dtype=torch.long), AUDIO_V4_SAMPLE_RATE * 16, self._get_s2()
-        y_parts, env_parts, g_parts = [], [], []
+        q_parts, env_parts, s2_parts = [], [], []
         for s0 in range(0, max(1, orig_n), chunk_n):
             seg = w_in[:, s0 : min(orig_n, s0 + chunk_n)]
             t_wav = torch.from_numpy(seg).unsqueeze(0).to(self.device)
@@ -115,42 +115,45 @@ class OmniAudioV6Codec:
             if s2 is not None:
                 try: s2_seq = s2.extract_aligned(t_wav, t_moss=max(1, int(round(seg.shape[1] / 3840.0))))
                 except Exception: s2_seq = None
-            enc = self.net.encode_latents(t_wav, qp=qp_t, s2_seq=s2_seq, quantize_env=True)
-            y_parts.append(torch.round(enc["y_scaled"]).clamp(-V6_MAX_SYM, V6_MAX_SYM).to(torch.int8)[0].cpu().numpy())
+            enc = self.net.encode_mdct(t_wav, qp=qp_t, s2_seq=s2_seq)
+            q_parts.append(torch.round(enc["q_cont"]).clamp(-V6_MAX_SYM, V6_MAX_SYM).to(torch.int8)[0].cpu().numpy())
             env_parts.append(enc["env_idx"][0].cpu().numpy())
-            g_parts.append(enc["g_idx"][0].cpu().numpy().astype(np.uint8))
-        y_all, env_all, g_all = np.concatenate(y_parts, axis=2), np.concatenate(env_parts, axis=2), np.concatenate(g_parts, axis=1)
-        t2_tot = int(y_all.shape[2])
-        env_b, g_b, y_b = _pack_env_idx(env_all), zlib.compress(g_all.tobytes(), level=9), encode_v6_y_rans(y_all)
-        hdr = struct.pack(_OA6_HDR_FMT, MAGIC_AUD6, qp_val, LATENT_CH, LATENT_F, NUM_BARK_BANDS, float(scale), t2_tot, orig_n, t2_tot * 2, len(env_b), len(g_b), len(y_b))
-        blob, dur = hdr + env_b + g_b + y_b, max(1e-3, orig_n / float(AUDIO_V4_SAMPLE_RATE))
+            s2_parts.append(enc["s2_idx"][0].cpu().numpy().astype(np.uint8))
+
+        q_all, env_all, s2_all = np.concatenate(q_parts, axis=2), np.concatenate(env_parts, axis=2), np.concatenate(s2_parts, axis=2)
+        t_full, t2_tot = int(q_all.shape[2]), int(env_all.shape[2])
+        env_b, s2_b, q_b = _pack_delta_u8(env_all), _pack_delta_u8(s2_all), encode_v6_y_rans(q_all)
+        hdr = struct.pack(_OA6_HDR_FMT, MAGIC_AUD6, qp_val, 2, F_CODED, NUM_BARK_BANDS, float(scale), t2_tot, orig_n, t_full, len(env_b), len(s2_b), len(q_b))
+        blob, dur = hdr + env_b + s2_b + q_b, max(1e-3, orig_n / float(AUDIO_V4_SAMPLE_RATE))
         return blob, {"codec": "omni_audio_v6_mdct", "sample_rate": AUDIO_V4_SAMPLE_RATE, "channels": 2, "qp": qp_val, "t2_frames": t2_tot,
                       "orig_samples": orig_n, "kbps": round((len(blob) * 8.0) / dur / 1000.0, 2), "env_kbps": round((len(env_b) * 8.0) / dur / 1000.0, 2),
-                      "s2_map_kbps": round((len(g_b) * 8.0) / dur / 1000.0, 2), "nonzero_pct": round(float((y_all != 0).mean()) * 100.0, 2), "stereo_mode": "joint_mid_side_mdct"}
+                      "s2_map_kbps": round((len(s2_b) * 8.0) / dur / 1000.0, 2), "nonzero_pct": round(float((q_all != 0).mean()) * 100.0, 2), "stereo_mode": "joint_mid_side_mdct"}
 
     def parse_oa6(self, blob: bytes) -> dict[str, Any]:
-        magic, qp, c, f, nb, sc, t2, n, tf, el, gl, yl = struct.unpack(_OA6_HDR_FMT, blob[:_OA6_HDR_SZ])
+        magic, qp, c, fc, nb, sc, t2, n, tf, el, sl, ql = struct.unpack(_OA6_HDR_FMT, blob[:_OA6_HDR_SZ])
         if magic != MAGIC_AUD6:
             raise ValueError(f"Invalid OmniAudio-V6 magic: {magic!r}")
         p = _OA6_HDR_SZ
-        return {"qp": int(qp), "lat_c": int(c), "lat_f": int(f), "n_bark": int(nb), "scale": float(sc), "t2_tot": int(t2), "orig_samples": int(n), "t_full_tot": int(tf), "env_b": blob[p : p + el], "g_b": blob[p + el : p + el + gl], "y_b": blob[p + el + gl : p + el + gl + yl]}
+        return {"qp": int(qp), "ch": int(c), "f_coded": int(fc), "n_bark": int(nb), "scale": float(sc), "t2_tot": int(t2),
+                "orig_samples": int(n), "t_full_tot": int(tf), "env_b": blob[p : p + el], "s2_b": blob[p + el : p + el + sl], "q_b": blob[p + el + sl : p + el + sl + ql]}
 
     @torch.no_grad()
     def decode_stereo_48k(self, blob: bytes, max_seconds: float | None = None) -> tuple[np.ndarray, int]:
         st = self.parse_oa6(blob)
-        env_np, g_np = _unpack_env_idx(st["env_b"], st["t2_tot"]), np.frombuffer(zlib.decompress(st["g_b"]), dtype=np.uint8).reshape(st["lat_f"], st["t2_tot"]).copy()
-        y_np = decode_v6_y_rans(st["y_b"], st["lat_c"], st["lat_f"], st["t2_tot"])
+        env_np = _unpack_delta_u8(st["env_b"], (2, st["n_bark"], st["t2_tot"]), 42)
+        s2_np = _unpack_delta_u8(st["s2_b"], (2, st["n_bark"], st["t2_tot"]), 7)
+        q_np = decode_v6_y_rans(st["q_b"], st["ch"], st["f_coded"], st["t_full_tot"])
         tgt = min(st["orig_samples"], int(round(max_seconds * AUDIO_V4_SAMPLE_RATE))) if (max_seconds and max_seconds > 0) else st["orig_samples"]
-        qp_t, chunk_n, out_chunks, t2_cur, rem_o, rem_n = torch.tensor([st["qp"]], device=self.device, dtype=torch.long), AUDIO_V4_SAMPLE_RATE * 16, [], 0, st["orig_samples"], tgt
-        while rem_o > 0 and rem_n > 0 and t2_cur < st["t2_tot"]:
+        qp_t, chunk_n, out_chunks, t4_cur, rem_o, rem_n = torch.tensor([st["qp"]], device=self.device, dtype=torch.long), AUDIO_V4_SAMPLE_RATE * 16, [], 0, st["orig_samples"], tgt
+        while rem_o > 0 and rem_n > 0 and t4_cur < st["t2_tot"]:
             seg_o = min(chunk_n, rem_o)
             nf = (seg_o + ((MDCT_HOP - (seg_o % MDCT_HOP)) % MDCT_HOP)) // MDCT_HOP + 1
-            t2_s = min((nf + ((4 - (nf % 4)) % 4)) // 2, st["t2_tot"] - t2_cur)
-            y_t = torch.from_numpy(y_np[:, :, t2_cur : t2_cur + t2_s].astype(np.float32)).unsqueeze(0).to(self.device)
-            e_t = torch.from_numpy(env_np[:, :, t2_cur : t2_cur + t2_s]).unsqueeze(0).to(self.device)
-            g_t = torch.from_numpy(g_np[:, t2_cur : t2_cur + t2_s]).unsqueeze(0).to(self.device)
-            w_np = self.net.decode_latents(y_t, qp=qp_t, env_idx=e_t, g_idx=g_t, orig_len=seg_o)[0][0].float().cpu().numpy()[:, : min(seg_o, rem_n)]
-            out_chunks.append(w_np); t2_cur += t2_s; rem_o -= seg_o; rem_n -= w_np.shape[1]
+            t4_s = min((nf + ((4 - (nf % 4)) % 4)) // 4, st["t2_tot"] - t4_cur)
+            q_t = torch.from_numpy(q_np[:, :, t4_cur * 4 : (t4_cur + t4_s) * 4].astype(np.float32)).unsqueeze(0).to(self.device)
+            e_t = torch.from_numpy(env_np[:, :, t4_cur : t4_cur + t4_s]).unsqueeze(0).to(self.device)
+            s_t = torch.from_numpy(s2_np[:, :, t4_cur : t4_cur + t4_s]).unsqueeze(0).to(self.device)
+            w_np = self.net.decode_mdct(q_t, qp=qp_t, env_idx=e_t, s2_idx=s_t, orig_len=seg_o)[0][0].float().cpu().numpy()[:, : min(seg_o, rem_n)]
+            out_chunks.append(w_np); t4_cur += t4_s; rem_o -= seg_o; rem_n -= w_np.shape[1]
         wav = np.concatenate(out_chunks, axis=1) if out_chunks else np.zeros((2, 0), dtype=np.float32)
         return np.clip(wav / st["scale"] if (st["scale"] > 0 and abs(st["scale"] - 1.0) > 1e-4) else wav, -1.0, 1.0).astype(np.float32), AUDIO_V4_SAMPLE_RATE
 
