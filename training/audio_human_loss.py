@@ -147,8 +147,8 @@ class PsychoacousticMaskedAudioLoss(nn.Module):
         for n_fft in self.fft_sizes:
             hop, p_half = n_fft // 4, n_fft // 2
             win, ear = getattr(self, f"win_{n_fft}").to(rec.device), getattr(self, f"ear_{n_fft}").to(rec.device)
-            r_mag = torch.stft(F.pad(rec, (p_half, p_half), mode="replicate"), n_fft=n_fft, hop_length=hop, window=win, center=False, return_complex=True).abs().clamp(min=1e-7)
-            t_mag = torch.stft(F.pad(ref, (p_half, p_half), mode="replicate"), n_fft=n_fft, hop_length=hop, window=win, center=False, return_complex=True).abs().clamp(min=1e-7)
+            r_mag = torch.stft(F.pad(rec, (p_half, p_half), mode="replicate"), n_fft=n_fft, hop_length=hop, window=win, center=False, return_complex=True).abs().clamp(min=1e-4)
+            t_mag = torch.stft(F.pad(ref, (p_half, p_half), mode="replicate"), n_fft=n_fft, hop_length=hop, window=win, center=False, return_complex=True).abs().clamp(min=1e-4)
             with torch.no_grad():
                 t_pow = t_mag.pow(2)
                 b, fb, tb = t_pow.shape
@@ -157,12 +157,15 @@ class PsychoacousticMaskedAudioLoss(nn.Module):
                 w = ear * aud
                 w = w / w.mean().clamp(min=1e-6)
             log_l1 = ((torch.log(r_mag) - torch.log(t_mag)).abs() * w).mean()
-            mag_sc = (torch.norm((t_mag - r_mag) * w.sqrt(), p="fro", dim=(1, 2)) / torch.norm(t_mag * w.sqrt(), p="fro", dim=(1, 2)).clamp(min=1e-5)).mean()
+            mag_sc = (torch.norm((t_mag - r_mag) * w.sqrt(), p="fro", dim=(1, 2)) / (torch.norm(t_mag * w.sqrt(), p="fro", dim=(1, 2)) + 2.0)).mean()
             tot = tot + log_l1 + 0.5 * mag_sc
         return tot / float(len(self.fft_sizes))
 
     def forward(self, wav_rec_48k: torch.Tensor, wav_ref_48k: torch.Tensor) -> torch.Tensor:
-        l_mid = self._masked_stft_loss(0.5 * (wav_rec_48k[:, 0] + wav_rec_48k[:, 1]), 0.5 * (wav_ref_48k[:, 0] + wav_ref_48k[:, 1]))
-        l_side = self._masked_stft_loss(0.5 * (wav_rec_48k[:, 0] - wav_rec_48k[:, 1]), 0.5 * (wav_ref_48k[:, 0] - wav_ref_48k[:, 1]))
+        rec_m, ref_m = 0.5 * (wav_rec_48k[:, 0] + wav_rec_48k[:, 1]), 0.5 * (wav_ref_48k[:, 0] + wav_ref_48k[:, 1])
+        rec_s, ref_s = 0.5 * (wav_rec_48k[:, 0] - wav_rec_48k[:, 1]), 0.5 * (wav_ref_48k[:, 0] - wav_ref_48k[:, 1])
+        l_mid = self._masked_stft_loss(rec_m, ref_m)
+        has_stereo = (ref_s.abs().mean(dim=-1) > 1e-3).float().mean()
+        l_side = has_stereo * self._masked_stft_loss(rec_s, ref_s) + 2.0 * F.l1_loss(rec_s, ref_s)
         l_trans = F.l1_loss(wav_rec_48k[:, :, 1:] - wav_rec_48k[:, :, :-1], wav_ref_48k[:, :, 1:] - wav_ref_48k[:, :, :-1])
         return l_mid + 0.45 * l_side + 4.0 * l_trans
