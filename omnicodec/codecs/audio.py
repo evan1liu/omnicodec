@@ -29,11 +29,14 @@ from omnicodec.neural.audio_moss_v4 import (
     _unpack_10bit_codes,
     find_audio_v4_predictor_checkpoint,
 )
+from omnicodec.neural.audio_v5_codec import MAGIC_AUD5, OmniAudioV5Codec, find_audio_v5_checkpoint
 from omnicodec.router import RouteDecision, route_audio
 
 _AUDIO_PROGRESS_CB: Callable[[float, str], None] | None = None
 _AUDIO_V4_CODEC: OmniAudioV4Codec | None = None
 _AUDIO_V4_PRED_MTIME: float = 0.0
+_AUDIO_V5_CODEC: OmniAudioV5Codec | None = None
+_AUDIO_V5_MTIME: float = 0.0
 
 
 def set_audio_progress_callback(cb: Callable[[float, str], None] | None) -> None:
@@ -50,9 +53,20 @@ def _emit_audio_progress(pct: float, msg: str) -> None:
 
 
 def clear_audio_codec_cache() -> None:
-    global _AUDIO_V4_CODEC, _AUDIO_V4_PRED_MTIME
-    _AUDIO_V4_CODEC = None
-    _AUDIO_V4_PRED_MTIME = 0.0
+    global _AUDIO_V4_CODEC, _AUDIO_V4_PRED_MTIME, _AUDIO_V5_CODEC, _AUDIO_V5_MTIME
+    _AUDIO_V4_CODEC = _AUDIO_V5_CODEC = None
+    _AUDIO_V4_PRED_MTIME = _AUDIO_V5_MTIME = 0.0
+
+
+def _get_audio_v5_codec() -> OmniAudioV5Codec | None:
+    global _AUDIO_V5_CODEC, _AUDIO_V5_MTIME
+    p = find_audio_v5_checkpoint()
+    if p is None:
+        return None
+    mt = p.stat().st_mtime
+    if _AUDIO_V5_CODEC is None or mt != _AUDIO_V5_MTIME:
+        _AUDIO_V5_CODEC, _AUDIO_V5_MTIME = OmniAudioV5Codec(device=get_device(), checkpoint_path=p), mt
+    return _AUDIO_V5_CODEC
 
 
 def _get_audio_v4_codec() -> OmniAudioV4Codec:
@@ -161,29 +175,27 @@ def encode_audio_array(
     orig_samples = int(stereo.shape[1])
     dur_ms = int(round((orig_samples / float(AUDIO_V4_SAMPLE_RATE)) * 1000.0))
 
-    codec = _get_audio_v4_codec()
-    _emit_audio_progress(40.0, "Encoding 48 kHz stereo neural tokens (MOSS-v2)…")
-    blob, meta = codec.encode_stereo_48k(stereo, quality=quality)
+    v5 = _get_audio_v5_codec()
+    if v5 is not None:
+        _emit_audio_progress(40.0, "Encoding 48 kHz stereo neural audio (OmniAudio-V5)…")
+        blob, meta = v5.encode_stereo_48k(stereo, quality=quality)
+        model_sha8 = hashlib.sha256(v5.ckpt_path.read_bytes()).hexdigest()[:8]
+        model_id, codec_name = "omni-audio-v5-qwen3-omni-hyper-rans", "omni_audio_v5_qwen3_omni_hyper"
+        eng = "OmniAudio-V5 (Qwen3-Omni Dynamic Depth + Instant Per-File Adapter + 48 kHz Stereo MOSS-v2)"
+    else:
+        codec = _get_audio_v4_codec()
+        _emit_audio_progress(40.0, "Encoding 48 kHz stereo neural tokens (MOSS-v2)…")
+        blob, meta = codec.encode_stereo_48k(stereo, quality=quality)
+        pred_p = find_audio_v4_predictor_checkpoint()
+        model_sha8 = hashlib.sha256(pred_p.read_bytes()).hexdigest()[:8] if pred_p is not None else "raw10bit"
+        model_id, codec_name = "omni-audio-v4-moss-v2-predictor-rans", "omni_audio_v4_moss_v2"
+        eng = "OmniAudio-V4 (April 2026 OpenMOSS MOSS-Audio-Tokenizer-v2 48 kHz Stereo + Pretrained Causal Predictor)"
     _emit_audio_progress(95.0, "Finalizing .omni audio container…")
 
-    pred_p = find_audio_v4_predictor_checkpoint()
-    model_sha8 = hashlib.sha256(pred_p.read_bytes()).hexdigest()[:8] if pred_p is not None else "raw10bit"
     header = OmniHeader(
-        route=decision.route,
-        quality=int(quality),
-        sample_rate=AUDIO_V4_SAMPLE_RATE,
-        channels=orig_ch,
-        duration_ms=dur_ms,
-        original_size_bytes=int(original_size_bytes),
-        original_format=str(original_format),
-        model_id="omni-audio-v4-moss-v2-predictor-rans",
-        extra={
-            "codec": "omni_audio_v4_moss_v2",
-            "actual_engine": "OmniAudio-V4 (April 2026 OpenMOSS MOSS-Audio-Tokenizer-v2 48 kHz Stereo + Pretrained Causal Predictor)",
-            "orig_channels": orig_ch,
-            "model_sha8": model_sha8,
-            **meta,
-        },
+        route=decision.route, quality=int(quality), sample_rate=AUDIO_V4_SAMPLE_RATE, channels=orig_ch,
+        duration_ms=dur_ms, original_size_bytes=int(original_size_bytes), original_format=str(original_format),
+        model_id=model_id, extra={"codec": codec_name, "actual_engine": eng, "orig_channels": orig_ch, "model_sha8": model_sha8, **meta},
     )
     container = OmniContainer(header=header)
     container.add_chunk(ChunkType.AUDIO_TOKENS, blob, compress=False)
@@ -195,10 +207,15 @@ def decode_audio_container(container: OmniContainer, max_seconds: float | None =
     blob = container.get_chunk(ChunkType.AUDIO_TOKENS)
     if blob is None:
         raise ValueError("Missing AUDIO_TOKENS chunk in .omni container")
-    if blob[:4] != MAGIC_AUD4:
-        raise ValueError("Unsupported legacy audio stream; re-compress with OmniAudio-V4.")
-    codec = _get_audio_v4_codec()
-    wav_2n, sr = codec.decode_stereo_48k(blob, max_seconds=max_seconds)
+    if blob[:4] == MAGIC_AUD5:
+        v5 = _get_audio_v5_codec()
+        if v5 is None:
+            raise RuntimeError("Missing models/omni_audio_v5_hyper.pt required to decode OA5 audio stream.")
+        wav_2n, sr = v5.decode_stereo_48k(blob, max_seconds=max_seconds)
+    elif blob[:4] == MAGIC_AUD4:
+        wav_2n, sr = _get_audio_v4_codec().decode_stereo_48k(blob, max_seconds=max_seconds)
+    else:
+        raise ValueError("Unsupported legacy audio stream; re-compress with OmniAudio-V5/V4.")
     orig_ch = int(container.header.extra.get("orig_channels", container.header.channels or 2))
     if orig_ch == 1:
         return np.mean(wav_2n, axis=0).astype(np.float32), sr
@@ -241,51 +258,39 @@ def make_streaming_wav_header(sample_rate: int, channels: int, total_samples: in
 
 def get_audio_stream_info(container: OmniContainer) -> dict[str, Any]:
     blob = container.get_chunk(ChunkType.AUDIO_TOKENS)
-    if blob is None or blob[:4] != MAGIC_AUD4:
-        return {
-            "sample_rate": int(container.header.sample_rate or AUDIO_V4_SAMPLE_RATE),
-            "channels": int(container.header.channels or AUDIO_V4_CHANNELS),
-            "duration_sec": round(float(container.header.duration_ms or 0) / 1000.0, 3),
-            "codec": "omni_audio_v4_moss_v2",
-            "streamable": False,
-        }
-    _, nq, coded_flag, window_frames, t_len, _, orig_samples = struct.unpack(">4sBBHIfI", blob[:20])
     ch = int(container.header.extra.get("orig_channels", container.header.channels or 2))
-    return {
-        "sample_rate": AUDIO_V4_SAMPLE_RATE,
-        "channels": ch,
-        "total_samples": int(orig_samples),
-        "duration_sec": round(float(orig_samples) / float(AUDIO_V4_SAMPLE_RATE), 3),
-        "n_q": int(nq),
-        "frames_12_5hz": int(t_len),
-        "window_frames": int(window_frames),
-        "coded_with_predictor": bool(coded_flag),
-        "codec": "omni_audio_v4_moss_v2",
-        "streamable": True,
-    }
-
-
-def iter_decode_audio_chunks(
-    container: OmniContainer,
-    *,
-    start_sec: float = 0.0,
-    end_sec: float | None = None,
-    chunk_sec: float = 1.6,
-) -> Iterator[bytes]:
-    """Yield progressive PCM16 stereo/mono chunks directly from MOSS-v2 causal streaming decode."""
-    blob = container.get_chunk(ChunkType.AUDIO_TOKENS)
+    if blob is not None and blob[:4] == MAGIC_AUD5 and _get_audio_v5_codec() is not None:
+        st = _get_audio_v5_codec().parse_oa5(blob)  # type: ignore[union-attr]
+        return {"sample_rate": AUDIO_V4_SAMPLE_RATE, "channels": ch, "total_samples": int(st["orig_samples"]),
+                "duration_sec": round(float(st["orig_samples"]) / float(AUDIO_V4_SAMPLE_RATE), 3),
+                "frames_12_5hz": int(st["t_len"]), "window_frames": int(st["window_frames"]),
+                "coded_with_predictor": bool(st["coded_flag"]), "codec": "omni_audio_v5_qwen3_omni_hyper", "streamable": True}
     if blob is None or blob[:4] != MAGIC_AUD4:
-        raise ValueError("Unsupported legacy audio stream; re-compress with OmniAudio-V4.")
+        return {"sample_rate": int(container.header.sample_rate or AUDIO_V4_SAMPLE_RATE), "channels": ch,
+                "duration_sec": round(float(container.header.duration_ms or 0) / 1000.0, 3), "codec": "omni_audio_v4_moss_v2", "streamable": False}
+    _, nq, coded_flag, window_frames, t_len, _, orig_samples = struct.unpack(">4sBBHIfI", blob[:20])
+    return {"sample_rate": AUDIO_V4_SAMPLE_RATE, "channels": ch, "total_samples": int(orig_samples),
+            "duration_sec": round(float(orig_samples) / float(AUDIO_V4_SAMPLE_RATE), 3), "n_q": int(nq),
+            "frames_12_5hz": int(t_len), "window_frames": int(window_frames), "coded_with_predictor": bool(coded_flag),
+            "codec": "omni_audio_v4_moss_v2", "streamable": True}
+
+
+def iter_decode_audio_chunks(container: OmniContainer, *, start_sec: float = 0.0, end_sec: float | None = None, chunk_sec: float = 1.6) -> Iterator[bytes]:
+    """Yield progressive PCM16 stereo/mono chunks directly from OmniAudio-V5/V4 causal streaming decode."""
+    blob = container.get_chunk(ChunkType.AUDIO_TOKENS)
+    orig_ch = int(container.header.extra.get("orig_channels", container.header.channels or 2))
+    if blob is not None and blob[:4] == MAGIC_AUD5:
+        v5 = _get_audio_v5_codec()
+        if v5 is None:
+            raise RuntimeError("Missing models/omni_audio_v5_hyper.pt required to stream OA5 audio.")
+        yield from v5.iter_stream_pcm16(blob, orig_ch=orig_ch, start_sec=start_sec, end_sec=end_sec, chunk_sec=chunk_sec)
+        return
+    if blob is None or blob[:4] != MAGIC_AUD4:
+        raise ValueError("Unsupported legacy audio stream; re-compress with OmniAudio-V5/V4.")
     _, nq, coded_flag, window_frames, t_len, scale, orig_samples = struct.unpack(">4sBBHIfI", blob[:20])
     payload = blob[20:]
     codec = _get_audio_v4_codec()
-    if coded_flag == 1:
-        assert codec.predictor is not None
-        codes_np = codec.predictor.decode_codes_rans(payload, nq=nq, t_tot=t_len, window_frames=window_frames)
-    else:
-        codes_np = _unpack_10bit_codes(payload, nq=nq, t_len=t_len)
-
-    orig_ch = int(container.header.extra.get("orig_channels", container.header.channels or 2))
+    codes_np = codec.predictor.decode_codes_rans(payload, nq=nq, t_tot=t_len, window_frames=window_frames) if coded_flag == 1 else _unpack_10bit_codes(payload, nq=nq, t_len=t_len)  # type: ignore[union-attr]
     tok = codec._ensure_tokenizer()
     import torch
 
