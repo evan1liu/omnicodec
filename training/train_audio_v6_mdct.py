@@ -40,7 +40,8 @@ class CachedStereoAudioDataset(Dataset):
         self.s2 = np.load(cache_dir / "s2_feats.npy", mmap_mode="r")
         self.hw = np.load(cache_dir / "human_w.npy") if (cache_dir / "human_w.npy").exists() else np.ones(len(self.wavs), dtype=np.float32)
         valid = [i for i in range(len(self.wavs)) if int(np.max(np.abs(self.wavs[i, :, ::64]))) > 64]
-        self.indices = valid[:-64] if split == "train" else valid[-64:]
+        val_set = set(valid[::75][:64])
+        self.indices = [i for i in valid if i not in val_set] if split == "train" else sorted(val_set)
 
     def __len__(self) -> int:
         return len(self.indices)
@@ -163,11 +164,11 @@ def evaluate_v6_real_rans(net: OmniAudioV6Net, val_ds: CachedStereoAudioDataset,
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--epochs", type=int, default=40)
-    ap.add_argument("--batch-size", type=int, default=16)
+    ap.add_argument("--epochs", type=int, default=24)
+    ap.add_argument("--batch-size", type=int, default=12)
     ap.add_argument("--lr", type=float, default=3.5e-4)
     ap.add_argument("--base-ch", type=int, default=128)
-    ap.add_argument("--rate-weight", type=float, default=0.018)
+    ap.add_argument("--rate-weight", type=float, default=0.055)
     ap.add_argument("--resume", action="store_true")
     args = ap.parse_args()
 
@@ -194,14 +195,14 @@ def main() -> None:
     loss_fn = PsychoacousticReferenceLoss(device)
     opt = torch.optim.AdamW(net.parameters(), lr=args.lr, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, args.epochs - start_ep), eta_min=args.lr * 0.05)
-    qp_rate_mult = torch.exp(torch.linspace(math.log(2.8), math.log(0.22), 64, device=device))
+    qp_rate_mult = torch.exp(torch.linspace(math.log(4.5), math.log(0.28), 64, device=device))
 
     for ep in range(start_ep + 1, args.epochs + 1):
         if not check_cu_budget_ok(MAX_SAFE_CU):
             break
         net.train()
         t0, acc = time.perf_counter(), {"d": 0.0, "sc": 0.0, "kb": 0.0, "n": 0}
-        rw_cur = args.rate_weight * min(1.0, ep / 6.0)
+        rw_cur = args.rate_weight * min(1.0, ep / 4.0)
         for wav, s2, hw in dl:
             wav, s2, hw = wav.to(device, non_blocking=True), s2.to(device, non_blocking=True), hw.to(device, non_blocking=True)
             if torch.rand(1).item() < 0.5:
