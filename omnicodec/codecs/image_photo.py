@@ -34,6 +34,7 @@ from PIL import Image
 from omnicodec.codecs.roi import ROIBox, blend_roi_patches
 from omnicodec.container import ChunkType, OmniContainer, OmniHeader, OmniRoute
 from omnicodec.metrics import get_device
+from omnicodec.neural.image_dcvc_uf import MAGIC_V4, OmniImageV4Codec, find_omni_image_v4_checkpoint
 from omnicodec.neural.omni_image_v3 import MAGIC_V3, OmniImageV3Codec, find_omni_image_v3_checkpoint
 
 
@@ -56,6 +57,8 @@ def _load_msillm(tier: str) -> Any:
     return OmniMSILLMCodec.from_checkpoint(ckpt, device=get_device(), tier=tier)
 
 
+_V4_CACHE: dict[str, Any] = {"path": None, "mtime": 0.0, "sha8": "", "enc": None, "dec": None}
+_V4_ARCHIVE: dict[str, OmniImageV4Codec] = {}
 _V3_CACHE: dict[str, Any] = {"path": None, "mtime": 0.0, "sha8": "", "enc": None, "dec": None}
 _V3_ARCHIVE: dict[str, OmniImageV3Codec] = {}
 
@@ -69,6 +72,51 @@ def _file_sha8(path: Path) -> str:
                 break
             h.update(b)
     return h.hexdigest()[:8]
+
+
+def _load_v4_codec(for_encode: bool = True, target_sha8: str | None = None) -> tuple[OmniImageV4Codec | None, str]:
+    if not for_encode and target_sha8:
+        if target_sha8 == _V4_CACHE.get("sha8") and (_V4_CACHE.get("dec") is not None or _V4_CACHE.get("enc") is not None):
+            return (_V4_CACHE["dec"] or _V4_CACHE["enc"]), target_sha8
+        if target_sha8 in _V4_ARCHIVE:
+            return _V4_ARCHIVE[target_sha8], target_sha8
+        arch_p = Path(tempfile.gettempdir()) / "omnicodec_ckpt_archive" / f"omni_image_v4_{target_sha8}.pt"
+        if arch_p.exists() and arch_p.stat().st_size > 20_000_000:
+            m = OmniImageV4Codec.from_checkpoint(arch_p, device=get_device(), load_encoder_vlm=False)
+            if len(_V4_ARCHIVE) >= 2:
+                _V4_ARCHIVE.clear()
+            _V4_ARCHIVE[target_sha8] = m
+            return m, target_sha8
+
+    p = find_omni_image_v4_checkpoint()
+    if p is None:
+        return None, ""
+    mt = p.stat().st_mtime
+    if _V4_CACHE["path"] != str(p) or _V4_CACHE["mtime"] != mt:
+        sha8 = _file_sha8(p)
+        try:
+            arch_dir = Path(tempfile.gettempdir()) / "omnicodec_ckpt_archive"
+            arch_dir.mkdir(parents=True, exist_ok=True)
+            dst = arch_dir / f"omni_image_v4_{sha8}.pt"
+            if not dst.exists():
+                shutil.copy2(p, dst)
+            snaps = sorted(arch_dir.glob("omni_image_v4_*.pt"), key=lambda q: q.stat().st_mtime, reverse=True)
+            for old in snaps[24:]:
+                old.unlink(missing_ok=True)
+        except Exception:
+            pass
+        _V4_CACHE["path"] = str(p)
+        _V4_CACHE["mtime"] = mt
+        _V4_CACHE["sha8"] = sha8
+        _V4_CACHE["enc"] = None
+        _V4_CACHE["dec"] = None
+    key = "enc" if for_encode else "dec"
+    if _V4_CACHE[key] is None:
+        if not for_encode and _V4_CACHE["enc"] is not None:
+            return _V4_CACHE["enc"], str(_V4_CACHE["sha8"])
+        use_vlm = for_encode and (os.environ.get("OMNI_DISABLE_VLM", "0") != "1")
+        _V4_CACHE[key] = OmniImageV4Codec.from_checkpoint(p, device=get_device(), load_encoder_vlm=use_vlm)
+    return _V4_CACHE[key], str(_V4_CACHE["sha8"])
 
 
 def _load_v3_codec(for_encode: bool = True, target_sha8: str | None = None) -> tuple[OmniImageV3Codec | None, str]:
@@ -138,7 +186,7 @@ def _encode_neural_tiled(
             max_tile = 2048
 
     def _compress_one(im_tile: Image.Image) -> tuple[bytes, dict[str, Any]]:
-        if isinstance(codec, OmniImageV3Codec):
+        if isinstance(codec, (OmniImageV4Codec, OmniImageV3Codec)):
             return codec.compress_pil(im_tile, quality=quality, return_recon=need_rec)
         return codec.compress_pil(im_tile)
 
@@ -270,7 +318,32 @@ def encode_photo_image(
     q = max(1, min(100, int(quality)))
     ef = edge_flags or {}
 
-    # 1. Primary Dual-System OmniImage-V3 (System 2 SigLIP-2 NaFlex + System 1 Spatially-Adaptive + Sparse 8x)
+    # 0. Primary Dual-System OmniImage-V4 (Microsoft CVPR 2026 DCVC-UF-Intra + Dec-2026 Qwen4 Vision + Sparse 8x)
+    v4, v4_sha8 = _load_v4_codec(for_encode=True)
+    if v4 is not None:
+        bitstream, rec, neural_meta = _encode_neural_tiled(v4, rgb, need_rec=return_recon, quality=q)
+        header = OmniHeader(
+            route=OmniRoute.IMAGE_PHOTO,
+            quality=q,
+            width=orig_w,
+            height=orig_h,
+            original_size_bytes=original_size_bytes,
+            original_format=original_format,
+            model_id="omni-image-v4-dcvc-uf-qwen4-rans",
+            extra={
+                "engine": "omni-image-v4",
+                "actual_engine": "OmniImage-V4 (Microsoft CVPR 2026 DCVC-UF-Intra + Dec-2026 Qwen4 Vision + Sparse 8x · Zero-Drift rANS)",
+                "pure_neural_v4": True,
+                "model_sha8": v4_sha8,
+                **neural_meta,
+                "edge_flags": ef,
+            },
+        )
+        container = OmniContainer(header=header)
+        container.add_chunk(ChunkType.BASE_SCAFFOLD, bitstream, compress=False)
+        return container, (rec if rec is not None else rgb)
+
+    # 1. Dual-System OmniImage-V3 (backwards-compatible serving while V4 trains)
     v3, v3_sha8 = _load_v3_codec(for_encode=True)
     if v3 is not None:
         bitstream, rec, neural_meta = _encode_neural_tiled(v3, rgb, need_rec=return_recon, quality=q)
@@ -336,8 +409,21 @@ def decode_photo_image(
         return layer1, layer1
 
     tiled = bool(container.header.extra.get("tiled", False))
+    is_v4 = bool(container.header.extra.get("pure_neural_v4")) or (not tiled and bitstream[:4] == MAGIC_V4)
     is_v3 = bool(container.header.extra.get("pure_neural_v3")) or (not tiled and bitstream[:2] == MAGIC_V3)
-    if is_v3:
+    if is_v4:
+        want_sha8 = str(container.header.extra.get("model_sha8") or "").strip()
+        v4_dec, loaded_sha8 = _load_v4_codec(for_encode=False, target_sha8=want_sha8 or None)
+        if v4_dec is None:
+            raise RuntimeError("This .omni file uses OmniImage-V4, but models/omni_image_v4_dcvc.pt is not available.")
+        if want_sha8 and loaded_sha8 and loaded_sha8 != want_sha8:
+            raise ValueError(
+                f"This .omni file was created with an earlier training checkpoint ({want_sha8}) that has since been "
+                f"replaced by newer training passes ({loaded_sha8}). Please re-compress the original file with the "
+                "current model — once training finishes and weights are locked, every .omni file will decode forever."
+            )
+        layer1 = _decode_neural_tiled(v4_dec, bitstream, tiled=tiled)
+    elif is_v3:
         want_sha8 = str(container.header.extra.get("model_sha8") or "").strip()
         v3_dec, loaded_sha8 = _load_v3_codec(for_encode=False, target_sha8=want_sha8 or None)
         if v3_dec is None:

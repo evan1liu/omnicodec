@@ -369,7 +369,8 @@ def api_models_status() -> dict[str, Any]:
     video_data = "15,000+ clips from phones, screen recordings and online videos"
     video_target = "Video quality ≥ 9.2/10 · 30–50% smaller than H.265 or AV1"
 
-    # 1. IMAGE modality (Dual-System V3 -> Base neural fallback)
+    # 1. IMAGE modality (Dual-System V4 Microsoft 2026 DCVC-UF-Intra + Qwen4 -> V3 -> Base fallback)
+    img_v4 = _ckpt_meta(mdir / "omni_image_v4_dcvc.pt")
     img_v3 = _ckpt_meta(mdir / "omni_image_v3_dual.pt")
     img_v2_14 = _ckpt_meta(mdir / "omni_photo_v2_0.14bpp.pt")
     img_v2_30 = _ckpt_meta(mdir / "omni_photo_v2_0.3bpp.pt")
@@ -377,7 +378,34 @@ def api_models_status() -> dict[str, Any]:
     img_p30 = _ckpt_meta(mdir / "omni_photo_prior_msillm_0.3bpp.pt")
     img_v3_done = _stage_done("R2-IMG", "2C")
     img_v3_running = _stage_for(("R2-IMG", "2C")).get("status") == "running"
-    if img_v3:
+    if img_v4:
+        m = img_v4["metrics"]
+        k24 = m.get("kodak24") or {}
+        u24 = m.get("ui_docs") or {}
+        score_parts = []
+        if "rans_bpp" in k24:
+            score_parts.append(f"Photos {k24['rans_bpp']:.3f} bits per pixel")
+        if "cvvdp_jod_zoom" in k24:
+            score_parts.append(f"Zoom quality {k24['cvvdp_jod_zoom']:.2f}/10")
+        if "rans_bpp" in u24:
+            score_parts.append(f"Screens {u24['rans_bpp']:.3f} bits per pixel")
+        ep_num = m.get("epoch")
+        img_tot = _total_passes(("R2-IMG", "2C"), 30)
+        ep_label = f"Pass {ep_num}/{img_tot}" if ep_num is not None else "Pass 0 (2026 Base)"
+        img_active = {
+            "name": "Dual-System Image v4 (Microsoft 2026 + Qwen4 Vision)",
+            "serving_now": f"Dual-System Image v4 (2026 + Qwen4) · {ep_label} (omni_image_v4_dcvc.pt)",
+            "status_badge": "FINAL DUAL-SYSTEM" if img_v3_done else f"TRAINING V4 · {_stage_prog('R2-IMG', '2C') or 'READY'}",
+            "active_summary": "Microsoft's 2026 ultra-fast image engine guided by Dec-2026 Qwen4 Vision; viewers only need ~25 MB.",
+            "current_size": f"{img_v4['size_mb']} MB",
+            "final_size": "~88 MB (~25 MB viewer)",
+            "training_data": image_data,
+            "current_score": " · ".join(score_parts) if score_parts else "Awaiting score",
+            "eventual_target": image_target,
+            "updated_sec_ago": img_v4["updated_sec_ago"],
+            "is_custom": True,
+        }
+    elif img_v3:
         m = img_v3["metrics"]
         k24 = m.get("kodak24") or {}
         u24 = m.get("ui_docs") or {}
