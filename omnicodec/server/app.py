@@ -352,11 +352,11 @@ def api_models_status() -> dict[str, Any]:
         return default_total
 
     image_data = "81,000+ photos, web pages, diagrams, charts and artworks"
-    image_target = "Zoom quality ≥ 9/10 · 0.10–0.22 bits per pixel"
+    image_target = "Zoom quality ≥ 9.75/10 · 4×–10× smaller than JPEG/PNG"
     audio_data = "40,000 clips of music, meetings, calls and sound effects"
-    audio_target = "Clarity ≥ 13.3 decibels · 9–12 kilobits/sec mono · 18–24 kilobits/sec stereo"
+    audio_target = "Human listening ≥ 96/100 · 1.0–1.8 kilobits/sec · 2×–4× smaller than OpenMOSS"
     video_data = "15,000+ clips from phones, screen recordings and online videos"
-    video_target = "Video quality ≥ 9.2/10 · 30–50% smaller than H.265 or AV1"
+    video_target = "Paused-frame quality ≥ 9.85/10 · 2×–5× smaller than H.265 or AV1"
 
     # 1. IMAGE modality (Pure 2026 Dual-System OmniImage-V4: Microsoft 2026 DCVC-UF-Intra + Dec-2026 Qwen4 Vision)
     img_v4 = _ckpt_meta(mdir / "omni_image_v4_dcvc.pt", default_mb=170.0)
@@ -411,7 +411,7 @@ def api_models_status() -> dict[str, Any]:
     aud_stage = _stage_for(("V4-AUD", "R2-AUD"))
     aud_done = aud_stage.get("status") == "done"
     aud_running = aud_stage.get("status") == "running"
-    audio_target = "48 kHz stereo · ~0.5–1.5 kilobits/sec (3×–6× smaller than OpenMOSS)"
+    audio_target = "Human listening ≥ 96/100 · 1.0–1.8 kilobits/sec · 2×–4× smaller than OpenMOSS"
     if aud_v5:
         m = aud_v5["metrics"]
         score_parts = []
