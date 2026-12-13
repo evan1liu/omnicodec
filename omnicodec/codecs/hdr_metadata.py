@@ -164,7 +164,7 @@ def inject_hevc_hdr_nals(h265_in: Path, h265_out: Path, hdr_payload: dict[str, A
     for sc_s, ns, ne in _find_annexb_nals(raw):
         nal, nt = raw[ns:ne], (raw[ns] >> 1) & 0x3F
         first_vcl = nt <= 21 and len(nal) > 2 and (nal[2] & 0x80) != 0
-        if (nt in (32, 33, 34, 35) or first_vcl) and pend:
+        if (nt in (32, 33, 34, 35, 39) or first_vcl) and pend:
             out.extend(b"\x00\x00\x00\x01" + pend)
             pend = None
         if first_vcl:
