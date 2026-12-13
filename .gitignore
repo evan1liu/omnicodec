@@ -4,6 +4,9 @@ __pycache__/
 *.py[cod]
 *.egg-info/
 .pytest_cache/
+.ruff_cache/
+.build/
+adapters/mobile/ios/.build/
 dist/
 build/
 
@@ -13,14 +16,11 @@ models/*.pth
 models/*.ckpt
 models/*.tar.gz
 models/*.json
-models/msillm/
-models/dac/
-models/taesd/
-models/omnicodec_n2/
-models/omnicodec_lora/
+models/base_weights/
+models/exported_v4_runtime/
 colab_data/
 train_cache_*/
-audit_1000_cache/
+audit_*_cache/
 benchmark_results/
 demo_stocks/
 x_demo_videos/
