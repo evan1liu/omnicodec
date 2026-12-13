@@ -315,5 +315,41 @@ def test_studio_and_dashboard_html_js_syntax() -> None:
                 tmp_path.unlink(missing_ok=True)
 
 
+def test_omni_audio_v6_mdct_rans_and_streaming(tmp_path) -> None:
+    """Verify OmniAudio-V6 lossless MDCT (>110 dB), 0-ULP 4x4 block-skip rANS, and stereo streaming roundtrip."""
+    import math, torch
+    from omnicodec.neural.audio_v6_codec import MAGIC_AUD6, OmniAudioV6Codec, decode_v6_y_rans, encode_v6_y_rans
+    from omnicodec.neural.audio_v6_mdct import OmniAudioV6Net, OrthogonalMDCT
+
+    # 1. Exact lossless critically-sampled MDCT roundtrip
+    mdct = OrthogonalMDCT()
+    x = torch.randn(1, 2, 48321)
+    spec, n0 = mdct(x)
+    x_rec = mdct.inverse(spec, n0)
+    snr = 10.0 * math.log10(float(x.pow(2).sum().item()) / (float((x - x_rec).pow(2).sum().item()) + 1e-18))
+    assert snr > 110.0
+
+    # 2. Bit-exact 4x4 block-skip Rust rANS roundtrip
+    rng = np.random.default_rng(13)
+    y = np.zeros((12, 64, 49), dtype=np.int8)
+    y[1, 4:12, 8:20] = rng.integers(-15, 16, size=(8, 12), dtype=np.int8)
+    y[7, 40:48, 30:42] = rng.integers(-5, 6, size=(8, 12), dtype=np.int8)
+    assert np.array_equal(decode_v6_y_rans(encode_v6_y_rans(y), 12, 64, 49), y)
+
+    # 3. Full OA6 encode -> decode -> stream roundtrip
+    ckpt = tmp_path / "v6_test.pt"
+    OmniAudioV6Net(base_ch=32).save_checkpoint(ckpt)
+    codec = OmniAudioV6Codec(device="cpu", checkpoint_path=ckpt, load_s2=False)
+    wav = (0.3 * np.sin(2 * np.pi * 440.0 * np.arange(96000) / 48000.0)).astype(np.float32)
+    stereo = np.stack([wav, wav * 0.5], axis=0)
+    blob, meta = codec.encode_stereo_48k(stereo, quality=55)
+    assert blob[:4] == MAGIC_AUD6 and meta["orig_samples"] == 96000
+    dec, sr = codec.decode_stereo_48k(blob)
+    assert sr == 48000 and dec.shape == (2, 96000) and np.isfinite(dec).all()
+    pcm = b"".join(codec.iter_stream_pcm16(blob, orig_ch=2, start_sec=0.0, end_sec=1.0))
+    assert len(pcm) == 48000 * 2 * 2
+
+
+
 
 

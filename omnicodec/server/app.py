@@ -103,6 +103,10 @@ def _prewarm_gpu_models() -> None:
             watch_files = [
                 "omni_image_v4_dcvc.metrics.json",
                 "omni_image_v4_dcvc.pt",
+                "omni_audio_v6_mdct.metrics.json",
+                "omni_audio_v6_mdct.pt",
+                "omni_audio_v5_hyper.metrics.json",
+                "omni_audio_v5_hyper.pt",
                 "omni_audio_v4_predictor.metrics.json",
                 "omni_audio_v4_predictor.pt",
                 "omni_video_dcvc_uf.metrics.json",
@@ -154,7 +158,7 @@ _TRAIN_PAUSE_LOCK = _threading.Lock()
 _GPU_INFER_LOCK = _threading.Lock()
 _TRAIN_PAUSE_COUNT = 0
 _PAUSED_TRAIN_PIDS: set[int] = set()
-_TRAIN_PATTERNS = ("train_image_v4_dcvc", "train_audio_v4_moss", "train_audio_v5_hyper", "train_video_dcvc_uf")
+_TRAIN_PATTERNS = ("train_image_v4_dcvc", "train_audio_v4_moss", "train_audio_v5_hyper", "train_audio_v6_mdct", "train_video_dcvc_uf")
 
 
 def _find_training_pids() -> list[int]:
