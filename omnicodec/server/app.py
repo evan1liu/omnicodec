@@ -421,13 +421,39 @@ def api_models_status() -> dict[str, Any]:
             "is_custom": True,
         }
 
-    # 2. AUDIO modality (Pure 2026 OmniAudio-V4: April 2026 OpenMOSS MOSS-Audio-Tokenizer-v2 48 kHz Stereo + Pretrained Causal Predictor)
+    # 2. AUDIO modality (OmniAudio-V5 Breakthrough: Qwen3-Omni Dynamic Depth + Instant Per-File Adapter + MOSS-v2)
+    aud_v5 = _ckpt_meta(mdir / "omni_audio_v5_hyper.pt", default_mb=16.0)
     aud_v4 = _ckpt_meta(mdir / "omni_audio_v4_predictor.pt", default_mb=314.0)
     aud_stage = _stage_for(("V4-AUD", "R2-AUD"))
     aud_done = aud_stage.get("status") == "done"
     aud_running = aud_stage.get("status") == "running"
-    audio_target = "48 kHz stereo · ~2.0–2.8 kilobits/sec (~550×–750× smaller than WAV)"
-    if aud_v4:
+    audio_target = "48 kHz stereo · ~0.5–1.5 kilobits/sec (3×–6× smaller than OpenMOSS)"
+    if aud_v5:
+        m = aud_v5["metrics"]
+        score_parts = []
+        if m.get("val_q32_kbps"):
+            score_parts.append(f"{float(m['val_q32_kbps']):.2f} kilobits/sec (balanced)")
+        if m.get("val_q16_kbps"):
+            score_parts.append(f"{float(m['val_q16_kbps']):.2f} kilobits/sec (max)")
+        if m.get("val_odaq"):
+            score_parts.append(f"Human listening {float(m['val_odaq']):.1f}/100")
+        aud_ep = m.get("epoch")
+        aud_tot = _total_passes(("V4-AUD", "R2-AUD"), 30)
+        aud_ep_label = f"Pass {aud_ep}/{aud_tot}" if aud_ep is not None else "Latest checkpoint"
+        aud_active = {
+            "name": "OmniAudio-V5 (48 kHz Stereo)",
+            "serving_now": f"OmniAudio-V5 Breakthrough · {aud_ep_label} (omni_audio_v5_hyper.pt)",
+            "status_badge": "DONE" if aud_done else ("RUNNING" if aud_running else "QUEUED"),
+            "active_summary": "Dynamic per-moment detail + instant 128-byte per-file adapter trained with SongEval, MusicEval & Meta Audiobox.",
+            "current_size": f"{aud_v5['size_mb']} MB add-on",
+            "final_size": "~8 MB playback add-on",
+            "training_data": "SongEval & MusicEval human-rated music + 8,000+ everyday 48 kHz stereo clips",
+            "current_score": " · ".join(score_parts) if score_parts else "Training live on Blackwell GPU",
+            "eventual_target": audio_target,
+            "updated_sec_ago": aud_v5["updated_sec_ago"],
+            "is_custom": True,
+        }
+    elif aud_v4:
         m = aud_v4["metrics"]
         score_parts = []
         aud_kbps = float(m.get("real_rans_kbps") or 0.0) or float(m.get("best_kbps") or 0.0) or float(m.get("train_shannon_kbps") or 0.0)
