@@ -27,6 +27,7 @@ from omnicodec.codecs.hdr_metadata import (
     ffmpeg_swscale_range,
     inject_hevc_hdr_nals,
     needs_hevc_nal_injection,
+    needs_qt_mov_container,
     probe_video_color_info,
     unpack_video_hdr_payload,
 )
@@ -390,6 +391,7 @@ def encode_video_dcvc_uf(
             "has_audio": audio_omni is not None,
             "color_meta": color_meta,
             "has_hdr_metadata": hdr_blob is not None,
+            "has_qt_hdr_meta": needs_qt_mov_container(unpack_video_hdr_payload(hdr_blob)),
             "router_reason": dec.reason,
         },
     )
@@ -677,6 +679,7 @@ def decode_video_container(
             is_hdr = bool(cm.get("is_hdr"))
             hdr_payload = unpack_video_hdr_payload(container.get_chunk(ChunkType.VIDEO_HDR_METADATA))
             inject_nals = bool(is_hdr and needs_hevc_nal_injection(hdr_payload))
+            use_mov = needs_qt_mov_container(hdr_payload)
             enc_list = ""
             if dev.type == "cuda":
                 try:
@@ -692,7 +695,7 @@ def decode_video_container(
                 "-s", f"{ew}x{eh}", "-r", f"{fps:.6f}",
                 "-i", "pipe:0",
             ] + _build_ffmpeg_video_out_args(cm, enc_list, raw_hevc_inject=inject_nals)
-            cmd += (["-f", "hevc", str(video_only_path)] if inject_nals else ["-movflags", "+faststart", str(video_only_path)])
+            cmd += (["-f", "hevc", str(video_only_path)] if inject_nals else (["-f", "mov", "-movflags", "+faststart", str(video_only_path)] if use_mov else ["-movflags", "+faststart", str(video_only_path)]))
             proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
             assert proc.stdin is not None
 
@@ -805,6 +808,7 @@ def decode_video_container(
                     "-colorspace", str(cm.get("color_space") or "bt2020nc"),
                     "-color_primaries", str(cm.get("color_primaries") or "bt2020"),
                     "-color_trc", str(cm.get("color_transfer") or "arib-std-b67"),
+                    *(["-f", "mov"] if use_mov else []),
                     "-movflags", "+faststart", str(out_path),
                 ]
                 subprocess.run(mux_cmd, check=True)
@@ -817,7 +821,7 @@ def decode_video_container(
                         "-i", str(video_only_path),
                         "-i", str(audio_wav_path),
                         "-c:v", "copy", "-c:a", "aac", "-b:a", "128k",
-                        "-shortest", "-movflags", "+faststart", str(out_path),
+                        "-shortest", *(["-f", "mov"] if use_mov else []), "-movflags", "+faststart", str(out_path),
                     ],
                     check=True,
                 )

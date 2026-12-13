@@ -12,6 +12,7 @@ import msgpack
 from omnicodec.codecs.mp4_hdr_boxes import (
     extract_mp4_hdr_boxes,
     extract_mp4_hevc_display_order_hdr,
+    extract_qt_hdr_metadata,
     inject_mp4_hdr_boxes,
     is_hdr10plus_sei,
     is_static_hdr_prefix_sei,
@@ -136,13 +137,13 @@ def extract_video_hdr_payload(video_path: Path, color_meta: dict[str, Any]) -> b
                 prefix_seis, dovi_rpus, hdr10p_seis = _extract_annexb_fallback_hdr(video_path)
             except Exception:
                 pass
-    has_rpu, has_h10p = any(dovi_rpus), any(hdr10p_seis)
-    if not stsd_boxes and not prefix_seis and not has_rpu and not has_h10p:
+    has_rpu, has_h10p, qt_meta = any(dovi_rpus), any(hdr10p_seis), extract_qt_hdr_metadata(video_path)
+    if not stsd_boxes and not prefix_seis and not has_rpu and not has_h10p and not qt_meta:
         return None
-    return msgpack.packb(
-        {"v": 1, "stsd_boxes": stsd_boxes, "prefix_seis": prefix_seis, "dovi_rpus": [x or b"" for x in dovi_rpus] if has_rpu else [], "hdr10p_seis": [x or b"" for x in hdr10p_seis] if has_h10p else []},
-        use_bin_type=True,
-    )
+    rec: dict[str, Any] = {"v": 1, "stsd_boxes": stsd_boxes, "prefix_seis": prefix_seis, "dovi_rpus": [x or b"" for x in dovi_rpus] if has_rpu else [], "hdr10p_seis": [x or b"" for x in hdr10p_seis] if has_h10p else []}
+    if qt_meta:
+        rec["qt_meta"] = qt_meta
+    return msgpack.packb(rec, use_bin_type=True)
 
 
 def unpack_video_hdr_payload(blob: bytes | None) -> dict[str, Any] | None:
@@ -187,9 +188,13 @@ def inject_hevc_hdr_nals(h265_in: Path, h265_out: Path, hdr_payload: dict[str, A
     h265_out.write_bytes(out)
 
 
+def needs_qt_mov_container(hdr_payload: dict[str, Any] | None) -> bool:
+    return bool(hdr_payload and hdr_payload.get("qt_meta"))
+
+
 def apply_mp4_hdr_boxes(mp4_path: Path, hdr_payload: dict[str, Any] | None) -> None:
-    if hdr_payload and hdr_payload.get("stsd_boxes"):
-        inject_mp4_hdr_boxes(mp4_path, hdr_payload["stsd_boxes"])
+    if hdr_payload and (hdr_payload.get("stsd_boxes") or hdr_payload.get("qt_meta")):
+        inject_mp4_hdr_boxes(mp4_path, hdr_payload.get("stsd_boxes") or {}, qt_meta=hdr_payload.get("qt_meta"))
 
 
 def extract_image_hdr_gainmap(path: str | Path) -> bytes | None:

@@ -1189,7 +1189,7 @@ async def _build_inspection_payload(
         payload.update(await run_in_threadpool(fn, job_id, job_dir, in_path, omni_path, payload))
 
     elif media_type == "video":
-        decoded_path = job_dir / "decoded.mp4"
+        decoded_path = job_dir / ("decoded.mov" if payload.get("extra", {}).get("has_qt_hdr_meta") else "decoded.mp4")
         if decoded_path.exists() and decoded_path.stat().st_size > 0 and payload.get("decode_seconds") is not None:
             vid_dec_s = float(payload["decode_seconds"])
         elif _run_gpu_decompress_request is not None:
