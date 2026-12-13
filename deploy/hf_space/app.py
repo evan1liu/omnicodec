@@ -22,6 +22,7 @@ from typing import Any
 # Disable Gradio SSR before importing gradio/spaces so FastAPI owns `/` cleanly
 os.environ.setdefault("GRADIO_SSR_MODE", "false")
 os.environ.setdefault("OMNI_DISABLE_PREWARM", "1")
+os.environ.setdefault("OMNI_DISABLE_COMPILE", "1")
 # Keep Stage-2 /api/inspect LPIPS on free CPU so inspect consumes ZERO ZeroGPU quota!
 os.environ.setdefault("OMNI_CPU_METRICS", "1")
 
@@ -46,7 +47,7 @@ def _ensure_weights() -> None:
     models_dir = Path("models")
     if (
         (models_dir / "omni_image_v4_dcvc.pt").exists()
-        and (models_dir / "omni_audio_v4_predictor.pt").exists()
+        and (models_dir / "omni_audio_v5_hyper.pt").exists()
         and (models_dir / "omni_video_dcvc_uf.pt").exists()
     ):
         return
@@ -58,6 +59,7 @@ def _ensure_weights() -> None:
             local_dir=str(models_dir),
             allow_patterns=[
                 "omni_image_v4_dcvc*",
+                "omni_audio_v5_hyper*",
                 "omni_audio_v4_predictor*",
                 "omni_video_dcvc_uf*",
                 "base_weights/cvpr2026_image.pth.tar",
@@ -102,7 +104,7 @@ def _zero_compress_and_decode_json(spec_json: str) -> str:
         comp = studio_srv.compress_file(
             input_path=in_path,
             output_path=omni_path,
-            quality=int(spec.get("quality", 16)),
+            quality=int(spec.get("quality", 55)),
             target_kb=spec.get("target_kb"),
             route_override=spec.get("route_override"),
             photo_engine=spec.get("engine", "auto"),
