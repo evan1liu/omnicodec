@@ -38,6 +38,8 @@ from omnicodec.neural.audio_moss_v4 import (
 from omnicodec.neural.audio_qwen3_omni import CHUNK_DRIFT_DIM, FILE_CODE_DIM, FILM_CODE_DIM, MOSS_OUT_DIM, NUM_DEPTH_LEVELS, AudioDecoderWeightAdapter
 from omnicodec.neural.audio_v5_codec import OmniAudioV5Module, find_audio_v5_checkpoint
 from omnicodec.neural.audio_v5_predictor import FastVariableDepthPredictor
+from omnicodec.neural.audio_v6_codec import find_audio_v6_checkpoint
+from omnicodec.neural.audio_v6_mdct import OmniAudioV6Net
 from omnicodec.neural.image_dcvc_uf import (
     DMCI_CH_Y,
     OmniImageV4Codec,
@@ -138,6 +140,21 @@ class OmniAudioV5TemporalWrapper(nn.Module):
 
     def forward(self, audio_codes: torch.Tensor, depth_idx: torch.Tensor, file_code: torch.Tensor) -> torch.Tensor:
         return self.predictor.forward_temporal(audio_codes, depth_idx, file_code)
+
+
+class OmniAudioV6MDCTRestorerWrapper(nn.Module):
+    """Pure System-1 OmniAudio-V6 48 kHz Stereo Residual MDCT Decoder (~1.9 MB 8-bit, ZERO Qwen3-Omni S2!)."""
+
+    def __init__(self, net: OmniAudioV6Net) -> None:
+        super().__init__()
+        self.dec_stem, self.dec_b1, self.dec_d1, self.dec_b2 = net.dec_stem, net.dec_b1, net.dec_d1, net.dec_b2
+        self.dec_u1, self.dec_b3, self.dec_out = net.dec_u1, net.dec_b3, net.dec_out
+
+    def forward(self, dec_in_6ch: torch.Tensor) -> torch.Tensor:
+        import torch.nn.functional as _F
+        h1 = self.dec_b1(_F.gelu(self.dec_stem(dec_in_6ch)))
+        h2 = self.dec_b2(_F.gelu(self.dec_d1(h1)))
+        return self.dec_out(self.dec_b3(h1 + _F.gelu(self.dec_u1(h2))))
 
 
 class OmniVideoDCVCUFDecoderWrapper(nn.Module):
@@ -655,6 +672,17 @@ def _build_jobs(modalities: tuple[str, ...], lightweight: bool) -> list[dict[str
                     extra_meta={"architecture": "OmniAudioV5-FastVariableDepthPredictor", "sample_rate": AUDIO_V4_SAMPLE_RATE},
                 ),
             ])
+        v6_ckpt = None if lightweight else find_audio_v6_checkpoint()
+        if lightweight or v6_ckpt is not None:
+            v6_net = OmniAudioV6Net.from_checkpoint(v6_ckpt, device="cpu") if v6_ckpt is not None else OmniAudioV6Net(base_ch=32 if lightweight else 128).eval()
+            torch.manual_seed(206)
+            jobs.append(dict(
+                name="audio_v6_mdct_restorer", modality="audio", model=OmniAudioV6MDCTRestorerWrapper(v6_net),
+                inputs=(torch.randn(1, 6, 512, 16),), input_names=["mdct_in_6ch"], output_names=["mdct_residual_4ch"],
+                dynamic_axes={"mdct_in_6ch": {0: "batch", 3: "frames"}, "mdct_residual_4ch": {0: "batch", 3: "frames"}},
+                peak_value=6.0, checkpoint_path=v6_ckpt,
+                extra_meta={"architecture": "OmniAudioV6-ResidualMDCT-48kStereo", "sample_rate": AUDIO_V4_SAMPLE_RATE},
+            ))
 
     if "video" in modalities:
         ckpt = None if lightweight else find_video_dcvc_uf_checkpoint()
