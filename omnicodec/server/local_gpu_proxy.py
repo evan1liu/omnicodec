@@ -717,8 +717,8 @@ async def proxy_api(path: str, request: Request) -> Response:
         if k.lower() not in {"host", "content-length", "transfer-encoding", "connection"}
     }
 
-    # Streaming file delivery with full HTTP Range / 206 Partial Content pass-through (critical for Safari <video> & lossless PNGs!)
-    if path.startswith("files/") and request.method in {"GET", "HEAD"}:
+    # Streaming file & live audio/video GOP delivery with zero buffering and full HTTP Range pass-through
+    if (path.startswith("files/") or path.startswith("stream/")) and request.method in {"GET", "HEAD"}:
         cf_url = _CF_URL or await asyncio.to_thread(_discover_cf_url_sync)
         targets: list[tuple[httpx.AsyncClient, str]] = []
         if cf_url:

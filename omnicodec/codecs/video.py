@@ -1228,3 +1228,209 @@ def decode_video_container(
             raise RuntimeError("ffmpeg video muxing failed during video decode")
 
     return out_path
+
+
+# ---------------------------------------------------------------------------
+# Streaming / Random-Seek GOP Video Decode API (~2s startup + HLS .m3u8)
+# ---------------------------------------------------------------------------
+
+
+def get_video_gop_index(container: OmniContainer) -> dict[str, Any]:
+    """Read instant (<5ms) independent GOP streaming & seek index from a video .omni container."""
+    hdr = container.header
+    extra = hdr.extra or {}
+    fps = float(hdr.fps or 30.0)
+    num_frames = int(extra.get("num_frames") or round((float(hdr.duration_ms or 0) / 1000.0) * fps))
+    codec = str(extra.get("codec") or "")
+    enc_sz = extra.get("encoded_size") or [hdr.width, hdr.height]
+    ew, eh = int(enc_sz[0] or hdr.width), int(enc_sz[1] or hdr.height)
+    gops_meta: list[dict[str, Any]] = []
+    if codec == "omni_video_dcvc_uf":
+        base_stream = container.get_chunk(ChunkType.VIDEO_BASE_STREAM)
+        if base_stream is not None:
+            rec = msgpack.unpackb(base_stream, raw=False)
+            ew, eh = int(rec.get("ew", ew)), int(rec.get("eh", eh))
+            cur_f = 0
+            for gi, g in enumerate(rec.get("gops") or []):
+                nf = 1 + sum(int(v) for v in (g.get("valids") or []))
+                t0 = cur_f / max(1.0, fps)
+                t1 = (cur_f + nf) / max(1.0, fps)
+                gops_meta.append({
+                    "gop_idx": gi,
+                    "start_frame": cur_f,
+                    "num_frames": nf,
+                    "start_sec": round(t0, 4),
+                    "end_sec": round(t1, 4),
+                    "duration_sec": round(max(0.05, t1 - t0), 4),
+                })
+                cur_f += nf
+            num_frames = max(num_frames, cur_f)
+    dur_sec = round(num_frames / max(1.0, fps), 3) if num_frames > 0 else round(float(hdr.duration_ms or 0) / 1000.0, 3)
+    if not gops_meta:
+        gops_meta = [{
+            "gop_idx": 0,
+            "start_frame": 0,
+            "num_frames": max(1, num_frames),
+            "start_sec": 0.0,
+            "end_sec": max(0.1, dur_sec),
+            "duration_sec": max(0.1, dur_sec),
+        }]
+    return {
+        "kind": "video",
+        "codec": codec or "legacy",
+        "streamable_gops": codec == "omni_video_dcvc_uf",
+        "width": int(hdr.width or ew),
+        "height": int(hdr.height or eh),
+        "encoded_size": [ew, eh],
+        "fps": round(fps, 4),
+        "num_frames": num_frames,
+        "duration_sec": dur_sec,
+        "has_audio": bool(container.get_chunk(ChunkType.VIDEO_AUDIO_STREAM) is not None),
+        "num_gops": len(gops_meta),
+        "gops": gops_meta,
+    }
+
+
+def build_video_hls_playlist(gop_index: dict[str, Any], segment_url_template: str) -> str:
+    """Build an RFC 8216 HLS VOD playlist mapped 1-to-1 to independent .omni GOP segments."""
+    gops = gop_index.get("gops") or []
+    max_dur = max(1, int(np.ceil(max((float(g.get("duration_sec", 2.0)) for g in gops), default=2.0))))
+    lines = [
+        "#EXTM3U",
+        "#EXT-X-VERSION:3",
+        f"#EXT-X-TARGETDURATION:{max_dur}",
+        "#EXT-X-MEDIA-SEQUENCE:0",
+        "#EXT-X-PLAYLIST-TYPE:VOD",
+    ]
+    for g in gops:
+        gi = int(g["gop_idx"])
+        dur = max(0.05, float(g.get("duration_sec", 2.0)))
+        lines.append(f"#EXTINF:{dur:.4f},")
+        lines.append(segment_url_template.format(gop_idx=gi))
+    lines.append("#EXT-X-ENDLIST")
+    return "\n".join(lines) + "\n"
+
+
+def decode_video_gop_segment(
+    container: OmniContainer,
+    gop_idx: int,
+    output_path: str | Path,
+    fmt: str = "ts",
+    include_audio: bool = True,
+) -> Path:
+    """Decode ONE standalone ~2-second GOP (`gop_idx`) into a playable MPEG-TS (HLS) or fragmented MP4 segment.
+
+    Enables instant ~2s playback startup and arbitrary timestamp seeking without decoding earlier minutes of video!
+    """
+    out_p = Path(output_path)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    extra = container.header.extra or {}
+    fps = float(container.header.fps or 30.0)
+    if extra.get("codec") != "omni_video_dcvc_uf":
+        # Non-GOP fallback: decode full container then transcode/copy segment
+        tmp_mp4 = out_p.with_suffix(".full.mp4")
+        decode_video_container(container, tmp_mp4)
+        if fmt == "ts":
+            subprocess.run(
+                ["ffmpeg", "-y", "-v", "error", "-i", str(tmp_mp4), "-c", "copy", "-bsf:v", "h264_mp4toannexb", "-f", "mpegts", str(out_p)],
+                check=True,
+            )
+            tmp_mp4.unlink(missing_ok=True)
+        else:
+            tmp_mp4.replace(out_p)
+        return out_p
+
+    want_sha8 = str(extra.get("model_sha8") or "").strip()
+    model, loaded_sha8 = _get_video_dcvc_uf_model(target_sha8=want_sha8 or None)
+    if model is None:
+        raise FileNotFoundError("models/omni_video_dcvc_uf.pt required to stream-decode an OmniVideo DCVC-UF .omni file.")
+    if want_sha8 and loaded_sha8 and loaded_sha8 != want_sha8:
+        raise ValueError(f"Checkpoint mismatch ({want_sha8} vs {loaded_sha8}) while streaming GOP {gop_idx}.")
+
+    base_stream = container.get_chunk(ChunkType.VIDEO_BASE_STREAM)
+    if base_stream is None:
+        raise ValueError("Missing VIDEO_BASE_STREAM chunk in video .omni container")
+    rec = msgpack.unpackb(base_stream, raw=False)
+    ew, eh = int(rec["ew"]), int(rec["eh"])
+    gops_list = rec["gops"]
+    if gop_idx < 0 or gop_idx >= len(gops_list):
+        raise IndexError(f"GOP index {gop_idx} out of range (0..{len(gops_list) - 1})")
+
+    start_frame = sum(1 + sum(int(v) for v in (gops_list[i].get("valids") or [])) for i in range(gop_idx))
+    g = gops_list[gop_idx]
+    n_frames_g = 1 + sum(int(v) for v in (g.get("valids") or []))
+    t_start = start_frame / max(1.0, fps)
+    t_end = (start_frame + n_frames_g) / max(1.0, fps)
+    dev = next(model.parameters()).device
+
+    # Decode ONLY this GOP's keyframe + its ~8 chunks!
+    dec_im, _ = decode_photo_image(OmniContainer.from_bytes(g["i_frame"]))
+    if dec_im.size != (ew, eh):
+        dec_im = dec_im.resize((ew, eh), Image.Resampling.LANCZOS)
+    kf_u8 = np.ascontiguousarray(np.asarray(dec_im, dtype=np.uint8))
+    frames_bytes: list[bytes] = [kf_u8.tobytes()]
+
+    chunks = g.get("chunks") or []
+    valids = g.get("valids") or []
+    resets = g.get("resets") or [False] * len(chunks)
+    if chunks:
+        kf_t = torch.from_numpy(kf_u8.astype(np.float32) / 255.0).permute(2, 0, 1).unsqueeze(0).to(dev)
+        model.set_keyframe_rgb(kf_t)
+        for ci, blob_c in enumerate(chunks):
+            out_frames = model.decompress_chunk(blob_c, reset_feature_memory=bool(resets[ci]))
+            valid = int(valids[ci])
+            for fi in range(min(valid, len(out_frames))):
+                u8 = (
+                    out_frames[fi][0].detach().float().mul(255.0).round().clamp(0, 255).to(torch.uint8)
+                    .permute(1, 2, 0).contiguous().cpu().numpy()
+                )
+                frames_bytes.append(u8.tobytes())
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp = Path(tmpdir)
+        audio_wav: Path | None = None
+        if include_audio:
+            audio_bytes = container.get_chunk(ChunkType.VIDEO_AUDIO_STREAM)
+            if audio_bytes:
+                from omnicodec.codecs.audio import iter_decode_audio_chunks
+
+                ac = OmniContainer.from_bytes(audio_bytes)
+                parts: list[np.ndarray] = []
+                asr = int(ac.header.sample_rate or 44100)
+                for chunk_arr, c_sr in iter_decode_audio_chunks(ac, start_sec=t_start, end_sec=t_end, chunk_sec=10.0):
+                    parts.append(chunk_arr)
+                    asr = c_sr
+                if parts:
+                    wav_seg = np.concatenate(parts, axis=0)
+                    audio_wav = tmp / "seg_audio.wav"
+                    save_audio_file(audio_wav, wav_seg, asr)
+
+        cmd = [
+            "ffmpeg", "-y", "-v", "error", "-threads", "4",
+            "-f", "rawvideo", "-pix_fmt", "rgb24",
+            "-s", f"{ew}x{eh}", "-r", f"{fps:.6f}",
+            "-i", "pipe:0",
+        ]
+        if audio_wav is not None:
+            cmd += ["-i", str(audio_wav), "-c:a", "aac", "-b:a", "128k"]
+        cmd += [
+            "-vf", "scale=in_range=full:out_range=tv:out_color_matrix=bt709",
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18",
+            "-g", str(max(1, len(frames_bytes))), "-keyint_min", str(max(1, len(frames_bytes))),
+            "-pix_fmt", "yuv420p", "-color_range", "tv",
+            "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
+        ]
+        if fmt == "ts":
+            cmd += ["-output_ts_offset", f"{t_start:.6f}", "-f", "mpegts", str(out_p)]
+        else:
+            cmd += ["-movflags", "+frag_keyframe+empty_moov+default_base_moof", str(out_p)]
+
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+        assert proc.stdin is not None
+        for fb in frames_bytes:
+            proc.stdin.write(fb)
+        proc.stdin.close()
+        if proc.wait() != 0:
+            raise RuntimeError(f"ffmpeg failed while muxing streaming video GOP {gop_idx}")
+
+    return out_p

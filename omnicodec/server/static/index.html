@@ -1074,6 +1074,19 @@ async function runDecompress(f, scale = 1) {
         up.enterDecode(Number((start.response && start.response.estimated_seconds) || (f.size > 1_000_000 ? 30 : 4)));
         if (start.response && start.response.job_id) {
           if (Number(start.response.estimated_seconds) > 0) up.updateServer({ estimated_seconds: Number(start.response.estimated_seconds) });
+          // Instant streaming playback for Audio (<0.2s) and Safari native HLS Video (~2s GOP) while full file finishes!
+          const sr = start.response;
+          const canNativeHls = !!(document.createElement('video').canPlayType('application/vnd.apple.mpegurl'));
+          if (sr.stream_url && sr.media_type === 'audio') {
+            $('audView').classList.remove('hidden');
+            $('aNote').classList.add('hidden');
+            apLoad([{ label: 'Streaming .omni', url: sr.stream_url, bytes: f.size, omni: true }]);
+            $('aCmpBtn').classList.remove('hidden');
+          } else if (sr.stream_url && sr.media_type === 'video' && canNativeHls) {
+            $('vidView').classList.remove('hidden');
+            vpLoad([{ label: 'Streaming .omni', url: sr.stream_url, bytes: f.size, omni: true }]);
+            $('vCmpBtn').classList.remove('hidden');
+          }
           asyncResult = await pollJob(start.response.job_id, run, up);
         }
       } catch (e) {

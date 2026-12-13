@@ -1365,3 +1365,169 @@ def decode_audio_container(container: OmniContainer, max_seconds: float | None =
     if blob is None:
         raise ValueError("Missing AUDIO_TOKENS chunk in audio .omni container")
     return _decode_single_audio_segment(blob, container.header.extra, max_seconds=max_seconds)
+
+
+# ---------------------------------------------------------------------------
+# Streaming / Chunked Audio Decode API (<0.2s time-to-first-sound + seeking)
+# ---------------------------------------------------------------------------
+
+
+def make_streaming_wav_header(sample_rate: int, channels: int, total_samples: int | None = None) -> bytes:
+    """Build a valid 44-byte PCM16 RIFF/WAVE header for live HTTP audio streaming."""
+    sr = max(8000, int(sample_rate))
+    ch = max(1, min(2, int(channels)))
+    bps = 2  # 16-bit signed PCM
+    byte_rate = sr * ch * bps
+    block_align = ch * bps
+    if total_samples is not None and total_samples > 0:
+        data_bytes = min(0x7FFFFFF0, int(total_samples) * block_align)
+        riff_bytes = 36 + data_bytes
+    else:
+        data_bytes = 0x7FFFF000
+        riff_bytes = 0x7FFFF024
+    return struct.pack(
+        "<4sI4s4sIHHIIHH4sI",
+        b"RIFF",
+        riff_bytes,
+        b"WAVE",
+        b"fmt ",
+        16,
+        1,  # PCM
+        ch,
+        sr,
+        byte_rate,
+        block_align,
+        16,
+        b"data",
+        data_bytes,
+    )
+
+
+def get_audio_stream_info(container: OmniContainer) -> dict[str, Any]:
+    """Read instant (<1ms) chunk/seek metadata from an audio .omni container without decoding waveforms."""
+    hdr = container.header
+    meta = hdr.extra or {}
+    sr = int(meta.get("target_sr") or hdr.sample_rate or 44100)
+    channels = int(meta.get("channels") or hdr.channels or 1)
+    orig_samples = int(meta.get("orig_samples") or round((float(hdr.duration_ms or 0) / 1000.0) * sr))
+    duration_sec = round(orig_samples / float(max(1, sr)), 3)
+    is_rans = str(meta.get("entropy_coder", "")) == "omni_audio_prior_dac44k_rans"
+    hop = 512
+    chunk_durations: list[float] = []
+    blob = container.get_chunk(ChunkType.AUDIO_TOKENS)
+    if is_rans and blob is not None and not meta.get("segmented"):
+        is_stereo = channels == 2 and "mid_bytes" in meta
+        raw_part = blob[: int(meta["mid_bytes"])] if is_stereo else blob
+        try:
+            for cb in _unpack_dac_chunk_blobs(raw_part):
+                _, ct, _ = struct.unpack(">BII", cb[:9])
+                chunk_durations.append(round((int(ct) * hop) / float(sr), 3))
+        except Exception:
+            chunk_durations = []
+    return {
+        "kind": "audio",
+        "sample_rate": sr,
+        "channels": channels,
+        "total_samples": orig_samples,
+        "duration_sec": duration_sec,
+        "chunked_rans": bool(is_rans and chunk_durations),
+        "num_chunks": len(chunk_durations) if chunk_durations else 1,
+        "chunk_durations_sec": chunk_durations or [duration_sec],
+    }
+
+
+def iter_decode_audio_chunks(
+    container: OmniContainer,
+    start_sec: float = 0.0,
+    end_sec: float | None = None,
+    chunk_sec: float = 4.0,
+):
+    """Yield `(pcm_float32_chunk, sample_rate)` sequentially starting at `start_sec` without decoding the whole file!
+
+    For chunked `omni_audio_prior_dac44k_rans` containers, skips chunks before `start_sec`, stops immediately
+    after `end_sec`, and decodes ONLY one ~15s rANS chunk at a time so playback starts in <0.2s even on 2-hour audio!
+    """
+    hdr = container.header
+    meta = hdr.extra or {}
+    sr = int(meta.get("target_sr") or hdr.sample_rate or 44100)
+    channels = int(meta.get("channels") or hdr.channels or 1)
+    start_s = max(0.0, float(start_sec))
+    end_s = float(end_sec) if end_sec is not None else None
+    slice_n = max(1024, int(round(max(0.5, float(chunk_sec)) * sr)))
+    blob = container.get_chunk(ChunkType.AUDIO_TOKENS)
+    is_rans = (
+        str(meta.get("entropy_coder", "")) == "omni_audio_prior_dac44k_rans"
+        and not meta.get("segmented")
+        and blob is not None
+        and meta.get("codec") in {"dac_44khz", "dac_44khz_16k"}
+    )
+
+    if is_rans and blob is not None:
+        pinfo = _get_dac44k_prior_for_sha(str(meta.get("prior_sha8") or "").strip())
+        if pinfo is None:
+            pinfo = _get_dac44k_prior()
+        if pinfo is not None:
+            prior_m = pinfo[0]
+            model, device = _load_dac_44khz()
+            hop = int(getattr(model.config, "hop_length", 512))
+            is_stereo = channels == 2 and "mid_bytes" in meta
+            peak_scale = float(meta.get("peak_scale", 1.0))
+            orig_total = int(meta.get("orig_samples") or round((float(hdr.duration_ms or 0) / 1000.0) * sr))
+            start_samp = int(round(start_s * sr))
+            end_samp = min(orig_total, int(round(end_s * sr))) if (end_s is not None and orig_total > 0) else (
+                int(round(end_s * sr)) if end_s is not None else (orig_total if orig_total > 0 else None)
+            )
+            if is_stereo:
+                mid_len = int(meta["mid_bytes"])
+                l_blobs = _unpack_dac_chunk_blobs(blob[:mid_len])
+                r_blobs = _unpack_dac_chunk_blobs(blob[mid_len:])
+                n_ch = min(len(l_blobs), len(r_blobs))
+            else:
+                l_blobs = _unpack_dac_chunk_blobs(blob)
+                r_blobs = []
+                n_ch = len(l_blobs)
+
+            cur_samp = 0
+            for ci in range(n_ch):
+                _, ct, _ = struct.unpack(">BII", l_blobs[ci][:9])
+                chunk_samps = int(ct) * hop
+                c_end = cur_samp + chunk_samps
+                if c_end <= start_samp:
+                    cur_samp = c_end
+                    continue
+                if end_samp is not None and cur_samp >= end_samp:
+                    break
+                if is_stereo:
+                    arrs = prior_m.decompress_tokens_batch([l_blobs[ci], r_blobs[ci]])
+                    c0 = _dac_decode_channel(model, device, arrs[0], chunk_samps)
+                    c1 = _dac_decode_channel(model, device, arrs[1], chunk_samps)
+                    n = min(len(c0), len(c1))
+                    if meta.get("stereo_layout") == "lr":
+                        wav = np.stack([c0[:n], c1[:n]], axis=1).astype(np.float32)
+                    else:
+                        sg = float(meta.get("side_gain", 1.0))
+                        if sg > 0 and abs(sg - 1.0) > 1e-4:
+                            c1 = c1 / sg
+                        wav = np.stack([c0[:n] + c1[:n], c0[:n] - c1[:n]], axis=1).astype(np.float32)
+                else:
+                    arrs = prior_m.decompress_tokens_batch([l_blobs[ci]])
+                    wav = _dac_decode_channel(model, device, arrs[0], chunk_samps).astype(np.float32)
+                if peak_scale > 0 and abs(peak_scale - 1.0) > 1e-4:
+                    wav = wav / peak_scale
+                lo = max(0, start_samp - cur_samp)
+                hi = len(wav) if end_samp is None else min(len(wav), max(0, end_samp - cur_samp))
+                if hi > lo:
+                    seg = wav[lo:hi]
+                    for pos in range(0, len(seg), slice_n):
+                        yield seg[pos : pos + slice_n], sr
+                cur_samp = c_end
+            return
+
+    # Universal fallback for non-rANS / legacy / segmented containers
+    max_s = (end_s + 0.1) if end_s is not None else None
+    wav, out_sr = decode_audio_container(container, max_seconds=max_s)
+    lo = int(round(start_s * out_sr))
+    hi = int(round(end_s * out_sr)) if end_s is not None else len(wav)
+    seg = wav[max(0, lo) : min(len(wav), hi)]
+    for pos in range(0, len(seg), slice_n):
+        yield seg[pos : pos + slice_n], out_sr

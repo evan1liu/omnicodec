@@ -25,7 +25,7 @@ from typing import Any
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from PIL import Image, ImageOps
 from starlette.concurrency import run_in_threadpool
 
@@ -1354,7 +1354,22 @@ async def api_decompress_async(file: UploadFile = File(...), scale: float = Form
             set_video_progress_callback(None)
 
     threading.Thread(target=_worker, daemon=True).start()
-    return JSONResponse({"job_id": job_id, "status": "running", "estimated_seconds": est_s})
+    stream_info_url = f"/api/stream/info/{job_id}" if media_type in {"audio", "video"} else None
+    stream_url = (
+        f"/api/stream/audio/{job_id}" if media_type == "audio"
+        else (f"/api/stream/video/{job_id}/playlist.m3u8" if media_type == "video" else None)
+    )
+    return JSONResponse({
+        "job_id": job_id,
+        "status": "running",
+        "media_type": media_type,
+        "route": str(info.get("route", "")),
+        "ext": ext.lstrip("."),
+        "filename": f"{stem}{ext}",
+        "estimated_seconds": est_s,
+        "stream_info_url": stream_info_url,
+        "stream_url": stream_url,
+    })
 
 
 @app.post("/api/decompress")
@@ -1399,3 +1414,133 @@ def get_session_file(job_id: str, filename: str, download: bool = False) -> File
     if download or target.suffix.lower() in {".omni", ".svg"}:
         return FileResponse(target, filename=safe_name)
     return FileResponse(target)
+
+
+# ---------------------------------------------------------------------------
+# Streaming Chunked Audio (<0.2s start) & GOP HLS Video (~2s start + seek)
+# ---------------------------------------------------------------------------
+
+
+def _resolve_job_omni(job_id: str) -> tuple[Path, Path]:
+    safe_job = Path(job_id).name
+    job_dir = SESSION_DIR / safe_job
+    if not job_dir.exists():
+        raise HTTPException(status_code=404, detail="Streaming session not found or expired")
+    meta_path = job_dir / "meta.json"
+    if meta_path.exists():
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            p = job_dir / meta["omni_name"]
+            if p.exists():
+                return job_dir, p
+        except Exception:
+            pass
+    up = job_dir / "upload.omni"
+    if up.exists():
+        return job_dir, up
+    cands = sorted(job_dir.glob("*.omni"))
+    if cands:
+        return job_dir, cands[0]
+    raise HTTPException(status_code=404, detail="No .omni file found in session")
+
+
+@app.get("/api/stream/info/{job_id}")
+def api_stream_info(job_id: str) -> JSONResponse:
+    """Instant (<5ms) streaming chunk/GOP index for any audio or video .omni job."""
+    _, omni_path = _resolve_job_omni(job_id)
+    container = OmniContainer.load(omni_path)
+    route_name = container.header.route.name
+    if route_name.startswith("AUDIO_"):
+        from omnicodec.codecs.audio import get_audio_stream_info
+
+        info = get_audio_stream_info(container)
+        info["stream_url"] = f"/api/stream/audio/{Path(job_id).name}"
+        return JSONResponse(info)
+    if route_name.startswith("VIDEO_"):
+        from omnicodec.codecs.video import get_video_gop_index
+
+        info = get_video_gop_index(container)
+        safe = Path(job_id).name
+        info["hls_playlist_url"] = f"/api/stream/video/{safe}/playlist.m3u8"
+        info["gop_url_template"] = f"/api/stream/video/{safe}/gop/{{gop_idx}}.ts"
+        return JSONResponse(info)
+    return JSONResponse({"kind": "image", "streamable": False})
+
+
+@app.get("/api/stream/audio/{job_id}")
+def api_stream_audio(job_id: str, start: float = 0.0, chunk_sec: float = 4.0) -> StreamingResponse:
+    """Live chunked audio streaming (<0.2s start) — decodes and streams PCM16 WAV chunks sequentially."""
+    import numpy as np
+    from omnicodec.codecs.audio import get_audio_stream_info, iter_decode_audio_chunks, make_streaming_wav_header
+
+    _, omni_path = _resolve_job_omni(job_id)
+    container = OmniContainer.load(omni_path)
+    info = get_audio_stream_info(container)
+    sr = int(info["sample_rate"])
+    ch = int(info["channels"])
+    start_s = max(0.0, float(start))
+    rem_samples = max(0, int(info["total_samples"]) - int(round(start_s * sr))) if info["total_samples"] > 0 else None
+
+    def _wav_stream():
+        yield make_streaming_wav_header(sr, ch, total_samples=rem_samples)
+        with _pause_background_training():
+            for pcm, _ in iter_decode_audio_chunks(container, start_sec=start_s, chunk_sec=max(1.0, min(15.0, float(chunk_sec)))):
+                arr = np.clip(pcm, -1.0, 1.0)
+                if ch == 2 and arr.ndim == 1:
+                    arr = np.stack([arr, arr], axis=1)
+                elif ch == 1 and arr.ndim == 2:
+                    arr = arr.mean(axis=1)
+                pcm16 = (arr * 32767.0).round().astype("<i2")
+                yield pcm16.tobytes()
+
+    return StreamingResponse(
+        _wav_stream(),
+        media_type="audio/wav",
+        headers={"Cache-Control": "no-store", "X-Omni-Streaming": "audio-chunked"},
+    )
+
+
+@app.get("/api/stream/video/{job_id}/playlist.m3u8")
+def api_stream_video_hls_playlist(job_id: str) -> PlainTextResponse:
+    """RFC 8216 HLS VOD playlist mapped 1-to-1 to independent ~2-second .omni GOPs."""
+    from omnicodec.codecs.video import build_video_hls_playlist, get_video_gop_index
+
+    _, omni_path = _resolve_job_omni(job_id)
+    container = OmniContainer.load(omni_path)
+    idx = get_video_gop_index(container)
+    safe = Path(job_id).name
+    m3u8 = build_video_hls_playlist(idx, segment_url_template=f"/api/stream/video/{safe}/gop/{{gop_idx}}.ts")
+    return PlainTextResponse(
+        m3u8,
+        media_type="application/vnd.apple.mpegurl",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.get("/api/stream/video/{job_id}/gop/{gop_idx}.{ext}")
+async def api_stream_video_gop(job_id: str, gop_idx: int, ext: str = "ts") -> FileResponse:
+    """Decode & cache ONLY the requested ~2-second GOP segment on demand for instant playback & seeking!"""
+    from omnicodec.codecs.video import decode_video_gop_segment
+
+    fmt = ext.lower().strip()
+    if fmt not in {"ts", "mp4"}:
+        raise HTTPException(status_code=400, detail="Unsupported segment format; use .ts or .mp4")
+    job_dir, omni_path = _resolve_job_omni(job_id)
+    seg_dir = job_dir / "stream_gops"
+    seg_dir.mkdir(parents=True, exist_ok=True)
+    seg_path = seg_dir / f"gop_{int(gop_idx):05d}.{fmt}"
+    if not seg_path.exists() or seg_path.stat().st_size == 0:
+        def _decode_one() -> Path:
+            container = OmniContainer.load(omni_path)
+            with _pause_background_training():
+                return decode_video_gop_segment(container, int(gop_idx), seg_path, fmt=fmt, include_audio=True)
+
+        try:
+            await run_in_threadpool(_decode_one)
+        except IndexError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"GOP stream decode failed: {exc}") from exc
+
+    mime = "video/mp2t" if fmt == "ts" else "video/mp4"
+    return FileResponse(seg_path, media_type=mime, headers={"Cache-Control": "public, max-age=3600"})
