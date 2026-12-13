@@ -487,17 +487,17 @@ def _build_ffmpeg_video_out_args(
     color_flags = ["-color_range", mux_rng, "-colorspace", cs, "-color_primaries", cp, "-color_trc", ct]
     if is_hdr:
         if "hevc_nvenc" in enc_list:
-            args = [*vf_args, "-c:v", "hevc_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "25", "-b:v", "0", "-maxrate", "6M", "-bufsize", "12M", "-pix_fmt", "p010le"]
+            args = [*vf_args, "-c:v", "hevc_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "18", "-b:v", "0", "-maxrate", "20M", "-bufsize", "40M", "-pix_fmt", "p010le"]
             args += ["-bf", "0"] if raw_hevc_inject else ["-tag:v", "hvc1"]
         else:
             x265_p = "log-level=error:bframes=0" if raw_hevc_inject else "log-level=error"
-            args = [*vf_args, "-c:v", "libx265", "-preset", "veryfast", "-crf", "22", "-x265-params", x265_p, "-pix_fmt", "yuv420p10le"]
+            args = [*vf_args, "-c:v", "libx265", "-preset", "veryfast", "-crf", "17", "-x265-params", x265_p, "-pix_fmt", "yuv420p10le"]
             if not raw_hevc_inject:
                 args += ["-tag:v", "hvc1"]
     elif "h264_nvenc" in enc_list:
-        args = [*vf_args, "-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "28", "-b:v", "0", "-maxrate", "2.8M", "-bufsize", "5.6M", "-pix_fmt", direct_pix_fmt or "yuv420p"]
+        args = [*vf_args, "-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "18", "-b:v", "0", "-maxrate", "14M", "-bufsize", "28M", "-pix_fmt", direct_pix_fmt or "yuv420p"]
     else:
-        args = [*vf_args, "-c:v", "libx264", "-preset", "veryfast", "-crf", "24", "-pix_fmt", "yuv420p"]
+        args = [*vf_args, "-c:v", "libx264", "-preset", "veryfast", "-crf", "17", "-pix_fmt", "yuv420p"]
     if gop_len is not None:
         args += ["-g", str(max(1, gop_len)), "-keyint_min", str(max(1, gop_len))]
     return args + color_flags
@@ -696,10 +696,21 @@ def decode_video_container(
             raw_h265_path = tmp / "video_raw.h265"
             video_only_path = raw_h265_path if inject_nals else ((tmp / "video_only.mp4") if audio_fut is not None else out_path)
             direct_pix = ("p010le" if (is_hdr and "hevc_nvenc" in enc_list) else ("nv12" if (not is_hdr and "h264_nvenc" in enc_list) else None)) if (dev.type == "cuda" and ew % 2 == 0 and eh % 2 == 0) else None
+            in_color_flags = (
+                [
+                    "-color_range", ffmpeg_mux_range(str(cm.get("color_range") or "tv")),
+                    "-colorspace", str(cm.get("color_space") or ("bt2020nc" if is_hdr else "bt709")),
+                    "-color_primaries", str(cm.get("color_primaries") or ("bt2020" if is_hdr else "bt709")),
+                    "-color_trc", str(cm.get("color_transfer") or ("arib-std-b67" if is_hdr else "bt709")),
+                ]
+                if direct_pix
+                else []
+            )
             cmd = [
                 "ffmpeg", "-y", "-v", "error", "-threads", "0",
                 "-f", "rawvideo", "-pix_fmt", direct_pix or "rgb24",
                 "-s", f"{ew}x{eh}", "-r", f"{fps:.6f}",
+                *in_color_flags,
                 "-i", "pipe:0",
             ] + _build_ffmpeg_video_out_args(cm, enc_list, raw_hevc_inject=inject_nals, direct_pix_fmt=direct_pix)
             cmd += (["-f", "hevc", str(video_only_path)] if inject_nals else (["-f", "mov", "-movflags", "+faststart", str(video_only_path)] if use_mov else ["-movflags", "+faststart", str(video_only_path)]))

@@ -186,8 +186,8 @@ class OmniAudioV6Net(nn.Module):
         b_step = self.band_step.clamp(0.25, 12.0).view(1, 2, NUM_BARK_BANDS, 1) * s2_mult_24  # (B, 2, 24, T/2)
         b_full = _expand_bark_to_512(b_step, t_full=int(env_full.shape[-1]))[:, :, :F_CODED, :]
         q_s = self.qp_step[qp].clamp(0.08, 6.0).view(-1, 1, 1, 1)
-        # Floor step gently relative to absolute hearing threshold (~2e-4) so near-silence skips cleanly to 0!
-        return (env_full[:, :, :F_CODED, :] * b_full * q_s).clamp(min=2.5e-4)
+        # Floor step gently at -88 dBFS (4e-5) so quiet speech pauses/tails NEVER drop out while true digital silence skips cleanly!
+        return (env_full[:, :, :F_CODED, :] * b_full * q_s).clamp(min=4.0e-5)
 
     def encode_mdct(self, wav_b2n: torch.Tensor, qp: torch.Tensor, s2_seq: torch.Tensor | None = None) -> dict[str, torch.Tensor]:
         ms = torch.cat([0.5 * (wav_b2n[:, 0:1] + wav_b2n[:, 1:2]), 0.5 * (wav_b2n[:, 0:1] - wav_b2n[:, 1:2])], dim=1)

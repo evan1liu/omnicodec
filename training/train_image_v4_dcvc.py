@@ -26,6 +26,7 @@ import torch.nn.functional as F
 from PIL import Image
 from torch.utils.data import DataLoader
 
+from benchmarks.forensic_qc_all_modalities import score_image_forensic
 from omnicodec.metrics import compute_lpips, compute_psnr, compute_ssim
 from omnicodec.neural.image_dcvc_uf import (
     OmniImageV4Codec,
@@ -64,6 +65,7 @@ def evaluate_v4_real_rans(
     bpps, psnrs, wpsnrs, ssims, lpips_l, jods_std, jods_zoom, pipals, actives, gains, enc_ms, dec_ms = (
         [], [], [], [], [], [], [], [], [], [], [], []
     )
+    des, w64_des, lumas, brts, bands = [], [], [], [], []
     for p in val_paths[:max_images]:
         with Image.open(p) as raw:
             img = raw.convert("RGB")
@@ -89,6 +91,12 @@ def evaluate_v4_real_rans(
         wpsnrs.append(float(_worst_tile_psnr_pil(img, rec, tile=64)))
         ssims.append(float(compute_ssim(img, rec, max_side=768)))
         lpips_l.append(float(compute_lpips(img, rec, max_side=512)))
+        fsc = score_image_forensic(np.asarray(img, dtype=np.uint8), np.asarray(rec, dtype=np.uint8))
+        des.append(float(fsc["mean_de2000"]))
+        w64_des.append(float(fsc["w64_de2000"]))
+        lumas.append(abs(float(fsc["luma_bias_255"])))
+        brts.append(abs(float(fsc["bright_bias_255"])))
+        bands.append(float(fsc["band_p99"]))
 
         t_ref = x.to(device)
         t_rec = torch.from_numpy(np.asarray(rec, dtype=np.float32) / 255.0).permute(2, 0, 1).unsqueeze(0).to(device)
@@ -115,11 +123,31 @@ def evaluate_v4_real_rans(
         "cvvdp_jod_std": round(float(np.mean(jods_std)), 3) if jods_std else 0.0,
         "cvvdp_jod_zoom": round(float(np.mean(jods_zoom)), 3) if jods_zoom else 0.0,
         "topiq_pipal": round(float(np.mean(pipals)), 4) if pipals else 0.0,
+        "mean_de2000": round(float(np.mean(des)), 3) if des else 0.0,
+        "w64_de2000": round(float(np.mean(w64_des)), 3) if w64_des else 0.0,
+        "abs_luma_bias": round(float(np.mean(lumas)), 3) if lumas else 0.0,
+        "abs_bright_bias": round(float(np.mean(brts)), 3) if brts else 0.0,
+        "band_p99": round(float(np.mean(bands)), 2) if bands else 0.0,
         "res8_active_pct": round(float(np.mean(actives)), 2),
         "mean_gain": round(float(np.mean(gains)), 3),
         "enc_ms": round(float(np.mean(enc_ms)), 1),
         "dec_ms": round(float(np.mean(dec_ms)), 1),
     }
+
+
+def _oklab_color_loss(x_hat: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+    """Exact differentiable Oklab perceptual color loss (locks sky/skin/white-balance hue & chroma!)."""
+    def _to_oklab(rgb: torch.Tensor) -> torch.Tensor:
+        lin = rgb.clamp(0.0, 1.0).pow(2.2)
+        r, g, b = lin[:, 0:1], lin[:, 1:2], lin[:, 2:3]
+        l = (0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b).clamp(min=1e-7).pow(1.0 / 3.0)
+        m = (0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b).clamp(min=1e-7).pow(1.0 / 3.0)
+        s = (0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b).clamp(min=1e-7).pow(1.0 / 3.0)
+        L = 0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s
+        a = 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s
+        bv = 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s
+        return torch.cat([L, a * 2.2, bv * 2.2], dim=1)
+    return F.l1_loss(_to_oklab(x_hat), _to_oklab(x))
 
 
 def _qp_lambda_scale(qp: torch.Tensor) -> torch.Tensor:
@@ -259,23 +287,35 @@ def train_omni_image_v4(
                 gaze_w = gaze_teacher.spatial_weight_map(s2_ref, out_hw=x.shape[-2:])
 
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
+                # 25% fixed_gain_one dropout keeps DMCI calibrated at gain=1.0 (protects Video keyframes & smooth areas!)
+                use_fg1 = (not in_warmup) and (random.random() < 0.25)
                 out = codec.forward_train(
                     x,
                     qp=qp,
                     s2_grid=s2_ref,
                     tau=tau,
-                    enable_res8=True,
+                    enable_res8=(not use_fg1),
                     detach_base_for_res8=in_warmup,
+                    fixed_gain_one=use_fg1,
                 )
                 x_hat = out["x_hat"]
                 x_hat_16 = out["x_hat_16"]
 
-                # 1. Human Eye-Tracking Weighted Pixel + Edge Loss
+                # 1. Human Eye-Tracking Weighted Pixel + Uniform Smooth-Area Pixel + Edge Loss
                 pix_err = torch.sqrt((x.float() - x_hat.float()) ** 2 + 1e-6)
                 loss_gaze_pix = (pix_err * gaze_w).mean()
+                loss_unif_pix = pix_err.mean()
                 gx_a, gy_a = _edge_grad(x.float())
                 gx_b, gy_b = _edge_grad(x_hat.float())
                 loss_edge = (torch.abs(gx_a - gx_b).mean() + torch.abs(gy_a - gy_b).mean())
+
+                # 1b. Exact Global + Regional DC Color/Brightness Lock & Differentiable Oklab Loss!
+                # Eliminates sky tint shifts, washed-out/brightened paper, and dark-shadow lifts!
+                diff_f = x_hat.float() - x.float()
+                loss_dc_global = diff_f.mean(dim=(2, 3)).abs().mean()
+                loss_dc_patch = F.avg_pool2d(diff_f, 32, 16).abs().mean() + F.avg_pool2d(diff_f, 64, 32).abs().mean()
+                with torch.amp.autocast("cuda", enabled=False):
+                    loss_oklab = _oklab_color_loss(x_hat.float(), x.float())
 
                 # 2. Top-5% Worst 32x32 Patch Minimax (protects tiny 8px text, eyes, hairlines!)
                 loss_w32 = _worst_patch_minimax_loss(x, x_hat, patch=32, top_frac=0.05)
@@ -321,15 +361,19 @@ def train_omni_image_v4(
                 bpp_8 = out["bpp_8"].mean()
                 loss_rate = lambda_rate * (bpp_16 + 1.35 * bpp_8)
 
-                # Total Perceptual Rate-Distortion Objective
+                # Total Perceptual Rate-Distortion Objective (with strict Color/Brightness/Oklab Lock!)
                 loss_dist = (
-                    14.0 * loss_gaze_pix
+                    12.0 * loss_gaze_pix
+                    + 6.0 * loss_unif_pix
                     + 6.0 * loss_edge
                     + 12.0 * loss_w32
+                    + 26.0 * loss_dc_global
+                    + 20.0 * loss_dc_patch
+                    + 14.0 * loss_oklab
                     + 1.6 * loss_cv
                     + 3.5 * loss_pipal
                     + 1.8 * loss_sem
-                    + 3.0 * loss_base_16
+                    + 3.5 * loss_base_16
                 ) * w_qp.clamp(0.45, 2.2)
 
                 loss = (loss_dist + loss_rate) / float(grad_accum)
@@ -367,10 +411,16 @@ def train_omni_image_v4(
         u_val = evaluate_v4_real_rans(codec, ui_val, cv_std, cv_zoom, topiq_fn, device, quality=32, max_images=16)
         zs_val = evaluate_v4_real_rans(codec, zeroshot_val, cv_std, cv_zoom, topiq_fn, device, quality=32, max_images=12) if zeroshot_val else {}
 
-        # Composite score: maximize zoom JOD & worst-64px sharpness while minimizing real rANS bpp!
+        # Composite score: maximize zoom JOD & worst-64px sharpness, strictly penalize color/brightness drift & bpp!
+        color_pen = (
+            (k_val.get("mean_de2000", 0.0) + u_val.get("mean_de2000", 0.0)) * 2.5
+            + (k_val.get("abs_luma_bias", 0.0) + u_val.get("abs_luma_bias", 0.0)) * 2.0
+            + (k_val.get("abs_bright_bias", 0.0) + u_val.get("abs_bright_bias", 0.0)) * 1.5
+        )
         score = (
             (k_val["cvvdp_jod_zoom"] + u_val["cvvdp_jod_zoom"]) * 1.5
             + (k_val["worst64_psnr_db"] + u_val["worst64_psnr_db"]) * 0.12
+            - color_pen
             - (k_val["rans_bpp"] + u_val["rans_bpp"]) * 4.5
         )
         metrics = {

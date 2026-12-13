@@ -830,20 +830,28 @@ class OmniImageV4Codec(nn.Module):
             curr_q_enc = self.dmci.idx_qp(self.dmci.q_scale_enc, qp)
             curr_q_dec = self.dmci.idx_qp(self.dmci.q_scale_dec, qp)
             y_base = self.dmci.enc(x_ycbcr, curr_q_enc)
-            gain_map = torch.ones((b, 1, yh, yw), dtype=torch.float32, device=dev)
+            zero_s2 = torch.zeros((b, self.s2_dim, yh, yw), dtype=torch.float32, device=dev)
+            gain_logits, _ = self.controller(x_pad, y_base.float(), zero_s2)
+            gain_idx = gain_logits.argmax(dim=1)
+            gain_map = self.gain_levels[gain_idx].unsqueeze(1).float()
             y_hat, r_tot, z_hat, _, _ = self._forward_dmci_with_gain(y_base, qp, gain_map, training=False)
             x_rec = ycbcr_to_rgb(self.dmci.dec(y_hat.to(curr_q_dec.dtype), curr_q_dec).float() + 0.5, clamp=True)[:, :, :oh, :ow]
+        gain_all = gain_idx.cpu().numpy().astype(np.uint8)
         z_all = z_hat.to(torch.int16).cpu().numpy().astype(np.int32) + DCVC_MAX_Z_SYM
         r_all = r_tot.to(torch.int16).cpu().numpy()
         cat_models = self.dmci._get_cat_models(qp)
 
         def _enc_one(bi: int) -> bytes:
+            g_np = gain_all[bi]
+            uni = bool(np.all(g_np == 2))
+            gb = b"" if uni else encode_gain_map_rans(g_np)
             cz = constriction.stream.stack.AnsCoder()
             for c in range(DMCI_CH_Z - 1, -1, -1):
                 cz.encode_reverse(z_all[bi, c].ravel(), cat_models[c])
             zb = cz.get_compressed().tobytes()
             yb = _encode_zd_tensor_rans(r_all[bi], _QG_Y_MODEL, n_groups=4)
-            return struct.pack(">4sBHHBBIIII", MAGIC_V4, FORMAT_V4, oh, ow, qp, 0x02, 0, len(zb), len(yb), 0) + zb + yb
+            fl = 0x02 if uni else 0x00
+            return struct.pack(">4sBHHBBIIII", MAGIC_V4, FORMAT_V4, oh, ow, qp, fl, len(gb), len(zb), len(yb), 0) + gb + zb + yb
 
         blobs = list(r_pool.map(_enc_one, range(b))) if (r_pool is not None and b > 1) else [_enc_one(i) for i in range(b)]
         return blobs, x_rec

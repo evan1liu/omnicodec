@@ -96,7 +96,30 @@ class PsychoacousticReferenceLoss(nn.Module):
 
         wav_l1 = F.l1_loss(d, o, reduction="none").mean(dim=(1, 2))
         mdct_l1 = F.l1_loss(spec_d, spec_o, reduction="none").mean(dim=(1, 2, 3))
-        dist = 1.80 * sc_lr + 0.55 * lm_lr + 0.80 * sc_m + 0.30 * lm_m + has_side * (1.35 * sc_s + 0.45 * lm_s) + 0.45 * nmr + 4.5 * wav_l1 + 3.0 * mdct_l1
+
+        # Explicit 6-Band Energy Retention Loss (20Hz..18kHz) — locks guitar harmonics (6-12k) & air (12-18k) within +/-1 dB!
+        # Bin width = 24000/1024 = 23.4375 Hz -> (1..5, 5..21, 21..85, 85..256, 256..512, 512..768)
+        po_m, pd_m = po.reshape(b, 2, 1025, -1).mean(dim=(1, 3)), Sd.abs().pow(2).reshape(b, 2, 1025, -1).mean(dim=(1, 3))
+        ref_p = po_m.mean(dim=1, keepdim=True) + 1e-10
+        band_err = torch.zeros(b, device=o.device)
+        for b0, b1 in ((1, 5), (5, 21), (21, 85), (85, 256), (256, 512), (512, 768)):
+            eo, ed = po_m[:, b0:b1].mean(dim=1), pd_m[:, b0:b1].mean(dim=1)
+            act_b = (eo > ref_p[:, 0] * 3e-5).float()
+            band_err = band_err + act_b * torch.abs(torch.log10((ed + 1e-10) / (eo + 1e-10)))
+
+        # Worst-250ms-Slice Minimax Loss (kills localized metallic/transient glitches inside any 4s clip!)
+        n_sl = max(1, o.shape[-1] // 12000)
+        os_sl = o[:, :, : n_sl * 12000].reshape(b, 2, n_sl, 12000)
+        ds_sl = d[:, :, : n_sl * 12000].reshape(b, 2, n_sl, 12000)
+        sl_rms = os_sl.pow(2).mean(dim=(1, 3)).sqrt()
+        sl_err = (ds_sl - os_sl).pow(2).mean(dim=(1, 3)).sqrt() / (sl_rms + 1e-3)
+        worst_250 = (sl_err * (sl_rms > 6e-3).float()).amax(dim=1)
+
+        dist = (
+            1.80 * sc_lr + 0.55 * lm_lr + 0.80 * sc_m + 0.30 * lm_m
+            + has_side * (1.50 * sc_s + 0.50 * lm_s) + 0.45 * nmr
+            + 4.5 * wav_l1 + 3.0 * mdct_l1 + 1.60 * band_err + 1.25 * worst_250
+        )
         return {"dist": dist, "sc_lr": sc_lr.mean(), "sc_lr_v": sc_lr, "sc_s_v": sc_s, "has_side": has_side, "nmr": nmr.mean()}
 
 

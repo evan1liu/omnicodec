@@ -25,7 +25,7 @@ AUDIO_BANDS = [("sub", 20, 120), ("bass", 120, 500), ("mid", 500, 2000), ("pres"
 
 def _ciede2000_rgb(o: np.ndarray, d: np.ndarray) -> np.ndarray:
     def _lab(rgb: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        x = np.clip(rgb.astype(np.float64), 0.0, 1.0)
+        x = np.clip(rgb.astype(np.float32), 0.0, 1.0)
         ln = np.where(x <= 0.04045, x / 12.92, ((x + 0.055) / 1.055) ** 2.4)
         X = (ln[..., 0] * 0.4124564 + ln[..., 1] * 0.3575761 + ln[..., 2] * 0.1804375) / 0.95047
         Y = ln[..., 0] * 0.2126729 + ln[..., 1] * 0.7151522 + ln[..., 2] * 0.0721750
@@ -35,7 +35,8 @@ def _ciede2000_rgb(o: np.ndarray, d: np.ndarray) -> np.ndarray:
         return 116 * fy - 16, 500 * (fx - fy), 200 * (fy - fz)
     L1, a1, b1 = _lab(o); L2, a2, b2 = _lab(d)
     Cm = 0.5 * (np.hypot(a1, b1) + np.hypot(a2, b2))
-    G = 0.5 * (1 - np.sqrt((Cm ** 7) / (Cm ** 7 + 25.0 ** 7 + 1e-12)))
+    c7 = Cm ** 7
+    G = 0.5 * (1 - np.sqrt(c7 / (c7 + 6103515625.0)))
     a1p, a2p = (1 + G) * a1, (1 + G) * a2
     C1p, C2p = np.hypot(a1p, b1), np.hypot(a2p, b2)
     h1p, h2p = np.degrees(np.arctan2(b1, a1p)) % 360, np.degrees(np.arctan2(b2, a2p)) % 360
@@ -45,7 +46,8 @@ def _ciede2000_rgb(o: np.ndarray, d: np.ndarray) -> np.ndarray:
     Lmp, Cmp, hs = 0.5 * (L1 + L2), 0.5 * (C1p + C2p), h1p + h2p
     hmp = np.where(C1p * C2p == 0, hs, np.where(np.abs(dh) <= 180, 0.5 * hs, np.where(hs < 360, 0.5 * (hs + 360), 0.5 * (hs - 360))))
     T = 1 - 0.17 * np.cos(np.radians(hmp - 30)) + 0.24 * np.cos(np.radians(2 * hmp)) + 0.32 * np.cos(np.radians(3 * hmp + 6)) - 0.20 * np.cos(np.radians(4 * hmp - 63))
-    RC = 2 * np.sqrt((Cmp ** 7) / (Cmp ** 7 + 25.0 ** 7 + 1e-12))
+    cm7 = Cmp ** 7
+    RC = 2 * np.sqrt(cm7 / (cm7 + 6103515625.0))
     SL, SC, SH = 1 + 0.015 * ((Lmp - 50) ** 2) / np.sqrt(20 + (Lmp - 50) ** 2), 1 + 0.045 * Cmp, 1 + 0.015 * Cmp * T
     RT = -np.sin(np.radians(60 * np.exp(-(((hmp - 275) / 25) ** 2)))) * RC
     dLp, dCp = L2 - L1, C2p - C1p
@@ -224,7 +226,7 @@ def run_all_qc(quality: int = 55, out_json: Path | None = None) -> dict[str, Any
         for nm, p in vids[:6]:
             try:
                 cp, op, dp = tmp / f"v_{len(rep['video'])}.mp4", tmp / f"v_{len(rep['video'])}.omni", tmp / f"v_{len(rep['video'])}_d.mp4"
-                subprocess.run(["ffmpeg", "-y", "-i", str(p), "-t", "2.5", "-c:v", "libx264", "-crf", "16", "-pix_fmt", "yuv420p", "-an", str(cp)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+                subprocess.run(["ffmpeg", "-y", "-i", str(p), "-t", "2.5", "-c:v", "libx264", "-crf", "16", "-pix_fmt", "yuv420p", "-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-an", str(cp)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
                 compress_file(cp, op, quality=quality); decompress_file(op, dp)
                 sc = score_video_forensic(cp, dp, max_frames=80)
                 sc.update({"name": nm, "ratio": round(cp.stat().st_size / max(1, op.stat().st_size), 2), "omni_kb": round(op.stat().st_size / 1024, 1)}); rep["video"].append(sc)
