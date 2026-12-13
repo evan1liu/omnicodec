@@ -675,8 +675,15 @@ class OmniVideoDCVCUF(nn.Module):
         if not self._compiled and os.environ.get("OMNI_DISABLE_COMPILE", "0") != "1":
             try:
                 torch._dynamo.config.cache_size_limit = 64
-                for attr in ("feature_adaptor_i", "feature_adaptor_m", "feature_extractor", "encoder", "decoder", "recon_head"):
-                    setattr(self, attr, torch.compile(getattr(self, attr), mode="default", dynamic=True))
+                if hasattr(torch._dynamo.config, "recompile_limit"):
+                    torch._dynamo.config.recompile_limit = 64
+                for attr in (
+                    "feature_adaptor_i", "feature_adaptor_m", "feature_extractor",
+                    "encoder", "decoder", "recon_head",
+                    "hyper_encoder", "hyper_decoder", "temporal_prior_encoder", "y_prior_fusion", "y_spatial_prior",
+                ):
+                    mod = getattr(self, attr)
+                    mod.internal_forward = torch.compile(mod.internal_forward, mode="default", dynamic=True)
                 self._compiled = True
             except Exception:
                 pass
@@ -782,18 +789,20 @@ class OmniVideoDCVCUF(nn.Module):
 
     @torch.no_grad()
     def _get_masks_4x(self, b: int, c: int, h: int, w: int, device: torch.device) -> list[torch.Tensor]:
-        key = f"{b}_{c}_{h}_{w}_{device}"
+        cl = bool(getattr(self, "_fast_bf16", False))
+        key = f"{b}_{c}_{h}_{w}_{device}_{int(cl)}"
         if key not in self._masks:
             m = torch.ones((b, c // 4, h, w), dtype=torch.bool)
             m0 = self._one_mask(((1, 0), (0, 0)), h, w)
             m1 = self._one_mask(((0, 1), (0, 0)), h, w)
             m2 = self._one_mask(((0, 0), (1, 0)), h, w)
             m3 = self._one_mask(((0, 0), (0, 1)), h, w)
+            fmt = torch.channels_last if cl else torch.contiguous_format
             masks = [
-                torch.cat((m * m0, m * m1, m * m2, m * m3), dim=1).to(device),
-                torch.cat((m * m3, m * m2, m * m1, m * m0), dim=1).to(device),
-                torch.cat((m * m2, m * m3, m * m0, m * m1), dim=1).to(device),
-                torch.cat((m * m1, m * m0, m * m3, m * m2), dim=1).to(device),
+                torch.cat((m * m0, m * m1, m * m2, m * m3), dim=1).to(device=device, memory_format=fmt),
+                torch.cat((m * m3, m * m2, m * m1, m * m0), dim=1).to(device=device, memory_format=fmt),
+                torch.cat((m * m2, m * m3, m * m0, m * m1), dim=1).to(device=device, memory_format=fmt),
+                torch.cat((m * m1, m * m0, m * m3, m * m2), dim=1).to(device=device, memory_format=fmt),
             ]
             self._masks[key] = masks
         return self._masks[key]
@@ -1126,7 +1135,8 @@ class OmniVideoDCVCUF(nn.Module):
                 rk = torch.round((y_scaled - means_k) * mk).clamp(-DCVC_MAX_Y_SYM, DCVC_MAX_Y_SYM) * mk
                 y_so_far = y_so_far + (rk + means_k) * mk
                 r_tot = r_tot + rk
-            feature = self.decoder((y_so_far * q_dec) if self._fast_bf16 else (y_so_far * q_dec.float()), self.ctx, q_dec_p)
+            y_hat = (y_so_far * q_dec).to(memory_format=torch.channels_last) if self._fast_bf16 else (y_so_far * q_dec.float())
+            feature = self.decoder(y_hat, self.ctx, q_dec_p)
             self._set_ref_feature(feature, reset_feature_memory)
 
         z_all_np = z_hat_int.to(torch.int8).cpu().numpy().astype(np.int32) + DCVC_MAX_Z_SYM
@@ -1329,7 +1339,8 @@ class OmniVideoDCVCUF(nn.Module):
                     mk = masks_b[step_idx]
                     means_k = self.y_spatial_prior(adaptor(y_so_far, cp_red)).to(wt) if self.is_hts else self.y_spatial_prior(adaptor(torch.cat((y_so_far, cp_red), dim=1))).chunk(2, dim=1)[1].to(wt)
                     y_so_far = y_so_far + (r_tot * mk + means_k) * mk
-                feature = self.decoder((y_so_far * q_dec) if self._fast_bf16 else (y_so_far * q_dec.float()), self.ctx, q_dec_p)
+                y_hat = (y_so_far * q_dec).to(memory_format=torch.channels_last) if self._fast_bf16 else (y_so_far * q_dec.float())
+                feature = self.decoder(y_hat, self.ctx, q_dec_p)
                 x_hat_ycbcr_list = self.recon_head(feature)
                 self._set_ref_feature(feature, reset_feature_memory)
             if return_stacked:
