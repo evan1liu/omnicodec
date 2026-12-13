@@ -291,8 +291,8 @@ def train_omni_image_v4(
                         xr = x[:, :, c0 : c0 + 256, c1 : c1 + 256].float()
                         xh = x_hat[:, :, c0 : c0 + 256, c1 : c1 + 256].float()
                         with torch.amp.autocast("cuda", enabled=False):
-                            loss_cv = cv_zoom.loss(xh, xr, dim_order="BCHW")
-                        jod_val = float(max(0.0, 10.0 - float(loss_cv.detach().mean().item())))
+                            loss_cv = cv_zoom.loss(xh, xr, dim_order="BCHW").mean()
+                        jod_val = float(max(0.0, 10.0 - float(loss_cv.detach().item())))
                     except Exception:
                         pass
 
@@ -334,7 +334,7 @@ def train_omni_image_v4(
 
                 loss = (loss_dist + loss_rate) / float(grad_accum)
 
-            if not torch.isfinite(loss):
+            if not torch.isfinite(loss).all():
                 opt.zero_grad(set_to_none=True)
                 continue
 

@@ -555,7 +555,7 @@ def train_audio_v4_moss(
                 ce_loss, shannon_kbps = predictor.forward_loss(codes_in)
                 loss = ce_loss / float(grad_accum)
 
-            if not torch.isfinite(loss):
+            if not torch.isfinite(loss).all():
                 opt.zero_grad(set_to_none=True)
                 continue
 

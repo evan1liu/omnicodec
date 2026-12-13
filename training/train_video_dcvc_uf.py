@@ -420,7 +420,7 @@ def main() -> None:
                     o_vid = torch.stack([f[0] for f in chunk_frames], dim=1).unsqueeze(0).float()
                     r_vid = torch.stack([f[0] for f in x_hat_list], dim=1).unsqueeze(0).float()
                     with torch.amp.autocast("cuda", enabled=False):
-                        cvvdp_loss = cvvdp_judge.loss(r_vid, o_vid, dim_order="BCFHW", frames_per_second=30.0)
+                        cvvdp_loss = cvvdp_judge.loss(r_vid, o_vid, dim_order="BCFHW", frames_per_second=30.0).mean()
 
                 # 3. Worst-Patch 32x32 detail minimax across ALL 8 frames (every paused frame 0..7 sharp!)
                 wp32_loss = sum(_worst_patch_32_loss(chunk_frames[fi], x_hat_list[fi]) for fi in range(8)) / 8.0
@@ -444,7 +444,7 @@ def main() -> None:
 
                 loss = rd_loss + p_scale * (0.18 * cvvdp_loss + 1.40 * wp32_loss + 0.45 * pipal_loss + 0.40 * s2_loss)
 
-            if not torch.isfinite(loss):
+            if not torch.isfinite(loss).all():
                 optimizer.zero_grad(set_to_none=True)
                 continue
 
