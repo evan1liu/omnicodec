@@ -66,6 +66,7 @@ class ChunkType(IntEnum):
     ALPHA_MASK = 11
     LOSSLESS_PATCHES = 12
     ICC_PROFILE = 13
+    VIDEO_HDR_METADATA = 14
 
 
 class ChunkCompression(IntEnum):

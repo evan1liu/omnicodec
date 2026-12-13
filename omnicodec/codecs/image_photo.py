@@ -242,6 +242,7 @@ def encode_photo_image(
 ) -> tuple[OmniContainer, Image.Image]:
     """Encode ANY image via ONE generalized OmniImage-V4 Dual-System Neural Codec (Microsoft 2026 + Qwen4)."""
     _ = (target_kb, engine, prompt, enable_roi)
+    icc_blob = image.info.get("icc_profile")
     rgb = image.convert("RGB")
     orig_w, orig_h = rgb.size
     q = max(1, min(100, int(quality)))
@@ -268,7 +269,13 @@ def encode_photo_image(
     )
     container = OmniContainer(header=header)
     container.add_chunk(ChunkType.BASE_SCAFFOLD, bitstream, compress=False)
-    return container, (rec if rec is not None else rgb)
+    if icc_blob:
+        container.add_chunk(ChunkType.ICC_PROFILE, icc_blob, compress=True)
+        container.header.extra["has_icc_profile"] = True
+    out_im = rec if rec is not None else rgb
+    if icc_blob:
+        out_im.info["icc_profile"] = icc_blob
+    return container, out_im
 
 
 def decode_photo_image(
@@ -291,4 +298,7 @@ def decode_photo_image(
             "Please re-compress the original file with the current model."
         )
     img = _decode_neural_tiled(v4_dec, bitstream, tiled=tiled)
+    icc_blob = container.get_chunk(ChunkType.ICC_PROFILE)
+    if icc_blob:
+        img.info["icc_profile"] = icc_blob
     return img, img

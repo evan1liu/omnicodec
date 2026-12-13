@@ -12,8 +12,6 @@ Endpoints:
 
 from __future__ import annotations
 
-import base64
-import io
 import json
 import os
 import tempfile
@@ -37,7 +35,6 @@ from omnicodec.engine import (
     decompress_file,
     inspect_file,
     load_image_rgb_clean,
-    make_matched_size_baseline,
     make_standard_default_baseline,
 )
 from omnicodec.metrics import compute_audio_metrics, evaluate_image_pair, get_device
@@ -47,12 +44,7 @@ SESSION_DIR = Path(tempfile.gettempdir()) / "omnicodec_studio"
 SESSION_DIR.mkdir(parents=True, exist_ok=True)
 
 app = FastAPI(title="OmniCodec Studio API", version=__version__)
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
 
 # Optional GPU dispatch hooks (wrapped on Hugging Face ZeroGPU Spaces with x-ip-token attribution)
@@ -228,14 +220,6 @@ def _pause_background_training():
             _TRAIN_PAUSE_COUNT = max(0, _TRAIN_PAUSE_COUNT - 1)
             if _TRAIN_PAUSE_COUNT == 0:
                 _resume_all_paused_training()
-
-
-def _img_to_data_url(img: Image.Image, fmt: str = "PNG") -> str:
-    buf = io.BytesIO()
-    img.convert("RGB").save(buf, format=fmt)
-    b64 = base64.b64encode(buf.getvalue()).decode("ascii")
-    mime = "image/png" if fmt.upper() == "PNG" else "image/jpeg"
-    return f"data:{mime};base64,{b64}"
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -1068,6 +1052,8 @@ def _inspect_image_sync(
     if has_alpha and dec_raw.mode == "RGBA":
         bg = Image.new("RGB", dec_raw.size, (255, 255, 255))
         bg.paste(dec_raw, mask=dec_raw.split()[3])
+        if dec_raw.info.get("icc_profile"):
+            bg.info["icc_profile"] = dec_raw.info["icc_profile"]
         dec_img = bg
 
     # Always serve 100% BIT-EXACT LOSSLESS PNG previews (never pass Original or .omni through a lossy codec!).
@@ -1215,21 +1201,15 @@ async def _build_inspection_payload(
             vid_dec_s = dec.decode_seconds
         orig_media_name = in_path.name
         if in_path.suffix.lower() == ".gif":
-            # Browser <video> elements cannot play .gif — transcode original GIF losslessly to H.264 preview
             import subprocess
-
             orig_mp4 = job_dir / "original_preview.mp4"
             try:
-                await run_in_threadpool(
-                    subprocess.run,
-                    [
-                        "ffmpeg", "-y", "-v", "error", "-i", str(in_path),
-                        "-movflags", "faststart", "-pix_fmt", "yuv420p",
-                        "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
-                        "-c:v", "libx264", "-crf", "14", str(orig_mp4),
-                    ],
-                    check=True,
-                )
+                cmd_gif = [
+                    "ffmpeg", "-y", "-v", "error", "-i", str(in_path), "-movflags", "faststart", "-pix_fmt", "yuv420p",
+                    "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2:in_range=full:out_range=tv:out_color_matrix=bt709:flags=bilinear+accurate_rnd",
+                    "-c:v", "libx264", "-crf", "14", "-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", str(orig_mp4),
+                ]
+                await run_in_threadpool(subprocess.run, cmd_gif, check=True)
                 if orig_mp4.exists() and orig_mp4.stat().st_size > 0:
                     orig_media_name = orig_mp4.name
             except Exception:

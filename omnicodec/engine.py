@@ -107,7 +107,7 @@ def compress_file(
             container.add_chunk(ChunkType.ALPHA_MASK, alpha_blob, compress=False)
             container.header.extra["has_alpha"] = True
         icc_blob = img.info.get("icc_profile")
-        if icc_blob:
+        if icc_blob and container.get_chunk(ChunkType.ICC_PROFILE) is None:
             container.add_chunk(ChunkType.ICC_PROFILE, icc_blob, compress=True)
             container.header.extra["has_icc_profile"] = True
         container.header.extra["router_reason"] = router_reason

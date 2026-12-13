@@ -125,6 +125,20 @@ def load_image_with_edge_metadata(path: str | Path) -> tuple[Image.Image, bytes 
             bg = Image.new("RGB", rgba.size, (255, 255, 255))
             bg.paste(rgba, mask=alpha_ch)
             rgb = bg
+    elif im.mode == "CMYK":
+        # Convert CMYK accurately via ICC profile into sRGB (never attach a CMYK ICC profile to RGB pixels!)
+        try:
+            from PIL import ImageCms
+            srgb_prof = ImageCms.createProfile("sRGB")
+            if icc_profile:
+                src_prof = ImageCms.ImageCmsProfile(io.BytesIO(icc_profile))
+                rgb = ImageCms.profileToProfile(im, src_prof, srgb_prof, outputMode="RGB")
+            else:
+                rgb = im.convert("RGB")
+            icc_profile = ImageCms.ImageCmsProfile(srgb_prof).tobytes()
+        except Exception:
+            rgb = im.convert("RGB")
+            icc_profile = None
     else:
         rgb = im.convert("RGB")
 
@@ -144,11 +158,14 @@ def load_image_with_edge_metadata(path: str | Path) -> tuple[Image.Image, bytes 
 def restore_alpha_channel(rgb: Image.Image, alpha_blob: bytes | None) -> Image.Image:
     if not alpha_blob:
         return rgb
+    icc = rgb.info.get("icc_profile")
     alpha = Image.open(io.BytesIO(alpha_blob)).convert("L")
     if alpha.size != rgb.size:
         alpha = alpha.resize(rgb.size, Image.Resampling.LANCZOS)
     rgba = rgb.convert("RGBA")
     rgba.putalpha(alpha)
+    if icc:
+        rgba.info["icc_profile"] = icc
     return rgba
 
 
@@ -156,6 +173,7 @@ def apply_lossless_patches(decoded: Image.Image, blob: bytes | None) -> Image.Im
     """Backward-compat decoder only for legacy .omni containers containing LOSSLESS_PATCHES."""
     if not blob:
         return decoded
+    icc = decoded.info.get("icc_profile")
     records = msgpack.unpackb(blob, raw=False)
     out = decoded.convert("RGB").copy()
     for rec in records:
@@ -165,4 +183,6 @@ def apply_lossless_patches(decoded: Image.Image, blob: bytes | None) -> Image.Im
         if patch.size != (tw, th):
             patch = patch.resize((tw, th), Image.Resampling.NEAREST)
         out.paste(patch, (box["x1"], box["y1"]))
+    if icc:
+        out.info["icc_profile"] = icc
     return out
