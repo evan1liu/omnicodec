@@ -276,6 +276,8 @@ def main() -> None:
     ap.add_argument("--batch-size", type=int, default=4)
     ap.add_argument("--crop-size", type=int, default=256)
     ap.add_argument("--lr", type=float, default=2.5e-5)
+    ap.add_argument("--rate-weight", type=float, default=1.0, help="Multiplier on bpp_chunk to tighten file size in Round 2")
+    ap.add_argument("--r2-tight-rate", action="store_true", help="Normalize equal-paused MSE + scale perceptual losses by lambda for ultra-compact R2")
     ap.add_argument("--resume", action="store_true")
     ap.add_argument("--eval-only-save-pass0", action="store_true")
     args = ap.parse_args()
@@ -404,7 +406,13 @@ def main() -> None:
                 x_hat_list = out["x_hat_rgb"]
 
                 # 1. Equal-Paused-Frame R-D + Worst-Paused-Frame Minimax Anchor (eliminates Microsoft Issue #167 -5 dB dip!)
-                rd_loss = torch.mean(lam * (out["mse_8"] + 0.65 * out["mse_worst_frame"]) + out["bpp_chunk"])
+                if args.r2_tight_rate:
+                    mse_eq = 0.62 * out["mse_8"] + 0.38 * out["mse_worst_frame"]
+                    p_scale = (lam.mean() / 420.0).clamp(0.35, 1.45)
+                else:
+                    mse_eq = out["mse_8"] + 0.65 * out["mse_worst_frame"]
+                    p_scale = 1.0
+                rd_loss = torch.mean(lam * mse_eq + float(args.rate_weight) * out["bpp_chunk"])
 
                 # 2. True 8-Frame 30 fps ColorVideoVDP Spatiotemporal Human JND Loss
                 cvvdp_loss = torch.tensor(0.0, device=device)
@@ -434,7 +442,7 @@ def main() -> None:
                     f_r = F.normalize(qwen4_s2.extract_video_grid(r_8, allow_grad=True), dim=2)
                     s2_loss = (1.0 - (f_o * f_r).sum(dim=2)).mean()
 
-                loss = rd_loss + 0.18 * cvvdp_loss + 1.40 * wp32_loss + 0.45 * pipal_loss + 0.40 * s2_loss
+                loss = rd_loss + p_scale * (0.18 * cvvdp_loss + 1.40 * wp32_loss + 0.45 * pipal_loss + 0.40 * s2_loss)
 
             if not torch.isfinite(loss):
                 optimizer.zero_grad(set_to_none=True)

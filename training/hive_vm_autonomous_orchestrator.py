@@ -850,14 +850,14 @@ def main() -> None:
                     elif vid_ep < 56:
                         launch_detached_cmd(
                             slot1,
-                            f"python3 -u -m training.train_video_dcvc_uf --model-structure htl --epochs 56 --batch-size {state['vid_hires_bs']} --crop-size 384 --steps-per-epoch 1600 --lr 1.2e-5 --resume",
+                            f"python3 -u -m training.train_video_dcvc_uf --model-structure htl --epochs 56 --batch-size {state['vid_hires_bs']} --crop-size 384 --steps-per-epoch 1600 --lr 1.2e-5 --rate-weight 1.45 --r2-tight-rate --resume",
                             "/workspace/train_master.log",
                         )
                     else:
                         next_ep = vid_ep + 12
                         launch_detached_cmd(
                             slot1,
-                            f"python3 -u -m training.train_video_dcvc_uf --model-structure htl --epochs {next_ep} --batch-size {state['vid_hires_bs']} --crop-size 384 --steps-per-epoch 1600 --lr 6e-6 --resume",
+                            f"python3 -u -m training.train_video_dcvc_uf --model-structure htl --epochs {next_ep} --batch-size {state['vid_hires_bs']} --crop-size 384 --steps-per-epoch 1600 --lr 6e-6 --rate-weight 1.55 --r2-tight-rate --resume",
                             "/workspace/train_master.log",
                         )
 
