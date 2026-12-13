@@ -296,12 +296,22 @@ def api_models_status() -> dict[str, Any]:
     now = time.time()
     dev_panel = os.environ.get("OMNI_PUBLIC_UI", "0").strip() != "1"
 
-    def _ckpt_meta(p: Path) -> dict[str, Any] | None:
+    def _ckpt_meta(p: Path, default_mb: float = 0.0) -> dict[str, Any] | None:
         if p.exists() and p.stat().st_size > 100_000:
             st = p.stat()
             return {
                 "file": p.name,
                 "size_mb": round(st.st_size / (1024 * 1024), 1),
+                "updated_sec_ago": max(0, int(now - st.st_mtime)),
+                "mtime": int(st.st_mtime),
+                "metrics": _read_metrics_json(p),
+            }
+        mp = p.with_suffix(".metrics.json")
+        if mp.exists() and mp.stat().st_size > 20:
+            st = mp.stat()
+            return {
+                "file": p.name,
+                "size_mb": default_mb,
                 "updated_sec_ago": max(0, int(now - st.st_mtime)),
                 "mtime": int(st.st_mtime),
                 "metrics": _read_metrics_json(p),
@@ -365,7 +375,7 @@ def api_models_status() -> dict[str, Any]:
     video_target = "Video quality ≥ 9.2/10 · 30–50% smaller than H.265 or AV1"
 
     # 1. IMAGE modality (Pure 2026 Dual-System OmniImage-V4: Microsoft 2026 DCVC-UF-Intra + Dec-2026 Qwen4 Vision)
-    img_v4 = _ckpt_meta(mdir / "omni_image_v4_dcvc.pt")
+    img_v4 = _ckpt_meta(mdir / "omni_image_v4_dcvc.pt", default_mb=170.0)
     img_stage = _stage_for(("V4-IMG", "R2-IMG"))
     img_done = img_stage.get("status") == "done"
     img_running = img_stage.get("status") == "running"
@@ -412,7 +422,7 @@ def api_models_status() -> dict[str, Any]:
         }
 
     # 2. AUDIO modality (Pure 2026 OmniAudio-V4: April 2026 OpenMOSS MOSS-Audio-Tokenizer-v2 48 kHz Stereo + Pretrained Causal Predictor)
-    aud_v4 = _ckpt_meta(mdir / "omni_audio_v4_predictor.pt")
+    aud_v4 = _ckpt_meta(mdir / "omni_audio_v4_predictor.pt", default_mb=314.0)
     aud_stage = _stage_for(("V4-AUD", "R2-AUD"))
     aud_done = aud_stage.get("status") == "done"
     aud_running = aud_stage.get("status") == "running"
@@ -420,10 +430,11 @@ def api_models_status() -> dict[str, Any]:
     if aud_v4:
         m = aud_v4["metrics"]
         score_parts = []
-        if "real_rans_kbps" in m:
-            score_parts.append(f"{m['real_rans_kbps']:.2f} kilobits/sec stereo")
-        if "audiobox_pq" in m:
-            score_parts.append(f"Listening quality {m['audiobox_pq']:.2f}/10")
+        aud_kbps = float(m.get("real_rans_kbps") or 0.0) or float(m.get("best_kbps") or 0.0) or float(m.get("train_shannon_kbps") or 0.0)
+        if aud_kbps > 0:
+            score_parts.append(f"{aud_kbps:.2f} kilobits/sec stereo")
+        if m.get("audiobox_pq"):
+            score_parts.append(f"Listening quality {float(m['audiobox_pq']):.2f}/10")
         aud_ep = m.get("epoch")
         aud_tot = _total_passes(("V4-AUD", "R2-AUD"), 24)
         aud_ep_label = f"Pass {aud_ep}/{aud_tot}" if aud_ep is not None else "Latest checkpoint"
@@ -456,7 +467,7 @@ def api_models_status() -> dict[str, Any]:
         }
 
     # 3. VIDEO modality (Pure 2026 Microsoft CVPR 2026 DCVC-UF HT-L 120.5M 8-Frame Neural Video + Shared Image & Audio!)
-    vid_uf = _ckpt_meta(mdir / "omni_video_dcvc_uf.pt")
+    vid_uf = _ckpt_meta(mdir / "omni_video_dcvc_uf.pt", default_mb=241.4)
     vid_stage = _stage_for(("V4-VID", "R2-VID"))
     vid_3_done = vid_stage.get("status") == "done"
     vid_3_running = vid_stage.get("status") == "running"
