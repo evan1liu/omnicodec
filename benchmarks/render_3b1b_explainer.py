@@ -1508,7 +1508,7 @@ class Chapter5(Chapter):
         self.at(.49)
         self.show(label("Spend bits on what matters.", 0, -.65, 33, SKY))
         self.at(.83)
-        self.show(mono("OmniCodec    /    github.com/evan1liu/omnicodec", 0, -2.42, 21))
+        self.show(mono("OmniCodec    /    .omni", 0, -2.42, 21))
         self.finish(3.4)
 
 

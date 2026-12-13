@@ -1217,7 +1217,7 @@ def _music_case(res: dict[str, Any], key: str, title: str, dur: float, s0: float
     return scene, t_sw
 
 
-CLOSER = ("github.com/evan1liu/omnicodec", 46, 560, GOLD, 0.8)
+CLOSER = ("One format. Indistinguishable.", 46, 560, GOLD, 0.8)
 
 
 def render_video_1(res: dict[str, Any]) -> None:
