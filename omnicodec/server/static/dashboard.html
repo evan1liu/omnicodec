@@ -96,6 +96,7 @@ a{color:inherit}
 .chip.run{color:#c7d2ff;border-color:var(--accent-line);background:var(--accent-soft)}
 .chip.run::before{content:"";width:6px;height:6px;margin-right:6px;border-radius:50%;background:var(--accent);animation:pulse 1.6s ease-in-out infinite}
 .chip.done{color:#a7f3d0;background:var(--ok-soft)}
+.chip.pause{color:#fde68a;border-color:rgba(245,158,11,.35);background:rgba(245,158,11,.12)}
 .chip.fail{color:var(--err)}
 .empty{padding:18px 0;color:var(--dim);font-size:13px}
 .log{display:flex;flex-direction:column}
@@ -271,8 +272,8 @@ const KINDS = [['video', /VID|^3$/, 'Video training'], ['image', /IMG|^2C$/, 'Im
 const kindOf = s => KINDS.find(([, re]) => re.test(String(s.id).toUpperCase())) || [];
 const stageTitle = s => kindOf(s)[2] || noParens(H(s.label || s.id || 'Stage'));
 const statusOf = v => /done|final|complete/i.test(v) ? 'done' : /fail|error/i.test(v) ? 'fail'
-  : /running|training|fine-tuning|active/i.test(v) ? 'run' : 'wait';
-const chip = st => `<span class="chip ${st}">${{ done: 'Done', fail: 'Failed', run: 'Running', wait: 'Queued' }[st]}</span>`;
+  : /running|training|fine-tuning|active/i.test(v) ? 'run' : /pause/i.test(v) ? 'pause' : 'wait';
+const chip = st => `<span class="chip ${st}">${{ done: 'Done', fail: 'Failed', run: 'Running', pause: 'Paused', wait: 'Queued' }[st]}</span>`;
 const humanGpu = name => {
   const n = String(name || '');
   if (/blackwell|rtx pro 6000|\bG4\b/i.test(n)) return 'Blackwell GPU';
