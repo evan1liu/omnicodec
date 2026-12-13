@@ -14,7 +14,7 @@ import argparse, json, math, subprocess, tempfile, time
 from pathlib import Path
 from typing import Any
 
-import av, numpy as np, soundfile as sf, torch
+import numpy as np, soundfile as sf, torch
 import torch.nn.functional as F
 from PIL import Image
 
@@ -136,6 +136,7 @@ def score_audio_forensic(o: np.ndarray, d: np.ndarray, sr: int = 48000) -> dict[
 
 
 def score_video_forensic(orig_p: Path, dec_p: Path, max_frames: int = 80) -> dict[str, Any]:
+    import av
     def _frames(p: Path) -> list[np.ndarray]:
         c = av.open(str(p)); out = [f.to_ndarray(format="rgb24") for i, f in enumerate(c.decode(video=0)) if i < max_frames]; c.close(); return out
     fo, fd = _frames(orig_p), _frames(dec_p); n = min(len(fo), len(fd))

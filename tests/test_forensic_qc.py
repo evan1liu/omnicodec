@@ -1,0 +1,63 @@
+"""Regression tests proving the 3-modality Forensic QC Gate catches every distortion class."""
+from __future__ import annotations
+
+import numpy as np
+from PIL import Image, ImageFilter
+
+from benchmarks.forensic_qc_all_modalities import score_audio_forensic, score_image_forensic
+
+
+def _clean_img() -> np.ndarray:
+    y, x = np.linspace(0, 1, 256)[:, None], np.linspace(0, 1, 256)[None, :]
+    arr = np.clip(np.stack([0.2 + 0.6 * y + 0.0 * x, 0.35 + 0.4 * x + 0.0 * y, 0.85 - 0.3 * y + 0.0 * x], -1) * 255, 0, 255).astype(np.uint8)
+    arr[40:210, 60:62] = [20, 20, 20]
+    arr[120:122, 30:220] = [245, 245, 245]
+    return arr
+
+
+def test_image_forensic_catches_color_brightness_and_blur() -> None:
+    orig = _clean_img()
+    assert score_image_forensic(orig, orig)["passed"]
+
+    # 1. Subtle brightness shift (+4/255, like washed-out paper!) MUST fail
+    bright = np.clip(orig.astype(np.int16) + 4, 0, 255).astype(np.uint8)
+    r_b = score_image_forensic(orig, bright)
+    assert not r_b["passed"] and any("luma" in f for f in r_b["fails"])
+
+    # 2. Localized 64x64 sky color tint shift MUST fail even if global average is small!
+    tinted = orig.copy()
+    tinted[0:96, 0:96, 0] = np.clip(tinted[0:96, 0:96, 0].astype(np.int16) + 18, 0, 255).astype(np.uint8)
+    r_c = score_image_forensic(orig, tinted)
+    assert not r_c["passed"] and any("w64dE" in f for f in r_c["fails"])
+
+    # 3. Soft/blurred sharp edges MUST fail
+    blurred = np.array(Image.fromarray(orig).filter(ImageFilter.GaussianBlur(radius=1.8)))
+    r_e = score_image_forensic(orig, blurred)
+    assert not r_e["passed"] and any("edge" in f for f in r_e["fails"])
+
+
+def test_audio_forensic_catches_short_glitch_missing_band_and_stereo_collapse() -> None:
+    sr = 48000
+    t = np.arange(sr * 3, dtype=np.float32) / sr
+    # True stereo chord with bass (220 Hz), mid (880 Hz), presence (3500 Hz), and stereo Side (1320 Hz)!
+    l = 0.25 * np.sin(2 * np.pi * 220 * t) + 0.20 * np.sin(2 * np.pi * 880 * t) + 0.15 * np.sin(2 * np.pi * 3500 * t) + 0.12 * np.sin(2 * np.pi * 1320 * t)
+    r = 0.25 * np.sin(2 * np.pi * 220 * t) + 0.20 * np.sin(2 * np.pi * 880 * t) + 0.15 * np.sin(2 * np.pi * 3500 * t) - 0.12 * np.sin(2 * np.pi * 1320 * t)
+    orig = np.stack([l, r], axis=0).astype(np.float32)
+    assert score_audio_forensic(orig, orig, sr=sr)["passed"]
+
+    # 1. Brief 250ms distortion burst at t=1.5s MUST fail w250 even when 92% of clip is identical!
+    glitched = orig.copy()
+    rng = np.random.default_rng(7)
+    glitched[:, int(sr * 1.5) : int(sr * 1.75)] += 0.12 * rng.standard_normal((2, sr // 4)).astype(np.float32)
+    r_g = score_audio_forensic(orig, glitched, sr=sr)
+    assert not r_g["passed"] and any("w250" in f for f in r_g["fails"])
+
+    # 2. Missing 3500 Hz chord harmonic MUST fail band check!
+    no_chord = np.stack([l - 0.15 * np.sin(2 * np.pi * 3500 * t), r - 0.15 * np.sin(2 * np.pi * 3500 * t)], axis=0).astype(np.float32)
+    r_b = score_audio_forensic(orig, no_chord, sr=sr)
+    assert not r_b["passed"] and any("band" in f for f in r_b["fails"])
+
+    # 3. Collapsed stereo to mono MUST fail side & width checks!
+    mono = 0.5 * (orig[0] + orig[1])
+    r_s = score_audio_forensic(orig, np.stack([mono, mono], axis=0), sr=sr)
+    assert not r_s["passed"] and any("side" in f or "width" in f for f in r_s["fails"])
