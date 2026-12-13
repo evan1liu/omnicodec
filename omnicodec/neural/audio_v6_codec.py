@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import struct
-import zlib
 from pathlib import Path
 from typing import Any, Iterator
 
 import constriction
 import numpy as np
 import torch
+import zstandard as zstd
 
 from omnicodec.neural.audio_moss_v4 import AUDIO_V4_SAMPLE_RATE
 from omnicodec.neural.audio_v6_mdct import F_CODED, MDCT_HOP, NUM_BARK_BANDS, V6_MAX_SYM, OmniAudioV6Net
@@ -49,7 +49,7 @@ def encode_v6_y_rans(y_i8: np.ndarray) -> bytes:
         coder = constriction.stream.stack.AnsCoder()
         coder.encode_reverse(blocks[nz].reshape(-1).astype(np.int32), constriction.stream.model.QuantizedGaussian(-V6_MAX_SYM, V6_MAX_SYM), np.zeros_like(scales), scales)
         rans_b = coder.get_compressed().tobytes()
-    idx_z = zlib.compress(idx.tobytes(), level=9)
+    idx_z = zstd.ZstdCompressor(level=6).compress(idx.tobytes())
     return struct.pack(">BI", 2, len(idx_z)) + idx_z + rans_b
 
 
@@ -58,7 +58,7 @@ def decode_v6_y_rans(blob: bytes, c: int, h: int, w: int) -> np.ndarray:
     if ver != 2:
         raise ValueError(f"Unsupported OmniAudio-V6 rANS version: {ver}")
     bh, bw = (h + 3) // 4, (w + 3) // 4
-    idx = np.frombuffer(zlib.decompress(blob[5 : 5 + idx_len]), dtype=np.uint8).reshape(c, bh, bw)
+    idx = np.frombuffer(zstd.ZstdDecompressor().decompress(blob[5 : 5 + idx_len]), dtype=np.uint8).reshape(c, bh, bw)
     blocks = np.zeros((c, bh, bw, 4, 4), dtype=np.int8)
     nz = idx > 0
     if int(np.sum(nz)) > 0:
@@ -71,11 +71,11 @@ def decode_v6_y_rans(blob: bytes, c: int, h: int, w: int) -> np.ndarray:
 def _pack_delta_u8(arr_u8: np.ndarray) -> bytes:
     arr = arr_u8.astype(np.int16)
     d = np.empty_like(arr); d[:, :, 0], d[:, :, 1:] = arr[:, :, 0], arr[:, :, 1:] - arr[:, :, :-1]
-    return zlib.compress(((d << 1) ^ (d >> 15)).astype(np.uint8).tobytes(), level=9)
+    return zstd.ZstdCompressor(level=6).compress(((d << 1) ^ (d >> 15)).astype(np.uint8).tobytes())
 
 
 def _unpack_delta_u8(blob: bytes, shape: tuple[int, int, int], vmax: int) -> np.ndarray:
-    zz = np.frombuffer(zlib.decompress(blob), dtype=np.uint8).reshape(shape).astype(np.int16)
+    zz = np.frombuffer(zstd.ZstdDecompressor().decompress(blob), dtype=np.uint8).reshape(shape).astype(np.int16)
     return np.clip(np.cumsum((zz >> 1) ^ -(zz & 1), axis=2), 0, vmax).astype(np.uint8)
 
 

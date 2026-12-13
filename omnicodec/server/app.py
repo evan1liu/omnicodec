@@ -410,14 +410,41 @@ def api_models_status() -> dict[str, Any]:
             "is_custom": True,
         }
 
-    # 2. AUDIO modality (OmniAudio-V5 Breakthrough: Qwen3-Omni Dynamic Depth + Instant Per-File Adapter + MOSS-v2)
+    # 2. AUDIO modality (OmniAudio-V6: 48 kHz True Stereo Residual MDCT + Qwen3-Omni Masking)
+    aud_v6 = _ckpt_meta(mdir / "omni_audio_v6_mdct.pt", default_mb=4.2)
     aud_v5 = _ckpt_meta(mdir / "omni_audio_v5_hyper.pt", default_mb=16.0)
     aud_v4 = _ckpt_meta(mdir / "omni_audio_v4_predictor.pt", default_mb=314.0)
     aud_stage = _stage_for(("V4-AUD", "R2-AUD"))
     aud_done = aud_stage.get("status") == "done"
     aud_running = aud_stage.get("status") == "running"
-    audio_target = "Human listening ≥ 96/100 · 1.0–1.8 kilobits/sec · 2×–4× smaller than OpenMOSS"
-    if aud_v5:
+    audio_target = "99% indistinguishable A/B stereo · 15–48 kbps (30×–100× smaller than WAV, ~2× smaller than Opus)"
+    if aud_v6:
+        m = aud_v6["metrics"]
+        bal, hi = m.get("balanced") or {}, m.get("highest") or {}
+        score_parts = []
+        if bal.get("val_kbps"):
+            score_parts.append(f"{float(bal['val_kbps']):.1f} kbps balanced")
+        if bal.get("val_sisdr_db") is not None:
+            score_parts.append(f"Waveform match {float(bal['val_sisdr_db']):+.1f} dB")
+        if hi.get("val_sisdr_db") is not None:
+            score_parts.append(f"High {float(hi['val_sisdr_db']):+.1f} dB")
+        aud_ep = m.get("epoch")
+        aud_tot = _total_passes(("V4-AUD", "R2-AUD"), 24)
+        aud_ep_label = f"Pass {aud_ep}/{aud_tot}" if aud_ep is not None else "Latest checkpoint"
+        aud_active = {
+            "name": "Audio V6 (True Stereo)",
+            "serving_now": f"Audio V6 True Stereo · {aud_ep_label} (omni_audio_v6_mdct.pt)",
+            "status_badge": "DONE" if aud_done else ("RUNNING" if aud_running else "QUEUED"),
+            "active_summary": "Zero-hallucination 48 kHz stereo frequency codec guided by Qwen3-Omni human masking (~2 MB on user devices).",
+            "current_size": f"{aud_v6['size_mb']} MB",
+            "final_size": "~2 MB viewer",
+            "training_data": "SongEval & MusicEval human-rated music + MUSDB18HQ, Jamendo, speech & soundscapes",
+            "current_score": " · ".join(score_parts) if score_parts else "Training live on Blackwell GPU",
+            "eventual_target": audio_target,
+            "updated_sec_ago": aud_v6["updated_sec_ago"],
+            "is_custom": True,
+        }
+    elif aud_v5:
         m = aud_v5["metrics"]
         score_parts = []
         if m.get("val_q32_kbps"):
