@@ -16,6 +16,7 @@ from __future__ import annotations
 import io
 import json
 import math
+import os
 import random
 import shutil
 import subprocess
@@ -324,7 +325,7 @@ def ensure_open_world_datasets() -> tuple[list[Path], list[Path], list[Path], li
 
     fv_dir = DATA_DIR / "open_world_finevision"
     fv_dir.mkdir(parents=True, exist_ok=True)
-    fv_target = 10000
+    fv_target = int(os.environ.get("OMNI_FINEVISION_TARGET", "3000"))
     fv_existing = sorted(fv_dir.glob("*.png"))
     if len(fv_existing) < int(fv_target * 0.80):
         print(
