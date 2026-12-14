@@ -132,6 +132,8 @@ def _optimal_gop_batch(dev: torch.device, ew: int, eh: int, compiled: bool = Fal
     if dev.type != "cuda":
         return 1
     mp = (ew * eh) / 1_000_000.0
+    if mp > 4.5:
+        return 1
     # Compiled BF16+CL hits peak L2-cache throughput (314-382 FPS) at B=2 on 1080p+ and B=4 on <=720p!
     if compiled:
         return 2 if mp >= 1.5 else 4
@@ -236,7 +238,7 @@ def encode_video_dcvc_uf(
     video_path: str | Path,
     quality: int = 50,
     gop_chunks: int | None = None,
-    max_dim: int = 1920,
+    max_dim: int = 3840,
 ) -> tuple[OmniContainer, RouteDecision]:
     """Unified Neural Video Codec: Streaming-Overlapped OmniImage-V4 keyframes + Batched BF16 DCVC-UF HT-L + OmniAudio-V5."""
     import queue as _queue

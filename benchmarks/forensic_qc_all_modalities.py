@@ -61,6 +61,7 @@ def _sobel(y: np.ndarray) -> np.ndarray:
 
 
 def score_image_forensic(orig_u8: np.ndarray, dec_u8: np.ndarray) -> dict[str, Any]:
+    res_mismatch = orig_u8.shape[:2] != dec_u8.shape[:2]
     h, w = min(orig_u8.shape[0], dec_u8.shape[0]), min(orig_u8.shape[1], dec_u8.shape[1])
     o, d = orig_u8[:h, :w, :3].astype(np.float32) / 255.0, dec_u8[:h, :w, :3].astype(np.float32) / 255.0
     psnr = 10.0 * math.log10(1.0 / max(float(np.mean((d - o) ** 2)), 1e-10))
@@ -74,19 +75,30 @@ def score_image_forensic(orig_u8: np.ndarray, dec_u8: np.ndarray) -> dict[str, A
     go, gd = _sobel(yo), _sobel(yd)
     em, sm = go >= max(float(np.percentile(go, 90)), 0.03), go < 3 / 255
     edge_ret = float((gd[em].mean() + 1e-6) / (go[em].mean() + 1e-6)) if em.sum() > 64 else 1.0
+    # Fine high-contrast text/thin-line sharpness (top 2% sharpest edges!) + chroma-edge retention (colored text!)
+    tm = go >= max(float(np.percentile(go, 98)), 0.08)
+    text_edge_ret = float((gd[tm].mean() + 1e-6) / (go[tm].mean() + 1e-6)) if tm.sum() > 32 else 1.0
+    cbo, cbd = o[..., 2] - yo, d[..., 2] - yd
+    cro, crd = o[..., 0] - yo, d[..., 0] - yd
+    gco, gcd = np.hypot(_sobel(cbo), _sobel(cro)), np.hypot(_sobel(cbd), _sobel(crd))
+    cm_e = gco >= max(float(np.percentile(gco, 95)), 0.03)
+    chroma_edge_ret = float((gcd[cm_e].mean() + 1e-6) / (gco[cm_e].mean() + 1e-6)) if cm_e.sum() > 32 else 1.0
     band_p99 = float(np.percentile(np.abs(yd[sm] - yo[sm]) * 255.0, 99)) if sm.sum() > 500 else 0.0
     ps, st = min(64, h, w), max(32, min(64, h, w) // 2)
     w64_psnr = float(10.0 * math.log10(1.0 / max(float(F.avg_pool2d(torch.from_numpy(((d - o) ** 2).mean(2))[None, None], ps, st).max().item()), 1e-10)))
     w64_de = float(F.avg_pool2d(torch.from_numpy(de)[None, None], ps, st).max().item())
     w64_lb = float(F.avg_pool2d(torch.from_numpy((yd - yo) * 255.0)[None, None], ps, st).abs().max().item())
     fails = [x for x in (
+        f"resMismatch={orig_u8.shape[:2]}!={dec_u8.shape[:2]}" if res_mismatch else "",
         f"dE={de.mean():.2f}" if de.mean() > 1.2 else "", f"w64dE={w64_de:.2f}" if w64_de > 2.6 else "",
         f"luma={luma_b:+.2f}" if abs(luma_b) > 1.0 else "", f"rgbCast={rgb_b:.2f}" if rgb_b > 1.2 else "",
         f"bright={bright_b:+.2f}" if abs(bright_b) > 1.5 else "", f"dark={dark_b:+.2f}" if abs(dark_b) > 1.5 else "",
         f"w64Luma={w64_lb:.2f}" if w64_lb > 2.5 else "", f"edge={edge_ret:.3f}" if not (0.88 <= edge_ret <= 1.12) else "",
+        f"textEdge={text_edge_ret:.3f}" if text_edge_ret < 0.85 else "",
+        f"chromaEdge={chroma_edge_ret:.3f}" if chroma_edge_ret < 0.78 else "",
         f"w64PSNR={w64_psnr:.1f}" if w64_psnr < 30.0 else "", f"band={band_p99:.2f}" if band_p99 > 3.5 else "",
     ) if x]
-    return {"psnr_db": round(psnr, 2), "mean_de2000": round(float(de.mean()), 3), "p99_de2000": round(float(np.percentile(de, 99)), 3), "w64_de2000": round(w64_de, 3), "luma_bias_255": round(luma_b, 3), "rgb_cast_255": round(rgb_b, 3), "dark_bias_255": round(dark_b, 3), "bright_bias_255": round(bright_b, 3), "w64_luma_255": round(w64_lb, 3), "edge_ret": round(edge_ret, 4), "band_p99": round(band_p99, 2), "w64_psnr_db": round(w64_psnr, 2), "passed": len(fails) == 0, "fails": fails}
+    return {"psnr_db": round(psnr, 2), "mean_de2000": round(float(de.mean()), 3), "p99_de2000": round(float(np.percentile(de, 99)), 3), "w64_de2000": round(w64_de, 3), "luma_bias_255": round(luma_b, 3), "rgb_cast_255": round(rgb_b, 3), "dark_bias_255": round(dark_b, 3), "bright_bias_255": round(bright_b, 3), "w64_luma_255": round(w64_lb, 3), "edge_ret": round(edge_ret, 4), "text_edge_ret": round(text_edge_ret, 4), "chroma_edge_ret": round(chroma_edge_ret, 4), "band_p99": round(band_p99, 2), "w64_psnr_db": round(w64_psnr, 2), "passed": len(fails) == 0, "fails": fails}
 
 
 def score_audio_forensic(o: np.ndarray, d: np.ndarray, sr: int = 48000) -> dict[str, Any]:
@@ -150,23 +162,28 @@ def score_video_forensic(orig_p: Path, dec_p: Path, max_frames: int = 80) -> dic
         return out[:max_frames]
     fo, fd = _frames(orig_p), _frames(dec_p); n = min(len(fo), len(fd))
     if n == 0: return {"passed": False, "fails": ["zero_frames"]}
-    ps, w64, de, wde, lb, ed, mot, po, pd = [], [], [], [], [], [], [], None, None
+    ps, w64, de, wde, lb, ed, ted, mot, po, pd = [], [], [], [], [], [], [], [], None, None
+    res_bad = False
     for i in range(n):
         ou, du = fo[i], fd[i]
-        if ou.shape[:2] != du.shape[:2]: du = np.array(Image.fromarray(du).resize((ou.shape[1], ou.shape[0]), Image.BICUBIC))
+        if ou.shape[:2] != du.shape[:2]:
+            res_bad = True
+            du = np.array(Image.fromarray(du).resize((ou.shape[1], ou.shape[0]), Image.BICUBIC))
         sc = score_image_forensic(ou, du)
-        ps.append(sc["psnr_db"]); w64.append(sc["w64_psnr_db"]); de.append(sc["mean_de2000"]); wde.append(sc["w64_de2000"]); lb.append(sc["luma_bias_255"]); ed.append(sc["edge_ret"])
+        ps.append(sc["psnr_db"]); w64.append(sc["w64_psnr_db"]); de.append(sc["mean_de2000"]); wde.append(sc["w64_de2000"]); lb.append(sc["luma_bias_255"]); ed.append(sc["edge_ret"]); ted.append(sc["text_edge_ret"])
         of, df = ou.astype(np.float32) / 255.0, du.astype(np.float32) / 255.0
         if po is not None: mot.append(float(np.mean(np.abs((df - pd) - (of - po))) * 255.0))
         po, pd = of, df
     kf_drop, jump = float(ps[0] - min(ps[1:] if n > 1 else ps)), max((abs(lb[i] - lb[i - 1]) for i in range(1, n)), default=0.0)
     fails = [x for x in (
+        f"downscaled={fo[0].shape[:2]}!={fd[0].shape[:2]}" if res_bad else "",
         f"wF={min(ps):.1f}dB" if min(ps) < 33.0 else "", f"w64={min(w64):.1f}dB" if min(w64) < 27.5 else "",
         f"kfDrop={kf_drop:.1f}dB" if kf_drop > 3.5 else "", f"dE={max(de):.2f}" if max(de) > 1.5 else "",
         f"w64dE={max(wde):.2f}" if max(wde) > 3.2 else "", f"luma={max(lb, key=abs):+.2f}" if max(abs(x) for x in lb) > 1.2 else "",
         f"pump={jump:.2f}" if jump > 1.0 else "", f"edge={min(ed):.3f}" if min(ed) < 0.82 else "",
+        f"textEdge={min(ted):.3f}" if min(ted) < 0.80 else "",
     ) if x]
-    return {"frames": n, "mean_psnr": round(float(np.mean(ps)), 2), "worst_psnr": round(min(ps), 2), "kf_drop": round(kf_drop, 2), "w64_psnr": round(min(w64), 2), "max_de": round(max(de), 3), "max_w64_de": round(max(wde), 3), "max_luma": round(max(abs(x) for x in lb), 3), "max_pump": round(jump, 3), "min_edge": round(min(ed), 4), "motion_err": round(float(np.mean(mot)) if mot else 0.0, 3), "passed": len(fails) == 0, "fails": fails}
+    return {"frames": n, "mean_psnr": round(float(np.mean(ps)), 2), "worst_psnr": round(min(ps), 2), "kf_drop": round(kf_drop, 2), "w64_psnr": round(min(w64), 2), "max_de": round(max(de), 3), "max_w64_de": round(max(wde), 3), "max_luma": round(max(abs(x) for x in lb), 3), "max_pump": round(jump, 3), "min_edge": round(min(ed), 4), "min_text_edge": round(min(ted), 4), "motion_err": round(float(np.mean(mot)) if mot else 0.0, 3), "passed": len(fails) == 0, "fails": fails}
 
 
 def _make_adv_images(tmp: Path) -> list[tuple[str, Path]]:
