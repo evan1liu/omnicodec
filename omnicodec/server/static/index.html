@@ -206,8 +206,8 @@ tr:last-child td{border-bottom:0}
 /* ---------- Video player ---------- */
 .vframe{position:relative;width:100%;background:#000;display:flex;justify-content:center;overflow:hidden;border-bottom:1px solid var(--line);border-radius:var(--r2) var(--r2) 0 0}
 .vbox{position:relative;width:100%;max-height:70vh;aspect-ratio:16/9;margin:0 auto}
-.vbox video{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#000;opacity:0;transition:opacity .08s}
-.vbox video.on{opacity:1}
+.vbox video{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#000;z-index:0;opacity:1;pointer-events:none}
+.vbox video.on{z-index:1;pointer-events:auto}
 .vscrub{position:relative;height:18px;flex:1;min-width:160px;cursor:pointer;touch-action:none;display:flex;align-items:center}
 .vscrub .track{width:100%;height:4px}
 .vscrub .fill{transition:none;background:var(--text)}
@@ -1679,85 +1679,81 @@ function vpUI() {
   $('vPlay').innerHTML = VP.playing ? ICON_PAUSE : ICON_PLAY;
   $('vPlay').setAttribute('aria-label', VP.playing ? 'Pause' : 'Play');
 }
+function vpSetAudible(v, on) {
+  if (on) { v.muted = false; try { v.volume = 1; } catch {} return; }
+  try { v.volume = 0; } catch {}
+  v.muted = v.volume > 0.001 || !VP.playing;
+}
 function vpLoad(tracks) {
-  vpUnload();
-  VP.tracks = tracks; VP.active = 0;
+  vpUnload(); VP.tracks = tracks; VP.active = 0;
   VP.els = tracks.map((t, i) => {
     const v = document.createElement('video');
-    v.playsInline = true; v.preload = 'metadata'; v.muted = i !== 0; v.src = t.url;
+    v.playsInline = true; v.preload = 'auto'; v.muted = i !== 0; v.src = t.url;
     if (i === 0) v.classList.add('on');
-    const onReady = () => {
-      if (i === 0 && v.videoWidth && v.videoHeight) vBox.style.aspectRatio = `${v.videoWidth} / ${v.videoHeight}`;
-      vpTick();
-    };
-    v.addEventListener('loadedmetadata', onReady);
-    v.addEventListener('durationchange', vpTick);
-    v.addEventListener('canplay', onReady);
-    v.addEventListener('ended', () => { if (v === vMaster()) { vpPause(); } });
+    const onReady = () => { if (i === 0 && v.videoWidth && v.videoHeight) vBox.style.aspectRatio = `${v.videoWidth} / ${v.videoHeight}`; vpTick(); };
+    v.addEventListener('loadedmetadata', onReady); v.addEventListener('durationchange', vpTick); v.addEventListener('canplay', onReady);
+    v.addEventListener('ended', () => { if (v === vMaster()) vpPause(); });
     v.addEventListener('error', () => {
-      // If local ObjectURL failed for an unsupported format, fall back to server URL if provided
-      if (t.fallbackUrl && v.src !== t.fallbackUrl) {
-        v.src = t.fallbackUrl; v.load(); return;
-      }
-      const b = $('vSeg').querySelector(`[data-i="${i}"]`);
-      if (b) { b.disabled = true; b.title = "This format can't play in your browser"; }
+      if (t.fallbackUrl && v.src !== t.fallbackUrl) { v.src = t.fallbackUrl; v.load(); return; }
+      const b = $('vSeg').querySelector(`[data-i="${i}"]`); if (b) { b.disabled = true; b.title = "This format can't play in your browser"; }
     });
-    vBox.appendChild(v);
-    try { v.load(); } catch {}
-    return v;
+    vBox.appendChild(v); try { v.load(); } catch {} return v;
   });
-  renderTrackSeg($('vSeg'), $('vSingle'), tracks, 0);
-  vpPill(); vpUI(); vpTick();
+  renderTrackSeg($('vSeg'), $('vSingle'), tracks, 0); vpPill(); vpUI(); vpTick();
 }
 function vpUnload() {
   cancelAnimationFrame(VP.raf); VP.raf = 0;
   VP.els.forEach(v => { v.pause(); v.removeAttribute('src'); try { v.load(); } catch {} v.remove(); });
   VP.objUrls.forEach(u => { try { URL.revokeObjectURL(u); } catch {} });
-  VP.els = []; VP.tracks = []; VP.objUrls = []; VP.playing = false; VP.scrub = null;
-  vBox.style.aspectRatio = '';
+  VP.els = []; VP.tracks = []; VP.objUrls = []; VP.playing = false; VP.scrub = null; vBox.style.aspectRatio = '';
 }
 function vpPlay() {
   const m = vMaster(); if (!m) return;
   if (m.ended || (m.duration && m.currentTime >= m.duration - 0.05)) VP.els.forEach(v => { try { v.currentTime = 0; } catch {} });
-  VP.els.forEach(v => { if (v !== m) { v.muted = true; try { v.currentTime = m.currentTime; } catch {} } });
-  m.muted = false;
   VP.playing = true; vpUI();
+  VP.els.forEach(v => {
+    v.playbackRate = 1;
+    if (v !== m && Math.abs(v.currentTime - m.currentTime) > 0.04) { try { v.currentTime = m.currentTime; } catch {} }
+    vpSetAudible(v, v === m);
+  });
   Promise.allSettled(VP.els.map(v => v.play()));
   cancelAnimationFrame(VP.raf); VP.raf = requestAnimationFrame(vpTick);
 }
 function vpPause() {
-  VP.els.forEach(v => v.pause());
-  VP.playing = false; vpUI(); vpTick();
+  const m = vMaster(), t = m ? m.currentTime : 0; VP.playing = false;
+  VP.els.forEach(v => {
+    v.pause(); v.playbackRate = 1; vpSetAudible(v, v === m);
+    if (v !== m && Math.abs(v.currentTime - t) > 0.015) { try { v.currentTime = t; } catch {} }
+  });
+  vpUI(); vpTick();
 }
-function vpSeek(t) { VP.els.forEach(v => { try { v.currentTime = t; } catch {} }); vpTick(); }
+function vpSeek(t) { VP.els.forEach(v => { v.playbackRate = 1; try { v.currentTime = t; } catch {} }); vpTick(); }
 function vpTick() {
-  const m = vMaster();
-  const dur = m && isFinite(m.duration) ? m.duration : 0;
-  const cur = VP.scrub != null ? VP.scrub : (m ? m.currentTime : 0);
+  const m = vMaster(), dur = m && isFinite(m.duration) ? m.duration : 0, cur = VP.scrub != null ? VP.scrub : (m ? m.currentTime : 0);
   if (m && VP.playing) {
     VP.els.forEach(v => {
       if (v === m) return;
-      if (Math.abs(v.currentTime - m.currentTime) > 0.12) { try { v.currentTime = m.currentTime; } catch {} }
+      const d = m.currentTime - v.currentTime;
+      if (Math.abs(d) > 0.35) { v.playbackRate = 1; try { v.currentTime = m.currentTime; } catch {} }
+      else if (Math.abs(d) > 0.015) v.playbackRate = Math.max(0.85, Math.min(1.15, 1 + d * 2.5));
+      else if (v.playbackRate !== 1) v.playbackRate = 1;
       if (v.paused && !v.ended) v.play().catch(() => {});
     });
   }
   const p = dur ? Math.min(1, cur / dur) : 0;
-  $('vFill').style.width = `${p * 100}%`;
-  $('vThumb').style.left = `${p * 100}%`;
+  $('vFill').style.width = `${p * 100}%`; $('vThumb').style.left = `${p * 100}%`;
   $('vTime').innerHTML = `<b>${fmtT(cur)}</b> / ${fmtT(dur)}`;
   if (VP.playing) VP.raf = requestAnimationFrame(vpTick);
 }
 function vpSetActive(i) {
   if (i === VP.active || !VP.els[i]) return;
-  const prev = vMaster(), next = VP.els[i];
-  const t = prev.currentTime;
-  if (Math.abs(next.currentTime - t) > 0.05) { try { next.currentTime = t; } catch {} }
+  const prev = vMaster(), next = VP.els[i], t = prev.currentTime;
+  prev.playbackRate = 1; next.playbackRate = 1;
   next.classList.add('on'); prev.classList.remove('on');
-  prev.muted = true; next.muted = false;
-  VP.active = i;
+  vpSetAudible(prev, false); vpSetAudible(next, true); VP.active = i;
+  if (Math.abs(next.currentTime - t) > (VP.playing ? 0.20 : 0.02)) { try { next.currentTime = t; } catch {} }
   if (VP.playing && next.paused) next.play().catch(() => {});
-  segPick($('vSeg'), $('vSeg').querySelector(`[data-i="${i}"]`));
-  vpPill();
+  segPick($('vSeg'), $('vSeg').querySelector(`[data-i="${i}"]`)); vpPill();
 }
 $('vSeg').addEventListener('click', e => { const b = e.target.closest('button[data-i]'); if (b && !b.disabled) vpSetActive(+b.dataset.i); });
 $('vPlay').addEventListener('click', () => VP.playing ? vpPause() : vpPlay());

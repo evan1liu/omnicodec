@@ -314,6 +314,12 @@ def test_studio_and_dashboard_html_js_syntax() -> None:
             finally:
                 tmp_path.unlink(missing_ok=True)
 
+    # Guard against Studio video A/B switch delay regressions (no opacity fade/occlusion or metadata-only preload)
+    studio_html = (static_dir / "index.html").read_text(encoding="utf-8")
+    assert ".vbox video{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#000;z-index:0;opacity:1" in studio_html
+    assert "v.preload = 'auto'" in studio_html
+    assert "v.playbackRate = Math.max(0.85, Math.min(1.15" in studio_html
+
 
 def test_omni_audio_v6_mdct_rans_and_streaming(tmp_path) -> None:
     """Verify OmniAudio-V6 lossless MDCT (>110 dB), 0-ULP 4x4 block-skip rANS, and stereo streaming roundtrip."""
