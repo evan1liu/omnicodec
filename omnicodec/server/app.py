@@ -1205,7 +1205,7 @@ async def _build_inspection_payload(
             try:
                 cmd_gif = [
                     "ffmpeg", "-y", "-v", "error", "-i", str(in_path), "-movflags", "faststart", "-pix_fmt", "yuv420p",
-                    "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2:in_range=full:out_range=tv:out_color_matrix=bt709:flags=bilinear+accurate_rnd",
+                    "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2:in_range=full:out_range=tv:out_color_matrix=bt709:flags=accurate_rnd+full_chroma_int,format=yuv420p",
                     "-c:v", "libx264", "-crf", "14", "-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", str(orig_mp4),
                 ]
                 await run_in_threadpool(subprocess.run, cmd_gif, check=True)

@@ -203,7 +203,7 @@ def _iter_video_gops_stream(
     in_mat = ffmpeg_swscale_matrix(str(cm.get("color_space") or "bt709"))
     in_rng = ffmpeg_swscale_range(str(cm.get("color_range") or "tv"))
     frame_bytes = ew * eh * 3
-    vf_str = f"scale={ew}:{eh}:in_color_matrix={in_mat}:in_range={in_rng}:out_range=full:flags=bilinear+accurate_rnd"
+    vf_str = f"scale={ew}:{eh}:in_color_matrix={in_mat}:in_range={in_rng}:out_range=full:flags=accurate_rnd+full_chroma_int,format=rgb24"
     cmd = ["ffmpeg", "-v", "error", "-threads", "0", "-i", str(orig_p), "-vf", vf_str, "-vsync", "0", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"]
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     assert proc.stdout is not None
@@ -457,7 +457,7 @@ def _normalize_animated_or_hdr_video(video_path: Path, tmp_dir: Path) -> Path:
         subprocess.run(
             [
                 "ffmpeg", "-y", "-v", "error", "-i", str(video_path),
-                "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2:in_range=full:out_range=tv:out_color_matrix=bt709:flags=bilinear+accurate_rnd",
+                "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2:in_range=full:out_range=tv:out_color_matrix=bt709:flags=accurate_rnd+full_chroma_int,format=yuv420p",
                 "-c:v", "libx264", "-crf", "14", "-pix_fmt", "yuv420p", "-color_range", "tv",
                 "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
                 str(out_mp4),
@@ -483,7 +483,8 @@ def _build_ffmpeg_video_out_args(
     sw_rng = ffmpeg_swscale_range(str(cm.get("color_range") or "tv"))
     mux_rng = ffmpeg_mux_range(str(cm.get("color_range") or "tv"))
     mat = ffmpeg_swscale_matrix(cs)
-    vf_args = [] if direct_pix_fmt else ["-vf", f"scale=in_range=full:out_range={sw_rng}:out_color_matrix={mat}:flags=bilinear+accurate_rnd"]
+    out_pf = "p010le" if (is_hdr and "hevc_nvenc" in enc_list) else ("yuv420p10le" if is_hdr else "yuv420p")
+    vf_args = [] if direct_pix_fmt else ["-vf", f"scale=in_range=full:out_range={sw_rng}:out_color_matrix={mat}:flags=accurate_rnd+full_chroma_int,format={out_pf}"]
     color_flags = ["-color_range", mux_rng, "-colorspace", cs, "-color_primaries", cp, "-color_trc", ct]
     if is_hdr:
         if "hevc_nvenc" in enc_list:
@@ -926,7 +927,7 @@ def decode_video_container(
         if audio_wav_path:
             cmd += ["-i", str(audio_wav_path), "-c:a", "aac", "-b:a", "128k", "-shortest"]
         cmd += [
-            "-vf", "scale=in_range=full:out_range=tv:out_color_matrix=bt709",
+            "-vf", "scale=in_range=full:out_range=tv:out_color_matrix=bt709:flags=accurate_rnd+full_chroma_int,format=yuv420p",
             "-c:v", "libx264", "-crf", "16", "-pix_fmt", "yuv420p", "-color_range", "tv",
             "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
             "-movflags", "+faststart", str(out_path),

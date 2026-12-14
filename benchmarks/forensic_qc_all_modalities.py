@@ -138,9 +138,16 @@ def score_audio_forensic(o: np.ndarray, d: np.ndarray, sr: int = 48000) -> dict[
 
 
 def score_video_forensic(orig_p: Path, dec_p: Path, max_frames: int = 80) -> dict[str, Any]:
-    import av
+    from omnicodec.codecs.hdr_metadata import probe_video_color_info
+    from omnicodec.codecs.video import _iter_video_gops_stream, _probe_video_encode_dims
     def _frames(p: Path) -> list[np.ndarray]:
-        c = av.open(str(p)); out = [f.to_ndarray(format="rgb24") for i, f in enumerate(c.decode(video=0)) if i < max_frames]; c.close(); return out
+        cm = probe_video_color_info(p)
+        _, _, ew, eh, _, _ = _probe_video_encode_dims(p, max_dim=4096)
+        out: list[np.ndarray] = []
+        for g in _iter_video_gops_stream(p, ew, eh, max_frames, color_meta=cm):
+            out.extend(g)
+            if len(out) >= max_frames: break
+        return out[:max_frames]
     fo, fd = _frames(orig_p), _frames(dec_p); n = min(len(fo), len(fd))
     if n == 0: return {"passed": False, "fails": ["zero_frames"]}
     ps, w64, de, wde, lb, ed, mot, po, pd = [], [], [], [], [], [], [], None, None

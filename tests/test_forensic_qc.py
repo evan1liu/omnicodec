@@ -72,3 +72,5 @@ def test_video_decoder_ffmpeg_never_crushes_preview_bitrate() -> None:
     assert int(args_nv[args_nv.index("-maxrate") + 1].rstrip("M")) >= 10
     args_cpu = _build_ffmpeg_video_out_args(cm_sdr, "")
     assert int(args_cpu[args_cpu.index("-crf") + 1]) <= 18
+    vf_cpu = args_cpu[args_cpu.index("-vf") + 1]
+    assert ",format=" in vf_cpu and "accurate_rnd" in vf_cpu, f"Missing ,format= inside scale -vf (causes -1.94/255 range shift!): {vf_cpu}"
