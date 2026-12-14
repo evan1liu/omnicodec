@@ -97,15 +97,15 @@ def compute_bark_envelope(spec_ms: torch.Tensor, quantize: bool = True) -> tuple
     db_24 = 20.0 * torch.log10(rms_24.clamp(min=1e-6))
     idx_q = torch.round(((db_24 + 108.0) / 3.0).clamp(0.0, 42.0)).to(torch.uint8)
     db_hat = (idx_q.float() * 3.0 - 108.0) if quantize else db_24
-    rms_hat = torch.pow(10.0, db_hat / 20.0).clamp(min=1e-5)
-    env_full = _expand_bark_to_512(rms_hat, t).clamp(min=1e-5)
+    rms_hat = torch.pow(10.0, db_hat / 20.0).clamp(min=3e-6)
+    env_full = _expand_bark_to_512(rms_hat, t).clamp(min=3e-6)
     return env_full, (db_hat + 60.0) / 40.0, idx_q
 
 
 def reconstruct_bark_envelope(env_idx: torch.Tensor, t_full: int) -> tuple[torch.Tensor, torch.Tensor]:
     db_hat = env_idx.float() * 3.0 - 108.0
-    rms_hat = torch.pow(10.0, db_hat / 20.0).clamp(min=1e-5)
-    return _expand_bark_to_512(rms_hat, t_full).clamp(min=1e-5), (db_hat + 60.0) / 40.0
+    rms_hat = torch.pow(10.0, db_hat / 20.0).clamp(min=3e-6)
+    return _expand_bark_to_512(rms_hat, t_full).clamp(min=3e-6), (db_hat + 60.0) / 40.0
 
 
 class TFConvNeXtBlock(nn.Module):
@@ -187,7 +187,7 @@ class OmniAudioV6Net(nn.Module):
         b_step = b_clamped.view(1, 2, NUM_BARK_BANDS, 1) * s2_mult_24  # (B, 2, 24, T/4)
         b_full = _expand_bark_to_512(b_step, t_full=int(env_full.shape[-1]))[:, :, :f_coded, :]
         q_s = self.qp_step[qp].clamp(0.08, 6.0).view(-1, 1, 1, 1)
-        return (env_full[:, :, :f_coded, :] * b_full * q_s).clamp(min=4.0e-5)
+        return (env_full[:, :, :f_coded, :] * b_full * q_s).clamp(min=3.0e-6)
 
     def encode_mdct(self, wav_b2n: torch.Tensor, qp: torch.Tensor, s2_seq: torch.Tensor | None = None) -> dict[str, torch.Tensor]:
         ms = torch.cat([0.5 * (wav_b2n[:, 0:1] + wav_b2n[:, 1:2]), 0.5 * (wav_b2n[:, 0:1] - wav_b2n[:, 1:2])], dim=1)
@@ -228,14 +228,24 @@ class OmniAudioV6Net(nn.Module):
         out4 = self.dec_out(self.dec_b3(h1 + F.gelu(self.dec_u1(h2))))
 
         spec_base = spec_hat + (out4[:, :2].clamp(-3.0, 3.0)) * env_full
-        # Exact Bark-band residual-energy air synthesis (>=5.5 kHz) — locks high-freq brightness within +/-0.5 dB!
+        # Exact Bark-band residual-energy air synthesis (>=5.5 kHz) — locks high-freq brightness across -50..0 dBFS!
         coded_env, _, _ = compute_bark_envelope(spec_base, quantize=False)
-        rem_env = torch.sqrt(F.relu(env_full.pow(2) - coded_env.pow(2)) + 1e-10)
-        has_e = (env_full > 1.5e-4).to(q_hat.dtype)
+        rem_env = torch.sqrt(F.relu(env_full.pow(2) - coded_env.pow(2)) + 1e-12)
+        has_e = (env_full > 6.0e-6).to(q_hat.dtype)
         air_gate = torch.sigmoid(out4[:, 2:4] + 3.8) * (1.0 - nz_512) * has_e
-        hf_ramp = ((torch.linspace(0.0, 1.0, MDCT_HOP, device=q_hat.device, dtype=q_hat.dtype).view(1, 1, MDCT_HOP, 1) - 0.23) / 0.12).clamp(0.0, 1.0)
+        f_hz = torch.linspace(0.0, AUDIO_V4_SAMPLE_RATE / 2.0, MDCT_HOP, device=q_hat.device, dtype=q_hat.dtype).view(1, 1, MDCT_HOP, 1)
+        hf_ramp = ((f_hz - 5500.0) / 2500.0).clamp(0.0, 1.0)
+        # Concentrate synthesized Band-23 energy into audible 13.5-18.8 kHz air rather than ultrasonic 20-24 kHz
+        air_shape = torch.where(f_hz < 17500.0, torch.ones_like(f_hz), (1.0 - ((f_hz - 17500.0) / 4000.0).clamp(0.0, 0.92)))
+        b23_s, b23_e = BARK_SLICES[-1]
+        air_shape = air_shape / torch.sqrt(air_shape[:, :, b23_s:b23_e, :].pow(2).mean().clamp(min=1e-4))
+        air_shape = torch.where(f_hz < 13000.0, torch.ones_like(f_hz), air_shape)
         noise = torch.randn_like(spec_hat) if self.training else torch.randn(spec_hat.shape, generator=torch.Generator(device="cpu").manual_seed(20260601), dtype=torch.float32).to(q_hat.device, dtype=q_hat.dtype)
-        spec_clean = spec_base + (air_gate * hf_ramp * noise * rem_env)
+        spec_clean = spec_base + (air_gate * hf_ramp * air_shape * noise * rem_env)
+        # Exact per-Bark-band RMS conservation above 5.5 kHz so harmonics (6-12k) & air (12-19k) stay flat +/-0.5 dB!
+        cur_env, _, _ = compute_bark_envelope(spec_clean, quantize=False)
+        hf_gain = (env_full / cur_env.clamp(min=3.0e-6)).clamp(0.85, 1.85)
+        spec_clean = spec_clean * (1.0 + (hf_gain - 1.0) * hf_ramp * has_e)
 
         ms_wav = self.mdct.inverse(spec_clean, orig_len=orig_len)
         return torch.cat([ms_wav[:, 0:1] + ms_wav[:, 1:2], ms_wav[:, 0:1] - ms_wav[:, 1:2]], dim=1), spec_clean

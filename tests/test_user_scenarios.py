@@ -420,7 +420,7 @@ def test_omni_audio_v6_mdct_rans_and_streaming(tmp_path) -> None:
     pcm = b"".join(codec.iter_stream_pcm16(blob, orig_ch=2, start_sec=0.0, end_sec=1.0))
     assert len(pcm) == 48000 * 2 * 2
     from omnicodec.neural.audio_v6_codec import quality_to_audio_v6_qp
-    assert quality_to_audio_v6_qp(16) <= 12 and quality_to_audio_v6_qp(32) <= 22
+    assert 18 <= quality_to_audio_v6_qp(16) < quality_to_audio_v6_qp(32) < quality_to_audio_v6_qp(55) <= 46
 
 
 def test_heic_and_exotic_image_loading_roundtrip(tmp_path: Path) -> None:
@@ -508,8 +508,13 @@ if (!mp.AP.playing || mp.AP.els[0].paused || gains[0].gain.value !== 1) throw ne
 mp.AP.els[0].currentTime = 240; mp.AP.els[1].currentTime = 240;
 $('aSeg').emit('pointerdown', {{button:0, preventDefault(){{}}, target:{{closest:()=>({{dataset:{{i:'1'}}, disabled:false}})}}}});
 if (mp.AP.active !== 1 || gains[1].gain.value !== 1 || gains[0].gain.value !== 0) throw new Error('instant A/B crossfade failed');
-$('aSeg').emit('pointerdown', {{button:0, preventDefault(){{}}, target:{{closest:()=>({{dataset:{{i:'2'}}, disabled:false}})}}}});
+$('aSeg').emit('click', {{detail:1, target:{{closest:()=>({{dataset:{{i:'2'}}, disabled:false}})}}}});
 if (mp.AP.els[2].dataset.lazy || mp.AP.els[2].src !== '/m.mp3' || gains[2].gain.value !== 1) throw new Error('lazy MP3 hydrate failed');
+mp.AP.els[3].readyState = 0;
+$('aSeg').emit('click', {{detail:1, target:{{closest:()=>({{dataset:{{i:'3'}}, disabled:false}})}}}});
+if (mp.AP.active !== 2 || mp.AP.pending !== 3 || mp.AP.els[3].paused) throw new Error('lazy Opus must keep active track playing & unlock play() synchronously!');
+mp.AP.els[3].readyState = 4; mp.AP.els[3].emit('canplay');
+if (mp.AP.active !== 3 || mp.AP.pending !== null) throw new Error('lazy Opus failed to cut over on canplay!');
 console.log('NODE_VM_5MIN_AUDIO_OK');
 """
     res = subprocess.run([node, "-e", harness], capture_output=True, text=True)

@@ -30,7 +30,7 @@ def find_audio_v6_checkpoint() -> Path | None:
 
 
 def quality_to_audio_v6_qp(quality: int) -> int:
-    return int(round(float(np.interp(float(max(1, min(100, int(quality)))), [1.0, 16.0, 32.0, 55.0, 100.0], [2.0, 10.0, 20.0, 34.0, 58.0]))))
+    return int(round(float(np.interp(float(max(1, min(100, int(quality)))), [1.0, 16.0, 32.0, 55.0, 100.0], [8.0, 22.0, 30.0, 42.0, 62.0]))))
 
 
 def encode_v6_y_rans(y_i8: np.ndarray) -> bytes:

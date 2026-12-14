@@ -10,9 +10,17 @@ window.createOmniMediaPlayers = function createOmniMediaPlayers({ $, esc, fmtB, 
     const t = ctx.currentTime;
     gains.forEach((g, j) => { if (!g) return; g.gain.cancelScheduledValues(t); g.gain.setValueAtTime(g.gain.value, t); g.gain.linearRampToValueAtTime(j === activeIdx ? 1 : 0, t + 0.003); });
   }
-  function bindSegInstant(seg, onPick) {
-    seg.addEventListener('pointerdown', e => { if (e.button) return; const b = e.target.closest('button[data-i]'); if (b && !b.disabled) { e.preventDefault(); onPick(+b.dataset.i); } });
-    seg.addEventListener('click', e => { if (e.detail) return; const b = e.target.closest('button[data-i]'); if (b && !b.disabled) onPick(+b.dataset.i); });
+  function bindSegInstant(seg, onPick, isReadyFn) {
+    seg.addEventListener('pointerdown', e => {
+      if (e.button) return;
+      const b = e.target.closest('button[data-i]');
+      if (b && !b.disabled && (!isReadyFn || isReadyFn(+b.dataset.i))) { e.preventDefault(); onPick(+b.dataset.i, false); }
+    });
+    seg.addEventListener('click', e => {
+      const b = e.target.closest('button[data-i]');
+      if (!b || b.disabled) return;
+      if (!e.detail || (isReadyFn && !isReadyFn(+b.dataset.i))) onPick(+b.dataset.i, true);
+    });
   }
   function renderTrackSeg(seg, single, tracks, active) {
     if (tracks.length < 2) {
@@ -59,7 +67,7 @@ window.createOmniMediaPlayers = function createOmniMediaPlayers({ $, esc, fmtB, 
   /* ===================== AUDIO PLAYER (AP) ===================== */
   /* Uses live MediaElementAudioSourceNode + 3 ms GainNode crossfade (immune to Safari 10s buffer cutoff,
      instant <4 ms A/B switching across full-length tracks of any duration, lazy-loaded MP3/Opus baselines!) */
-  const AP = { tracks: [], els: [], mSrcs: [], gains: [], graphReady: false, active: 0, playing: false, peaks: null, seq: 0, raf: 0, scrub: null, seekTarget: null };
+  const AP = { tracks: [], els: [], mSrcs: [], gains: [], graphReady: false, active: 0, pending: null, playing: false, peaks: null, seq: 0, raf: 0, scrub: null, seekTarget: null };
   const aMaster = () => AP.els[AP.active];
   const apLiveEls = () => AP.els.filter(a => !a.dataset.lazy);
   const apDur = () => { const m = aMaster() || AP.els[0]; return m && isFinite(m.duration) ? m.duration : 0; };
@@ -91,7 +99,7 @@ window.createOmniMediaPlayers = function createOmniMediaPlayers({ $, esc, fmtB, 
     AP.gains.forEach(g => { if (!g) return; try { g.disconnect(); } catch {} });
     AP.els.forEach(e => { e.pause(); e.removeAttribute('src'); try { e.load(); } catch {} });
     (AP.tracks || []).forEach(t => { if (t.objUrl) { try { URL.revokeObjectURL(t.objUrl); } catch {} } });
-    audEls.innerHTML = ''; Object.assign(AP, { els: [], tracks: [], mSrcs: [], gains: [], graphReady: false, peaks: null, playing: false, scrub: null, seekTarget: null });
+    audEls.innerHTML = ''; Object.assign(AP, { els: [], tracks: [], mSrcs: [], gains: [], graphReady: false, pending: null, peaks: null, playing: false, scrub: null, seekTarget: null });
   }
   function apPlay() {
     const m = aMaster(); if (!m) return;
@@ -128,24 +136,31 @@ window.createOmniMediaPlayers = function createOmniMediaPlayers({ $, esc, fmtB, 
     apDraw();
     if (AP.playing) AP.raf = requestAnimationFrame(apTick);
   }
-  function apSetActive(i) {
-    if (i === AP.active || !AP.els[i]) return;
-    unlockWebAudio(AP);
-    const prev = aMaster(), next = AP.els[i], t = prev ? prev.currentTime : 0, wasLazy = !!next.dataset.lazy;
-    if (wasLazy) apHydrate(i);
+  function apCommitActive(i) {
+    const prev = aMaster(), next = AP.els[i];
+    if (!next || i === AP.active) return;
+    const t = prev ? prev.currentTime : 0;
     next.playbackRate = 1; if (prev) prev.playbackRate = 1;
-    AP.active = i;
+    AP.active = i; AP.pending = null;
     if (AP.graphReady && AP.gains[i]) fadeGains(AP.gains, i);
     else { if (prev) setAudible(AP, prev, false); setAudible(AP, next, true); }
-    const syncAndPlay = () => {
-      if (Math.abs((next.currentTime || 0) - t) > 0.04) { try { next.currentTime = t; } catch {} }
-      if (AP.playing && next.paused) next.play().catch(() => {});
-    };
-    if (wasLazy && next.readyState < 1) next.addEventListener('loadedmetadata', syncAndPlay, { once: true });
-    else if (!AP.playing && Math.abs(next.currentTime - t) > 0.02) { try { next.currentTime = t; } catch {} }
-    else if (AP.playing && Math.abs(next.currentTime - t) > 0.25) { try { next.currentTime = t; } catch {} }
-    if (AP.playing && !wasLazy && next.paused) next.play().catch(() => {});
+    if (Math.abs((next.currentTime || 0) - t) > (AP.playing ? 0.12 : 0.02)) { try { next.currentTime = t; } catch {} }
+    if (AP.playing && next.paused) next.play().catch(() => {});
     segPick($('aSeg'), $('aSeg').querySelector(`[data-i="${i}"]`)); apDraw();
+  }
+  function apSetActive(i) {
+    if ((i === AP.active && AP.pending == null) || !AP.els[i]) return;
+    unlockWebAudio(AP);
+    const next = AP.els[i], wasLazy = !!next.dataset.lazy;
+    if (wasLazy) apHydrate(i);
+    if (!wasLazy && next.readyState >= 2) { apCommitActive(i); return; }
+    // Keep current track playing smoothly while lazy MP3/Opus buffers; unlock Safari play() synchronously inside gesture!
+    AP.pending = i;
+    segPick($('aSeg'), $('aSeg').querySelector(`[data-i="${i}"]`));
+    if (AP.playing) { setAudible(AP, next, false); next.play().catch(() => {}); }
+    const finish = () => { if (AP.pending !== i || !AP.els[i]) return; apCommitActive(i); };
+    if (next.readyState >= 2) finish();
+    else { next.addEventListener('canplay', finish, { once: true }); next.addEventListener('loadeddata', finish, { once: true }); }
   }
   function apDraw() {
     if ($('audView').classList.contains('hidden')) return;
@@ -161,7 +176,7 @@ window.createOmniMediaPlayers = function createOmniMediaPlayers({ $, esc, fmtB, 
     }
     g.fillStyle = '#fff'; g.fillRect(Math.round(p * W) - 1, 0, 2, H); $('aTime').innerHTML = `<b>${fmtT(cur)}</b> / ${fmtT(dur)}`;
   }
-  bindSegInstant($('aSeg'), apSetActive);
+  bindSegInstant($('aSeg'), apSetActive, i => !!(AP.els[i] && !AP.els[i].dataset.lazy && AP.els[i].readyState >= 2));
   $('aPlay').addEventListener('click', () => AP.playing ? apPause() : apPlay());
   const waveT = e => { const r = wave.getBoundingClientRect(), d = apDur(); return Math.max(0, Math.min(d, (e.clientX - r.left) / r.width * d)); };
   wave.addEventListener('pointerdown', e => { const d = apDur(); if (!isFinite(d) || d <= 0) return; wave.setPointerCapture(e.pointerId); AP.scrub = waveT(e); apDraw(); });
@@ -171,7 +186,7 @@ window.createOmniMediaPlayers = function createOmniMediaPlayers({ $, esc, fmtB, 
   new ResizeObserver(() => apDraw()).observe(wave);
 
   /* ===================== VIDEO PLAYER (VP) ===================== */
-  const VP = { tracks: [], els: [], mSrcs: [], gains: [], graphReady: false, active: 0, playing: false, seq: 0, raf: 0, scrub: null, seekTarget: null, objUrls: [] };
+  const VP = { tracks: [], els: [], mSrcs: [], gains: [], graphReady: false, active: 0, pending: null, playing: false, seq: 0, raf: 0, scrub: null, seekTarget: null, objUrls: [] };
   const vMaster = () => VP.els[VP.active];
   const vpLiveEls = () => VP.els.filter(v => !v.dataset.lazy);
   const vpPill = () => { const t = VP.tracks[VP.active]; $('vPill').innerHTML = t ? `${esc(t.label)}<span class="sz">${fmtB(t.bytes)}</span>` : ''; $('vPill').classList.toggle('omni', !!(t && t.omni)); };
@@ -203,7 +218,7 @@ window.createOmniMediaPlayers = function createOmniMediaPlayers({ $, esc, fmtB, 
     VP.gains.forEach(g => { if (!g) return; try { g.disconnect(); } catch {} });
     VP.els.forEach(v => { v.pause(); v.removeAttribute('src'); try { v.load(); } catch {} v.remove(); });
     VP.objUrls.forEach(u => { try { URL.revokeObjectURL(u); } catch {} });
-    Object.assign(VP, { els: [], tracks: [], objUrls: [], mSrcs: [], gains: [], graphReady: false, playing: false, scrub: null, seekTarget: null }); vBox.style.aspectRatio = '';
+    Object.assign(VP, { els: [], tracks: [], objUrls: [], mSrcs: [], gains: [], graphReady: false, pending: null, playing: false, scrub: null, seekTarget: null }); vBox.style.aspectRatio = '';
   }
   function vpPlay() {
     const m = vMaster(); if (!m) return;
@@ -241,26 +256,33 @@ window.createOmniMediaPlayers = function createOmniMediaPlayers({ $, esc, fmtB, 
     $('vFill').style.width = `${p * 100}%`; $('vThumb').style.left = `${p * 100}%`; $('vTime').innerHTML = `<b>${fmtT(cur)}</b> / ${fmtT(dur)}`;
     if (VP.playing) VP.raf = requestAnimationFrame(vpTick);
   }
-  function vpSetActive(i) {
-    if (i === VP.active || !VP.els[i]) return;
-    unlockWebAudio(VP);
-    const prev = vMaster(), next = VP.els[i], t = prev.currentTime, wasLazy = !!next.dataset.lazy;
-    if (wasLazy) vpHydrate(i);
-    next.playbackRate = 1; prev.playbackRate = 1;
-    next.classList.add('on'); prev.classList.remove('on'); VP.active = i;
+  function vpCommitActive(i) {
+    const prev = vMaster(), next = VP.els[i];
+    if (!next || i === VP.active) return;
+    const t = prev ? prev.currentTime : 0;
+    next.playbackRate = 1; if (prev) prev.playbackRate = 1;
+    next.classList.add('on'); if (prev) prev.classList.remove('on');
+    VP.active = i; VP.pending = null;
     if (VP.graphReady && VP.gains[i]) fadeGains(VP.gains, i);
-    else { setAudible(VP, prev, false); setAudible(VP, next, true); }
-    const syncAndPlay = () => {
-      if (Math.abs((next.currentTime || 0) - t) > 0.04) { try { next.currentTime = t; } catch {} }
-      if (VP.playing && next.paused) next.play().catch(() => {});
-    };
-    if (wasLazy && next.readyState < 1) next.addEventListener('loadedmetadata', syncAndPlay, { once: true });
-    else if (!VP.playing && Math.abs(next.currentTime - t) > 0.02) { try { next.currentTime = t; } catch {} }
-    else if (VP.playing && Math.abs(next.currentTime - t) > 0.25) { try { next.currentTime = t; } catch {} }
-    if (VP.playing && !wasLazy && next.paused) next.play().catch(() => {});
+    else { if (prev) setAudible(VP, prev, false); setAudible(VP, next, true); }
+    if (Math.abs((next.currentTime || 0) - t) > (VP.playing ? 0.12 : 0.02)) { try { next.currentTime = t; } catch {} }
+    if (VP.playing && next.paused) next.play().catch(() => {});
     segPick($('vSeg'), $('vSeg').querySelector(`[data-i="${i}"]`)); vpPill();
   }
-  bindSegInstant($('vSeg'), vpSetActive);
+  function vpSetActive(i) {
+    if ((i === VP.active && VP.pending == null) || !VP.els[i]) return;
+    unlockWebAudio(VP);
+    const next = VP.els[i], wasLazy = !!next.dataset.lazy;
+    if (wasLazy) vpHydrate(i);
+    if (!wasLazy && next.readyState >= 2) { vpCommitActive(i); return; }
+    VP.pending = i;
+    segPick($('vSeg'), $('vSeg').querySelector(`[data-i="${i}"]`));
+    if (VP.playing) { setAudible(VP, next, false); next.play().catch(() => {}); }
+    const finish = () => { if (VP.pending !== i || !VP.els[i]) return; vpCommitActive(i); };
+    if (next.readyState >= 2) finish();
+    else { next.addEventListener('canplay', finish, { once: true }); next.addEventListener('loadeddata', finish, { once: true }); }
+  }
+  bindSegInstant($('vSeg'), vpSetActive, i => !!(VP.els[i] && !VP.els[i].dataset.lazy && VP.els[i].readyState >= 2));
   $('vPlay').addEventListener('click', () => VP.playing ? vpPause() : vpPlay());
   const vScrub = $('vScrub');
   const scrubT = e => { const r = vScrub.getBoundingClientRect(), m = vMaster(), d = m && isFinite(m.duration) ? m.duration : 0; return Math.max(0, Math.min(d, (e.clientX - r.left) / r.width * d)); };
