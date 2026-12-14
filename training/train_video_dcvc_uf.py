@@ -94,6 +94,21 @@ def ensure_pretrained_dcvc_uf(model_structure: str = "htl") -> Path:
         return dst
 
 
+def _oklab_video_loss(x_hat: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+    """Exact differentiable Oklab perceptual color loss across video frames (locks hue & chroma!)."""
+    def _to_oklab(rgb: torch.Tensor) -> torch.Tensor:
+        lin = rgb.clamp(0.0, 1.0).pow(2.2)
+        r, g, b = lin[:, 0:1], lin[:, 1:2], lin[:, 2:3]
+        l = (0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b).clamp(min=1e-7).pow(1.0 / 3.0)
+        m = (0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b).clamp(min=1e-7).pow(1.0 / 3.0)
+        s = (0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b).clamp(min=1e-7).pow(1.0 / 3.0)
+        L = 0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s
+        a = 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s
+        bv = 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s
+        return torch.cat([L, a * 2.2, bv * 2.2], dim=1)
+    return F.l1_loss(_to_oklab(x_hat), _to_oklab(x))
+
+
 def _worst_patch_32_loss(x: torch.Tensor, x_hat: torch.Tensor, top_frac: float = 0.05) -> torch.Tensor:
     """Top-5% worst 32x32 patch Charbonnier + edge-gradient minimax loss."""
     diff = torch.sqrt((x - x_hat) ** 2 + 1e-6).mean(dim=1, keepdim=True)
@@ -395,8 +410,8 @@ def main() -> None:
             kf = seq[:, 0]
             chunk_frames = [seq[:, fi] for fi in range(1, 9)]
 
-            # Sample continuous QPs across our paused-frame calibrated range [34..60]
-            qp = torch.randint(34, 61, (bsz,), device=device, dtype=torch.long)
+            # Sample continuous QPs across ALL 3 Studio presets: MaxComp(28), Balanced(37), HighQual(48)..60!
+            qp = torch.randint(24, 61, (bsz,), device=device, dtype=torch.long)
             lam = all_lambdas[qp]
 
             optimizer.zero_grad(set_to_none=True)
@@ -425,15 +440,27 @@ def main() -> None:
                 # 3. Worst-Patch 32x32 detail minimax across ALL 8 frames (every paused frame 0..7 sharp!)
                 wp32_loss = sum(_worst_patch_32_loss(chunk_frames[fi], x_hat_list[fi]) for fi in range(8)) / 8.0
 
-                # 3b. Exact Global + Regional DC Color/Brightness & Edge Lock across ALL 8 frames!
-                # Eliminates dark-shadow lift, chroma tint, and P-frame softening on every paused frame!
+                # 3b. Exact Global + Regional DC Color/Brightness, Temporal Anti-Pump, Oklab, Luma & Chroma-Edge Lock!
+                # Eliminates dark-shadow lift, brightness pumping across frames, chroma tint, and P-frame softening!
                 o_all = torch.cat(chunk_frames, dim=0).float()
                 r_all = torch.cat(x_hat_list, dim=0).float()
                 d_all = r_all - o_all
                 dc_vid_loss = d_all.mean(dim=(2, 3)).abs().mean() + F.avg_pool2d(d_all, 32, 16).abs().mean()
+                # Temporal anti-pump lock: penalize frame-to-frame mean RGB/luma drift jumps inside the 8-frame chunk!
+                f_bias = torch.stack([(x_hat_list[fi].float() - chunk_frames[fi].float()).mean(dim=(2, 3)) for fi in range(8)], dim=1)
+                pump_vid_loss = (f_bias[:, 1:] - f_bias[:, :-1]).abs().mean() + f_bias[:, 0].abs().mean()
+                with torch.amp.autocast("cuda", enabled=False):
+                    oklab_vid_loss = _oklab_video_loss(r_all, o_all)
                 edge_vid_loss = (
                     (r_all[:, :, :, 1:] - r_all[:, :, :, :-1] - (o_all[:, :, :, 1:] - o_all[:, :, :, :-1])).abs().mean()
                     + (r_all[:, :, 1:, :] - r_all[:, :, :-1, :] - (o_all[:, :, 1:, :] - o_all[:, :, :-1, :])).abs().mean()
+                )
+                rg_o, by_o = o_all[:, 0:1] - o_all[:, 1:2], o_all[:, 2:3] - 0.5 * (o_all[:, 0:1] + o_all[:, 1:2])
+                rg_r, by_r = r_all[:, 0:1] - r_all[:, 1:2], r_all[:, 2:3] - 0.5 * (r_all[:, 0:1] + r_all[:, 1:2])
+                c_o, c_r = torch.cat([rg_o, by_o], dim=1), torch.cat([rg_r, by_r], dim=1)
+                chroma_edge_vid_loss = (
+                    (c_r[:, :, :, 1:] - c_r[:, :, :, :-1] - (c_o[:, :, :, 1:] - c_o[:, :, :, :-1])).abs().mean()
+                    + (c_r[:, :, 1:, :] - c_r[:, :, :-1, :] - (c_o[:, :, 1:, :] - c_o[:, :, :-1, :])).abs().mean()
                 )
 
                 # 4. Random Paused-Frame Human Artifact Judge (TOPIQ-FR-PIPAL on an even/in-between frame!)
@@ -453,7 +480,11 @@ def main() -> None:
                     f_r = F.normalize(qwen4_s2.extract_video_grid(r_8, allow_grad=True), dim=2)
                     s2_loss = (1.0 - (f_o * f_r).sum(dim=2)).mean()
 
-                loss = rd_loss + p_scale * (0.18 * cvvdp_loss + 1.40 * wp32_loss + 0.45 * pipal_loss + 0.40 * s2_loss + 3.20 * dc_vid_loss + 1.20 * edge_vid_loss)
+                loss = rd_loss + p_scale * (
+                    0.18 * cvvdp_loss + 1.40 * wp32_loss + 0.45 * pipal_loss + 0.40 * s2_loss
+                    + 4.00 * dc_vid_loss + 3.00 * pump_vid_loss + 2.50 * oklab_vid_loss
+                    + 1.60 * edge_vid_loss + 1.80 * chroma_edge_vid_loss
+                )
 
             if not torch.isfinite(loss).all():
                 optimizer.zero_grad(set_to_none=True)
