@@ -191,10 +191,10 @@ NARRATION = {
         "cancel": "Add left and right and divide by two. That's the mid. Subtract instead, and the centered note cancels out. Listen to the side alone.",
         "solo": "",
         "recover": "Add the side back for the left ear. Subtract it for the right. The stereo information survives this change of coordinates.",
-        "rlfq": "In the Omni Audio version four design, Open Moss Audio Tokenizer version two learns a native forty eight kilohertz stereo vocabulary at twelve point five steps per second across thirty two layers.",
-        "tokens": "Those thirty two layers make one stereo frame. Can we predict the next token from the past? A causal model turns every accurate guess into fewer bits.",
-        "audio_prior": "Our causal audio predictor starts from pretrained Moss T T S Nano weights, then predicts across time and codebook depth for zero-drift Rust R A N S.",
-        "joint": "Trained across broad open world stereo music, speech, meetings, and environmental sound, it shrinks studio forty eight kilohertz stereo to a few kilobits per second.",
+        "rlfq": "In Omni Audio version six, a forty eight kilohertz native stereo M D C T splits mid and side across twenty four human Bark bands, keeping exact phase up to thirteen point five kilohertz and exact residual air above.",
+        "tokens": "An encode-only Qwen Three Omni audio brain scores human masking across every time-frequency patch, allocating finer steps where ears are sensitive and shrinking masked frequencies.",
+        "audio_prior": "A tiny one point nine megabyte two-D ConvNeXt viewer restorer rebuilds full-band harmonics and stereo depth, packed bit-exact by four-by-four block-skip Rust R A N S.",
+        "joint": "Trained across two thousand eight hundred stereo music, speech, meeting, and soundscape clips with human-rated SongEval and MusicEval scores, it shrinks studio stereo to roughly thirty to forty five kilobits per second.",
         "video": "Now look at the lighthouse through a moving camera. When the tower slides to the right, a subtraction lights up both edges of every stripe.",
         "arrows": "Pick a point in the new frame. Where was it in the previous one? Give every point an arrow back to its source. That's motion context.",
         "warp": "Line up the old frame using that motion. Most of the stripes cancel. But a strip of sky just entered on the left. No motion vector can tell us what was outside the frame.",
@@ -203,7 +203,7 @@ NARRATION = {
         "feedback": "There's a catch. If I predict from my pristine original, and you predict from your reconstruction, the gap can grow with every frame.",
         "loop": "So the encoder feeds its own reconstruction back in. The two sides now start the next eight-frame chunk with the same picture and the same temporal memory.",
         "unroll": "During training, we balance quality equally across every single frame in the chunk, eliminating paused-frame blur while preserving temporal stability.",
-        "tracks": "That motion network learns from everyday real video clips. For a fresh starting frame we reuse Omni Image version four. Underneath runs Omni Audio version four.",
+        "tracks": "That motion network learns from everyday real video clips. For a fresh starting frame we reuse Omni Image version four. Underneath runs Omni Audio version six.",
     },
     4: {
         "target": "Remember how little it took to change an eight into a zero? If we average the error across the whole sky, we could almost miss it.",
@@ -1120,8 +1120,8 @@ class Chapter3(Chapter):
             trace = signal(1.93, y, 7.72, .46, a, IVORY)
             self.show(mathtex(expr, -4.06, y, 45, c), trace)
             self.go(m.Transform(trace, signal(1.93, y, 7.72, .46, b, c)))
-        self.takeaway("OmniAudio-V4   ·   native 48 kHz stereo tokenized directly at 12.5 Hz", MUTED, -2.54)
-        self.cue("rlfq", "MOSS-Audio-Tokenizer-v2   /   48 kHz Stereo")
+        self.takeaway("OmniAudio-V6.2   ·   native 48 kHz true stereo residual neural MDCT", MUTED, -2.54)
+        self.cue("rlfq", "48 kHz Mid/Side MDCT   /   24 Human Bark Bands")
         point = pos(-2.35, 1.02)
         self.show(dot(*point[:2], IVORY, .1), mono("target", -2.35, 1.54, 21, IVORY))
         self.at(.3)
@@ -1134,8 +1134,8 @@ class Chapter3(Chapter):
         self.at(.76)
         self.go(m.GrowArrow(arrow(*candidates[1][:2], *point[:2], AMBER)),
                 m.FadeIn(label("2   encode the error", 3.03, -.59, 30, AMBER)))
-        self.takeaway("32-layer Residual Finite-Scalar / RLFQ   ·   Apache 2.0", VIOLET, -2.64)
-        self.cue("tokens", "Predict the next stereo tokens")
+        self.takeaway("Exact phase 0–13.5 kHz   +   exact Bark residual air 13.5–24 kHz", VIOLET, -2.64)
+        self.cue("tokens", "Encode-only Qwen3-Omni psychoacoustic masking")
         stages = [m.VGroup() for _ in range(11)]
         outlines = m.VGroup()
         for q in range(9):
@@ -1145,30 +1145,30 @@ class Chapter3(Chapter):
                 s = schedule(q, t)
                 stages[s].add(box(x, y, .308, .308, SKY if q == 0 else VIOLET if q < 3 else AMBER,
                                   .5 + .43*((q*17+t*7)%11)/10, 0))
-        self.show(outlines, mono("time (12.5 Hz)  →", -2.88, -2.41, 20), label("V4 design", 3.32, 1.35, 32, SKY),
-                  mono("32 RLFQ layers · 48 kHz", 3.32, .66))
+        self.show(outlines, mono("time-frequency 4×4 blocks  →", -2.88, -2.41, 20), label("V6.2 design", 3.32, 1.35, 32, SKY),
+                  mono("24 Bark bands · 48 kHz stereo", 3.32, .66))
         focus = box(-2.88, -.19, .4, 3.41, IVORY, 0, 2)
         self.go(m.Create(focus))
         self.at(.45)
         self.go(m.FadeOut(focus))
         self.show(*stages[:5], sec=2.38, lag=.65)
         self.cue("audio_prior")
-        self.show(label("Causal Audio Predictor", 3.32, -.35, 29, VIOLET, 5.22),
-                  mono("Init: MOSS-TTS-Nano-100M", 3.32, -1.03))
+        self.show(label("1.88M 2D ConvNeXt Restorer", 3.32, -.35, 29, VIOLET, 5.22),
+                  mono("System 2: Qwen3-Omni (encode only)", 3.32, -1.03))
         self.at(.23)
         self.show(*stages[5:], sec=3.14, lag=.62)
         self.at(.67)
         self.show(ruler(3.32, -2.04, 4.9, .38), mathtex(r"-\log_2 p", 3.32, -2.84, 35, SKY))
-        self.cue("joint", "Shannon prediction = compression")
-        for i, (text, c) in enumerate(zip(("MOSS-v2", "32 RLFQ", "Causal LM"), (VIOLET, AMBER, SKY))):
+        self.cue("joint", "Perceptual masking + neural restoration")
+        for i, (text, c) in enumerate(zip(("MDCT+Bark", "Qwen3 S2", "2D U-Net"), (VIOLET, AMBER, SKY))):
             x = 3.95*(i-1)
             self.show(label(text, x, 1.22, 32, c), sec=.44)
             if i < 2:
                 self.go(m.GrowArrow(arrow(x+1.39, 1.22, x+2.52, 1.22)), sec=.29)
-        self.show(arrow(0, .8, 0, .25, AMBER), label("Zero-Drift Rust rANS", 0, -.15, 30))
+        self.show(arrow(0, .8, 0, .25, AMBER), label("4×4 Block-Skip Rust rANS", 0, -.15, 30))
         self.at(.5)
-        self.show(label("Native 48 kHz stereo   ·   ~2–3 kbps coded", 0, -1.53, 30, SKY))
-        self.takeaway("LibriSpeech   /   People's Speech   /   MUSDB18   /   FMA   /   AudioSet   /   FSD50K", MUTED, -2.58)
+        self.show(label("Native 48 kHz stereo   ·   ~25–45 kbps coded", 0, -1.53, 30, SKY))
+        self.takeaway("SongEval   /   MusicEval   /   MUSDB18-HQ   /   Jamendo   /   LibriSpeech   /   AudioSet", MUTED, -2.58)
 
     def playhead(self, solo=False):
         # One column per 2.5 ms of actual PCM. Both strikes use the same envelope.

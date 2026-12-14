@@ -66,7 +66,7 @@ All training, H100/G4 availability watching, and 2025–2026 human-judge verific
 - **Automated 0-CU/hr `H100` / `G4` Availability Watcher:** [`training/wait_for_colab_gpu.py`](training/wait_for_colab_gpu.py)
 - **Shared Open-World Data & DeepGazeIIE->Qwen4 Loaders:** [`training/datasets_open_world.py`](training/datasets_open_world.py)
 - **OmniImage-V4 (`DCVC-UF-Intra` + `Qwen4` Vision + `Sparse8x` + `ColorVideoVDP`/`DeepGazeIIE`/`TOPIQ-FR-PIPAL`):** [`training/train_image_v4_dcvc.py`](training/train_image_v4_dcvc.py)
-- **OmniAudio-V4 (`MOSS-Audio-Tokenizer-v2` 48 kHz Stereo + `OmniAudioPredictorV4` + Meta `Audiobox Aesthetics`):** [`training/train_audio_v4_moss.py`](training/train_audio_v4_moss.py)
+- **OmniAudio-V6.2 (48 kHz True Stereo Residual Neural MDCT + Encode-Only `Qwen3-Omni` Human Masking + `~1.9 MB` 2D ConvNeXt Restorer + `SongEval` / `MusicEval` / `ODAQ`):** [`training/train_audio_v6_mdct.py`](training/train_audio_v6_mdct.py)
 - **OmniVideo-V4 (`DCVC-UF HT-L` `120.54M` + Equal Paused-Frame Fix + `Qwen4` 3D Vision + `ColorVideoVDP`):** [`training/train_video_dcvc_uf.py`](training/train_video_dcvc_uf.py)
 - **2025–2026 Unified Human Perceptual Judge Toolkit (`ColorVideoVDP`, `DeQA-Score`, `VisualQuality-R1`, `TOPIQ-FR-PIPAL`, `Audiobox Aesthetics`, `ODAQ`, `FineVQ`):** [`benchmarks/human_judges_2026.py`](benchmarks/human_judges_2026.py)
 - **2,500+ File Zero-Shot Multi-Modal Audit + `Qwen4` Perceptual Critic:** [`benchmarks/stress_audit_1000_colab.py`](benchmarks/stress_audit_1000_colab.py), [`benchmarks/qwen3vl_critic.py`](benchmarks/qwen3vl_critic.py)
