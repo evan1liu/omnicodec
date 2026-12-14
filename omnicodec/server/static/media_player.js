@@ -88,8 +88,12 @@ window.createOmniMediaPlayers = function createOmniMediaPlayers({ $, esc, fmtB, 
     });
     renderTrackSeg($('aSeg'), $('aSingle'), tracks, 0); apUI(); apDraw();
     decodeTracksToWebAudio(tracks, () => seq === AP.seq, (bufs, trims) => {
-      AP.bufs = bufs; AP.trims = trims; AP.aDur = Math.min(...bufs.map(b => b.duration)); AP.peaks = peaksOf(bufs[0]);
-      const el = AP.els[AP.active], wasPlaying = el && !el.paused, t = el ? (el.currentTime || 0) : 0; AP.aReady = true;
+      const el = AP.els[AP.active], elDur = el && isFinite(el.duration) ? el.duration : 0;
+      const minBufDur = Math.min(...bufs.map(b => b.duration));
+      // Guard against Safari decodeAudioData truncating long files (which would cut audio & snap seeks back!)
+      if (elDur > 2 && minBufDur < elDur - 1.5) return;
+      AP.bufs = bufs; AP.trims = trims; AP.aDur = minBufDur; AP.peaks = peaksOf(bufs[0]);
+      const wasPlaying = el && !el.paused, t = el ? (el.currentTime || 0) : 0; AP.aReady = true;
       // Never pause <audio> into a suspended Safari AudioContext — only hand off when ctx is live!
       if (wasPlaying && sharedCtx && sharedCtx.state === 'running') {
         AP.els.forEach(e => e.pause()); AP.usingWA = startAudioNodes(AP, t, apOnEnd); AP.playing = AP.usingWA; apUI(); apLoop();
@@ -156,7 +160,7 @@ window.createOmniMediaPlayers = function createOmniMediaPlayers({ $, esc, fmtB, 
   /* ===================== VIDEO PLAYER (VP) ===================== */
   /* Uses live MediaElementAudioSourceNode + 3 ms GainNode crossfade (ZERO double-download of MP4,
      ZERO decodeAudioData 20-30s cutoff/silence, instant <4 ms A/B audio+video switching for ANY length!) */
-  const VP = { tracks: [], els: [], mSrcs: [], gains: [], graphReady: false, active: 0, playing: false, seq: 0, raf: 0, scrub: null, objUrls: [] };
+  const VP = { tracks: [], els: [], mSrcs: [], gains: [], graphReady: false, active: 0, playing: false, seq: 0, raf: 0, scrub: null, seekTarget: null, objUrls: [] };
   const vMaster = () => VP.els[VP.active];
   const vpPill = () => { const t = VP.tracks[VP.active]; $('vPill').innerHTML = t ? `${esc(t.label)}<span class="sz">${fmtB(t.bytes)}</span>` : ''; $('vPill').classList.toggle('omni', !!(t && t.omni)); };
   const vpUI = () => { $('vPlay').innerHTML = VP.playing ? ICON_PAUSE : ICON_PLAY; $('vPlay').setAttribute('aria-label', VP.playing ? 'Pause' : 'Play'); };
@@ -193,6 +197,7 @@ window.createOmniMediaPlayers = function createOmniMediaPlayers({ $, esc, fmtB, 
       if (i === 0) v.classList.add('on');
       const onReady = () => { if (i === 0 && v.videoWidth && v.videoHeight) vBox.style.aspectRatio = `${v.videoWidth} / ${v.videoHeight}`; vpTick(); };
       v.addEventListener('loadedmetadata', onReady); v.addEventListener('durationchange', vpTick); v.addEventListener('canplay', onReady);
+      v.addEventListener('seeked', () => { if (v === vMaster()) { VP.seekTarget = null; vpTick(); } });
       v.addEventListener('ended', () => { if (v === vMaster()) vpPause(); });
       v.addEventListener('error', () => { if (t.fallbackUrl && v.src !== t.fallbackUrl) { v.src = t.fallbackUrl; v.load(); return; } const b = $('vSeg').querySelector(`[data-i="${i}"]`); if (b) { b.disabled = true; b.title = "This format can't play in your browser"; } });
       vBox.appendChild(v); try { v.load(); } catch {} return v;
@@ -205,31 +210,32 @@ window.createOmniMediaPlayers = function createOmniMediaPlayers({ $, esc, fmtB, 
     VP.gains.forEach(g => { try { g.disconnect(); } catch {} });
     VP.els.forEach(v => { v.pause(); v.removeAttribute('src'); try { v.load(); } catch {} v.remove(); });
     VP.objUrls.forEach(u => { try { URL.revokeObjectURL(u); } catch {} });
-    Object.assign(VP, { els: [], tracks: [], objUrls: [], mSrcs: [], gains: [], graphReady: false, playing: false, scrub: null }); vBox.style.aspectRatio = '';
+    Object.assign(VP, { els: [], tracks: [], objUrls: [], mSrcs: [], gains: [], graphReady: false, playing: false, scrub: null, seekTarget: null }); vBox.style.aspectRatio = '';
   }
   function vpPlay() {
     const m = vMaster(); if (!m) return;
     unlockVpWebAudio();
     if (m.ended || (m.duration && m.currentTime >= m.duration - 0.05)) VP.els.forEach(v => { try { v.currentTime = 0; } catch {} });
-    VP.playing = true; vpUI(); const t0 = m.currentTime;
+    VP.playing = true; vpUI(); const t0 = VP.seekTarget != null ? VP.seekTarget : m.currentTime;
     VP.els.forEach(v => { v.playbackRate = 1; if (v !== m && Math.abs(v.currentTime - t0) > 0.04) { try { v.currentTime = t0; } catch {} } vpSetAudible(v, v === m); });
     if (VP.graphReady) fadeGains(VP.gains, VP.active);
     Promise.allSettled(VP.els.map(v => v.play())); cancelAnimationFrame(VP.raf); VP.raf = requestAnimationFrame(vpTick);
   }
   function vpPause() {
-    const m = vMaster(), t = m ? m.currentTime : 0;
+    const m = vMaster(), t = VP.seekTarget != null ? VP.seekTarget : (m ? m.currentTime : 0);
     VP.playing = false;
     VP.els.forEach(v => { v.pause(); v.playbackRate = 1; vpSetAudible(v, v === m); if (Math.abs(v.currentTime - t) > 0.015) { try { v.currentTime = t; } catch {} } });
     vpUI(); vpTick();
   }
-  function vpSeek(t) { VP.els.forEach(v => { v.playbackRate = 1; try { v.currentTime = t; } catch {} }); vpTick(); }
+  function vpSeek(t) { VP.seekTarget = t; VP.els.forEach(v => { v.playbackRate = 1; try { v.currentTime = t; } catch {} }); vpTick(); }
   function vpTick() {
     const m = vMaster(), dur = m && isFinite(m.duration) ? m.duration : 0;
-    const clk = m ? m.currentTime : 0, cur = VP.scrub != null ? VP.scrub : clk;
-    if (m && VP.playing) {
+    if (VP.seekTarget != null && m && !m.seeking && Math.abs(m.currentTime - VP.seekTarget) < 0.35) VP.seekTarget = null;
+    const clk = m ? m.currentTime : 0, cur = VP.scrub != null ? VP.scrub : (VP.seekTarget != null && m && m.seeking ? VP.seekTarget : clk);
+    if (m && VP.playing && !m.seeking) {
       if (m.playbackRate !== 1) m.playbackRate = 1;
       VP.els.forEach(v => {
-        if (v === m) return;
+        if (v === m || v.seeking) return;
         const d = clk - v.currentTime;
         if (Math.abs(d) > 0.25) { v.playbackRate = 1; try { v.currentTime = clk; } catch {} }
         else if (Math.abs(d) > 0.010) v.playbackRate = Math.max(0.90, Math.min(1.10, 1 + d * 3.0));
