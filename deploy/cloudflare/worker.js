@@ -54,6 +54,12 @@ export default {
       return new Response("Not Found", { status: 404 });
     }
 
+    // Serve /static/{studio.css,media_player.js} from ASSETS root directory
+    if (url.pathname.startsWith("/static/")) {
+      const assetUrl = new URL(url.pathname.slice("/static".length), url.origin);
+      return env.ASSETS.fetch(new Request(assetUrl, request));
+    }
+
     // Serve the Web Studio UI assets directly from Cloudflare Edge
     return env.ASSETS.fetch(request);
   },
