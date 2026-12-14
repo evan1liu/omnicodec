@@ -310,13 +310,23 @@ def train_omni_image_v4(
                 gx_b, gy_b = _edge_grad(x_hat.float())
                 loss_edge = (torch.abs(gx_a - gx_b).mean() + torch.abs(gy_a - gy_b).mean())
 
-                # 1b. Exact Global + Regional DC Color/Brightness Lock & Differentiable Oklab Loss!
-                # Eliminates sky tint shifts, washed-out/brightened paper, and dark-shadow lifts!
+                # 1b. Exact Global + Regional DC Color/Brightness Lock, Oklab Color, Chroma-Edge & Smooth Anti-Banding!
+                # Eliminates sky tint shifts, washed-out/brightened paper, chroma-edge bleed, and smooth-gradient banding!
                 diff_f = x_hat.float() - x.float()
                 loss_dc_global = diff_f.mean(dim=(2, 3)).abs().mean()
                 loss_dc_patch = F.avg_pool2d(diff_f, 32, 16).abs().mean() + F.avg_pool2d(diff_f, 64, 32).abs().mean()
                 with torch.amp.autocast("cuda", enabled=False):
                     loss_oklab = _oklab_color_loss(x_hat.float(), x.float())
+                # Chroma-edge lock: keep R-G and B-Y opponent chroma edges razor-sharp (zero chroma bleed!)
+                rg_o, by_o = x.float()[:, 0:1] - x.float()[:, 1:2], x.float()[:, 2:3] - 0.5 * (x.float()[:, 0:1] + x.float()[:, 1:2])
+                rg_r, by_r = x_hat.float()[:, 0:1] - x_hat.float()[:, 1:2], x_hat.float()[:, 2:3] - 0.5 * (x_hat.float()[:, 0:1] + x_hat.float()[:, 1:2])
+                cgx_o, cgy_o = _edge_grad(torch.cat([rg_o, by_o], dim=1))
+                cgx_r, cgy_r = _edge_grad(torch.cat([rg_r, by_r], dim=1))
+                loss_chroma_edge = (cgx_o - cgx_r).abs().mean() + (cgy_o - cgy_r).abs().mean()
+                # Smooth-gradient anti-banding: penalize outlier pixel steps on low-gradient smooth areas!
+                g_mag = F.pad(gx_a.abs().mean(dim=1, keepdim=True), (0, 1, 0, 0)) + F.pad(gy_a.abs().mean(dim=1, keepdim=True), (0, 0, 0, 1))
+                smooth_mask = (g_mag < 0.03).float()
+                loss_smooth_band = ((diff_f.abs().mean(dim=1, keepdim=True) ** 2) * smooth_mask).sum() / (smooth_mask.sum() + 1e-4)
 
                 # 2. Top-5% Worst 32x32 Patch Minimax (protects tiny 8px text, eyes, hairlines!)
                 loss_w32 = _worst_patch_minimax_loss(x, x_hat, patch=32, top_frac=0.05)
@@ -362,11 +372,13 @@ def train_omni_image_v4(
                 bpp_8 = out["bpp_8"].mean()
                 loss_rate = lambda_rate * (bpp_16 + 1.35 * bpp_8)
 
-                # Total Perceptual Rate-Distortion Objective (with strict Color/Brightness/Oklab Lock!)
+                # Total Perceptual Rate-Distortion Objective (with strict Color/Brightness/Oklab/Chroma-Edge/Anti-Banding Lock!)
                 loss_dist = (
                     12.0 * loss_gaze_pix
                     + 6.0 * loss_unif_pix
                     + 6.0 * loss_edge
+                    + 10.0 * loss_chroma_edge
+                    + 180.0 * loss_smooth_band
                     + 12.0 * loss_w32
                     + 26.0 * loss_dc_global
                     + 20.0 * loss_dc_patch
