@@ -451,10 +451,12 @@ def main() -> None:
                 pump_vid_loss = (f_bias[:, 1:] - f_bias[:, :-1]).abs().mean() + f_bias[:, 0].abs().mean()
                 with torch.amp.autocast("cuda", enabled=False):
                     oklab_vid_loss = _oklab_video_loss(r_all, o_all)
-                edge_vid_loss = (
-                    (r_all[:, :, :, 1:] - r_all[:, :, :, :-1] - (o_all[:, :, :, 1:] - o_all[:, :, :, :-1])).abs().mean()
-                    + (r_all[:, :, 1:, :] - r_all[:, :, :-1, :] - (o_all[:, :, 1:, :] - o_all[:, :, :-1, :])).abs().mean()
-                )
+                per_f_edge = torch.stack([
+                    (x_hat_list[fi].float()[:, :, :, 1:] - x_hat_list[fi].float()[:, :, :, :-1] - (chunk_frames[fi].float()[:, :, :, 1:] - chunk_frames[fi].float()[:, :, :, :-1])).abs().mean()
+                    + (x_hat_list[fi].float()[:, :, 1:, :] - x_hat_list[fi].float()[:, :, :-1, :] - (chunk_frames[fi].float()[:, :, 1:, :] - chunk_frames[fi].float()[:, :, :-1, :])).abs().mean()
+                    for fi in range(8)
+                ])
+                edge_vid_loss = per_f_edge.mean() + 0.85 * per_f_edge.max()
                 rg_o, by_o = o_all[:, 0:1] - o_all[:, 1:2], o_all[:, 2:3] - 0.5 * (o_all[:, 0:1] + o_all[:, 1:2])
                 rg_r, by_r = r_all[:, 0:1] - r_all[:, 1:2], r_all[:, 2:3] - 0.5 * (r_all[:, 0:1] + r_all[:, 1:2])
                 c_o, c_r = torch.cat([rg_o, by_o], dim=1), torch.cat([rg_r, by_r], dim=1)
