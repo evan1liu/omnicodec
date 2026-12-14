@@ -216,16 +216,18 @@ def _make_adv_images(tmp: Path) -> list[tuple[str, Path]]:
     return [(nm, (tmp / f"{nm}.png")) for nm, arr in [("adv_sky_gradient", sky), ("adv_paper_lines", paper), ("adv_dark_saturated", dark)] if Image.fromarray(arr).save(tmp / f"{nm}.png") is None]
 
 
-def run_all_qc(quality: int = 55, out_json: Path | None = None) -> dict[str, Any]:
+def run_all_qc(quality: int = 32, out_json: Path | None = None, modality: str = "all") -> dict[str, Any]:
     t0 = time.perf_counter(); rep: dict[str, Any] = {"quality": quality, "images": [], "audio": [], "video": []}
+    mods = {"image", "audio", "video"} if modality == "all" else {modality}
     with tempfile.TemporaryDirectory(prefix="omni_qc_") as td:
         tmp = Path(td)
-        imgs = _make_adv_images(tmp) + [(p.name, p) for p in sorted(Path("demo_stocks/images").glob("*")) if p.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp")]
-        for p in sorted(Path("/tmp/omnicodec_studio").glob("*/*")):
-            if p.suffix.lower() in (".png", ".jpg", ".jpeg") and not any(k in p.name for k in ("decoded", "orig", "preview")):
-                imgs.append((f"studio/{p.name[:22]}", p))
-                if len(imgs) >= 14: break
-        print(f"\n=== IMAGES FORENSIC QC (q={quality}) ===", flush=True)
+        imgs = (_make_adv_images(tmp) + [(p.name, p) for p in sorted(Path("demo_stocks/images").glob("*")) if p.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp")]) if "image" in mods else []
+        if "image" in mods:
+            for p in sorted(Path("/tmp/omnicodec_studio").glob("*/*")):
+                if p.suffix.lower() in (".png", ".jpg", ".jpeg") and not any(k in p.name for k in ("decoded", "orig", "preview")):
+                    imgs.append((f"studio/{p.name[:22]}", p))
+                    if len(imgs) >= 14: break
+            print(f"\n=== IMAGES FORENSIC QC (q={quality}) ===", flush=True)
         for nm, p in imgs[:14]:
             try:
                 op, dp = tmp / f"i_{len(rep['images'])}.omni", tmp / f"i_{len(rep['images'])}.png"
@@ -235,10 +237,10 @@ def run_all_qc(quality: int = 55, out_json: Path | None = None) -> dict[str, Any
                 print(f"[{'PASS' if sc['passed'] else 'FAIL'}] {nm:<26} {sc['ratio']:5.2f}x | PSNR={sc['psnr_db']:5.2f} w64={sc['w64_psnr_db']:4.1f} | dE={sc['mean_de2000']:.2f} w64dE={sc['w64_de2000']:.2f} | luma={sc['luma_bias_255']:+.2f} brt={sc['bright_bias_255']:+.2f} edge={sc['edge_ret']:.3f} | {sc['fails']}", flush=True)
             except Exception as e: print(f"[ERR ] {nm}: {e}", flush=True)
 
-        auds = [(p.name, p) for p in sorted(Path("demo_stocks/audio").glob("*.wav"))]
+        auds = [(p.name, p) for p in sorted(Path("demo_stocks/audio").glob("*.wav"))] if "audio" in mods else []
         hw = Path("/tmp/omnicodec_studio/3a01fe1f053d/hub_orig_10s.wav")
-        if hw.exists(): auds.append(("hub_orig_10s.wav", hw))
-        print(f"\n=== AUDIO SLICED FORENSIC QC (q={quality}) ===", flush=True)
+        if "audio" in mods and hw.exists(): auds.append(("hub_orig_10s.wav", hw))
+        if "audio" in mods: print(f"\n=== AUDIO SLICED FORENSIC QC (q={quality}) ===", flush=True)
         for nm, p in auds[:10]:
             try:
                 a, sr = sf.read(str(p), dtype="float32")
@@ -255,16 +257,17 @@ def run_all_qc(quality: int = 55, out_json: Path | None = None) -> dict[str, Any
             except Exception as e: print(f"[ERR ] {nm}: {e}", flush=True)
 
         vids = []
-        for root in ("demo_stocks/video", "/workspace", "/tmp/omnicodec_studio"):
-            rp = Path(root)
-            if not rp.exists(): continue
-            for ext in ("*.mp4", "*.mov"):
-                for p in sorted(rp.rglob(ext)):
-                    if p.stat().st_size > 150_000 and not any(k in p.name for k in ("decoded", "preview")) and not any(x[0][:12] == p.name[:12] for x in vids):
-                        vids.append((p.name, p))
+        if "video" in mods:
+            for root in ("demo_stocks/video", "/workspace", "/tmp/omnicodec_studio"):
+                rp = Path(root)
+                if not rp.exists(): continue
+                for ext in ("*.mp4", "*.mov"):
+                    for p in sorted(rp.rglob(ext)):
+                        if p.stat().st_size > 150_000 and not any(k in p.name for k in ("decoded", "preview")) and not any(x[0][:12] == p.name[:12] for x in vids):
+                            vids.append((p.name, p))
+                        if len(vids) >= 6: break
                     if len(vids) >= 6: break
-                if len(vids) >= 6: break
-        print(f"\n=== VIDEO FRAME-BY-FRAME FORENSIC QC (q={quality}) ===", flush=True)
+            print(f"\n=== VIDEO FRAME-BY-FRAME FORENSIC QC (q={quality}) ===", flush=True)
         for nm, p in vids[:6]:
             try:
                 cp, op, dp = tmp / f"v_{len(rep['video'])}.mp4", tmp / f"v_{len(rep['video'])}.omni", tmp / f"v_{len(rep['video'])}_d.mp4"
@@ -282,5 +285,5 @@ def run_all_qc(quality: int = 55, out_json: Path | None = None) -> dict[str, Any
 
 
 if __name__ == "__main__":
-    ap = argparse.ArgumentParser(); ap.add_argument("--quality", type=int, default=55); ap.add_argument("--out", type=str, default="benchmark_results/forensic_qc_live.json"); args = ap.parse_args()
-    run_all_qc(quality=args.quality, out_json=Path(args.out))
+    ap = argparse.ArgumentParser(); ap.add_argument("--quality", type=int, default=32); ap.add_argument("--modality", type=str, default="all"); ap.add_argument("--out", type=str, default="benchmark_results/forensic_qc_live.json"); args = ap.parse_args()
+    run_all_qc(quality=args.quality, out_json=Path(args.out), modality=args.modality)
