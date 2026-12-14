@@ -325,7 +325,7 @@ def test_studio_and_dashboard_html_js_syntax() -> None:
     assert 'src="/static/media_player.js"' in studio_html
     assert "v.preload = 'auto'" in player_js
     assert "t + 0.003" in player_js and "alignAudioLag" in player_js and "pointerdown" in player_js
-    assert "v.playbackRate = Math.max(0.85, Math.min(1.15" in player_js
+    assert "v.playbackRate = Math.max(0.90, Math.min(1.10" in player_js
     # Guard against local-proxy XHR loopback poisoning real cloud upload progress (instant 32.2/32.2 MB @ 99% bug)
     assert "onUpload(loaded, total) { if (st.upReal || st.isLP) return;" in studio_html
     assert "if (!st.upReal) { st.upLoaded = 0; st.maxPct.upload = 0; }" in studio_html
@@ -346,6 +346,10 @@ def test_async_job_disk_recovery_and_active_jobs_endpoint(tmp_path, monkeypatch)
     assert client.get("/api/active_jobs").json() == {"active": 0}
     r_js = client.get("/static/media_player.js")
     assert r_js.status_code == 200 and "createOmniMediaPlayers" in r_js.text
+    # Regression guard: video player must NEVER re-download/decodeAudioData full MP4s (causes 20-30s Safari audio cutoff!)
+    vp_sec = r_js.text.split("/* ===================== VIDEO PLAYER (VP)")[1]
+    assert "decodeTracksToWebAudio" not in vp_sec and "createMediaElementSource" in vp_sec
+    assert "sharedCtx.state === 'running'" in r_js.text
 
     jid = "abc123456789"
     jdir = tmp_path / jid
