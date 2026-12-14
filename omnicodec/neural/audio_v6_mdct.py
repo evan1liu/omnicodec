@@ -28,7 +28,7 @@ from omnicodec.neural.audio_moss_v4 import AUDIO_V4_SAMPLE_RATE
 
 MDCT_N = 1024
 MDCT_HOP = 512  # 48000 / 512 = 93.75 Hz, 512 real spectral bins (46.875 Hz width)
-F_CODED = 352   # 0 .. 16,500 Hz exact-phase MDCT (352 = 88 * 4); 16.5..24 kHz neural Bark-guided air!
+F_CODED = 416   # 0 .. 19,500 Hz exact-phase MDCT (416 = 104 * 4); full-band crisp treble (zero muffling!)
 NUM_BARK_BANDS = 24
 NUM_QP = 64
 V6_MAX_SYM = 127
@@ -181,14 +181,14 @@ class OmniAudioV6Net(nn.Module):
         with torch.no_grad():
             self.dec_out.bias.copy_(torch.tensor([0.0, 0.0, -3.5, -3.8]))
 
-    def _compute_step_map(self, qp: torch.Tensor, env_full: torch.Tensor, s2_mult_24: torch.Tensor) -> torch.Tensor:
-        """Exact deterministic per-bin quantization step `(B, 2, F_CODED, T)` shared identically by encoder & decoder!"""
+    def _compute_step_map(self, qp: torch.Tensor, env_full: torch.Tensor, s2_mult_24: torch.Tensor, f_coded: int = F_CODED) -> torch.Tensor:
+        """Exact deterministic per-bin quantization step `(B, 2, f_coded, T)` shared identically by encoder & decoder!"""
         b_clamped = torch.cat([self.band_step[0:1].clamp(0.25, 1.25), self.band_step[1:2].clamp(0.25, 1.50)], dim=0)
         b_step = b_clamped.view(1, 2, NUM_BARK_BANDS, 1) * s2_mult_24  # (B, 2, 24, T/2)
-        b_full = _expand_bark_to_512(b_step, t_full=int(env_full.shape[-1]))[:, :, :F_CODED, :]
+        b_full = _expand_bark_to_512(b_step, t_full=int(env_full.shape[-1]))[:, :, :f_coded, :]
         q_s = self.qp_step[qp].clamp(0.08, 6.0).view(-1, 1, 1, 1)
         # Floor step gently at -88 dBFS (4e-5) so quiet speech pauses/tails NEVER drop out while true digital silence skips cleanly!
-        return (env_full[:, :, :F_CODED, :] * b_full * q_s).clamp(min=4.0e-5)
+        return (env_full[:, :, :f_coded, :] * b_full * q_s).clamp(min=4.0e-5)
 
     def encode_mdct(self, wav_b2n: torch.Tensor, qp: torch.Tensor, s2_seq: torch.Tensor | None = None) -> dict[str, torch.Tensor]:
         ms = torch.cat([0.5 * (wav_b2n[:, 0:1] + wav_b2n[:, 1:2]), 0.5 * (wav_b2n[:, 0:1] - wav_b2n[:, 1:2])], dim=1)
@@ -213,18 +213,18 @@ class OmniAudioV6Net(nn.Module):
         return {"q_cont": q_cont, "step_map": step_map, "env_idx": env_idx, "s2_idx": s2_idx, "spec_ms": spec_ms, "orig_len": torch.tensor(orig_len, device=wav_b2n.device)}
 
     def decode_mdct(self, q_hat: torch.Tensor, qp: torch.Tensor, env_idx: torch.Tensor, s2_idx: torch.Tensor, orig_len: int) -> tuple[torch.Tensor, torch.Tensor]:
-        t_full = int(env_idx.shape[-1]) * 4
+        t_full, fc = int(env_idx.shape[-1]) * 4, int(q_hat.shape[2])
         env_full, log_env_24 = reconstruct_bark_envelope(env_idx, t_full=t_full)
         s2_mult = self.step_lut[s2_idx.long()]
-        step_map = self._compute_step_map(qp, env_full, s2_mult)
+        step_map = self._compute_step_map(qp, env_full, s2_mult, f_coded=fc)
         dz = self.deadzone.clamp(0.0, 0.45)
         q_nz = (q_hat.abs() > 0.5).to(q_hat.dtype)
         spec_core = (q_hat + torch.sign(q_hat) * (0.45 * dz * q_nz)) * step_map
-        spec_hat = F.pad(spec_core, (0, 0, 0, MDCT_HOP - F_CODED), mode="constant", value=0.0)
+        spec_hat = F.pad(spec_core, (0, 0, 0, MDCT_HOP - fc), mode="constant", value=0.0)
 
         x_norm = torch.asinh(spec_hat / env_full)
         log_env_512 = _expand_bark_to_512(log_env_24, t_full=t_full)
-        nz_512 = F.pad(q_nz, (0, 0, 0, MDCT_HOP - F_CODED), mode="constant", value=0.0)
+        nz_512 = F.pad(q_nz, (0, 0, 0, MDCT_HOP - fc), mode="constant", value=0.0)
         h1 = self.dec_b1(F.gelu(self.dec_stem(torch.cat([x_norm, log_env_512, nz_512], dim=1))))
         h2 = self.dec_b2(F.gelu(self.dec_d1(h1)))
         out4 = self.dec_out(self.dec_b3(h1 + F.gelu(self.dec_u1(h2))))
