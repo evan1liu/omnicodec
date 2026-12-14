@@ -469,6 +469,53 @@ def test_audio_and_video_baselines_comparison_tables(tmp_path: Path) -> None:
     assert len(pks) == 160 and max(pks) == 1.0 and min(pks) >= 0.06
 
 
+def test_media_player_full_length_5min_audio_and_lazy_baselines_node_vm() -> None:
+    """Verify via Node VM that 5-minute Audio & Video A/B switching never drops sound at 10s and lazy-loads baselines."""
+    import shutil, subprocess
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not installed")
+    js_path = Path("omnicodec/server/static/media_player.js").resolve()
+    harness = f"""
+const fs = require('fs'), vm = require('vm');
+const mkEl = (id='') => ({{
+  id, dataset: {{}}, style: {{}}, innerHTML: '', classList: {{ _s: new Set(), add(c){{this._s.add(c)}}, remove(c){{this._s.delete(c)}}, toggle(c,v){{v?this._s.add(c):this._s.delete(c)}}, contains(c){{return this._s.has(c)}} }},
+  _ev: {{}}, addEventListener(k,f){{(this._ev[k]=this._ev[k]||[]).push(f)}}, emit(k,e){{(this._ev[k]||[]).forEach(f=>f(e||{{}}))}},
+  setAttribute(){{}}, appendChild(c){{(this._ch=this._ch||[]).push(c)}}, querySelector(s){{ const m=s.match(/data-i="(\\d+)"/); return m ? {{dataset:{{i:m[1]}}, classList:mkEl().classList}} : null; }},
+  querySelectorAll(){{return []}}, getBoundingClientRect(){{return {{width:400,height:80,left:0}}}}, getContext(){{return {{setTransform(){{}},clearRect(){{}},createLinearGradient(){{return {{addColorStop(){{}}}}}},beginPath(){{}},rect(){{}},fill(){{}},fillRect(){{}}}}}},
+  remove(){{}}, removeAttribute(){{}}, load(){{}}, pause(){{this.paused=true}}, play(){{this.paused=false; return Promise.resolve()}},
+  paused: true, muted: false, volume: 1, currentTime: 0, duration: 301, playbackRate: 1, readyState: 4, seeking: false, ended: false
+}});
+const els = {{}};
+const $ = id => els[id] || (els[id] = mkEl(id));
+const gains = [];
+class FakeCtx {{
+  constructor(){{ this.state='running'; this.currentTime=0; this.destination={{}}; }}
+  resume(){{ return Promise.resolve(); }}
+  createMediaElementSource(el){{ return {{el, connect(){{}}, disconnect(){{}}}}; }}
+  createGain(){{ const g={{gain:{{value:0, setValueAtTime(v){{this.value=v}}, cancelScheduledValues(){{}}, linearRampToValueAtTime(v){{this.value=v}}}}, connect(){{}}, disconnect(){{}}}}; gains.push(g); return g; }}
+}}
+const ctx = {{ window:{{AudioContext:FakeCtx, devicePixelRatio:1}}, document:{{createElement:()=>mkEl('video')}}, Audio:function(){{return mkEl('audio')}}, ResizeObserver:class{{observe(){{}}}}, requestAnimationFrame:()=>1, cancelAnimationFrame(){{}}, URL:{{revokeObjectURL(){{}}}} }};
+vm.runInNewContext(fs.readFileSync({str(js_path)!r}, 'utf8'), ctx);
+const mp = ctx.window.createOmniMediaPlayers({{ $, esc:s=>String(s), fmtB:String, fmtT:String, segPick(){{}}, ICON_PLAY:'P', ICON_PAUSE:'S' }});
+mp.apLoad([{{label:'Original',url:'/o.flac',bytes:4e6}}, {{label:'.omni',url:'/d.flac',bytes:1.8e6,omni:true}}, {{label:'MP3',url:'/m.mp3',bytes:6e6}}, {{label:'Opus',url:'/p.flac',bytes:3e6}}], Array(160).fill(0.5));
+if (mp.AP.els[0].dataset.lazy || mp.AP.els[1].dataset.lazy) throw new Error('primary tracks must not be lazy');
+if (!mp.AP.els[2].dataset.lazy || !mp.AP.els[3].dataset.lazy) throw new Error('MP3/Opus baselines must be lazy');
+mp.apPlay();
+mp.AP.els[0].currentTime = 15; mp.AP.els[1].currentTime = 15;
+if (!mp.AP.playing || mp.AP.els[0].paused || gains[0].gain.value !== 1) throw new Error('sound dropped after 10s!');
+mp.AP.els[0].currentTime = 240; mp.AP.els[1].currentTime = 240;
+$('aSeg').emit('pointerdown', {{button:0, preventDefault(){{}}, target:{{closest:()=>({{dataset:{{i:'1'}}, disabled:false}})}}}});
+if (mp.AP.active !== 1 || gains[1].gain.value !== 1 || gains[0].gain.value !== 0) throw new Error('instant A/B crossfade failed');
+$('aSeg').emit('pointerdown', {{button:0, preventDefault(){{}}, target:{{closest:()=>({{dataset:{{i:'2'}}, disabled:false}})}}}});
+if (mp.AP.els[2].dataset.lazy || mp.AP.els[2].src !== '/m.mp3' || gains[2].gain.value !== 1) throw new Error('lazy MP3 hydrate failed');
+console.log('NODE_VM_5MIN_AUDIO_OK');
+"""
+    res = subprocess.run([node, "-e", harness], capture_output=True, text=True)
+    assert res.returncode == 0 and "NODE_VM_5MIN_AUDIO_OK" in res.stdout, res.stderr
+
+
 
 
 
