@@ -1417,7 +1417,7 @@ vp.addEventListener('keydown', e => {
 /* =====================================================
    AUDIO & VIDEO — <4 ms sample-exact Web Audio + GPU frame-locked A/B players (media_player.js)
    ===================================================== */
-const { AP, VP, apLoad, apUnload, vpLoad, vpUnload } = window.createOmniMediaPlayers({ $, esc, fmtB, fmtT, segPick, ICON_PLAY, ICON_PAUSE });
+const { AP, VP, apLoad, apUnload, apPlay, apPause, apUI, apDraw, vpLoad, vpUnload, vpPlay, vpPause, vpUI } = window.createOmniMediaPlayers({ $, esc, fmtB, fmtT, segPick, ICON_PLAY, ICON_PAUSE });
 
 function renderAudio(d) {
   $('audView').classList.remove('hidden');

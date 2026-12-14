@@ -326,6 +326,14 @@ def test_studio_and_dashboard_html_js_syntax() -> None:
     assert "v.preload = 'auto'" in player_js
     assert "t + 0.003" in player_js and "alignAudioLag" in player_js and "pointerdown" in player_js
     assert "v.playbackRate = Math.max(0.90, Math.min(1.10" in player_js
+    # Ensure EVERY ap*/vp* player helper referenced in index.html is exported by media_player.js and destructured
+    used_syms = set(re.findall(r"\b(?:ap|vp)[A-Z]\w*\b", studio_html)) - {"vpStage"}
+    destr_m = re.search(r"const\s*\{([^}]+)\}\s*=\s*window\.createOmniMediaPlayers", studio_html)
+    assert destr_m, "Missing createOmniMediaPlayers destructuring in index.html"
+    destr_syms = {s.strip() for s in destr_m.group(1).split(",") if s.strip()}
+    assert used_syms <= destr_syms, f"Undefined media_player symbols in index.html: {used_syms - destr_syms}"
+    ret_m = re.search(r"return\s*\{([^}]+)\};", player_js)
+    assert ret_m and used_syms <= {s.strip() for s in ret_m.group(1).split(",") if s.strip()}
     # Guard against local-proxy XHR loopback poisoning real cloud upload progress (instant 32.2/32.2 MB @ 99% bug)
     assert "onUpload(loaded, total) { if (st.upReal || st.isLP) return;" in studio_html
     assert "if (!st.upReal) { st.upLoaded = 0; st.maxPct.upload = 0; }" in studio_html

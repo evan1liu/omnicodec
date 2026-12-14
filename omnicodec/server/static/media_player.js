@@ -263,5 +263,5 @@ window.createOmniMediaPlayers = function createOmniMediaPlayers({ $, esc, fmtB, 
   const scrubUp = e => { if (VP.scrub == null) return; const t = VP.scrub; VP.scrub = null; try { vScrub.releasePointerCapture(e.pointerId); } catch {} vpSeek(t); };
   vScrub.addEventListener('pointerup', scrubUp); vScrub.addEventListener('pointercancel', scrubUp);
 
-  return { AP, VP, apLoad, apUnload, vpLoad, vpUnload, renderTrackSeg };
+  return { AP, VP, apLoad, apUnload, apPlay, apPause, apUI, apDraw, vpLoad, vpUnload, vpPlay, vpPause, vpUI, renderTrackSeg };
 };
