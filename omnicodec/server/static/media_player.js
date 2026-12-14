@@ -7,19 +7,20 @@ window.createOmniMediaPlayers = function createOmniMediaPlayers({ $, esc, fmtB, 
   function fadeGains(gains, activeIdx) {
     const ctx = sharedCtx; if (!ctx || !gains.length) return;
     const t = ctx.currentTime;
-    gains.forEach((g, j) => { g.gain.cancelScheduledValues(t); g.gain.setValueAtTime(g.gain.value, t); g.gain.linearRampToValueAtTime(j === activeIdx ? 1 : 0, t + 0.003); });
+    gains.forEach((g, j) => { if (!g) return; g.gain.cancelScheduledValues(t); g.gain.setValueAtTime(g.gain.value, t); g.gain.linearRampToValueAtTime(j === activeIdx ? 1 : 0, t + 0.003); });
   }
   function stopAudioNodes(st) {
-    st.srcs.forEach(s => { try { s.onended = null; s.stop(); s.disconnect(); } catch {} });
-    st.gains.forEach(g => { try { g.disconnect(); } catch {} });
+    st.srcs.forEach(s => { if (!s) return; try { s.onended = null; s.stop(); s.disconnect(); } catch {} });
+    st.gains.forEach(g => { if (!g) return; try { g.disconnect(); } catch {} });
     st.srcs = []; st.gains = [];
   }
   function startAudioNodes(st, pos, onEnded) {
-    const ctx = sharedCtx; if (!st.aReady || !ctx || !st.bufs) return false;
+    const ctx = sharedCtx; if (!st.aReady || !ctx || !st.bufs || !st.bufs[st.active]) return false;
     if (ctx.state === 'suspended') ctx.resume().catch(() => {});
     stopAudioNodes(st);
     const p = Math.max(0, Math.min(Math.max(0, st.aDur - 0.02), pos)), t0 = ctx.currentTime + 0.008;
     st.bufs.forEach((buf, i) => {
+      if (!buf) { st.gains.push(null); st.srcs.push(null); return; }
       const g = ctx.createGain(); g.gain.setValueAtTime(i === st.active ? 1 : 0, ctx.currentTime); g.connect(ctx.destination);
       const s = ctx.createBufferSource(); s.buffer = buf; s.connect(g);
       const off = Math.max(0, p + (st.trims[i] || 0));
@@ -47,11 +48,23 @@ window.createOmniMediaPlayers = function createOmniMediaPlayers({ $, esc, fmtB, 
       return bestLag / 1000;
     } catch { return 0; }
   }
-  function decodeTracksToWebAudio(tracks, seqCheck, onReady) {
+  function decodeOneTrack(ctx, url) {
+    return fetch(url).then(r => { if (!r.ok) throw new Error('fetch'); return r.arrayBuffer(); })
+      .then(ab => new Promise((res, rej) => ctx.decodeAudioData(ab, res, rej)));
+  }
+  function decodeTracksToWebAudio(tracks, seqCheck, onReady, onExtra) {
     const ctx = audioCtx(); if (!ctx || tracks.length < 1) return;
-    Promise.all(tracks.map(t => fetch(t.url).then(r => { if (!r.ok) throw new Error('fetch'); return r.arrayBuffer(); })))
-      .then(abs => Promise.all(abs.map(ab => new Promise((res, rej) => ctx.decodeAudioData(ab, res, rej)))))
-      .then(bufs => { if (seqCheck()) onReady(bufs, bufs.map((b, i) => i ? alignAudioLag(bufs[0], b) : 0)); }).catch(() => {});
+    const primary = tracks.slice(0, Math.min(2, tracks.length));
+    Promise.all(primary.map(t => decodeOneTrack(ctx, t.url)))
+      .then(pBufs => {
+        if (!seqCheck()) return;
+        const bufs = new Array(tracks.length).fill(null), trims = new Array(tracks.length).fill(0);
+        pBufs.forEach((b, i) => { bufs[i] = b; trims[i] = i ? alignAudioLag(pBufs[0], b) : 0; });
+        onReady(bufs, trims);
+        for (let i = primary.length; i < tracks.length; i++) {
+          decodeOneTrack(ctx, tracks[i].url).then(b => { if (seqCheck() && onExtra) onExtra(i, b, alignAudioLag(pBufs[0], b)); }).catch(() => {});
+        }
+      }).catch(() => {});
   }
   function bindSegInstant(seg, onPick) {
     seg.addEventListener('pointerdown', e => { if (e.button) return; const b = e.target.closest('button[data-i]'); if (b && !b.disabled) { e.preventDefault(); onPick(+b.dataset.i); } });
@@ -81,7 +94,7 @@ window.createOmniMediaPlayers = function createOmniMediaPlayers({ $, esc, fmtB, 
   function apLoad(tracks) {
     apUnload(); const seq = ++AP.seq; AP.tracks = tracks; AP.active = 0;
     AP.els = tracks.map((t, i) => {
-      const a = new Audio(); a.preload = 'auto'; a.src = t.url; a.muted = i !== 0;
+      const a = new Audio(); a.preload = i < 2 ? 'auto' : 'metadata'; a.src = t.url; a.muted = i !== 0;
       a.addEventListener('loadedmetadata', apDraw);
       a.addEventListener('ended', () => { if (!AP.usingWA && a === AP.els[AP.active]) { apPause(); AP.aOff = 0; AP.els.forEach(e => { try { e.currentTime = 0; } catch {} }); apDraw(); } });
       audEls.appendChild(a); return a;
@@ -89,26 +102,30 @@ window.createOmniMediaPlayers = function createOmniMediaPlayers({ $, esc, fmtB, 
     renderTrackSeg($('aSeg'), $('aSingle'), tracks, 0); apUI(); apDraw();
     decodeTracksToWebAudio(tracks, () => seq === AP.seq, (bufs, trims) => {
       const el = AP.els[AP.active], elDur = el && isFinite(el.duration) ? el.duration : 0;
-      const minBufDur = Math.min(...bufs.map(b => b.duration));
-      // Guard against Safari decodeAudioData truncating long files (which would cut audio & snap seeks back!)
+      const loaded = bufs.filter(Boolean);
+      const minBufDur = Math.min(...loaded.map(b => b.duration));
       if (elDur > 2 && minBufDur < elDur - 1.5) return;
       AP.bufs = bufs; AP.trims = trims; AP.aDur = minBufDur; AP.peaks = peaksOf(bufs[0]);
       const wasPlaying = el && !el.paused, t = el ? (el.currentTime || 0) : 0; AP.aReady = true;
-      // Never pause <audio> into a suspended Safari AudioContext — only hand off when ctx is live!
-      if (wasPlaying && sharedCtx && sharedCtx.state === 'running') {
+      if (wasPlaying && sharedCtx && sharedCtx.state === 'running' && AP.bufs[AP.active]) {
         AP.els.forEach(e => e.pause()); AP.usingWA = startAudioNodes(AP, t, apOnEnd); AP.playing = AP.usingWA; apUI(); apLoop();
       } else if (!wasPlaying) AP.aOff = Math.min(AP.aDur, t);
       apDraw();
-    });
+    }, (idx, buf, trim) => { if (AP.bufs) { AP.bufs[idx] = buf; AP.trims[idx] = trim; } });
   }
   function apSetActive(i) {
     if (i === AP.active || !AP.els[i]) return;
     const prev = AP.active; AP.active = i; segPick($('aSeg'), $('aSeg').querySelector(`[data-i="${i}"]`));
-    if (AP.usingWA) { if (AP.playing) fadeGains(AP.gains, i); }
-    else {
+    if (AP.usingWA) {
+      if (AP.playing) {
+        if (AP.gains[i]) fadeGains(AP.gains, i);
+        else if (AP.bufs && AP.bufs[i]) startAudioNodes(AP, apTime(), apOnEnd);
+        else { const t = apTime(); stopAudioNodes(AP); AP.usingWA = false; const n = AP.els[i]; AP.els.forEach(e => { e.muted = e !== n; try { e.currentTime = t; } catch {} }); n.play().catch(() => {}); }
+      }
+    } else {
       const p = AP.els[prev], n = AP.els[i], t = p.currentTime || 0, was = !p.paused;
       const ctx = audioCtx();
-      if (was && AP.aReady && ctx) {
+      if (was && AP.aReady && AP.bufs && AP.bufs[i] && ctx) {
         if (ctx.state === 'suspended') ctx.resume().catch(() => {});
         if (ctx.state === 'running') { AP.els.forEach(e => e.pause()); AP.usingWA = startAudioNodes(AP, t, apOnEnd); apDraw(); return; }
       }
@@ -170,44 +187,55 @@ window.createOmniMediaPlayers = function createOmniMediaPlayers({ $, esc, fmtB, 
     try { v.volume = 0; } catch {}
     v.muted = v.volume > 0.001 || !VP.playing;
   }
+  const vpLiveEls = () => VP.els.filter(v => !v.dataset.lazy);
+  function vpAttachTrackAudio(i) {
+    const ctx = sharedCtx, v = VP.els[i];
+    if (!ctx || !v || v.dataset.lazy || VP.mSrcs[i]) return;
+    try {
+      const src = ctx.createMediaElementSource(v), g = ctx.createGain();
+      g.gain.setValueAtTime(i === VP.active ? 1 : 0, ctx.currentTime);
+      src.connect(g); g.connect(ctx.destination);
+      v.muted = false; try { v.volume = 1; } catch {}
+      VP.mSrcs[i] = src; VP.gains[i] = g;
+    } catch {}
+  }
   function attachVpWebAudio(seq) {
     if (VP.graphReady || seq !== VP.seq || VP.els.length < 2) return;
     const ctx = sharedCtx; if (!ctx) return;
-    try {
-      const mSrcs = [], gains = [];
-      VP.els.forEach((v, i) => {
-        const src = ctx.createMediaElementSource(v), g = ctx.createGain();
-        g.gain.setValueAtTime(i === VP.active ? 1 : 0, ctx.currentTime);
-        src.connect(g); g.connect(ctx.destination);
-        v.muted = false; try { v.volume = 1; } catch {}
-        mSrcs.push(src); gains.push(g);
-      });
-      VP.mSrcs = mSrcs; VP.gains = gains; VP.graphReady = true;
-    } catch {}
+    VP.mSrcs = new Array(VP.els.length).fill(null); VP.gains = new Array(VP.els.length).fill(null);
+    VP.els.forEach((v, i) => { if (!v.dataset.lazy) vpAttachTrackAudio(i); });
+    if (VP.mSrcs.some(Boolean)) VP.graphReady = true;
   }
   function unlockVpWebAudio() {
     const ctx = audioCtx(); if (!ctx) return;
     if (ctx.state !== 'running') ctx.resume().catch(() => {});
     if (!VP.graphReady && VP.els.length >= 2) attachVpWebAudio(VP.seq);
   }
+  function vpHydrate(i) {
+    const v = VP.els[i], t = VP.tracks[i];
+    if (!v || !t || !v.dataset.lazy) return;
+    delete v.dataset.lazy; v.preload = 'auto'; v.src = t.url; try { v.load(); } catch {}
+    if (VP.graphReady) vpAttachTrackAudio(i);
+  }
   function vpLoad(tracks) {
     vpUnload(); VP.seq++; VP.tracks = tracks; VP.active = 0;
     VP.els = tracks.map((t, i) => {
-      const v = document.createElement('video'); v.playsInline = true; v.preload = 'auto'; v.muted = i !== 0; v.src = t.url;
+      const v = document.createElement('video'); v.playsInline = true; v.muted = i !== 0;
+      if (i < 2) { v.preload = 'auto'; v.src = t.url; } else { v.preload = 'none'; v.dataset.lazy = '1'; }
       if (i === 0) v.classList.add('on');
       const onReady = () => { if (i === 0 && v.videoWidth && v.videoHeight) vBox.style.aspectRatio = `${v.videoWidth} / ${v.videoHeight}`; vpTick(); };
       v.addEventListener('loadedmetadata', onReady); v.addEventListener('durationchange', vpTick); v.addEventListener('canplay', onReady);
       v.addEventListener('seeked', () => { if (v === vMaster()) { VP.seekTarget = null; vpTick(); } });
       v.addEventListener('ended', () => { if (v === vMaster()) vpPause(); });
-      v.addEventListener('error', () => { if (t.fallbackUrl && v.src !== t.fallbackUrl) { v.src = t.fallbackUrl; v.load(); return; } const b = $('vSeg').querySelector(`[data-i="${i}"]`); if (b) { b.disabled = true; b.title = "This format can't play in your browser"; } });
-      vBox.appendChild(v); try { v.load(); } catch {} return v;
+      v.addEventListener('error', () => { if (v.dataset.lazy) return; if (t.fallbackUrl && v.src !== t.fallbackUrl) { v.src = t.fallbackUrl; v.load(); return; } const b = $('vSeg').querySelector(`[data-i="${i}"]`); if (b) { b.disabled = true; b.title = "This format can't play in your browser"; } });
+      vBox.appendChild(v); if (i < 2) { try { v.load(); } catch {} } return v;
     });
     renderTrackSeg($('vSeg'), $('vSingle'), tracks, 0); vpPill(); vpUI(); vpTick();
   }
   function vpUnload() {
     VP.seq++; cancelAnimationFrame(VP.raf); VP.raf = 0;
-    VP.mSrcs.forEach(s => { try { s.disconnect(); } catch {} });
-    VP.gains.forEach(g => { try { g.disconnect(); } catch {} });
+    VP.mSrcs.forEach(s => { if (!s) return; try { s.disconnect(); } catch {} });
+    VP.gains.forEach(g => { if (!g) return; try { g.disconnect(); } catch {} });
     VP.els.forEach(v => { v.pause(); v.removeAttribute('src'); try { v.load(); } catch {} v.remove(); });
     VP.objUrls.forEach(u => { try { URL.revokeObjectURL(u); } catch {} });
     Object.assign(VP, { els: [], tracks: [], objUrls: [], mSrcs: [], gains: [], graphReady: false, playing: false, scrub: null, seekTarget: null }); vBox.style.aspectRatio = '';
@@ -215,26 +243,27 @@ window.createOmniMediaPlayers = function createOmniMediaPlayers({ $, esc, fmtB, 
   function vpPlay() {
     const m = vMaster(); if (!m) return;
     unlockVpWebAudio();
-    if (m.ended || (m.duration && m.currentTime >= m.duration - 0.05)) VP.els.forEach(v => { try { v.currentTime = 0; } catch {} });
+    const live = vpLiveEls();
+    if (m.ended || (m.duration && m.currentTime >= m.duration - 0.05)) live.forEach(v => { try { v.currentTime = 0; } catch {} });
     VP.playing = true; vpUI(); const t0 = VP.seekTarget != null ? VP.seekTarget : m.currentTime;
-    VP.els.forEach(v => { v.playbackRate = 1; if (v !== m && Math.abs(v.currentTime - t0) > 0.04) { try { v.currentTime = t0; } catch {} } vpSetAudible(v, v === m); });
+    live.forEach(v => { v.playbackRate = 1; if (v !== m && Math.abs(v.currentTime - t0) > 0.04) { try { v.currentTime = t0; } catch {} } vpSetAudible(v, v === m); });
     if (VP.graphReady) fadeGains(VP.gains, VP.active);
-    Promise.allSettled(VP.els.map(v => v.play())); cancelAnimationFrame(VP.raf); VP.raf = requestAnimationFrame(vpTick);
+    Promise.allSettled(live.map(v => v.play())); cancelAnimationFrame(VP.raf); VP.raf = requestAnimationFrame(vpTick);
   }
   function vpPause() {
     const m = vMaster(), t = VP.seekTarget != null ? VP.seekTarget : (m ? m.currentTime : 0);
     VP.playing = false;
-    VP.els.forEach(v => { v.pause(); v.playbackRate = 1; vpSetAudible(v, v === m); if (Math.abs(v.currentTime - t) > 0.015) { try { v.currentTime = t; } catch {} } });
+    vpLiveEls().forEach(v => { v.pause(); v.playbackRate = 1; vpSetAudible(v, v === m); if (Math.abs(v.currentTime - t) > 0.015) { try { v.currentTime = t; } catch {} } });
     vpUI(); vpTick();
   }
-  function vpSeek(t) { VP.seekTarget = t; VP.els.forEach(v => { v.playbackRate = 1; try { v.currentTime = t; } catch {} }); vpTick(); }
+  function vpSeek(t) { VP.seekTarget = t; vpLiveEls().forEach(v => { v.playbackRate = 1; try { v.currentTime = t; } catch {} }); vpTick(); }
   function vpTick() {
     const m = vMaster(), dur = m && isFinite(m.duration) ? m.duration : 0;
     if (VP.seekTarget != null && m && !m.seeking && Math.abs(m.currentTime - VP.seekTarget) < 0.35) VP.seekTarget = null;
     const clk = m ? m.currentTime : 0, cur = VP.scrub != null ? VP.scrub : (VP.seekTarget != null && m && m.seeking ? VP.seekTarget : clk);
     if (m && VP.playing && !m.seeking) {
       if (m.playbackRate !== 1) m.playbackRate = 1;
-      VP.els.forEach(v => {
+      vpLiveEls().forEach(v => {
         if (v === m || v.seeking) return;
         const d = clk - v.currentTime;
         if (Math.abs(d) > 0.25) { v.playbackRate = 1; try { v.currentTime = clk; } catch {} }
@@ -250,14 +279,20 @@ window.createOmniMediaPlayers = function createOmniMediaPlayers({ $, esc, fmtB, 
   function vpSetActive(i) {
     if (i === VP.active || !VP.els[i]) return;
     unlockVpWebAudio();
-    const prev = vMaster(), next = VP.els[i], t = prev.currentTime;
+    const prev = vMaster(), next = VP.els[i], t = prev.currentTime, wasLazy = !!next.dataset.lazy;
+    if (wasLazy) vpHydrate(i);
     next.playbackRate = 1; prev.playbackRate = 1;
     next.classList.add('on'); prev.classList.remove('on'); VP.active = i;
-    if (VP.graphReady) fadeGains(VP.gains, i);
+    if (VP.graphReady && VP.gains[i]) fadeGains(VP.gains, i);
     else { vpSetAudible(prev, false); vpSetAudible(next, true); }
-    if (!VP.playing && Math.abs(next.currentTime - t) > 0.02) { try { next.currentTime = t; } catch {} }
+    const syncAndPlay = () => {
+      if (Math.abs((next.currentTime || 0) - t) > 0.04) { try { next.currentTime = t; } catch {} }
+      if (VP.playing && next.paused) next.play().catch(() => {});
+    };
+    if (wasLazy && next.readyState < 1) next.addEventListener('loadedmetadata', syncAndPlay, { once: true });
+    else if (!VP.playing && Math.abs(next.currentTime - t) > 0.02) { try { next.currentTime = t; } catch {} }
     else if (VP.playing && Math.abs(next.currentTime - t) > 0.25) { try { next.currentTime = t; } catch {} }
-    if (VP.playing && next.paused) next.play().catch(() => {});
+    if (VP.playing && !wasLazy && next.paused) next.play().catch(() => {});
     segPick($('vSeg'), $('vSeg').querySelector(`[data-i="${i}"]`)); vpPill();
   }
   bindSegInstant($('vSeg'), vpSetActive);

@@ -134,6 +134,16 @@
         <div id="audEls" hidden></div>
       </div>
       <div class="metrics" id="audStats"></div>
+      <details class="more hidden" id="audMore">
+        <summary><span>Detailed comparison</span><svg class="chev" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="m4 6 4 4 4-4"/></svg></summary>
+        <div style="overflow-x:auto">
+          <table><thead><tr><th>Measurement</th><th class="o">.omni</th><th id="audB1Th">MP3</th><th id="audB2Th">Opus</th></tr></thead><tbody id="audMt"></tbody></table>
+        </div>
+        <div class="sect" id="audBdSect">
+          <h4>What's inside the .omni file</h4>
+          <div class="bdbar" id="audBdbar"></div><div class="legend" id="audLegend"></div>
+        </div>
+      </details>
     </div>
 
     <!-- Video -->
@@ -154,6 +164,16 @@
         </div>
       </div>
       <div class="metrics" id="vidStats"></div>
+      <details class="more hidden" id="vidMore">
+        <summary><span>Detailed comparison</span><svg class="chev" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="m4 6 4 4 4-4"/></svg></summary>
+        <div style="overflow-x:auto">
+          <table><thead><tr><th>Measurement</th><th class="o">.omni</th><th id="vidB1Th">H.264</th><th id="vidB2Th">H.265</th></tr></thead><tbody id="vidMt"></tbody></table>
+        </div>
+        <div class="sect" id="vidBdSect">
+          <h4>What's inside the .omni file</h4>
+          <div class="bdbar" id="vidBdbar"></div><div class="legend" id="vidLegend"></div>
+        </div>
+      </details>
     </div>
 
     <!-- Restored image (.omni -> image) -->
@@ -470,7 +490,7 @@ function stemOf(name) {
 }
 function hideViews() {
   ['imgView', 'audView', 'vidView', 'decView'].forEach(id => $(id).classList.add('hidden'));
-  ['aCmpBtn', 'vCmpBtn'].forEach(id => $(id).classList.add('hidden'));
+  ['aCmpBtn', 'vCmpBtn', 'audMore', 'vidMore'].forEach(id => $(id).classList.add('hidden'));
   imgA.removeAttribute('src'); imgB.removeAttribute('src');
   if (S.imgOrigObjUrl) { try { URL.revokeObjectURL(S.imgOrigObjUrl); } catch {} S.imgOrigObjUrl = null; }
   apUnload(); vpUnload();
@@ -1071,20 +1091,31 @@ async function renderImage(d) {
   renderBreakdown(d.layer_breakdown || {});
 }
 
+const Q_NAME = q => ({ 32: 'Maximum Compression', 55: 'Balanced', 80: 'Highest Quality' })[Number(q)] || 'Automatic';
 const LAYER_COL = ['#ededef', '#6d8dff', '#fbbf24', '#8b7bff', '#fb7185', '#71717a', '#34d399', '#fb923c'];
 const humanLayer = k => ({
-  HEADER: 'File header', PHOTO_NEURAL_LATENT: 'Image data', PHOTO_BASE: 'Image data',
-  ROI_FACE: 'Protected faces', ROI_TEXT: 'Protected text', ROI_LPIPS: 'Protected fine details',
+  HEADER: 'File header', PHOTO_NEURAL_LATENT: 'Image data', PHOTO_BASE: 'Image data', BASE_SCAFFOLD: 'Compressed visual stream',
+  ROI_FACE: 'Protected faces', ROI_TEXT: 'Protected text', ROI_LPIPS: 'Protected fine details', ROI_PATCHES: 'Protected detail patches',
   QR_PATCH: 'Exact QR code', ALPHA_LOSSLESS: 'Transparency', ALPHA_MASK: 'Transparency',
   VECTOR_SVG: 'Vector shapes', PIXEL_ART_LOSSLESS: 'Exact pixel grid', UI_FOREGROUND: 'Sharp text layer',
   UI_BACKGROUND: 'Background layer', DETAIL_RESIDUAL: 'Fine-detail layer', SPARSE_DETAIL: 'Fine-detail layer',
+  AUDIO_TOKENS: 'Audio stream', VIDEO_BASE_STREAM: 'Video frames & motion', VIDEO_AUDIO_STREAM: 'Soundtrack',
+  VIDEO_BG_IMAGE: 'Background layer', VIDEO_MASK_STREAM: 'Motion masks', EXTRA_BLOB: 'Color & HDR metadata', SEMANTIC_HINT: 'Visual guide',
 })[String(k || '').toUpperCase()] || (s => s.charAt(0).toUpperCase() + s.slice(1))(String(k || '').replace(/_/g, ' ').toLowerCase());
-function renderBreakdown(lb) {
-  const ents = Object.entries(lb).filter(([, v]) => v > 0), tot = ents.reduce((s, [, v]) => s + v, 0) || 1;
-  $('bdSect').classList.toggle('hidden', !ents.length);
-  $('bdbar').innerHTML = ents.map(([k, v], i) => `<div title="${esc(humanLayer(k))}: ${fmtB(v)}" style="flex:${v};background:${LAYER_COL[i % LAYER_COL.length]}"></div>`).join('');
-  $('legend').innerHTML = ents.map(([k, v], i) =>
+function renderBreakdown(lb, sectId = 'bdSect', barId = 'bdbar', legId = 'legend') {
+  const ents = Object.entries(lb || {}).filter(([, v]) => v > 0), tot = ents.reduce((s, [, v]) => s + v, 0) || 1;
+  $(sectId).classList.toggle('hidden', !ents.length);
+  $(barId).innerHTML = ents.map(([k, v], i) => `<div title="${esc(humanLayer(k))}: ${fmtB(v)}" style="flex:${v};background:${LAYER_COL[i % LAYER_COL.length]}"></div>`).join('');
+  $(legId).innerHTML = ents.map(([k, v], i) =>
     `<span><i style="background:${LAYER_COL[i % LAYER_COL.length]}"></i>${esc(humanLayer(k))}<span class="num">${fmtB(v)} · ${(v / tot * 100).toFixed(1)}%</span></span>`).join('');
+}
+function renderCmpTable(tbodyId, rows, cols, modeVals) {
+  const body = rows.map(([lab, k, dir, f]) => {
+    const vals = cols.map(c => c ? c[k] : null), nums = vals.filter(v => typeof v === 'number');
+    const best = nums.length ? (dir === 'hi' ? Math.max(...nums) : Math.min(...nums)) : null;
+    return `<tr><td>${esc(lab)}</td>${vals.map(v => `<td class="${v === best && nums.length > 1 ? 'best' : ''}">${esc(f(v))}</td>`).join('')}</tr>`;
+  }).join('');
+  $(tbodyId).innerHTML = body + `<tr><td>Compression mode</td>${modeVals.map(v => `<td>${esc(v || '—')}</td>`).join('')}</tr>`;
 }
 
 function srcFor(kind) {
@@ -1230,6 +1261,20 @@ function renderAudio(d) {
   metrics($('audStats'), items);
   $('aNote').classList.toggle('hidden', !capped);
   $('aNote').textContent = capped ? 'Preview covers the first 60 seconds. Your .omni file contains the full recording.' : '';
+  const m = d.metrics || {}, mp3 = m.mp3 || {}, opus = m.opus || {};
+  $('audB1Th').textContent = mp3.setting ? 'MP3 · 192 kbps' : 'MP3';
+  $('audB2Th').textContent = opus.setting ? 'Opus · 96 kbps' : 'Opus';
+  renderCmpTable('audMt', [
+    ['File size (smaller is better)', 'compressed_bytes', 'lo', v => fmtB(v)],
+    ['Data rate (kilobits/sec, smaller is better)', 'bitrate_kbps', 'lo', v => v == null ? '—' : `${fx(v, 1)} kbps`],
+    ['Waveform accuracy (decibels, higher is closer)', 'si_sdr_db', 'hi', v => v == null ? '—' : `${fx(v, 1)} dB`],
+    ['Frequency accuracy (0 = identical)', 'log_spec_l1', 'lo', v => fx(v, 3)],
+    ['Size reduction (vs original)', 'ratio_vs_original', 'hi', v => v == null ? '—' : `${fx(v, 1)}×`],
+    ['Size reduction (vs uncompressed audio)', 'ratio_vs_wav', 'hi', v => v == null ? '—' : `${fx(v, 1)}×`],
+  ], [o, mp3, opus], [Q_NAME(d.quality ?? quality), mp3.setting || 'Standard (192 kbps)', opus.setting || 'Standard (96 kbps)']);
+  renderBreakdown(d.layer_breakdown || {}, 'audBdSect', 'audBdbar', 'audLegend');
+  $('audMore').open = false;
+  $('audMore').classList.remove('hidden');
   apLoad(tracks);
 }
 
@@ -1257,9 +1302,25 @@ function renderVideo(d) {
     ['Original size', fmtB(d.original_bytes)],
     ['.omni size', fmtB(d.omni_bytes), 1],
     ['Size reduction (vs original)', ratioTxt(d.compression_ratio), 1],
+    d.width && d.height ? ['Resolution', `${d.width} × ${d.height}`] : null,
+    d.duration_s ? ['Length', fmtT(d.duration_s)] : null,
     ['Compress time', fmtSec(d.encode_seconds)],
     ['Restore time', fmtSec(d.decode_seconds)],
   ]);
+  const m = d.metrics || {}, o = m.omni || {}, h4 = m.h264 || {}, h5 = m.h265 || {};
+  $('vidB1Th').textContent = 'H.264';
+  $('vidB2Th').textContent = 'H.265';
+  renderCmpTable('vidMt', [
+    ['File size (smaller is better)', 'compressed_bytes', 'lo', v => fmtB(v)],
+    ['Data rate (kilobits/sec, smaller is better)', 'bitrate_kbps', 'lo', v => v == null ? '—' : `${fx(v, 0)} kbps`],
+    ['Frame accuracy (decibels, higher is closer)', 'psnr_db', 'hi', v => v == null ? '—' : `${fx(v, 2)} dB`],
+    ['Structure match (0 to 1, higher is closer)', 'ssim', 'hi', v => fx(v, 4)],
+    ['Color difference (0 = identical)', 'color_delta_e', 'lo', v => fx(v, 2)],
+    ['Size reduction (vs original)', 'ratio_vs_original', 'hi', v => v == null ? '—' : `${fx(v, 1)}×`],
+  ], [o, h4, h5], [Q_NAME(d.quality ?? quality), h4.setting || 'Standard (CRF 23)', h5.setting || 'Standard (CRF 26)']);
+  renderBreakdown(d.layer_breakdown || {}, 'vidBdSect', 'vidBdbar', 'vidLegend');
+  $('vidMore').open = false;
+  $('vidMore').classList.remove('hidden');
   vpLoad(tracks);
   VP.objUrls.push(...localObjUrls);
 }
