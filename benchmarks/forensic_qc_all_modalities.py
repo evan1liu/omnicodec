@@ -142,7 +142,8 @@ def score_audio_forensic(o: np.ndarray, d: np.ndarray, sr: int = 48000) -> dict[
     w_sdr, w_side, w_sw, w_lufs, max_bdb = float(min(s1_sdr, default=30.0)), float(max(s1_side, default=0.0)), float(max((abs(x) for x in s1_sw), default=0.0)), float(max((abs(x) for x in s1_lufs), default=0.0)), max(abs(v) for v in b_worst.values())
     fails = [x for x in (
         f"w1s={w1_sc:.3f}@{w1_t:.1f}s" if w1_sc > 0.11 else "", f"w250={w250_sc:.3f}@{w250_t:.2f}s" if w250_sc > 0.15 else "",
-        f"wSDR={w_sdr:+.1f}dB" if w_sdr < 15.0 else "", f"band={max_bdb:.1f}dB({b_worst})" if max_bdb > 2.5 else "",
+        f"wSDR={w_sdr:+.1f}dB" if w_sdr < 15.0 else "", f"band={max_bdb:.1f}dB({b_worst})" if max_bdb > 1.8 else "",
+        f"muffled(harm={b_worst.get('harm',0):+.1f},air={b_worst.get('air',0):+.1f})" if (b_worst.get("harm", 0.0) < -1.2 or b_worst.get("air", 0.0) < -1.5) else "",
         f"side={w_side:.3f}" if w_side > 0.25 else "", f"width={w_sw:.1f}dB" if w_sw > 2.0 else "",
         f"lufs={w_lufs:.2f}dB" if w_lufs > 0.8 else "", f"trans={tr_ret:.2f}" if not (0.82 <= tr_ret <= 1.18) else "",
     ) if x]

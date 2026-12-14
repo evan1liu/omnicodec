@@ -183,7 +183,7 @@ class OmniAudioV6Net(nn.Module):
 
     def _compute_step_map(self, qp: torch.Tensor, env_full: torch.Tensor, s2_mult_24: torch.Tensor) -> torch.Tensor:
         """Exact deterministic per-bin quantization step `(B, 2, F_CODED, T)` shared identically by encoder & decoder!"""
-        b_clamped = torch.cat([self.band_step[0:1].clamp(0.25, 1.55), self.band_step[1:2].clamp(0.25, 2.20)], dim=0)
+        b_clamped = torch.cat([self.band_step[0:1].clamp(0.25, 1.25), self.band_step[1:2].clamp(0.25, 1.50)], dim=0)
         b_step = b_clamped.view(1, 2, NUM_BARK_BANDS, 1) * s2_mult_24  # (B, 2, 24, T/2)
         b_full = _expand_bark_to_512(b_step, t_full=int(env_full.shape[-1]))[:, :, :F_CODED, :]
         q_s = self.qp_step[qp].clamp(0.08, 6.0).view(-1, 1, 1, 1)

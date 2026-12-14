@@ -47,7 +47,7 @@ def _ensure_weights() -> None:
     models_dir = Path("models")
     if (
         (models_dir / "omni_image_v4_dcvc.pt").exists()
-        and (models_dir / "omni_audio_v5_hyper.pt").exists()
+        and (models_dir / "omni_audio_v6_mdct.pt").exists()
         and (models_dir / "omni_video_dcvc_uf.pt").exists()
     ):
         return
@@ -59,6 +59,7 @@ def _ensure_weights() -> None:
             local_dir=str(models_dir),
             allow_patterns=[
                 "omni_image_v4_dcvc*",
+                "omni_audio_v6_mdct*",
                 "omni_audio_v5_hyper*",
                 "omni_audio_v4_predictor*",
                 "omni_video_dcvc_uf*",

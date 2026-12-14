@@ -825,7 +825,7 @@ def decode_video_container(
                 if audio_fut is not None:
                     audio_wav_path = audio_fut.result()
                     audio_pool.shutdown(wait=True)
-                    mux_cmd += ["-i", str(audio_wav_path), "-c:a", "aac", "-b:a", "128k", "-shortest"]
+                    mux_cmd += ["-i", str(audio_wav_path), "-c:a", "aac", "-b:a", "320k", "-shortest"]
                 else:
                     audio_pool.shutdown(wait=True)
                 mux_cmd += [
@@ -846,7 +846,7 @@ def decode_video_container(
                         "ffmpeg", "-y", "-v", "error",
                         "-i", str(video_only_path),
                         "-i", str(audio_wav_path),
-                        "-c:v", "copy", "-c:a", "aac", "-b:a", "128k",
+                        "-c:v", "copy", "-c:a", "aac", "-b:a", "320k",
                         "-shortest", *(["-f", "mov"] if use_mov else []), "-movflags", "+faststart", str(out_path),
                     ],
                     check=True,
@@ -892,7 +892,7 @@ def decode_video_container(
                 str(ivf_path),
             ]
             if audio_wav_path:
-                cmd += ["-i", str(audio_wav_path), "-c:a", "aac", "-b:a", "128k"]
+                cmd += ["-i", str(audio_wav_path), "-c:a", "aac", "-b:a", "320k"]
             cm = extra.get("color_meta") or {}
             hdr_payload = unpack_video_hdr_payload(container.get_chunk(ChunkType.VIDEO_HDR_METADATA))
             if cm.get("is_hdr"):
@@ -927,7 +927,7 @@ def decode_video_container(
             "-i", "pipe:0",
         ]
         if audio_wav_path:
-            cmd += ["-i", str(audio_wav_path), "-c:a", "aac", "-b:a", "128k", "-shortest"]
+            cmd += ["-i", str(audio_wav_path), "-c:a", "aac", "-b:a", "320k", "-shortest"]
         cmd += [
             "-vf", "scale=in_range=full:out_range=tv:out_color_matrix=bt709:flags=accurate_rnd+full_chroma_int,format=yuv420p",
             "-c:v", "libx264", "-crf", "16", "-pix_fmt", "yuv420p", "-color_range", "tv",
@@ -1139,7 +1139,7 @@ def decode_video_gop_segment(
             "-i", "pipe:0",
         ]
         if audio_wav is not None and not inject_nals:
-            cmd += ["-i", str(audio_wav), "-c:a", "aac", "-b:a", "128k"]
+            cmd += ["-i", str(audio_wav), "-c:a", "aac", "-b:a", "320k"]
         cmd += _build_ffmpeg_video_out_args(cm, "", raw_hevc_inject=inject_nals, gop_len=len(frames_bytes))
         if inject_nals:
             cmd += ["-f", "hevc", str(seg_raw_h265)]
@@ -1162,7 +1162,7 @@ def decode_video_gop_segment(
             inject_hevc_hdr_nals(seg_raw_h265, seg_inj, hdr_payload, frame_offset=start_frame)
             mcmd = ["ffmpeg", "-y", "-v", "error", "-r", f"{fps:.6f}", "-i", str(seg_inj)]
             if audio_wav is not None:
-                mcmd += ["-i", str(audio_wav), "-c:a", "aac", "-b:a", "128k", "-shortest"]
+                mcmd += ["-i", str(audio_wav), "-c:a", "aac", "-b:a", "320k", "-shortest"]
             mcmd += ["-c:v", "copy", "-tag:v", "hvc1"]
             if fmt == "ts":
                 mcmd += ["-output_ts_offset", f"{t_start:.6f}", "-f", "mpegts", str(out_p)]

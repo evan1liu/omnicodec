@@ -76,8 +76,11 @@ def test_video_decoder_ffmpeg_never_crushes_preview_bitrate() -> None:
     assert ",format=" in vf_cpu and "accurate_rnd" in vf_cpu, f"Missing ,format= inside scale -vf (causes -1.94/255 range shift!): {vf_cpu}"
 
     import inspect
+    from pathlib import Path
     from omnicodec.codecs.video import encode_video_dcvc_uf
     assert inspect.signature(encode_video_dcvc_uf).parameters["max_dim"].default >= 3840
+    vsrc = (Path(__file__).resolve().parents[1] / "omnicodec" / "codecs" / "video.py").read_text(encoding="utf-8")
+    assert '"-b:a", "128k"' not in vsrc and '"-b:a", "320k"' in vsrc
 
     # Verify Forensic QC catches silent downscaling immediately!
     orig = _clean_img()
