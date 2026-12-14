@@ -926,19 +926,12 @@ async def api_compress_async(
             out_f.write(chunk)
             total_written += len(chunk)
 
-    return _launch_async_compress_job(
-        job_id=job_id,
-        job_dir=job_dir,
-        in_path=in_path,
-        omni_path=omni_path,
-        filename_saved=file.filename,
-        total_written=total_written,
-        quality=quality,
-        target_kb=target_kb,
-        route=route,
-        engine=engine,
-        prompt=prompt,
-    )
+    return _launch_async_compress_job(job_id=job_id, job_dir=job_dir, in_path=in_path, omni_path=omni_path, filename_saved=file.filename, total_written=total_written, quality=quality, target_kb=target_kb, route=route, engine=engine, prompt=prompt)
+
+
+@app.get("/api/active_jobs")
+def api_active_jobs() -> JSONResponse:
+    return JSONResponse({"active": sum(1 for v in _ASYNC_JOBS.values() if v.get("status") == "running")})
 
 
 @app.get("/api/job/{job_id}")
@@ -946,6 +939,14 @@ def api_job_status(job_id: str) -> JSONResponse:
     safe_job = Path(job_id).name
     st = _ASYNC_JOBS.get(safe_job)
     if st is None:
+        # Recover transparently from disk if the server restarted after job completion!
+        if safe_job.startswith("insp_") and len(safe_job.split("_")) >= 3:
+            ir = SESSION_DIR / safe_job.split("_")[1] / "inspect_result.json"
+            if ir.exists():
+                return JSONResponse({"job_id": safe_job, "status": "done", "pct": 100.0, "has_exact_pct": True, "estimated_seconds": 1.0, "message": "Done", "elapsed_seconds": 0.0, "result": json.loads(ir.read_text(encoding="utf-8")), "error": None})
+        mp = SESSION_DIR / safe_job / "meta.json"
+        if mp.exists():
+            return JSONResponse({"job_id": safe_job, "status": "done", "pct": 100.0, "has_exact_pct": True, "estimated_seconds": 1.0, "message": "Done", "elapsed_seconds": 0.0, "result": json.loads(mp.read_text(encoding="utf-8")).get("payload"), "error": None})
         raise HTTPException(status_code=404, detail="Compression job not found or server restarted")
     elapsed = round(max(0.0, time.time() - float(st.get("started_at", time.time()))), 1)
     return JSONResponse({"job_id": safe_job, "status": st["status"], "pct": st["pct"], "has_exact_pct": bool(st.get("has_exact_pct", False)), "estimated_seconds": float(st.get("estimated_seconds", 4.0)), "message": st["message"], "elapsed_seconds": elapsed, "result": st["result"], "error": st["error"]})
@@ -985,17 +986,17 @@ async def api_inspect_async(job_id: str, request: Request) -> JSONResponse:
 
     insp_id = f"insp_{safe_job}_{uuid.uuid4().hex[:6]}"
     est_s = max(2.0, float(payload.get("encode_seconds", 4.0)) * 0.75)
+    cached_ir = job_dir / "inspect_result.json"
+    if cached_ir.exists():
+        _ASYNC_JOBS[insp_id] = {"status": "done", "pct": 100.0, "has_exact_pct": True, "estimated_seconds": 0.5, "message": "Done", "started_at": time.time(), "result": json.loads(cached_ir.read_text(encoding="utf-8")), "error": None}
+        return JSONResponse({"job_id": insp_id, "status": "done", "estimated_seconds": 0.5})
     _ASYNC_JOBS[insp_id] = {"status": "running", "pct": 0.0, "has_exact_pct": False, "estimated_seconds": est_s, "message": "Restoring preview…", "started_at": time.time(), "result": None, "error": None}
 
     async def _run() -> None:
-        from omnicodec.codecs.video import set_video_progress_callback
-
         def _dec_cb(pct: float, msg: str) -> None:
             j = _ASYNC_JOBS.get(insp_id)
             if j is not None:
-                j["pct"] = max(0.0, min(99.0, float(pct)))
-                j["has_exact_pct"] = True
-                j["message"] = msg
+                j["pct"], j["has_exact_pct"], j["message"] = max(0.0, min(99.0, float(pct))), True, msg
 
         try:
             def _sync_wrapper() -> dict[str, Any]:
@@ -1006,12 +1007,13 @@ async def api_inspect_async(job_id: str, request: Request) -> JSONResponse:
                     return _a.run(_build_inspection_payload(safe_job, job_dir, in_path, omni_path, payload, req_headers=req_headers, progress_cb=_dec_cb))
 
             full_payload = await run_in_threadpool(_sync_wrapper)
+            try: cached_ir.write_text(json.dumps(full_payload), encoding="utf-8")
+            except Exception: pass
             _ASYNC_JOBS[insp_id].update({"status": "done", "pct": 100.0, "message": "Done", "result": full_payload})
         except Exception as exc:
             _ASYNC_JOBS[insp_id].update({"status": "error", "error": str(exc)})
 
     import asyncio as _asyncio
-
     _asyncio.create_task(_run())
     return JSONResponse({"job_id": insp_id, "status": "running", "estimated_seconds": est_s})
 

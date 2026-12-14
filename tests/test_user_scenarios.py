@@ -322,6 +322,33 @@ def test_studio_and_dashboard_html_js_syntax() -> None:
     # Guard against local-proxy XHR loopback poisoning real cloud upload progress (instant 32.2/32.2 MB @ 99% bug)
     assert "onUpload(loaded, total) { if (st.upReal || st.isLP) return;" in studio_html
     assert "if (!st.upReal) { st.upLoaded = 0; st.maxPct.upload = 0; }" in studio_html
+    # Guard against fragile 6-retry pollJob disconnects & ensure automatic inspect self-recovery
+    assert "if (++netErrs >= 60)" in studio_html
+    assert "pe.status === 404 && retry < 2" in studio_html
+
+
+def test_async_job_disk_recovery_and_active_jobs_endpoint(tmp_path, monkeypatch) -> None:
+    """Clearing in-memory _ASYNC_JOBS (server restart) must seamlessly recover finished compress & inspect jobs from disk."""
+    import json
+    from fastapi.testclient import TestClient
+    from omnicodec.server import app as srv_app
+
+    monkeypatch.setattr(srv_app, "SESSION_DIR", tmp_path)
+    srv_app._ASYNC_JOBS.clear()
+    client = TestClient(srv_app.app)
+    assert client.get("/api/active_jobs").json() == {"active": 0}
+
+    jid = "abc123456789"
+    jdir = tmp_path / jid
+    jdir.mkdir(parents=True)
+    (jdir / "meta.json").write_text(json.dumps({"in_name": "in.mp4", "omni_name": "in.omni", "payload": {"job_id": jid, "omni_bytes": 1234}}), encoding="utf-8")
+    (jdir / "inspect_result.json").write_text(json.dumps({"job_id": jid, "decoded_media_url": "/api/files/abc/dec.mp4"}), encoding="utf-8")
+
+    # Both compress job AND inspect job recover cleanly from disk even with empty RAM _ASYNC_JOBS
+    r1 = client.get(f"/api/job/{jid}")
+    assert r1.status_code == 200 and r1.json()["status"] == "done" and r1.json()["result"]["omni_bytes"] == 1234
+    r2 = client.get(f"/api/job/insp_{jid}_deadbe")
+    assert r2.status_code == 200 and r2.json()["status"] == "done" and r2.json()["result"]["decoded_media_url"] == "/api/files/abc/dec.mp4"
 
 
 def test_omni_audio_v6_mdct_rans_and_streaming(tmp_path) -> None:

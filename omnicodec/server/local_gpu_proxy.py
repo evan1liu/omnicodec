@@ -816,8 +816,8 @@ async def proxy_api(path: str, request: Request) -> Response:
                 continue
         return JSONResponse(status_code=502, content={"detail": f"Cloud GPU file stream interrupted: {last_exc}"})
 
-    # Lightweight JSON GET/HEAD/DELETE (no chunked GET body that breaks Safari; retry transient 502/503/504!)
-    if request.method in {"GET", "HEAD", "DELETE"}:
+    # Lightweight JSON GET/HEAD/DELETE + idempotent empty-body POST /api/inspect* (retry transient 502/503/504!)
+    if request.method in {"GET", "HEAD", "DELETE"} or (request.method == "POST" and path.startswith("inspect")):
         last_exc = None
         last_resp: httpx.Response | None = None
         for attempt in range(5):
