@@ -435,6 +435,31 @@ def test_heic_and_exotic_image_loading_roundtrip(tmp_path: Path) -> None:
     assert abs(px[0] - 42) < 8 and abs(px[1] - 118) < 8 and abs(px[2] - 210) < 8
 
 
+def test_audio_and_video_baselines_comparison_tables(tmp_path: Path) -> None:
+    """Audio (MP3/Opus) and Video (H.264/H.265) baseline builders return fair scored comparisons & URLs."""
+    import subprocess
+    from omnicodec.codecs.audio import save_audio_file
+    from omnicodec.server.baselines import build_audio_baselines, build_video_baselines
+
+    t = np.arange(48000 * 2, dtype=np.float32) / 48000.0
+    wav = np.stack([0.35 * np.sin(2 * np.pi * 440.0 * t), 0.25 * np.sin(2 * np.pi * 660.0 * t)], axis=1)
+    wav_p = tmp_path / "orig.wav"
+    save_audio_file(wav_p, wav, 48000)
+    aud = build_audio_baselines("j1", tmp_path, wav_p, wav, 48000, 2.0, wav_p.stat().st_size)
+    assert {b["format"] for b in aud["baselines"]} == {"mp3", "opus"}
+    assert aud["metrics"]["mp3"]["si_sdr_db"] > 10.0 and aud["metrics"]["opus"]["si_sdr_db"] > 10.0
+
+    vid_p = tmp_path / "clip.mp4"
+    subprocess.run(
+        ["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=15:duration=1",
+         "-c:v", "libx264", "-pix_fmt", "yuv420p", str(vid_p)], check=True,
+    )
+    vid = build_video_baselines("j2", tmp_path, vid_p, vid_p, 8000, vid_p.stat().st_size, use_cuda=False)
+    assert vid["width"] == 160 and vid["height"] == 120
+    assert {b["format"] for b in vid["baselines"]} == {"h264", "h265"}
+    assert vid["metrics"]["omni"]["psnr_db"] >= 40.0 and vid["metrics"]["h264"]["ssim"] > 0.9
+
+
 
 
 

@@ -411,6 +411,7 @@ async def api_compress(
         "omni_bytes": comp.omni_bytes,
         "compression_ratio": comp.compression_ratio,
         "encode_seconds": comp.encode_seconds,
+        "quality": int(quality),
         "layer_breakdown": comp.layer_breakdown,
         "extra": comp.extra,
         "preview_ready": False,
@@ -533,6 +534,7 @@ def _launch_async_compress_job(
                 "media_type": comp.media_type, "route": comp.route.name, "router_reason": comp.router_reason,
                 "original_bytes": comp.original_bytes, "omni_bytes": comp.omni_bytes,
                 "compression_ratio": comp.compression_ratio, "encode_seconds": comp.encode_seconds,
+                "quality": int(quality),
                 "layer_breakdown": comp.layer_breakdown, "extra": comp.extra, "preview_ready": False,
             }
             (job_dir / "meta.json").write_text(
@@ -740,7 +742,9 @@ def _inspect_image_sync(
     else:
         dec = decompress_file(omni_path, decoded_path)
         dec_seconds = dec.decode_seconds
-    orig_raw = ImageOps.exif_transpose(Image.open(in_path))
+    from omnicodec.codecs.edge_guards import open_image_any
+
+    orig_raw = ImageOps.exif_transpose(open_image_any(in_path))
     dec_raw = Image.open(decoded_path)
     has_alpha = bool(payload.get("extra", {}).get("has_alpha", False))
     orig_img = load_image_rgb_clean(in_path)
@@ -863,12 +867,17 @@ def _inspect_audio_sync(
         a_metrics["bitrate_kbps"] = round((omni_bytes * 8.0) / (full_dur_s * 1000.0), 2)
         a_metrics["ratio_vs_wav"] = round(raw_wav_full / max(1, omni_bytes), 2)
         a_metrics["preview_capped_60s"] = preview_only
+    from omnicodec.server.baselines import build_audio_baselines
+
+    aud_cmp = build_audio_baselines(
+        job_id=job_id, job_dir=job_dir, orig_wav_path=orig_preview_path, ref_wav=ref_wav,
+        sr=sr, full_dur_s=full_dur_s, original_bytes=original_bytes, preview_only=preview_only,
+    )
     return {
-        "preview_ready": True,
-        "decode_seconds": dec_s,
+        "preview_ready": True, "decode_seconds": dec_s,
         "original_media_url": f"/api/files/{job_id}/original_preview.wav",
         "decoded_media_url": f"/api/files/{job_id}/decoded.wav",
-        "metrics": {"omni": a_metrics},
+        "baselines": aud_cmp["baselines"], "metrics": {"omni": a_metrics, **aud_cmp["metrics"]},
         "preview_capped_60s": preview_only,
     }
 
@@ -920,14 +929,19 @@ async def _build_inspection_payload(
                     orig_media_name = orig_mp4.name
             except Exception:
                 pass
-        payload.update(
-            {
-                "preview_ready": True,
-                "decode_seconds": vid_dec_s,
-                "original_media_url": f"/api/files/{job_id}/{urllib.parse.quote(orig_media_name, safe='')}",
-                "decoded_media_url": f"/api/files/{job_id}/{decoded_path.name}",
-            }
+        from omnicodec.server.baselines import build_video_baselines
+
+        eval_src = (job_dir / orig_media_name) if orig_media_name != in_path.name else in_path
+        vid_cmp = await run_in_threadpool(
+            build_video_baselines, job_id=job_id, job_dir=job_dir, in_path=eval_src, decoded_path=decoded_path,
+            omni_bytes=int(payload["omni_bytes"]), original_bytes=int(payload["original_bytes"]),
+            use_cuda=(get_device().type == "cuda"),
         )
+        payload.update({
+            "preview_ready": True, "decode_seconds": vid_dec_s,
+            "original_media_url": f"/api/files/{job_id}/{urllib.parse.quote(orig_media_name, safe='')}",
+            "decoded_media_url": f"/api/files/{job_id}/{decoded_path.name}", **vid_cmp,
+        })
 
     return payload
 
