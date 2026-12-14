@@ -425,6 +425,17 @@ def main() -> None:
                 # 3. Worst-Patch 32x32 detail minimax across ALL 8 frames (every paused frame 0..7 sharp!)
                 wp32_loss = sum(_worst_patch_32_loss(chunk_frames[fi], x_hat_list[fi]) for fi in range(8)) / 8.0
 
+                # 3b. Exact Global + Regional DC Color/Brightness & Edge Lock across ALL 8 frames!
+                # Eliminates dark-shadow lift, chroma tint, and P-frame softening on every paused frame!
+                o_all = torch.cat(chunk_frames, dim=0).float()
+                r_all = torch.cat(x_hat_list, dim=0).float()
+                d_all = r_all - o_all
+                dc_vid_loss = d_all.mean(dim=(2, 3)).abs().mean() + F.avg_pool2d(d_all, 32, 16).abs().mean()
+                edge_vid_loss = (
+                    (r_all[:, :, :, 1:] - r_all[:, :, :, :-1] - (o_all[:, :, :, 1:] - o_all[:, :, :, :-1])).abs().mean()
+                    + (r_all[:, :, 1:, :] - r_all[:, :, :-1, :] - (o_all[:, :, 1:, :] - o_all[:, :, :-1, :])).abs().mean()
+                )
+
                 # 4. Random Paused-Frame Human Artifact Judge (TOPIQ-FR-PIPAL on an even/in-between frame!)
                 pipal_loss = torch.tensor(0.0, device=device)
                 if topiq_judge is not None:
@@ -442,7 +453,7 @@ def main() -> None:
                     f_r = F.normalize(qwen4_s2.extract_video_grid(r_8, allow_grad=True), dim=2)
                     s2_loss = (1.0 - (f_o * f_r).sum(dim=2)).mean()
 
-                loss = rd_loss + p_scale * (0.18 * cvvdp_loss + 1.40 * wp32_loss + 0.45 * pipal_loss + 0.40 * s2_loss)
+                loss = rd_loss + p_scale * (0.18 * cvvdp_loss + 1.40 * wp32_loss + 0.45 * pipal_loss + 0.40 * s2_loss + 3.20 * dc_vid_loss + 1.20 * edge_vid_loss)
 
             if not torch.isfinite(loss).all():
                 optimizer.zero_grad(set_to_none=True)
