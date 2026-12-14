@@ -13,7 +13,10 @@ illusions, starfields, CJK, etc.) — all image content is handled end-to-end by
 
 from __future__ import annotations
 
+import importlib
 import io
+import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +24,17 @@ import cv2
 import msgpack
 import numpy as np
 from PIL import Image, ImageOps
+
+try:
+    import pillow_heif
+
+    pillow_heif.register_heif_opener()
+except Exception:
+    pass
+try:
+    importlib.import_module("pillow_avif")
+except Exception:
+    pass
 
 
 def sniff_media_type(path: Path) -> str:
@@ -72,9 +86,29 @@ def sniff_media_type(path: Path) -> str:
     raise ValueError(f"Unsupported file format: {path.name!r}")
 
 
+def open_image_any(path: str | Path) -> Image.Image:
+    """Open any image format (JPEG/PNG/WebP/AVIF/HEIC/HEIF/TIFF/etc.) with ffmpeg fallback."""
+    try:
+        return Image.open(path)
+    except Exception as orig_exc:
+        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tmp:
+            tmp_p = Path(tmp.name)
+        try:
+            res = subprocess.run(
+                ["ffmpeg", "-y", "-v", "error", "-i", str(path), "-frames:v", "1", str(tmp_p)],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30, check=False,
+            )
+            if res.returncode == 0 and tmp_p.exists() and tmp_p.stat().st_size > 0:
+                with Image.open(tmp_p) as im_tmp:
+                    return im_tmp.copy()
+        finally:
+            tmp_p.unlink(missing_ok=True)
+        raise orig_exc
+
+
 def load_image_with_edge_metadata(path: str | Path) -> tuple[Image.Image, bytes | None, dict[str, Any]]:
     """Load any image while preserving true container metadata (EXIF rotation, ICC profile, straight RGBA alpha)."""
-    raw = Image.open(path)
+    raw = open_image_any(path)
     icc_profile: bytes | None = raw.info.get("icc_profile")
     orig_mode = raw.mode
     is_16bit = orig_mode in {"I;16", "I;16B", "I;16L", "I", "F"}

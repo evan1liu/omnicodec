@@ -417,6 +417,23 @@ def test_omni_audio_v6_mdct_rans_and_streaming(tmp_path) -> None:
     assert len(pcm) == 48000 * 2 * 2
 
 
+def test_heic_and_exotic_image_loading_roundtrip(tmp_path: Path) -> None:
+    """iPhone HEIC/HEIF photos must sniff as 'image' and decode cleanly with exact dimensions."""
+    import pillow_heif
+    from omnicodec.codecs.edge_guards import load_image_with_edge_metadata, sniff_media_type
+
+    pillow_heif.register_heif_opener()
+    src = Image.new("RGB", (192, 128), (42, 118, 210))
+    heic_p = tmp_path / "IMG_TEST.HEIC"
+    src.save(heic_p, format="HEIF", quality=90)
+
+    assert sniff_media_type(heic_p) == "image"
+    rgb, alpha, _ = load_image_with_edge_metadata(heic_p)
+    assert rgb.size == (192, 128) and alpha is None and rgb.mode == "RGB"
+    px = np.asarray(rgb, dtype=np.float32).mean(axis=(0, 1))
+    assert abs(px[0] - 42) < 8 and abs(px[1] - 118) < 8 and abs(px[2] - 210) < 8
+
+
 
 
 
