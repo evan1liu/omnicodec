@@ -654,8 +654,8 @@ async def proxy_compress_async_fast(
     cf_url = await asyncio.to_thread(_discover_cf_url_sync)
     if cf_url:
         upload_id = uuid.uuid4().hex[:16]
-        chunk_size = 8 * 1024 * 1024  # 8 MB chunks across 12 parallel streams -> ~35-55 MB/s!
-        sem = asyncio.Semaphore(12)
+        chunk_size = 2 * 1024 * 1024  # 2 MB chunks across 8 parallel streams -> smooth real-time progress + ~35-55 MB/s!
+        sem = asyncio.Semaphore(8)
         tasks: list[asyncio.Task[None]] = []
         offset = 0
         t0 = time.perf_counter()
@@ -667,19 +667,38 @@ async def proxy_compress_async_fast(
         async def _send_chunk(off: int, data: bytes) -> None:
             async with sem:
                 for attempt in range(3):
+                    reported = 0
                     try:
+                        async def _gen_slices():
+                            nonlocal reported
+                            step = 131072  # 128 KB slices for linear real-time upload progress
+                            cap = int(len(data) * 0.94)
+                            for pos in range(0, len(data), step):
+                                sl = data[pos : pos + step]
+                                yield sl
+                                if client_upload_id and client_upload_id in _UPLOAD_PROGRESS:
+                                    nxt = min(cap, pos + len(sl))
+                                    delta = max(0, nxt - reported)
+                                    if delta:
+                                        _UPLOAD_PROGRESS[client_upload_id]["sent"] += delta
+                                        reported += delta
+
                         r = await cf_client.post(
                             f"{cf_url}/api/internal/chunk_upload/{upload_id}?offset={off}",
-                            content=data,
-                            headers={"Content-Type": "application/octet-stream"},
+                            content=_gen_slices(),
+                            headers={"Content-Type": "application/octet-stream", "Content-Length": str(len(data))},
                             timeout=60.0,
                         )
                         if r.status_code == 200:
                             if client_upload_id and client_upload_id in _UPLOAD_PROGRESS:
-                                _UPLOAD_PROGRESS[client_upload_id]["sent"] += len(data)
+                                rem = len(data) - reported
+                                if rem > 0:
+                                    _UPLOAD_PROGRESS[client_upload_id]["sent"] += rem
                             return
                     except Exception:
                         pass
+                    if reported and client_upload_id and client_upload_id in _UPLOAD_PROGRESS:
+                        _UPLOAD_PROGRESS[client_upload_id]["sent"] = max(0, _UPLOAD_PROGRESS[client_upload_id]["sent"] - reported)
                     await asyncio.sleep(0.25 * (attempt + 1))
                 raise RuntimeError(f"Chunk upload failed at offset {off}")
 

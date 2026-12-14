@@ -507,7 +507,7 @@ function makeUnifiedProgress(f, estCompSec, mode = 'compress') {
   const order = stages.map(s => s[0]);
   const st = {
     t0: performance.now(), mode, phase: 'upload', phaseT0: performance.now(),
-    upFrac: 0, upLoaded: 0, upTotal: fileBytes, upReal: false, upSpeedBps: 0,
+    upFrac: 0, upLoaded: 0, upTotal: fileBytes, upReal: false, upSpeedBps: 0, isLP: location.hostname === '127.0.0.1' || location.hostname === 'localhost',
     dlFrac: 0, dlLoaded: 0, dlTotal: 0, dlSpeedBps: 0, upEst, compEst, decEst, dlEst,
     srvHasPct: false, srvPct: 0, srvAt: performance.now(),
     maxPct: { upload: 0, compress: 0, decode: 0, download: 0 }, doneSec: {}, doneSub: {},
@@ -545,8 +545,7 @@ function makeUnifiedProgress(f, estCompSec, mode = 'compress') {
           rem = st.upSpeedBps > 1000 ? Math.max(0.2, (st.upTotal - st.upLoaded) / st.upSpeedBps) : Math.max(0.5, st.upEst * (1 - frac));
           xferTxt = `${fmtB(Math.min(st.upTotal, st.upLoaded))} / ${fmtB(st.upTotal)}${st.upSpeedBps > 50000 ? ` · ${fmtB(st.upSpeedBps)}/s` : ''}`;
         } else {
-          const isLP = location.hostname === '127.0.0.1' || location.hostname === 'localhost';
-          frac = (isLP && st.upFrac >= 0.99) ? Math.min(0.95, phSec / Math.max(1.0, st.upEst)) : Math.min(0.99, st.upFrac);
+          frac = st.isLP ? Math.min(0.15, phSec / Math.max(1.5, st.upEst)) : Math.min(0.99, st.upFrac);
           rem = Math.max(0.2, st.upEst * (1 - frac));
           if (st.upTotal > 0) xferTxt = `${fmtB(Math.round(frac * st.upTotal))} / ${fmtB(st.upTotal)}`;
         }
@@ -574,8 +573,8 @@ function makeUnifiedProgress(f, estCompSec, mode = 'compress') {
   };
   return {
     st, start() { stopEstTimer(); render(); estTimer = setInterval(render, 200); },
-    onUpload(loaded, total) { if (st.upReal) return; if (total > 0) st.upTotal = total; st.upLoaded = Math.max(st.upLoaded, Number(loaded || 0)); st.upFrac = st.upTotal > 0 ? Math.min(1, st.upLoaded / st.upTotal) : 0; render(); },
-    onCloudUpload(sent, total, speedBps) { st.upReal = true; if (total > 0) st.upTotal = total; st.upLoaded = Math.max(st.upLoaded, Number(sent || 0)); if (speedBps > 0) st.upSpeedBps = speedBps; st.upFrac = st.upTotal > 0 ? Math.min(1, st.upLoaded / st.upTotal) : 0; render(); },
+    onUpload(loaded, total) { if (st.upReal || st.isLP) return; if (total > 0) st.upTotal = total; st.upLoaded = Math.max(st.upLoaded, Number(loaded || 0)); st.upFrac = st.upTotal > 0 ? Math.min(1, st.upLoaded / st.upTotal) : 0; render(); },
+    onCloudUpload(sent, total, speedBps) { if (!st.upReal) { st.upLoaded = 0; st.maxPct.upload = 0; } st.upReal = true; if (total > 0) st.upTotal = total; st.upLoaded = Math.max(st.upLoaded, Number(sent || 0)); if (speedBps > 0) st.upSpeedBps = speedBps; st.upFrac = st.upTotal > 0 ? Math.min(1, st.upLoaded / st.upTotal) : 0; render(); },
     enterCompress() { if (st.phase !== 'compress') { markDone('upload'); st.phase = 'compress'; st.phaseT0 = performance.now(); st.srvHasPct = false; st.srvPct = 0; } render(); },
     updateServer(srv) { if (!srv) return; if (Number(srv.estimated_seconds) > 0) { if (st.phase === 'decode') st.decEst = Number(srv.estimated_seconds); else st.compEst = Number(srv.estimated_seconds); } if (srv.has_exact_pct) { st.srvHasPct = true; st.srvPct = Math.max(st.srvPct, Number(srv.pct || 0)); st.srvAt = performance.now(); } },
     enterDecode(actualSec) { if (st.phase === 'upload') markDone('upload'); if (st.phase === 'compress') { if (actualSec > 0) st.doneSec.compress = Number(actualSec); markDone('compress'); } if (actualSec > 0) st.decEst = isRestore ? Number(actualSec) : (isVid ? Math.max(3.5, Math.min(120.0, actualSec * 0.85)) : Math.max(1.0, Math.min(12.0, actualSec * 0.55))); st.phase = 'decode'; st.phaseT0 = performance.now(); st.srvHasPct = false; st.srvPct = 0; st.srvAt = performance.now(); render(); },
@@ -777,7 +776,7 @@ async function runCompress(f) {
       try {
         const upId = 'u' + Math.random().toString(36).slice(2, 12);
         const isLocalProxy = location.hostname === '127.0.0.1' || location.hostname === 'localhost';
-        if (isLocalProxy && f.size >= 2e6) {
+        if (isLocalProxy && f.size >= 256e3) {
           upPoll = setInterval(async () => {
             try {
               const r = await fetch(`/api/upload_progress/${upId}`, { cache: 'no-store' });
@@ -786,7 +785,7 @@ async function runCompress(f) {
                 if (j.sent > 0 || j.total > 0) up.onCloudUpload(j.sent, j.total || f.size, j.speed_bps || 0);
               }
             } catch {}
-          }, 250);
+          }, 120);
         }
         const start = await xhrPost('/api/compress_async', compressForm(f, { client_upload_id: upId, file_size: String(f.size || 0) }), 'json',
           (l, t) => up.onUpload(l, t),
