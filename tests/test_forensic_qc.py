@@ -87,3 +87,15 @@ def test_video_decoder_ffmpeg_never_crushes_preview_bitrate() -> None:
     down = np.array(Image.fromarray(orig).resize((128, 128), Image.BILINEAR))
     r_res = score_image_forensic(orig, down)
     assert not r_res["passed"] and any("resMismatch" in f for f in r_res["fails"])
+
+
+def test_video_gop_splitter_catches_fade_through_black_dissolves() -> None:
+    from pathlib import Path
+    from omnicodec.codecs.video import _iter_video_gops_stream, _probe_video_encode_dims
+    vp = Path("demo_stocks/video/01_talking_head.mp4")
+    if not vp.exists():
+        return
+    _, _, ew, eh, _, _ = _probe_video_encode_dims(vp, max_dim=4096)
+    gops = list(_iter_video_gops_stream(vp, ew, eh, gop_frames=97, color_meta={}))
+    assert len(gops) >= 2, f"Fade-through-black dissolve in 01_talking_head.mp4 must split into >=2 GOPs, got {len(gops)}"
+    assert sum(len(g) for g in gops) == 90

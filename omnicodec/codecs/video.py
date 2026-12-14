@@ -217,6 +217,7 @@ def _iter_video_gops_stream(
     assert proc.stdout is not None
     read_bytes = max(frame_bytes * 8, min(64 * 1024 * 1024, frame_bytes * gop_frames))
     cur: list[np.ndarray] = []
+    saw_blank = False
     rem = b""
     try:
         while True:
@@ -229,17 +230,32 @@ def _iter_video_gops_stream(
                 arr = np.frombuffer(data[: n_full * frame_bytes], dtype=np.uint8).reshape(n_full, *shape_tail).copy()
                 for i in range(n_full):
                     fr = arr[i]
-                    # Hardware-agnostic hard scene-cut keyframe split (prevents P-frame blur collapse across shot cuts!)
+                    a_s = (fr[:eh:8, ::8] if pix_fmt == "nv12" else fr[::8, ::8]).astype(np.float32)
+                    a_std = float(a_s.std())
+                    # Hardware-agnostic scene-cut, fade-from-blank, & dissolve scene-replacement keyframe split!
                     if len(cur) >= 9:
-                        a_s = fr[:eh:8, ::8] if pix_fmt == "nv12" else fr[::8, ::8]
-                        b_s = cur[-1][:eh:8, ::8] if pix_fmt == "nv12" else cur[-1][::8, ::8]
-                        if float(np.abs(a_s.astype(np.int16) - b_s.astype(np.int16)).mean()) > 40.0:
+                        b_s = (cur[-1][:eh:8, ::8] if pix_fmt == "nv12" else cur[-1][::8, ::8]).astype(np.float32)
+                        k_s = (cur[0][:eh:8, ::8] if pix_fmt == "nv12" else cur[0][::8, ::8]).astype(np.float32)
+                        mad_prev = float(np.abs(a_s - b_s).mean())
+                        mad_kf = float(np.abs(a_s - k_s).mean())
+                        hard_cut = mad_prev > 35.0
+                        fade_in = saw_blank and a_std > 16.0 and mad_prev < 12.0 and len(cur) >= 16
+                        scene_repl = False
+                        if (not hard_cut) and (not fade_in) and len(cur) >= 25 and mad_kf > 18.0 and mad_prev < 10.0:
+                            a0, k0 = a_s - a_s.mean(), k_s - k_s.mean()
+                            corr_kf = float((a0 * k0).sum() / (float(np.sqrt((a0 * a0).sum() * (k0 * k0).sum())) + 1e-6))
+                            scene_repl = corr_kf < 0.15
+                        if hard_cut or fade_in or scene_repl:
                             yield cur
                             cur = []
+                            saw_blank = False
+                    if a_std < 8.0 and len(cur) >= 4:
+                        saw_blank = True
                     cur.append(fr)
                     if len(cur) == gop_frames:
                         yield cur
                         cur = []
+                        saw_blank = False
             rem = data[n_full * frame_bytes :]
         if cur:
             yield cur
