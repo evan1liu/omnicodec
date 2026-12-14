@@ -344,6 +344,8 @@ def test_async_job_disk_recovery_and_active_jobs_endpoint(tmp_path, monkeypatch)
     srv_app._ASYNC_JOBS.clear()
     client = TestClient(srv_app.app)
     assert client.get("/api/active_jobs").json() == {"active": 0}
+    r_js = client.get("/static/media_player.js")
+    assert r_js.status_code == 200 and "createOmniMediaPlayers" in r_js.text
 
     jid = "abc123456789"
     jdir = tmp_path / jid

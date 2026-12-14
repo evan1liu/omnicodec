@@ -171,6 +171,7 @@ window.createOmniMediaPlayers = function createOmniMediaPlayers({ $, esc, fmtB, 
     Object.assign(VP, { els: [], tracks: [], objUrls: [], bufs: null, trims: [], aReady: false, playing: false, aOff: 0, aDur: 0, scrub: null }); vBox.style.aspectRatio = '';
   }
   function vpPlay() {
+    const ctx = audioCtx(); if (ctx && ctx.state === 'suspended') ctx.resume().catch(() => {});
     const m = vMaster(); if (!m) return;
     if (m.ended || (m.duration && m.currentTime >= m.duration - 0.05)) VP.els.forEach(v => { try { v.currentTime = 0; } catch {} });
     VP.playing = true; vpUI(); const t0 = m.currentTime;
@@ -184,7 +185,7 @@ window.createOmniMediaPlayers = function createOmniMediaPlayers({ $, esc, fmtB, 
     VP.els.forEach(v => { v.pause(); v.playbackRate = 1; vpSetAudible(v, v === m); if (Math.abs(v.currentTime - t) > 0.015) { try { v.currentTime = t; } catch {} } });
     vpUI(); vpTick();
   }
-  function vpSeek(t) { VP.els.forEach(v => { v.playbackRate = 1; try { v.currentTime = t; } catch {} }); if (VP.aReady && VP.playing) startAudioNodes(VP, t, null); vpTick(); }
+  function vpSeek(t, restartAudio = true) { VP.els.forEach(v => { v.playbackRate = 1; try { v.currentTime = t; } catch {} }); if (restartAudio && VP.aReady && VP.playing) startAudioNodes(VP, t, null); vpTick(); }
   function vpTick() {
     const m = vMaster(), dur = m && isFinite(m.duration) ? m.duration : 0;
     const clk = (VP.aReady && VP.playing && sharedCtx) ? Math.min(dur || VP.aDur, VP.aOff + Math.max(0, sharedCtx.currentTime - VP.aT0)) : (m ? m.currentTime : 0);
@@ -218,9 +219,9 @@ window.createOmniMediaPlayers = function createOmniMediaPlayers({ $, esc, fmtB, 
   $('vPlay').addEventListener('click', () => VP.playing ? vpPause() : vpPlay());
   const vScrub = $('vScrub');
   const scrubT = e => { const r = vScrub.getBoundingClientRect(), m = vMaster(), d = m && isFinite(m.duration) ? m.duration : 0; return Math.max(0, Math.min(d, (e.clientX - r.left) / r.width * d)); };
-  vScrub.addEventListener('pointerdown', e => { if (!vMaster()) return; vScrub.setPointerCapture(e.pointerId); VP.scrub = scrubT(e); vpSeek(VP.scrub); });
-  vScrub.addEventListener('pointermove', e => { if (VP.scrub == null) return; VP.scrub = scrubT(e); vpSeek(VP.scrub); });
-  const scrubUp = e => { if (VP.scrub == null) return; VP.scrub = null; try { vScrub.releasePointerCapture(e.pointerId); } catch {} vpTick(); };
+  vScrub.addEventListener('pointerdown', e => { if (!vMaster()) return; vScrub.setPointerCapture(e.pointerId); stopAudioNodes(VP); VP.scrub = scrubT(e); vpSeek(VP.scrub, false); });
+  vScrub.addEventListener('pointermove', e => { if (VP.scrub == null) return; VP.scrub = scrubT(e); vpSeek(VP.scrub, false); });
+  const scrubUp = e => { if (VP.scrub == null) return; const t = VP.scrub; VP.scrub = null; try { vScrub.releasePointerCapture(e.pointerId); } catch {} vpSeek(t, true); };
   vScrub.addEventListener('pointerup', scrubUp); vScrub.addEventListener('pointercancel', scrubUp);
 
   return { AP, VP, apLoad, apUnload, vpLoad, vpUnload, renderTrackSeg };
