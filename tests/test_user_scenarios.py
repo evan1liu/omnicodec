@@ -330,8 +330,9 @@ def test_studio_and_dashboard_html_js_syntax() -> None:
 
     # Guard against Studio video/audio A/B switch delay regressions (<4ms Web Audio DSP + GPU translateZ + pointerdown)
     studio_html = (static_dir / "index.html").read_text(encoding="utf-8")
+    studio_css = (static_dir / "studio.css").read_text(encoding="utf-8")
     player_js = (static_dir / "media_player.js").read_text(encoding="utf-8")
-    assert ".vbox video{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#000;z-index:0;opacity:1;transform:translateZ(0)" in studio_html
+    assert ".vbox video{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#000;z-index:0;opacity:1;transform:translateZ(0)" in studio_css
     assert 'src="/static/media_player.js"' in studio_html
     assert "v.preload = 'auto'" in player_js
     assert "t + 0.003" in player_js and "alignAudioLag" in player_js and "pointerdown" in player_js
