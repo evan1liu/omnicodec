@@ -123,16 +123,16 @@ def quantize_dcvc_scales_deterministic(scales: torch.Tensor) -> np.ndarray:
 
 
 def quality_to_dcvc_qp(quality: int) -> int:
-    """Map OmniCodec Studio quality knob (0..100) -> DCVC-UF QP (0..63): 32->30, 55->40 (crisp UI & 40.8dB), 80->50, 100->62."""
+    """Map OmniCodec Studio quality knob (0..100) -> DCVC-UF QP (0..63): 32->28, 55->37, 80->48, 100->62."""
     q = max(0, min(100, int(quality)))
     if q <= 32:
-        qp = int(round(14.0 + (q / 32.0) * 16.0))
+        qp = int(round(14.0 + (q / 32.0) * 14.0))
     elif q <= 55:
-        qp = int(round(30.0 + ((q - 32.0) / 23.0) * 10.0))
+        qp = int(round(28.0 + ((q - 32.0) / 23.0) * 9.0))
     elif q <= 80:
-        qp = int(round(40.0 + ((q - 55.0) / 25.0) * 10.0))
+        qp = int(round(37.0 + ((q - 55.0) / 25.0) * 11.0))
     else:
-        qp = int(round(50.0 + ((q - 80.0) / 20.0) * 12.0))
+        qp = int(round(48.0 + ((q - 80.0) / 20.0) * 14.0))
     return max(0, min(63, qp))
 
 
@@ -914,98 +914,28 @@ class OmniVideoDCVCUF(nn.Module):
 
     @staticmethod
     def _zd_build_stds(ch_idx: np.ndarray, sp_q: np.ndarray) -> np.ndarray:
-        """Build 100% hardware-independent float64 Gaussian stds from integer headers (ZERO neural float drift!)."""
-        sp_m = DCVC_ZD_SP_LUT[sp_q]
-        sp_mean = float(np.sum(sp_m, dtype=np.float64)) / float(max(1, sp_m.size))
-        sp_m = sp_m / max(1e-6, sp_mean)
-        stds = np.clip(DCVC_ZD_GRID[ch_idx][:, None, None] * sp_m[None, :, :], 0.05, 16.0)
-        return np.ascontiguousarray(stds.ravel(), dtype=np.float64)
+        from omnicodec.neural.video_rans import zd_build_video_stds
+        return zd_build_video_stds(ch_idx, sp_q)
 
     @staticmethod
     def _encode_rans_chunk_v2_cpu(
-        oh: int,
-        ow: int,
-        qp: int,
-        z_np: np.ndarray,
-        r_i8: np.ndarray,
-        cat_models: list[Any],
-        qg_model: Any,
+        oh: int, ow: int, qp: int, z_np: np.ndarray, r_i8: np.ndarray, cat_models: list[Any], qg_model: Any,
     ) -> bytes:
-        """Universal Cross-Platform Zero-Drift v2 Rust rANS encode (NVIDIA BF16 <-> Apple Silicon <-> CPU <-> WebGPU)."""
-        zc = z_np.shape[0]
+        """Universal Cross-Platform Zero-Drift v4 Rust rANS encode (NVIDIA BF16 <-> Apple Silicon <-> CPU <-> WebGPU)."""
+        from omnicodec.neural.video_rans import encode_zd_video_y_v4
+
         coder_z = constriction.stream.stack.AnsCoder()
-        for c in range(zc - 1, -1, -1):
+        for c in range(z_np.shape[0] - 1, -1, -1):
             coder_z.encode_reverse(z_np[c].ravel(), cat_models[c])
         z_bytes = coder_z.get_compressed().tobytes()
-
-        nz_ch = (r_i8 != 0).any(axis=(1, 2))
-        active = np.where(nz_ch)[0]
-        if len(active) == 0:
-            y_bytes = b"\x00"
-        else:
-            # Zero-Drift v3 4x4 Block-Skip Rust rANS (2.35x smaller on sparse/UI video, 1.07x smaller on 4K HDR, 6x faster decode!)
-            _, yh, yw = r_i8.shape
-            bs = 4
-            ph, pw = ((yh + bs - 1) // bs) * bs, ((yw + bs - 1) // bs) * bs
-            ra = r_i8[active]
-            if ph != yh or pw != yw:
-                ra = np.pad(ra, ((0, 0), (0, ph - yh), (0, pw - yw)))
-            bh, bw = ph // bs, pw // bs
-            blks = ra.reshape(len(active), bh, bs, bw, bs).transpose(0, 1, 3, 2, 4)
-            b_nz = (blks != 0).any(axis=(3, 4))
-            b_cls = np.zeros_like(b_nz, dtype=np.uint8)
-            b_rms = np.sqrt(np.mean(blks[b_nz].astype(np.float32) ** 2, axis=(1, 2)))
-            b_cls[b_nz] = (np.digitize(b_rms, DCVC_BLK_EDGES) + 1).astype(np.uint8)
-            syms = np.ascontiguousarray(blks[b_nz].ravel(), dtype=np.int32)
-            stds = np.repeat(DCVC_BLK_STDS[b_cls[b_nz]], bs * bs)
-            coder_y = constriction.stream.stack.AnsCoder()
-            coder_y.encode_reverse(syms, qg_model, np.zeros_like(stds), stds)
-            rans_b = coder_y.get_compressed().tobytes()
-            hdr_z = zstd.ZstdCompressor(level=6).compress(np.packbits(nz_ch).tobytes() + b_cls.ravel().tobytes())
-            y_bytes = b"\x02" + struct.pack(">I", len(hdr_z)) + hdr_z + rans_b
-
-        hdr = struct.pack(">HHBII", oh, ow, int(qp) | 0x80, len(z_bytes), len(y_bytes))
-        return hdr + z_bytes + y_bytes
+        y_bytes = encode_zd_video_y_v4(r_i8)
+        return struct.pack(">HHBII", oh, ow, int(qp) | 0x80, len(z_bytes), len(y_bytes)) + z_bytes + y_bytes
 
     @staticmethod
-    def _decode_rans_chunk_v2_cpu(
-        y_bytes: bytes,
-        yh: int,
-        yw: int,
-        qg_model: Any,
-    ) -> np.ndarray:
-        """Decode universal cross-platform zero-drift v2 y_q int8 residuals in ONE single Rust rANS call."""
-        r_full = np.zeros((HT_CH_Y, yh, yw), dtype=np.float32)
-        if not y_bytes or y_bytes[0] == 0:
-            return r_full
-        (hdr_len,) = struct.unpack(">I", y_bytes[1:5])
-        hdr_raw = zstd.ZstdDecompressor().decompress(y_bytes[5 : 5 + hdr_len])
-        rans_b = y_bytes[5 + hdr_len :]
-        nz_ch = np.unpackbits(np.frombuffer(hdr_raw[:32], dtype=np.uint8))[:HT_CH_Y].astype(bool)
-        active = np.where(nz_ch)[0]
-        ca = len(active)
-        if ca == 0:
-            return r_full
-        if y_bytes[0] == 2:
-            bs = 4
-            ph, pw = ((yh + bs - 1) // bs) * bs, ((yw + bs - 1) // bs) * bs
-            bh, bw = ph // bs, pw // bs
-            b_cls = np.frombuffer(hdr_raw[32:], dtype=np.uint8).reshape(ca, bh, bw)
-            b_nz = b_cls > 0
-            stds = np.repeat(DCVC_BLK_STDS[b_cls[b_nz]], bs * bs)
-            dec_y = constriction.stream.stack.AnsCoder(np.frombuffer(rans_b, dtype=np.uint32).copy())
-            syms = dec_y.decode(qg_model, np.zeros_like(stds), stds).reshape(-1, bs, bs).astype(np.float32)
-            blks = np.zeros((ca, bh, bw, bs, bs), dtype=np.float32)
-            blks[b_nz] = syms
-            r_full[active] = blks.transpose(0, 1, 3, 2, 4).reshape(ca, ph, pw)[:, :yh, :yw]
-            return r_full
-        ch_idx = np.frombuffer(hdr_raw[32 : 32 + ca], dtype=np.uint8)
-        sp_q = np.frombuffer(hdr_raw[32 + ca : 32 + ca + yh * yw], dtype=np.uint8).reshape(yh, yw)
-        stds = OmniVideoDCVCUF._zd_build_stds(ch_idx, sp_q)
-        dec_y = constriction.stream.stack.AnsCoder(np.frombuffer(rans_b, dtype=np.uint32).copy())
-        syms = dec_y.decode(qg_model, np.zeros_like(stds), stds).reshape(ca, yh, yw)
-        r_full[active] = syms.astype(np.float32)
-        return r_full
+    def _decode_rans_chunk_v2_cpu(y_bytes: bytes, yh: int, yw: int, qg_model: Any) -> np.ndarray:
+        """Decode universal cross-platform zero-drift v2/v3/v4 y_q int8 residuals bit-exact on every device."""
+        from omnicodec.neural.video_rans import decode_zd_video_y
+        return decode_zd_video_y(y_bytes, yh, yw, qg_model)
 
     @staticmethod
     def _encode_rans_chunk_cpu(

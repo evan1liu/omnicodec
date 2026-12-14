@@ -270,7 +270,7 @@ def test_v3_block_skip_rans_and_qp_and_lean_nvenc() -> None:
     from omnicodec.codecs.video import _build_ffmpeg_video_out_args
     from omnicodec.neural.video_dcvc_uf import HT_CH_Y, HT_CH_Z, OmniVideoDCVCUF, quality_to_dcvc_qp
 
-    assert quality_to_dcvc_qp(32) == 30 and quality_to_dcvc_qp(55) == 40 and quality_to_dcvc_qp(80) == 50
+    assert quality_to_dcvc_qp(32) == 28 and quality_to_dcvc_qp(55) == 37 and quality_to_dcvc_qp(80) == 48
     qg = constriction.stream.model.QuantizedGaussian(-127, 127)
     cat_models = [constriction.stream.model.Categorical(np.full(65, 1.0 / 65.0, dtype=np.float32), perfect=False) for _ in range(HT_CH_Z)]
     rng = np.random.default_rng(7)
@@ -281,7 +281,7 @@ def test_v3_block_skip_rans_and_qp_and_lean_nvenc() -> None:
     blob = OmniVideoDCVCUF._encode_rans_chunk_v2_cpu(272, 368, 36, z_np, r_i8, cat_models, qg)
     _, _, _, z_len, y_len = struct.unpack(">HHBII", blob[:13])
     y_bytes = blob[13 + z_len : 13 + z_len + y_len]
-    assert y_bytes[0] == 2
+    assert y_bytes[0] == 3
     dec = OmniVideoDCVCUF._decode_rans_chunk_v2_cpu(y_bytes, 17, 23, qg)
     assert np.array_equal(dec.astype(np.int8), r_i8)
 

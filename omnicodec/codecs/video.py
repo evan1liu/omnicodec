@@ -222,7 +222,14 @@ def _iter_video_gops_stream(
             if n_full > 0:
                 arr = np.frombuffer(data[: n_full * frame_bytes], dtype=np.uint8).reshape(n_full, eh, ew, 3).copy()
                 for i in range(n_full):
-                    cur.append(arr[i])
+                    fr = arr[i]
+                    # Hardware-agnostic hard scene-cut keyframe split (prevents P-frame blur collapse across shot cuts!)
+                    if len(cur) >= 9:
+                        mad = float(np.abs(fr[::8, ::8].astype(np.int16) - cur[-1][::8, ::8].astype(np.int16)).mean())
+                        if mad > 40.0:
+                            yield cur
+                            cur = []
+                    cur.append(fr)
                     if len(cur) == gop_frames:
                         yield cur
                         cur = []
@@ -261,7 +268,7 @@ def encode_video_dcvc_uf(
 
     dev = next(model.parameters()).device
     qp = quality_to_dcvc_qp(quality)
-    eff_gop_chunks = int(gop_chunks) if gop_chunks is not None else max(8, min(20, int(round((fps * 2.7 - 1.0) / float(HT_FRAME_DELAY)))))
+    eff_gop_chunks = int(gop_chunks) if gop_chunks is not None else max(12, min(28, int(round((fps * 5.3 - 1.0) / float(HT_FRAME_DELAY)))))
     gop_frames = 1 + eff_gop_chunks * HT_FRAME_DELAY
     batch_gops = _optimal_gop_batch(dev, ew, eh, compiled=bool(getattr(model, "_compiled", False)))
 
@@ -330,7 +337,7 @@ def encode_video_dcvc_uf(
                         batch_np[bi, fi] = gf[f_start + fi]
                     for fi in range(valid, HT_FRAME_DELAY):
                         batch_np[bi, fi] = gf[f_end - 1]
-                reset_mem = (c_idx + 1) % 4 == 0 and (c_idx + 1) < g0_chunks
+                reset_mem = (c_idx + 1) % 10 == 0 and (c_idx + 1) < g0_chunks
                 for bi in range(b_sz):
                     per_gop_resets[bi].append(reset_mem)
 

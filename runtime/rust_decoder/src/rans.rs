@@ -349,8 +349,62 @@ pub fn decode_zd_video_v2_y_rans(y_bytes: &[u8], yh: usize, yw: usize) -> Result
     if y_bytes.is_empty() || y_bytes[0] == 0 {
         return Ok(out);
     }
+    if y_bytes[0] == 3 {
+        if y_bytes.len() < 17 { return Err(OmniError::Rans("Truncated DCVC-UF v4 video header".into())); }
+        let (pos_mode, k_mag, p1_q) = (y_bytes[1], usize::from(y_bytes[2]), u16::from_be_bytes([y_bytes[3], y_bytes[4]]));
+        let hdr_len = u32::from_be_bytes([y_bytes[5], y_bytes[6], y_bytes[7], y_bytes[8]]) as usize;
+        let pos_len = u32::from_be_bytes([y_bytes[9], y_bytes[10], y_bytes[11], y_bytes[12]]) as usize;
+        let sign_len = u32::from_be_bytes([y_bytes[13], y_bytes[14], y_bytes[15], y_bytes[16]]) as usize;
+        let tbl_len = if k_mag <= 1 { 0 } else { k_mag * 2 };
+        let mut off = 17usize;
+        if off + tbl_len + hdr_len + pos_len + sign_len > y_bytes.len() { return Err(OmniError::Rans("Truncated DCVC-UF v4 payload".into())); }
+        let mag_tbl_b = &y_bytes[off..off + tbl_len]; off += tbl_len;
+        let hdr_raw = zstd::stream::decode_all(&y_bytes[off..off + hdr_len]).map_err(|e| OmniError::Zstd(e.to_string()))?; off += hdr_len;
+        let pos_rans_b = &y_bytes[off..off + pos_len]; off += pos_len;
+        let signs_raw = &y_bytes[off..off + sign_len]; let mag_rans_b = &y_bytes[off + sign_len..];
+        if hdr_raw.len() < 32 { return Err(OmniError::Rans("Truncated DCVC-UF v4 channel mask".into())); }
+        let active: Vec<usize> = (0..HTL_CH_Y).filter(|&c| ((hdr_raw[c / 8] >> (7 - (c % 8))) & 1) != 0).collect();
+        if active.is_empty() { return Ok(out); }
+        let (bh, bw) = (((yh + 3) / 4), ((yw + 3) / 4));
+        let (n_blk, b_nz_len) = (active.len() * bh * bw, (active.len() * bh * bw + 7) / 8);
+        if hdr_raw.len() < 32 + b_nz_len { return Err(OmniError::Rans("Truncated DCVC-UF v4 block mask".into())); }
+        let act_coords: Vec<usize> = (0..n_blk).filter(|&i| ((hdr_raw[32 + i / 8] >> (7 - (i % 8))) & 1) != 0).collect();
+        if act_coords.is_empty() { return Ok(out); }
+        let n_pos = act_coords.len() * 16;
+        let pos_nz: Vec<bool> = if pos_mode == 1 {
+            let pmf2 = [f64::from(65535u16 - p1_q) / 65535.0, f64::from(p1_q) / 65535.0];
+            decode_categorical_rans(pos_rans_b, &pmf2, n_pos)?.into_iter().map(|v| v != 0).collect()
+        } else {
+            let pb = &hdr_raw[32 + b_nz_len..];
+            if pb.len() < (n_pos + 7) / 8 { return Err(OmniError::Rans("Truncated DCVC-UF v4 pos mask".into())); }
+            (0..n_pos).map(|i| ((pb[i / 8] >> (7 - (i % 8))) & 1) != 0).collect()
+        };
+        let n_nz = pos_nz.iter().filter(|&&b| b).count();
+        if n_nz == 0 { return Ok(out); }
+        if signs_raw.len() < (n_nz + 7) / 8 { return Err(OmniError::Rans("Truncated DCVC-UF v4 sign mask".into())); }
+        let mags: Vec<usize> = if k_mag <= 1 { vec![0usize; n_nz] } else {
+            let ws: Vec<f64> = (0..k_mag).map(|i| f64::from(u16::from_le_bytes([mag_tbl_b[i * 2], mag_tbl_b[i * 2 + 1]]))).collect();
+            let s: f64 = ws.iter().sum();
+            decode_categorical_rans(mag_rans_b, &ws.into_iter().map(|w| w / s).collect::<Vec<_>>(), n_nz)?
+        };
+        let mut nz_i = 0usize;
+        for (bi, &blk) in act_coords.iter().enumerate() {
+            let (c_idx, by, bx) = (active[blk / (bh * bw)], (blk % (bh * bw)) / bw, blk % bw);
+            for dy in 0..4 {
+                for dx in 0..4 {
+                    if pos_nz[bi * 16 + dy * 4 + dx] {
+                        let neg = ((signs_raw[nz_i / 8] >> (7 - (nz_i % 8))) & 1) != 0;
+                        let val = if neg { -((mags[nz_i] as i32) + 1) } else { (mags[nz_i] as i32) + 1 };
+                        nz_i += 1;
+                        if by * 4 + dy < yh && bx * 4 + dx < yw { out[c_idx * hw + (by * 4 + dy) * yw + (bx * 4 + dx)] = val; }
+                    }
+                }
+            }
+        }
+        return Ok(out);
+    }
     if (y_bytes[0] != 1 && y_bytes[0] != 2) || y_bytes.len() < 5 {
-        return Err(OmniError::Rans("Invalid DCVC-UF v2/v3 zero-drift video residual tag".into()));
+        return Err(OmniError::Rans("Invalid DCVC-UF v2/v3/v4 zero-drift video residual tag".into()));
     }
     let hdr_len = u32::from_be_bytes([y_bytes[1], y_bytes[2], y_bytes[3], y_bytes[4]]) as usize;
     if 5 + hdr_len > y_bytes.len() {
