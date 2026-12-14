@@ -80,8 +80,11 @@ def _prewarm_gpu_models() -> None:
             pass
         try:
             from omnicodec.codecs.video import _get_video_dcvc_uf_model
+            from omnicodec.neural.video_fast_gpu import warmup_compiled_fp16
 
-            _get_video_dcvc_uf_model()
+            vm, _ = _get_video_dcvc_uf_model()
+            if vm is not None:
+                warmup_compiled_fp16(vm)
         except Exception:
             pass
 
