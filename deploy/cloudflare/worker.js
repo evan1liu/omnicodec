@@ -23,6 +23,10 @@ export default {
         if (url.pathname === "/api/models_status") {
           return Response.json({ dev_panel: false });
         }
+        if (url.pathname === "/api/presets") {
+          const d = { max_compression: 16, balanced: 32, highest_quality: 55 };
+          return Response.json({ presets: { image: d, audio: d, video: d }, defaults: { image: d, audio: d, video: d } });
+        }
         return Response.json(
           {
             detail:

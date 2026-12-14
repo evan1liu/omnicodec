@@ -33,8 +33,8 @@ Trained strictly on open-world real media — multilingual scripts, QR codes, bl
 No cherry-picked low-bitrate screenshots. Every comparison matches real-world perceptual quality against `JPEG`, `WebP`, `AVIF`, `MP3`, `Opus`, `H.264`, and `H.265` — reporting honest ratios **vs. the original file**:
 
 - **Images (`OmniImage-V4` — Microsoft CVPR 2026 `DCVC-UF-Intra` + `Qwen4` Vision + `Sparse8x`):** `[PENDING_FINAL_AUDIT]`
-- **Audio (`OmniAudio-V4` — April 2026 OpenMOSS `MOSS-Audio-Tokenizer-v2` 48 kHz Stereo + Pretrained Causal Predictor):** `[PENDING_FINAL_AUDIT]`
-- **Video (`OmniVideo-V4` — Microsoft CVPR 2026 `DCVC-UF HT-L` 120.5M + Equal Paused-Frame Fix + shared `OmniImage-V4` keyframes & `OmniAudio-V4`):** `[PENDING_FINAL_AUDIT]`
+- **Audio (`OmniAudio-V6.2` — 48 kHz True Stereo Residual Neural MDCT + Encode-Only `Qwen3-Omni` Human Masking + `~1.9 MB` 2D ConvNeXt Viewer Restorer):** `[PENDING_FINAL_AUDIT]`
+- **Video (`OmniVideo-V4` — Microsoft CVPR 2026 `DCVC-UF HT-L` 120.5M + Equal Paused-Frame Fix + shared `OmniImage-V4` keyframes & `OmniAudio-V6.2`):** `[PENDING_FINAL_AUDIT]`
 - **2,500+ File Zero-Shot Multi-Modal Audit + `Qwen4-35B-A3B` & 2025–2026 Human Judges:** `[PENDING_FINAL_AUDIT]`
 
 ---
@@ -57,6 +57,6 @@ uv run omni serve --port 8000
 ```
 
 - GitHub (MIT): https://github.com/evan1liu/omnicodec
-- Weights & Audit Report: `v0.4.0` Release
+- Weights & Audit Report: `v1.0.0` Release
 - Live ZeroGPU Studio: https://huggingface.co/spaces/evan1liu/omnicodec-studio
 - Weights & Eval Suite: https://huggingface.co/evan1liu/omnicodec-weights
