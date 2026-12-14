@@ -1,6 +1,7 @@
 /* Zero-cutoff (<4 ms) MediaElement + GainNode Audio & GPU-composited Video A/B player for .omni Studio */
 window.createOmniMediaPlayers = function createOmniMediaPlayers({ $, esc, fmtB, fmtT, segPick, ICON_PLAY, ICON_PAUSE }) {
   const wave = $('wave'), audEls = $('audEls'), vBox = $('vBox');
+  const IS_SAFARI = typeof navigator !== 'undefined' && /safari/i.test(navigator.userAgent || '') && !/chrome|chromium|crios|edg|android/i.test(navigator.userAgent || '');
   let sharedCtx = null;
   const audioCtx = () => (sharedCtx || (sharedCtx = (window.AudioContext || window.webkitAudioContext) ? new (window.AudioContext || window.webkitAudioContext)() : null));
 
@@ -32,7 +33,14 @@ window.createOmniMediaPlayers = function createOmniMediaPlayers({ $, esc, fmtB, 
       st.mSrcs[i] = src; st.gains[i] = g;
     } catch {}
   }
+  function canUseWebAudioGraph(st) {
+    // Safari WebKit's MediaElementAudioSourceNode silently outputs all zeroes on blob: URLs & certain M4A/FLAC streams;
+    // direct native <audio>/<video> volume=1/0 with muted=false gives instant (<2 ms) zero-silence CoreAudio switching!
+    if (IS_SAFARI) return false;
+    return !st.tracks.some(t => /^blob:/i.test(String(t && t.url || '')));
+  }
   function unlockWebAudio(st) {
+    if (!canUseWebAudioGraph(st)) return;
     const ctx = audioCtx(); if (!ctx) return;
     if (ctx.state !== 'running') ctx.resume().catch(() => {});
     if (!st.graphReady && st.els.length >= 2) {

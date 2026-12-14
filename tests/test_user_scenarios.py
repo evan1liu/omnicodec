@@ -515,6 +515,55 @@ console.log('NODE_VM_5MIN_AUDIO_OK');
     res = subprocess.run([node, "-e", harness], capture_output=True, text=True)
     assert res.returncode == 0 and "NODE_VM_5MIN_AUDIO_OK" in res.stdout, res.stderr
 
+    # Safari + blob: URL regression: NEVER call createMediaElementSource (silences M4A/FLAC in Safari WebKit!);
+    # verify direct native volume=1/0 with muted=false gives instant zero-silence A/B switching at 2:09!
+    safari_harness = harness.replace(
+        "window:{AudioContext:FakeCtx, devicePixelRatio:1}",
+        "navigator:{userAgent:'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15'}, window:{AudioContext:FakeCtx, devicePixelRatio:1}",
+    ).replace(
+        "url:'/o.flac'", "url:'blob:http://127.0.0.1:8000/abc-123'"
+    ).replace(
+        "url:'/d.flac'", "url:'/d.wav'"
+    ).replace(
+        "if (!mp.AP.playing || mp.AP.els[0].paused || gains[0].gain.value !== 1) throw new Error('sound dropped after 10s!');",
+        "if (gains.length !== 0 || mp.AP.graphReady) throw new Error('Safari must NEVER attach MediaElementAudioSourceNode!'); if (mp.AP.els[0].muted || mp.AP.els[0].volume !== 1 || mp.AP.els[1].volume !== 0 || mp.AP.els[1].muted) throw new Error('Safari native volume switching broken');",
+    ).replace(
+        "if (mp.AP.active !== 1 || gains[1].gain.value !== 1 || gains[0].gain.value !== 0) throw new Error('instant A/B crossfade failed');",
+        "if (mp.AP.active !== 1 || mp.AP.els[1].volume !== 1 || mp.AP.els[1].muted || mp.AP.els[0].volume !== 0) throw new Error('Safari A/B switch silent!');",
+    ).replace(
+        "if (mp.AP.els[2].dataset.lazy || mp.AP.els[2].src !== '/m.mp3' || gains[2].gain.value !== 1) throw new Error('lazy MP3 hydrate failed');",
+        "if (mp.AP.els[2].dataset.lazy || mp.AP.els[2].src !== '/m.mp3' || mp.AP.els[2].volume !== 1 || mp.AP.els[2].muted) throw new Error('Safari lazy MP3 hydrate failed');",
+    )
+    res_saf = subprocess.run([node, "-e", safari_harness], capture_output=True, text=True)
+    assert res_saf.returncode == 0 and "NODE_VM_5MIN_AUDIO_OK" in res_saf.stdout, res_saf.stderr
+
+
+def test_per_modality_quality_presets_and_file_head_support(tmp_path: Path, monkeypatch) -> None:
+    """Verify 9 independent modality x tier presets persist & route cleanly, and HEAD /api/files returns 200."""
+    from fastapi.testclient import TestClient
+    from omnicodec.presets import resolve_preset_quality
+    from omnicodec.server.app import SESSION_DIR, app as studio_app
+
+    monkeypatch.setenv("OMNI_PRESETS_PATH", str(tmp_path / "presets.json"))
+    client = TestClient(studio_app)
+    r0 = client.get("/api/presets")
+    assert r0.status_code == 200 and r0.json()["presets"]["audio"]["balanced"] == 32
+
+    r1 = client.post("/api/presets", json={"presets": {"image": {"max_compression": 12}, "audio": {"max_compression": 8, "balanced": 24}, "video": {"highest_quality": 64}}})
+    assert r1.status_code == 200 and r1.json()["ok"] is True
+    p = client.get("/api/presets").json()["presets"]
+    assert p["image"]["max_compression"] == 12 and p["audio"]["max_compression"] == 8 and p["audio"]["balanced"] == 24 and p["video"]["highest_quality"] == 64
+    assert resolve_preset_quality("audio", "max_compression", 32) == 8
+    assert resolve_preset_quality("image", "max_compression", 32) == 12
+    assert resolve_preset_quality("video", "", 45) == 45
+
+    probe_dir = SESSION_DIR / "_head_test"
+    probe_dir.mkdir(parents=True, exist_ok=True)
+    (probe_dir / "t.wav").write_bytes(b"RIFF" + b"\x00" * 64)
+    rh = client.head("/api/files/_head_test/t.wav")
+    assert rh.status_code == 200 and rh.headers.get("accept-ranges") == "bytes"
+
+
 
 
 

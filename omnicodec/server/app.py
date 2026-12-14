@@ -38,6 +38,8 @@ from omnicodec.engine import (
     make_standard_default_baseline,
 )
 from omnicodec.metrics import compute_audio_metrics, evaluate_image_pair, get_device
+from omnicodec.presets import DEFAULT_PRESETS, load_quality_presets, resolve_preset_quality, save_quality_presets
+from omnicodec.codecs.edge_guards import sniff_media_type
 
 STATIC_DIR = Path(__file__).parent / "static"
 SESSION_DIR = Path(tempfile.gettempdir()) / "omnicodec_studio"
@@ -321,11 +323,24 @@ async def api_sync_checkpoint(file: UploadFile = File(...), filename: str = Form
     return {"status": "ok", "filename": name, "bytes": total}
 
 
+@app.get("/api/presets")
+def api_get_presets() -> JSONResponse:
+    return JSONResponse({"presets": load_quality_presets(), "defaults": DEFAULT_PRESETS}, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/presets")
+async def api_save_presets(request: Request) -> JSONResponse:
+    body = await request.json()
+    presets = save_quality_presets(body.get("presets", body), reset=bool(body.get("reset", False)))
+    return JSONResponse({"ok": True, "presets": presets}, headers={"Cache-Control": "no-store"})
+
+
 @app.post("/api/compress")
 async def api_compress(
     request: Request,
     file: UploadFile = File(...),
     quality: int = Form(32),
+    preset_tier: str = Form(""),
     target_kb: float | None = Form(None),
     route: str = Form("auto"),
     engine: str = Form("auto"),
@@ -369,6 +384,7 @@ async def api_compress(
         pass
 
     route_override = None if route.lower() in {"", "auto"} else route
+    eff_quality = resolve_preset_quality(sniff_media_type(in_path), preset_tier, quality)
 
     try:
         if _run_gpu_compress_request is not None:
@@ -378,7 +394,7 @@ async def api_compress(
                 job_dir,
                 in_path,
                 omni_path,
-                quality,
+                eff_quality,
                 target_kb if (target_kb and target_kb > 0) else None,
                 route_override,
                 engine,
@@ -390,7 +406,7 @@ async def api_compress(
                 _run_gpu_compress,
                 input_path=in_path,
                 output_path=omni_path,
-                quality=quality,
+                quality=eff_quality,
                 target_kb=target_kb if (target_kb and target_kb > 0) else None,
                 route_override=route_override,
                 photo_engine=engine,
@@ -411,7 +427,8 @@ async def api_compress(
         "omni_bytes": comp.omni_bytes,
         "compression_ratio": comp.compression_ratio,
         "encode_seconds": comp.encode_seconds,
-        "quality": int(quality),
+        "quality": int(eff_quality),
+        "preset_tier": preset_tier or "",
         "layer_breakdown": comp.layer_breakdown,
         "extra": comp.extra,
         "preview_ready": False,
@@ -477,6 +494,7 @@ def _launch_async_compress_job(
     route: str,
     engine: str,
     prompt: str,
+    preset_tier: str = "",
 ) -> JSONResponse:
     import threading
     from omnicodec.codecs.audio import set_audio_progress_callback
@@ -503,6 +521,7 @@ def _launch_async_compress_job(
 
     est_seconds = _estimate_compress_seconds(in_path, total_written, img_wh=img_wh)
     route_override = None if route.lower() in {"", "auto"} else route
+    eff_quality = resolve_preset_quality(sniff_media_type(in_path), preset_tier, quality)
     _ASYNC_JOBS[job_id] = {"status": "running", "pct": 0.0, "has_exact_pct": False, "estimated_seconds": est_seconds, "message": "Compressing on cloud GPU…", "started_at": time.time(), "result": None, "error": None}
 
     def _worker() -> None:
@@ -522,7 +541,7 @@ def _launch_async_compress_job(
                 comp = compress_file(
                     input_path=in_path,
                     output_path=omni_path,
-                    quality=quality,
+                    quality=eff_quality,
                     target_kb=target_kb if (target_kb and target_kb > 0) else None,
                     route_override=route_override,
                     photo_engine=engine,
@@ -534,7 +553,7 @@ def _launch_async_compress_job(
                 "media_type": comp.media_type, "route": comp.route.name, "router_reason": comp.router_reason,
                 "original_bytes": comp.original_bytes, "omni_bytes": comp.omni_bytes,
                 "compression_ratio": comp.compression_ratio, "encode_seconds": comp.encode_seconds,
-                "quality": int(quality),
+                "quality": int(eff_quality), "preset_tier": preset_tier or "",
                 "layer_breakdown": comp.layer_breakdown, "extra": comp.extra, "preview_ready": False,
             }
             (job_dir / "meta.json").write_text(
@@ -595,11 +614,12 @@ async def api_internal_compress_uploaded(payload: dict[str, Any]) -> JSONRespons
         omni_path=omni_path,
         filename_saved=filename,
         total_written=total_written,
-        quality=int(payload.get("quality", 16)),
+        quality=int(payload.get("quality", 32)),
         target_kb=float(payload["target_kb"]) if payload.get("target_kb") not in (None, "") else None,
         route=str(payload.get("route", "auto")),
         engine=str(payload.get("engine", "auto")),
         prompt=str(payload.get("prompt", "")),
+        preset_tier=str(payload.get("preset_tier", "")),
     )
 
 
@@ -607,6 +627,7 @@ async def api_internal_compress_uploaded(payload: dict[str, Any]) -> JSONRespons
 async def api_compress_async(
     file: UploadFile = File(...),
     quality: int = Form(32),
+    preset_tier: str = Form(""),
     target_kb: float | None = Form(None),
     route: str = Form("auto"),
     engine: str = Form("auto"),
@@ -633,7 +654,7 @@ async def api_compress_async(
             out_f.write(chunk)
             total_written += len(chunk)
 
-    return _launch_async_compress_job(job_id=job_id, job_dir=job_dir, in_path=in_path, omni_path=omni_path, filename_saved=file.filename, total_written=total_written, quality=quality, target_kb=target_kb, route=route, engine=engine, prompt=prompt)
+    return _launch_async_compress_job(job_id=job_id, job_dir=job_dir, in_path=in_path, omni_path=omni_path, filename_saved=file.filename, total_written=total_written, quality=quality, target_kb=target_kb, route=route, engine=engine, prompt=prompt, preset_tier=preset_tier)
 
 
 @app.get("/api/active_jobs")
@@ -859,9 +880,7 @@ def _inspect_audio_sync(
     cont = OmniContainer.load(omni_path)
     full_dur_s = float(cont.header.duration_ms or 0) / 1000.0
     preview_only = full_dur_s > 3600.0
-    use_flac = full_dur_s > 45.0
-    dec_ext = ".flac" if use_flac else ".wav"
-    decoded_path = job_dir / f"decoded{dec_ext}"
+    decoded_path = job_dir / "decoded.wav"
     if decoded_path.exists() and decoded_path.stat().st_size > 0 and payload.get("decode_seconds") is not None:
         est_wav, sr = load_audio_file(decoded_path, target_sr=None, preserve_stereo=True)
         dec_s = float(payload["decode_seconds"])
@@ -872,7 +891,7 @@ def _inspect_audio_sync(
     ref_wav, _ = load_audio_file(
         in_path, target_sr=sr, preserve_stereo=True, max_seconds=3600.0 if preview_only else None
     )
-    orig_preview_path = job_dir / f"original_preview{dec_ext}"
+    orig_preview_path = job_dir / "original_preview.wav"
     save_audio_file(orig_preview_path, ref_wav, sr)
     peaks = _compute_waveform_peaks(ref_wav, n=160)
     a_metrics = compute_audio_metrics(ref_wav, est_wav, sr, omni_bytes, original_bytes)
@@ -1091,7 +1110,7 @@ async def api_decompress(request: Request, file: UploadFile = File(...), scale: 
     )
 
 
-@app.get("/api/files/{job_id}/{filename}")
+@app.api_route("/api/files/{job_id}/{filename}", methods=["GET", "HEAD"])
 def get_session_file(job_id: str, filename: str, download: bool = False) -> FileResponse:
     # Prevent path traversal strictly
     safe_job = Path(job_id).name

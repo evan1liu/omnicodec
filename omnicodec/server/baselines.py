@@ -64,8 +64,7 @@ def build_audio_baselines(
         if is_mp3:
             url, label, setting = f"/api/files/{job_id}/{out_p.name}", "MP3", "Standard (192 kbps)"
         else:
-            view_ext = ".flac" if eff_dur_s > 45.0 else ".wav"
-            view_p = job_dir / f"baseline_opus_view{view_ext}"
+            view_p = job_dir / "baseline_opus_view.wav"
             save_audio_file(view_p, est, sr)
             url, label, setting = f"/api/files/{job_id}/{view_p.name}", "Opus", "Standard (96 kbps)"
         r_al, e_al = _align_audio_pair(ref_wav, est)

@@ -30,9 +30,11 @@ from typing import Any
 import httpx
 import uvicorn
 from fastapi import FastAPI, File, Form, Request, Response, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 
 from omnicodec import __version__
+from omnicodec.presets import DEFAULT_PRESETS, load_quality_presets, save_quality_presets
 from omnicodec.server.app import STATIC_DIR, api_models_status
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -45,6 +47,7 @@ STUDIO_CTL = "/tmp/omni_studio_ctl"
 SESSION_NAME = "omni-studio"
 
 app = FastAPI(title="OmniCodec Local Dev GPU Controller")
+app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
 _STATE_LOCK = threading.Lock()
 _USER_STOPPED = False
@@ -640,10 +643,34 @@ def api_upload_progress(client_upload_id: str) -> JSONResponse:
     })
 
 
+@app.get("/api/presets")
+async def proxy_get_presets() -> JSONResponse:
+    return JSONResponse({"presets": load_quality_presets(), "defaults": DEFAULT_PRESETS}, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/presets")
+async def proxy_save_presets(request: Request) -> JSONResponse:
+    body = await request.json()
+    presets = save_quality_presets(body.get("presets", body), reset=bool(body.get("reset", False)))
+    synced_cloud = False
+    cf_url = _CF_URL or await asyncio.to_thread(_discover_cf_url_sync)
+    targets = ([(_get_cf_client(), f"{cf_url}/api/presets")] if cf_url else []) + [(_get_http_client(), "/api/presets")]
+    for client, target in targets:
+        try:
+            r = await client.post(target, json={"presets": presets}, timeout=5.0)
+            if r.status_code == 200:
+                synced_cloud = True
+                break
+        except Exception:
+            pass
+    return JSONResponse({"ok": True, "presets": presets, "synced_cloud": synced_cloud}, headers={"Cache-Control": "no-store"})
+
+
 @app.post("/api/compress_async")
 async def proxy_compress_async_fast(
     file: UploadFile = File(...),
-    quality: int = Form(16),
+    quality: int = Form(32),
+    preset_tier: str = Form(""),
     target_kb: str | None = Form(None),
     route: str = Form("auto"),
     engine: str = Form("auto"),
@@ -741,6 +768,7 @@ async def proxy_compress_async_fast(
                             "upload_id": upload_id,
                             "filename": file.filename or "upload.bin",
                             "quality": quality,
+                            "preset_tier": preset_tier,
                             "target_kb": target_kb,
                             "route": route,
                             "engine": engine,
@@ -764,7 +792,7 @@ async def proxy_compress_async_fast(
     # Fallback: stream multipart cleanly over :8001 SSH tunnel
     raw = await file.read()
     files_arg = {"file": (file.filename or "upload.bin", raw, file.content_type or "application/octet-stream")}
-    data_arg: dict[str, Any] = {"quality": str(quality), "route": route, "engine": engine, "prompt": prompt}
+    data_arg: dict[str, Any] = {"quality": str(quality), "preset_tier": preset_tier, "route": route, "engine": engine, "prompt": prompt}
     if target_kb is not None:
         data_arg["target_kb"] = str(target_kb)
     r_fb = await http_client.post("/api/compress_async", files=files_arg, data=data_arg, timeout=None)
