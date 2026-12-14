@@ -187,11 +187,12 @@ def evaluate_v6_real_rans(net: OmniAudioV6Net, val_ds: CachedStereoAudioDataset,
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--epochs", type=int, default=24)
+    ap.add_argument("--epochs", type=int, default=36)
     ap.add_argument("--batch-size", type=int, default=12)
     ap.add_argument("--lr", type=float, default=3.5e-4)
     ap.add_argument("--base-ch", type=int, default=128)
-    ap.add_argument("--rate-weight", type=float, default=0.024)
+    ap.add_argument("--rate-weight", type=float, default=0.068)
+    ap.add_argument("--build-cache-clips", type=int, default=0)
     ap.add_argument("--resume", action="store_true")
     ap.add_argument("--resume-from", type=str, default="")
     ap.add_argument("--reset-best", action="store_true")
@@ -200,6 +201,11 @@ def main() -> None:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.benchmark = True
+
+    if args.build_cache_clips > 0 or not (CACHE_DIR / "wavs.npy").exists():
+        from training.audio_v5_data import build_or_load_v5_cache
+
+        build_or_load_v5_cache(device=device, target_clips=max(2400, int(args.build_cache_clips or 3200)))
 
     train_ds, val_ds = CachedStereoAudioDataset(CACHE_DIR, "train"), CachedStereoAudioDataset(CACHE_DIR, "val")
     dl = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True, num_workers=4, pin_memory=True, drop_last=True)
@@ -240,15 +246,14 @@ def main() -> None:
             wav, s2, hw = wav.to(device, non_blocking=True), s2.to(device, non_blocking=True), hw.to(device, non_blocking=True)
             if torch.rand(1).item() < 0.5:
                 wav = wav.flip(dims=[1])
-            qp = torch.randint(12, 62, (wav.shape[0],), device=device, dtype=torch.long)
+            qp = torch.randint(4, 54, (wav.shape[0],), device=device, dtype=torch.long)
             s2_in = s2 if torch.rand(1).item() < 0.8 else None
             opt.zero_grad(set_to_none=True)
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
                 out = net.forward_train(wav, qp=qp, s2_seq=s2_in)
             with torch.amp.autocast("cuda", enabled=False):
                 ld = loss_fn(wav.float(), out["wav_hat"].float(), out["spec_ms_orig"].float(), out["spec_ms_hat"].float())
-                # 99% Human-Indistinguishable Law: hard perceptual JND barrier prevents rate from ever crushing audible fidelity!
-                jnd_barrier = 22.0 * F.relu(ld["sc_lr_v"] - 0.065).pow(2) + 12.0 * ld["has_side"] * F.relu(ld["sc_s_v"] - 0.130).pow(2)
+                jnd_barrier = 18.0 * F.relu(ld["sc_lr_v"] - 0.085).pow(2) + 10.0 * ld["has_side"] * F.relu(ld["sc_s_v"] - 0.155).pow(2)
                 loss = (hw * (ld["dist"] + jnd_barrier) + rw_cur * qp_rate_mult[qp] * out["kbps_est"].float()).mean()
             if not torch.isfinite(loss):
                 continue
@@ -257,25 +262,22 @@ def main() -> None:
         sched.step()
 
         if ep == 1 or ep % 2 == 0 or ep == args.epochs:
-            v_bal, v_hi = evaluate_v6_real_rans(net, val_ds, device, 55), evaluate_v6_real_rans(net, val_ds, device, 80)
+            v_cmp, v_bal, v_hi = evaluate_v6_real_rans(net, val_ds, device, 32), evaluate_v6_real_rans(net, val_ds, device, 55), evaluate_v6_real_rans(net, val_ds, device, 80)
             score = (
-                v_bal["val_mr_sc"] * 18.0
-                + v_bal["val_side_sc"] * 7.0
-                + max(0.0, 20.0 - v_bal["val_sisdr_db"]) * 0.18
-                + max(0.0, v_bal["val_mr_sc"] - 0.09) * 40.0
-                + v_bal["val_kbps"] * 0.012
+                v_bal["val_mr_sc"] * 16.0 + v_bal["val_side_sc"] * 6.0
+                + max(0.0, 18.0 - v_bal["val_sisdr_db"]) * 0.20 + max(0.0, v_bal["val_mr_sc"] - 0.09) * 45.0
+                + v_bal["val_kbps"] * 0.032 + v_cmp["val_kbps"] * 0.018
             )
             is_best = score < best_score
             if is_best:
                 best_score = score
             meta = {"epoch": ep, "score": round(score, 4), "best_score": round(best_score, 4), "is_best": is_best,
-                    "balanced": v_bal, "highest": v_hi, "params_total_m": round(n_tot, 2), "params_decoder_m": round(n_dec, 2)}
+                    "compact": v_cmp, "balanced": v_bal, "highest": v_hi, "params_total_m": round(n_tot, 2), "params_decoder_m": round(n_dec, 2)}
             net.save_checkpoint(OUT_CKPT, extra_meta=meta)
             OUT_CKPT.with_suffix(".metrics.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
             if is_best:
                 net.save_checkpoint(OUT_CKPT.with_suffix(".best.pt"), extra_meta=meta)
-            hs = f" | ZS_HUB={v_bal['zs_hub']}" if "zs_hub" in v_bal else ""
-            print(f"=== [AudioV6 Ep {ep:02d}/{args.epochs}] {time.perf_counter()-t0:.1f}s | BAL: {v_bal['val_kbps']:.1f}kbps sc={v_bal['val_mr_sc']:.4f} side={v_bal['val_side_sc']:.4f} sisdr={v_bal['val_sisdr_db']:+.1f}dB hi={v_bal['val_hi8_16_db']:+.1f}dB | HI: {v_hi['val_kbps']:.1f}kbps sc={v_hi['val_mr_sc']:.4f} sisdr={v_hi['val_sisdr_db']:+.1f}dB{hs} best={is_best} ===", flush=True)
+            print(f"=== [AudioV6.2 Ep {ep:02d}/{args.epochs}] {time.perf_counter()-t0:.1f}s | CMP32: {v_cmp['val_kbps']:.1f}k sc={v_cmp['val_mr_sc']:.4f} si={v_cmp['val_sisdr_db']:+.1f} | BAL55: {v_bal['val_kbps']:.1f}k sc={v_bal['val_mr_sc']:.4f} side={v_bal['val_side_sc']:.4f} si={v_bal['val_sisdr_db']:+.1f} hi={v_bal['val_hi8_16_db']:+.1f}dB | HI80: {v_hi['val_kbps']:.1f}k best={is_best} ===", flush=True)
         else:
             print(f"[AudioV6 Ep {ep:02d}/{args.epochs}] {time.perf_counter()-t0:.1f}s | tr_dist={acc['d']/max(1,acc['n']):.4f} tr_sc={acc['sc']/max(1,acc['n']):.4f} tr_kb={acc['kb']/max(1,acc['n']):.1f}", flush=True)
 

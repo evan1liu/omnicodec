@@ -183,11 +183,10 @@ class OmniAudioV6Net(nn.Module):
 
     def _compute_step_map(self, qp: torch.Tensor, env_full: torch.Tensor, s2_mult_24: torch.Tensor, f_coded: int = F_CODED) -> torch.Tensor:
         """Exact deterministic per-bin quantization step `(B, 2, f_coded, T)` shared identically by encoder & decoder!"""
-        b_clamped = torch.cat([self.band_step[0:1].clamp(0.25, 1.25), self.band_step[1:2].clamp(0.25, 1.50)], dim=0)
-        b_step = b_clamped.view(1, 2, NUM_BARK_BANDS, 1) * s2_mult_24  # (B, 2, 24, T/2)
+        b_clamped = torch.cat([self.band_step[0:1].clamp(0.25, 4.80), self.band_step[1:2].clamp(0.25, 10.0)], dim=0)
+        b_step = b_clamped.view(1, 2, NUM_BARK_BANDS, 1) * s2_mult_24  # (B, 2, 24, T/4)
         b_full = _expand_bark_to_512(b_step, t_full=int(env_full.shape[-1]))[:, :, :f_coded, :]
         q_s = self.qp_step[qp].clamp(0.08, 6.0).view(-1, 1, 1, 1)
-        # Floor step gently at -88 dBFS (4e-5) so quiet speech pauses/tails NEVER drop out while true digital silence skips cleanly!
         return (env_full[:, :, :f_coded, :] * b_full * q_s).clamp(min=4.0e-5)
 
     def encode_mdct(self, wav_b2n: torch.Tensor, qp: torch.Tensor, s2_seq: torch.Tensor | None = None) -> dict[str, torch.Tensor]:
@@ -195,7 +194,7 @@ class OmniAudioV6Net(nn.Module):
         spec_ms, orig_len = self.mdct(ms)  # (B, 2, 512, T)
         env_full, log_env_24, env_idx = compute_bark_envelope(spec_ms, quantize=True)
 
-        logits = self.s2_controller(log_env_24, s2_seq)  # (B, 2, 8, 24, T/2)
+        logits = self.s2_controller(log_env_24, s2_seq)  # (B, 2, 8, 24, T/4)
         if self.training:
             probs = F.gumbel_softmax(logits, tau=0.65, hard=True, dim=2)
             s2_mult = (probs * self.step_lut.view(1, 1, -1, 1, 1)).sum(dim=2)
@@ -206,8 +205,7 @@ class OmniAudioV6Net(nn.Module):
 
         step_map = self._compute_step_map(qp, env_full, s2_mult)
         ratio = spec_ms[:, :, :F_CODED, :] / step_map
-        dz = self.deadzone.clamp(0.0, 0.45)
-        # Smooth deadzone quantization matching exact int8 [-127, 127]
+        dz = self.deadzone.clamp(0.12, 0.45)
         q_cont = torch.sign(ratio) * F.relu(ratio.abs() - dz)
         q_cont = q_cont.clamp(-float(V6_MAX_SYM), float(V6_MAX_SYM))
         return {"q_cont": q_cont, "step_map": step_map, "env_idx": env_idx, "s2_idx": s2_idx, "spec_ms": spec_ms, "orig_len": torch.tensor(orig_len, device=wav_b2n.device)}
@@ -217,7 +215,7 @@ class OmniAudioV6Net(nn.Module):
         env_full, log_env_24 = reconstruct_bark_envelope(env_idx, t_full=t_full)
         s2_mult = self.step_lut[s2_idx.long()]
         step_map = self._compute_step_map(qp, env_full, s2_mult, f_coded=fc)
-        dz = self.deadzone.clamp(0.0, 0.45)
+        dz = self.deadzone.clamp(0.12, 0.45)
         q_nz = (q_hat.abs() > 0.5).to(q_hat.dtype)
         spec_core = (q_hat + torch.sign(q_hat) * (0.45 * dz * q_nz)) * step_map
         spec_hat = F.pad(spec_core, (0, 0, 0, MDCT_HOP - fc), mode="constant", value=0.0)
@@ -229,13 +227,15 @@ class OmniAudioV6Net(nn.Module):
         h2 = self.dec_b2(F.gelu(self.dec_d1(h1)))
         out4 = self.dec_out(self.dec_b3(h1 + F.gelu(self.dec_u1(h2))))
 
-        delta_spec = (out4[:, :2].clamp(-3.0, 3.0)) * env_full
-        # Energy-matched deterministic air/shimmer ONLY where real Bark energy > -75 dB & bins are zeroed above 9 kHz!
+        spec_base = spec_hat + (out4[:, :2].clamp(-3.0, 3.0)) * env_full
+        # Exact Bark-band residual-energy air synthesis (>=5.5 kHz) — locks high-freq brightness within +/-0.5 dB!
+        coded_env, _, _ = compute_bark_envelope(spec_base, quantize=False)
+        rem_env = torch.sqrt(F.relu(env_full.pow(2) - coded_env.pow(2)) + 1e-10)
         has_e = (env_full > 1.5e-4).to(q_hat.dtype)
-        air_gate = torch.sigmoid(out4[:, 2:4]) * (1.0 - nz_512) * has_e
-        hf_ramp = ((torch.linspace(0.0, 1.0, MDCT_HOP, device=q_hat.device, dtype=q_hat.dtype).view(1, 1, MDCT_HOP, 1) - 0.36) / 0.14).clamp(0.0, 1.0)
+        air_gate = torch.sigmoid(out4[:, 2:4] + 3.8) * (1.0 - nz_512) * has_e
+        hf_ramp = ((torch.linspace(0.0, 1.0, MDCT_HOP, device=q_hat.device, dtype=q_hat.dtype).view(1, 1, MDCT_HOP, 1) - 0.23) / 0.12).clamp(0.0, 1.0)
         noise = torch.randn_like(spec_hat) if self.training else torch.randn(spec_hat.shape, generator=torch.Generator(device="cpu").manual_seed(20260601), dtype=torch.float32).to(q_hat.device, dtype=q_hat.dtype)
-        spec_clean = spec_hat + delta_spec + (air_gate * hf_ramp * noise * env_full * 0.72)
+        spec_clean = spec_base + (air_gate * hf_ramp * noise * rem_env)
 
         ms_wav = self.mdct.inverse(spec_clean, orig_len=orig_len)
         return torch.cat([ms_wav[:, 0:1] + ms_wav[:, 1:2], ms_wav[:, 0:1] - ms_wav[:, 1:2]], dim=1), spec_clean

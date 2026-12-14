@@ -418,6 +418,8 @@ def test_omni_audio_v6_mdct_rans_and_streaming(tmp_path) -> None:
     assert sr == 48000 and dec.shape == (2, 96000) and np.isfinite(dec).all()
     pcm = b"".join(codec.iter_stream_pcm16(blob, orig_ch=2, start_sec=0.0, end_sec=1.0))
     assert len(pcm) == 48000 * 2 * 2
+    from omnicodec.neural.audio_v6_codec import quality_to_audio_v6_qp
+    assert quality_to_audio_v6_qp(32) <= 16 and quality_to_audio_v6_qp(55) <= 26
 
 
 def test_heic_and_exotic_image_loading_roundtrip(tmp_path: Path) -> None:
