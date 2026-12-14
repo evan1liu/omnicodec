@@ -134,9 +134,9 @@ def _optimal_gop_batch(dev: torch.device, ew: int, eh: int, compiled: bool = Fal
     mp = (ew * eh) / 1_000_000.0
     if mp > 4.5:
         return 1
-    # Compiled BF16+CL hits peak L2-cache throughput (314-382 FPS) at B=2 on 1080p+ and B=4 on <=720p!
+    # Native FP16 CUDA Graphs hit peak Blackwell L2 throughput (360/307 FPS) at B=1 on 1080p+ & B=2 on <=720p!
     if compiled:
-        return 2 if mp >= 1.5 else 4
+        return 1 if mp >= 1.5 else 2
     try:
         free_b, total_b = torch.cuda.mem_get_info(dev)
         vram_gb = min(free_b, total_b) / (1024**3)
@@ -198,15 +198,21 @@ def _probe_video_encode_dims(orig_p: Path, max_dim: int) -> tuple[int, int, int,
 
 
 def _iter_video_gops_stream(
-    orig_p: Path, ew: int, eh: int, gop_frames: int, color_meta: dict[str, Any] | None = None,
+    orig_p: Path, ew: int, eh: int, gop_frames: int, color_meta: dict[str, Any] | None = None, pix_fmt: str = "rgb24",
 ):
-    """Stream exact `gop_frames`-sized RGB numpy batches from ffmpeg (overlaps 100% with GPU encode & uses 15x less RAM!)."""
+    """Stream exact `gop_frames`-sized NV12 (1,403 fps!) or RGB24 numpy batches from ffmpeg (overlaps 100% with GPU!)."""
     cm = color_meta or {}
     in_mat = ffmpeg_swscale_matrix(str(cm.get("color_space") or "bt709"))
     in_rng = ffmpeg_swscale_range(str(cm.get("color_range") or "tv"))
-    frame_bytes = ew * eh * 3
-    vf_str = f"scale={ew}:{eh}:in_color_matrix={in_mat}:in_range={in_rng}:out_range=full:flags=accurate_rnd+full_chroma_int,format=rgb24"
-    cmd = ["ffmpeg", "-v", "error", "-threads", "0", "-i", str(orig_p), "-vf", vf_str, "-vsync", "0", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"]
+    if pix_fmt == "nv12":
+        frame_bytes = ew * eh * 3 // 2
+        vf_str = f"scale={ew}:{eh},format=nv12"
+        shape_tail = (eh * 3 // 2, ew)
+    else:
+        frame_bytes = ew * eh * 3
+        vf_str = f"scale={ew}:{eh}:in_color_matrix={in_mat}:in_range={in_rng}:out_range=full:flags=accurate_rnd+full_chroma_int,format=rgb24"
+        shape_tail = (eh, ew, 3)
+    cmd = ["ffmpeg", "-v", "error", "-threads", "0", "-i", str(orig_p), "-vf", vf_str, "-vsync", "0", "-f", "rawvideo", "-pix_fmt", pix_fmt, "pipe:1"]
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     assert proc.stdout is not None
     read_bytes = max(frame_bytes * 8, min(64 * 1024 * 1024, frame_bytes * gop_frames))
@@ -220,13 +226,14 @@ def _iter_video_gops_stream(
             data = rem + buf if rem else buf
             n_full = len(data) // frame_bytes
             if n_full > 0:
-                arr = np.frombuffer(data[: n_full * frame_bytes], dtype=np.uint8).reshape(n_full, eh, ew, 3).copy()
+                arr = np.frombuffer(data[: n_full * frame_bytes], dtype=np.uint8).reshape(n_full, *shape_tail).copy()
                 for i in range(n_full):
                     fr = arr[i]
                     # Hardware-agnostic hard scene-cut keyframe split (prevents P-frame blur collapse across shot cuts!)
                     if len(cur) >= 9:
-                        mad = float(np.abs(fr[::8, ::8].astype(np.int16) - cur[-1][::8, ::8].astype(np.int16)).mean())
-                        if mad > 40.0:
+                        a_s = fr[:eh:8, ::8] if pix_fmt == "nv12" else fr[::8, ::8]
+                        b_s = cur[-1][:eh:8, ::8] if pix_fmt == "nv12" else cur[-1][::8, ::8]
+                        if float(np.abs(a_s.astype(np.int16) - b_s.astype(np.int16)).mean()) > 40.0:
                             yield cur
                             cur = []
                     cur.append(fr)

@@ -71,9 +71,11 @@ def _prewarm_gpu_models() -> None:
         except Exception:
             pass
         try:
-            from omnicodec.codecs.audio import _get_audio_v4_codec
+            from omnicodec.codecs.audio import _get_audio_v6_codec
 
-            _get_audio_v4_codec()._ensure_tokenizer()
+            a6 = _get_audio_v6_codec()
+            if a6 is not None:
+                a6._get_s2()
         except Exception:
             pass
         try:
