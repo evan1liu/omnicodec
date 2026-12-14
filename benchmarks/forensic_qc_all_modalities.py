@@ -20,7 +20,7 @@ from PIL import Image
 
 from omnicodec.engine import compress_file, decompress_file, load_image_rgb_clean
 
-AUDIO_BANDS = [("sub", 20, 120), ("bass", 120, 500), ("mid", 500, 2000), ("pres", 2000, 6000), ("harm", 6000, 12000), ("air", 12000, 18000)]
+AUDIO_BANDS = [("sub", 20, 120), ("bass", 120, 500), ("mid", 500, 2000), ("pres", 2000, 6000), ("harm", 6000, 12000), ("air", 12000, 19000)]
 
 
 def _ciede2000_rgb(o: np.ndarray, d: np.ndarray) -> np.ndarray:
@@ -184,7 +184,24 @@ def score_video_forensic(orig_p: Path, dec_p: Path, max_frames: int = 80) -> dic
         f"pump={jump:.2f}" if jump > 1.0 else "", f"edge={min(ed):.3f}" if min(ed) < 0.82 else "",
         f"textEdge={min(ted):.3f}" if min(ted) < 0.80 else "",
     ) if x]
-    return {"frames": n, "mean_psnr": round(float(np.mean(ps)), 2), "worst_psnr": round(min(ps), 2), "kf_drop": round(kf_drop, 2), "w64_psnr": round(min(w64), 2), "max_de": round(max(de), 3), "max_w64_de": round(max(wde), 3), "max_luma": round(max(abs(x) for x in lb), 3), "max_pump": round(jump, 3), "min_edge": round(min(ed), 4), "min_text_edge": round(min(ted), 4), "motion_err": round(float(np.mean(mot)) if mot else 0.0, 3), "passed": len(fails) == 0, "fails": fails}
+    # End-to-end video soundtrack audit: catch 128k AAC mux rolloff or muffled video music automatically!
+    aud_res: dict[str, Any] | None = None
+    try:
+        from omnicodec.codecs.video import _has_audio_stream
+        if _has_audio_stream(orig_p):
+            with tempfile.TemporaryDirectory(prefix="omni_vaud_") as atd:
+                oa, da = Path(atd) / "o.wav", Path(atd) / "d.wav"
+                for src_p, dst_p in ((orig_p, oa), (dec_p, da)):
+                    subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(src_p), "-vn", "-ac", "2", "-ar", "48000", "-t", "12", str(dst_p)], check=True)
+                ow, _ = sf.read(str(oa), always_2d=True, dtype="float32")
+                dw, _ = sf.read(str(da), always_2d=True, dtype="float32")
+                if min(ow.shape[0], dw.shape[0]) >= 24000:
+                    aud_res = score_audio_forensic(ow.T[:2], dw.T[:2], sr=48000)
+                    if not aud_res["passed"]:
+                        fails.extend([f"vidAudio:{f}" for f in aud_res["fails"]])
+    except Exception as exc:
+        fails.append(f"vidAudioErr:{exc}")
+    return {"frames": n, "mean_psnr": round(float(np.mean(ps)), 2), "worst_psnr": round(min(ps), 2), "kf_drop": round(kf_drop, 2), "w64_psnr": round(min(w64), 2), "max_de": round(max(de), 3), "max_w64_de": round(max(wde), 3), "max_luma": round(max(abs(x) for x in lb), 3), "max_pump": round(jump, 3), "min_edge": round(min(ed), 4), "min_text_edge": round(min(ted), 4), "motion_err": round(float(np.mean(mot)) if mot else 0.0, 3), "audio_qc": aud_res, "passed": len(fails) == 0, "fails": fails}
 
 
 def _make_adv_images(tmp: Path) -> list[tuple[str, Path]]:

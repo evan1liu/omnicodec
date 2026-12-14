@@ -156,7 +156,8 @@ def save_audio_file(path: str | Path, waveform: np.ndarray, sample_rate: int) ->
     else:
         with tempfile.NamedTemporaryFile(suffix=".wav", delete=True) as tmp:
             sf.write(tmp.name, clipped, sample_rate, subtype="PCM_16")
-            subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", tmp.name, str(p)], check=True)
+            b_args = [] if p.suffix.lower() in {".flac", ".wav", ".aiff", ".alac"} else ["-b:a", "320k"]
+            subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", tmp.name, *b_args, str(p)], check=True)
 
 
 def _to_stereo_48k_channels_first(waveform: np.ndarray, sample_rate: int) -> tuple[np.ndarray, int]:
