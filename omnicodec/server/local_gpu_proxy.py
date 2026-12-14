@@ -492,6 +492,18 @@ def index() -> HTMLResponse:
     )
 
 
+@app.get("/static/{name}")
+def static_asset(name: str) -> Response:
+    p = STATIC_DIR / Path(name).name
+    if not p.is_file() or p.suffix not in {".js", ".css"}:
+        return JSONResponse(status_code=404, content={"detail": "Not found"})
+    return Response(
+        p.read_text(encoding="utf-8"),
+        media_type="application/javascript" if p.suffix == ".js" else "text/css",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
 @app.get("/api/health")
 async def health() -> JSONResponse:
     global _CONSEC_CONN_FAILS

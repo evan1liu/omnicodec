@@ -314,11 +314,18 @@ def test_studio_and_dashboard_html_js_syntax() -> None:
             finally:
                 tmp_path.unlink(missing_ok=True)
 
-    # Guard against Studio video A/B switch delay regressions (no opacity fade/occlusion or metadata-only preload)
+    for js_path in sorted(static_dir.glob("*.js")):
+        res = subprocess.run([node, "--check", str(js_path)], capture_output=True, text=True)
+        assert res.returncode == 0, f"{js_path.name} syntax error:\n{res.stderr}"
+
+    # Guard against Studio video/audio A/B switch delay regressions (<4ms Web Audio DSP + GPU translateZ + pointerdown)
     studio_html = (static_dir / "index.html").read_text(encoding="utf-8")
-    assert ".vbox video{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#000;z-index:0;opacity:1" in studio_html
-    assert "v.preload = 'auto'" in studio_html
-    assert "v.playbackRate = Math.max(0.85, Math.min(1.15" in studio_html
+    player_js = (static_dir / "media_player.js").read_text(encoding="utf-8")
+    assert ".vbox video{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#000;z-index:0;opacity:1;transform:translateZ(0)" in studio_html
+    assert 'src="/static/media_player.js"' in studio_html
+    assert "v.preload = 'auto'" in player_js
+    assert "t + 0.003" in player_js and "alignAudioLag" in player_js and "pointerdown" in player_js
+    assert "v.playbackRate = Math.max(0.85, Math.min(1.15" in player_js
     # Guard against local-proxy XHR loopback poisoning real cloud upload progress (instant 32.2/32.2 MB @ 99% bug)
     assert "onUpload(loaded, total) { if (st.upReal || st.isLP) return;" in studio_html
     assert "if (!st.upReal) { st.upLoaded = 0; st.maxPct.upload = 0; }" in studio_html

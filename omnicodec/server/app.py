@@ -229,24 +229,18 @@ def _pause_background_training():
 
 @app.get("/", response_class=HTMLResponse)
 def index() -> HTMLResponse:
-    return HTMLResponse(
-        (STATIC_DIR / "index.html").read_text(encoding="utf-8"),
-        headers={"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"},
-    )
+    return HTMLResponse((STATIC_DIR / "index.html").read_text(encoding="utf-8"), headers={"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"})
 
+@app.get("/static/{name}")
+def static_asset(name: str) -> Response:
+    p = STATIC_DIR / Path(name).name
+    if not p.is_file() or p.suffix not in {".js", ".css"}: raise HTTPException(status_code=404, detail="Not found")
+    return Response(p.read_text(encoding="utf-8"), media_type="application/javascript" if p.suffix == ".js" else "text/css", headers={"Cache-Control": "no-store"})
 
 @app.get("/api/health")
 async def health() -> dict[str, Any]:
     if os.environ.get("SPACE_ID"):
-        return {
-            "status": "ok",
-            "version": __version__,
-            "device": "zerogpu",
-            "gpu_name": "Hugging Face ZeroGPU",
-            "gpu_state": "online",
-            "gpu_control_available": False,
-            "supports_async": False,
-        }
+        return {"status": "ok", "version": __version__, "device": "zerogpu", "gpu_name": "Hugging Face ZeroGPU", "gpu_state": "online", "gpu_control_available": False, "supports_async": False}
     dev = get_device()
     gpu_name = ""
     if str(dev).startswith("cuda"):
