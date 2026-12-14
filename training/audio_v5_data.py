@@ -154,7 +154,11 @@ def build_or_load_v5_cache(device: torch.device, target_clips: int = 8000, batch
                 if stereo is None or stereo.shape[1] < AUDIO_V4_SAMPLE_RATE * 2 or float(np.max(np.abs(stereo))) < 2e-3:
                     continue
                 hw, n_s = _human_weight(tag, ex), stereo.shape[1]
-                starts = [0] if n_s < SEG_SAMPLES else ([0, n_s // 2] if n_s >= SEG_SAMPLES * 2 else [random.randint(0, n_s - SEG_SAMPLES)])
+                if n_s < SEG_SAMPLES:
+                    starts = [0]
+                else:
+                    n_segs = min(10, max(1, n_s // SEG_SAMPLES))
+                    starts = [int(round(k * (n_s - SEG_SAMPLES) / max(1, n_segs - 1))) for k in range(n_segs)] if n_segs > 1 else [0]
                 for st_i in starts:
                     if n_done + len(pend_w) >= min(target_clips, start_n + goal):
                         break
