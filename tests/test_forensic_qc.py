@@ -61,3 +61,14 @@ def test_audio_forensic_catches_short_glitch_missing_band_and_stereo_collapse() 
     mono = 0.5 * (orig[0] + orig[1])
     r_s = score_audio_forensic(orig, np.stack([mono, mono], axis=0), sr=sr)
     assert not r_s["passed"] and any("side" in f or "width" in f for f in r_s["fails"])
+
+
+def test_video_decoder_ffmpeg_never_crushes_preview_bitrate() -> None:
+    from omnicodec.codecs.video import _build_ffmpeg_video_out_args
+
+    cm_sdr = {"is_hdr": False, "color_space": "bt709", "color_primaries": "bt709", "color_transfer": "bt709", "color_range": "tv"}
+    args_nv = _build_ffmpeg_video_out_args(cm_sdr, "h264_nvenc", direct_pix_fmt="nv12")
+    assert int(args_nv[args_nv.index("-cq") + 1]) <= 20
+    assert int(args_nv[args_nv.index("-maxrate") + 1].rstrip("M")) >= 10
+    args_cpu = _build_ffmpeg_video_out_args(cm_sdr, "")
+    assert int(args_cpu[args_cpu.index("-crf") + 1]) <= 18

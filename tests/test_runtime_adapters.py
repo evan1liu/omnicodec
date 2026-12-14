@@ -677,6 +677,7 @@ def test_rust_cargo_unit_tests_and_c_header_compile() -> None:
             "audio_v4_predictor",
             "audio_v5_decoder_adapter",
             "audio_v5_temporal",
+            "audio_v6_mdct_restorer",
             "video_dcvc_uf_decoder",
         ]
         assert all(m["requires_vlm_on_decode"] is False for m in models)

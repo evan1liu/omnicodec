@@ -21,8 +21,8 @@ use serde::Serialize;
 
 use crate::container::{
     OmniError, Result, MODEL_AUDIO_V4_PREDICTOR, MODEL_AUDIO_V5_ADAPTER, MODEL_AUDIO_V5_TEMPORAL,
-    MODEL_IMAGE_BASE_DECODER, MODEL_IMAGE_RES8_DECODER, MODEL_IMAGE_RES8_PRIOR,
-    MODEL_VIDEO_DCVC_UF_DECODER,
+    MODEL_AUDIO_V6_MDCT_RESTORER, MODEL_IMAGE_BASE_DECODER, MODEL_IMAGE_RES8_DECODER,
+    MODEL_IMAGE_RES8_PRIOR, MODEL_VIDEO_DCVC_UF_DECODER,
 };
 
 static ORT_INIT: OnceLock<std::result::Result<String, String>> = OnceLock::new();
@@ -71,6 +71,12 @@ pub const V4_DECODER_MODELS: &[V4DecoderModelSpec] = &[
         name: MODEL_AUDIO_V5_TEMPORAL,
         modality: "audio",
         architecture: "OmniAudioV5-FastVariableDepthTemporal",
+        requires_vlm_on_decode: false,
+    },
+    V4DecoderModelSpec {
+        name: MODEL_AUDIO_V6_MDCT_RESTORER,
+        modality: "audio",
+        architecture: "OmniAudioV6-ResidualMDCT-256-128-UNet",
         requires_vlm_on_decode: false,
     },
     V4DecoderModelSpec {

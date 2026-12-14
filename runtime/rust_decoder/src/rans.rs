@@ -482,3 +482,52 @@ pub fn unpack_audio_v4_10bit_codes(blob: &[u8], n_q: usize, t_len: usize) -> Res
     }
     Ok(out)
 }
+
+/// Bit-exact decode of OmniAudio-V6 4x4 block-skip Universal Zero-Drift Rust rANS (`OA6\x01`).
+/// Matches `omnicodec/neural/audio_v6_codec.py::decode_v6_y_rans` byte-for-byte on every device.
+pub fn decode_zd_audio_v6_y_rans(blob: &[u8], c: usize, h: usize, w: usize) -> Result<Vec<i8>> {
+    const V6_BLOCK_SCALES: [f64; 8] = [0.0, 0.30, 0.65, 1.25, 2.30, 4.20, 7.50, 14.0];
+    if blob.len() < 5 || blob[0] != 2 {
+        return Err(OmniError::Rans("Invalid or unsupported Audio V6 rANS header".into()));
+    }
+    let idx_len = u32::from_be_bytes([blob[1], blob[2], blob[3], blob[4]]) as usize;
+    if 5 + idx_len > blob.len() {
+        return Err(OmniError::Rans("Truncated Audio V6 rANS index header".into()));
+    }
+    let (bh, bw) = ((h + 3) / 4, (w + 3) / 4);
+    let idx = zstd::stream::decode_all(&blob[5..5 + idx_len]).map_err(|e| OmniError::Zstd(e.to_string()))?;
+    if idx.len() != c * bh * bw {
+        return Err(OmniError::Rans("Audio V6 block index length mismatch".into()));
+    }
+    let mut stds = Vec::new();
+    for &cl in &idx {
+        if cl > 0 {
+            let s = V6_BLOCK_SCALES[usize::from(cl).min(7)];
+            stds.extend(std::iter::repeat(s).take(16));
+        }
+    }
+    let mut out = vec![0i8; c * h * w];
+    if stds.is_empty() {
+        return Ok(out);
+    }
+    let syms = decode_quantized_gaussian_rans(&blob[5 + idx_len..], -127, 127, &vec![0.0; stds.len()], &stds)?;
+    let mut si = 0usize;
+    for ch in 0..c {
+        for by in 0..bh {
+            for bx in 0..bw {
+                if idx[(ch * bh + by) * bw + bx] > 0 {
+                    for dy in 0..4 {
+                        for dx in 0..4 {
+                            let v = syms[si].clamp(-127, 127) as i8;
+                            si += 1;
+                            if by * 4 + dy < h && bx * 4 + dx < w {
+                                out[(ch * h + by * 4 + dy) * w + (bx * 4 + dx)] = v;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}

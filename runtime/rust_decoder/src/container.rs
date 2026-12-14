@@ -21,6 +21,7 @@ pub const FORMAT_V4: u8 = 1;
 /// OmniAudio-V4 (`OA4\x01`) & OmniAudio-V5 (`OA5\x01`) 48 kHz Stereo constants.
 pub const MAGIC_AUD4: &[u8; 4] = b"OA4\x01";
 pub const MAGIC_AUD5: &[u8; 4] = b"OA5\x01";
+pub const MAGIC_AUD6: &[u8; 4] = b"OA6\x01";
 pub const AUDIO_V5_ADAPTER_PREFIX_BYTES: usize = 128; // 64B file_code + 64B film_code
 pub const AUDIO_V4_SAMPLE_RATE: u32 = 48_000;
 pub const AUDIO_V4_CHANNELS: u8 = 2;
@@ -39,6 +40,7 @@ pub const MODEL_IMAGE_RES8_PRIOR: &str = "image_res8_prior";
 pub const MODEL_AUDIO_V4_PREDICTOR: &str = "audio_v4_predictor";
 pub const MODEL_AUDIO_V5_ADAPTER: &str = "audio_v5_decoder_adapter";
 pub const MODEL_AUDIO_V5_TEMPORAL: &str = "audio_v5_temporal";
+pub const MODEL_AUDIO_V6_MDCT_RESTORER: &str = "audio_v6_mdct_restorer";
 pub const MODEL_VIDEO_DCVC_UF_DECODER: &str = "video_dcvc_uf_decoder";
 
 #[derive(Debug, Error)]

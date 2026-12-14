@@ -236,8 +236,24 @@ mod tests {
         )).unwrap();
         assert!(parsed_hdr.find_chunk_index(ChunkType::VideoHdrMetadata).is_some());
 
-        // 5. Verify Pure 2026 V4/V5 model registry has ZERO VLM on decode
-        assert_eq!(V4_DECODER_MODELS.len(), 7);
+        // 5. Verify Pure 2026 V4/V5/V6 model registry has ZERO VLM on decode
+        assert_eq!(V4_DECODER_MODELS.len(), 8);
         assert!(V4_DECODER_MODELS.iter().all(|m| !m.requires_vlm_on_decode));
+
+        // 6. Verify OmniAudio-V6 Zero-Drift 4x4 block-skip rANS decode roundtrip
+        let idx_raw = vec![0u8, 2u8, 0u8, 0u8]; // c=2, bh=1, bw=2 -> 1 active 4x4 block at (ch=0, bx=1)
+        let idx_z = zstd::stream::encode_all(&idx_raw[..], 3).unwrap();
+        let syms_in: Vec<i32> = (-8..8).collect();
+        let rans_b = rans::encode_quantized_gaussian_rans(&syms_in, -127, 127, &vec![0.0; 16], &vec![0.65; 16]).unwrap();
+        let mut blob = Vec::new();
+        blob.push(2u8);
+        blob.extend_from_slice(&(idx_z.len() as u32).to_be_bytes());
+        blob.extend_from_slice(&idx_z);
+        blob.extend_from_slice(&rans_b);
+        let dec = rans::decode_zd_audio_v6_y_rans(&blob, 2, 4, 8).unwrap();
+        assert_eq!(dec.len(), 64);
+        assert_eq!(dec[0], 0);
+        assert_eq!(dec[4], -8);
+        assert_eq!(dec[3 * 8 + 7], 7);
     }
 }
