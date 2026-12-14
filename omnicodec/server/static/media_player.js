@@ -31,10 +31,14 @@ window.createOmniMediaPlayers = function createOmniMediaPlayers({ $, esc, fmtB, 
   }
   function alignAudioLag(refBuf, cmpBuf) {
     try {
-      const step = Math.max(1, Math.round(refBuf.sampleRate / 1000)), n = Math.min(4000, Math.floor(Math.min(refBuf.length, cmpBuf.length) / step));
-      if (n < 200) return 0;
-      const ra = refBuf.getChannelData(0), rb = cmpBuf.getChannelData(0), ea = new Float32Array(n), eb = new Float32Array(n);
-      for (let i = 0; i < n; i++) { let sa = 0, sb = 0, b0 = i * step; for (let k = 0; k < step; k += 4) { sa += Math.abs(ra[b0 + k]); sb += Math.abs(rb[b0 + k]); } ea[i] = sa; eb[i] = sb; }
+      const step = Math.max(1, Math.round(refBuf.sampleRate / 1000)), tot = Math.floor(Math.min(refBuf.length, cmpBuf.length) / step);
+      if (tot < 200) return 0;
+      const ra = refBuf.getChannelData(0), rb = cmpBuf.getChannelData(0);
+      // Skip leading silence so intros still detect exact AAC priming offset!
+      let startMs = 0;
+      for (let i = 0; i < tot - 200; i += 20) { if (Math.abs(ra[i * step]) > 0.025) { startMs = Math.max(0, i - 40); break; } }
+      const n = Math.min(4000, tot - startMs), ea = new Float32Array(n), eb = new Float32Array(n);
+      for (let i = 0; i < n; i++) { let sa = 0, sb = 0, b0 = (startMs + i) * step; for (let k = 0; k < step; k += 4) { sa += Math.abs(ra[b0 + k]); sb += Math.abs(rb[b0 + k]); } ea[i] = sa; eb[i] = sb; }
       let bestLag = 0, bestDot = -1;
       for (let lag = -50; lag <= 50; lag++) {
         let dot = 0; const s0 = Math.max(0, -lag), s1 = Math.min(n, n - lag);
