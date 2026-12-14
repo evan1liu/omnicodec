@@ -125,15 +125,17 @@ def warmup_compiled_fp16(model: Any) -> None:
     if not getattr(model, "_fast_fp16", False) or not getattr(model, "_compiled", False):
         return
     dev = next(model.parameters()).device
-    y = torch.zeros((1, 24, 256, 320), device=dev, dtype=torch.float16).to(memory_format=torch.channels_last)
-    model.set_keyframe_rgb(torch.zeros((1, 3, 256, 320), device=dev, dtype=torch.float32))
     qe, qd, qf = model._idx_qp(model.q_encoder, 37), model._idx_qp(model.q_decoder, 37), model._idx_qp(model.q_feature, 37)
-    run_fp16_enc_step(model, y, qe, qd, qf, False)
-    z_np, r_i8 = run_fp16_enc_step(model, y, qe, qd, qf, False)
-    z_t = torch.from_numpy((z_np - DCVC_MAX_Z_SYM).astype(np.float16)).to(dev, memory_format=torch.channels_last)
-    r_t = torch.from_numpy(r_i8.astype(np.float16)).to(dev, memory_format=torch.channels_last)
-    run_fp16_dec_step(model, z_t, r_t, qd, qf, False)
-    model.clear_dpb()
+    # Mark H & W symbolic with two distinct (H, W) shapes so Dynamo never specializes on height OR width!
+    for ph, pw in ((256, 320), (320, 384)):
+        y = torch.zeros((1, 24, ph, pw), device=dev, dtype=torch.float16).to(memory_format=torch.channels_last)
+        model.set_keyframe_rgb(torch.zeros((1, 3, ph, pw), device=dev, dtype=torch.float32))
+        run_fp16_enc_step(model, y, qe, qd, qf, False)
+        z_np, r_i8 = run_fp16_enc_step(model, y, qe, qd, qf, False)
+        z_t = torch.from_numpy((z_np - DCVC_MAX_Z_SYM).astype(np.float16)).to(dev, memory_format=torch.channels_last)
+        r_t = torch.from_numpy(r_i8.astype(np.float16)).to(dev, memory_format=torch.channels_last)
+        run_fp16_dec_step(model, z_t, r_t, qd, qf, False)
+        model.clear_dpb()
 
 
 @torch.no_grad()

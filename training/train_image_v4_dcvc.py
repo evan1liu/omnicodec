@@ -190,7 +190,8 @@ def train_omni_image_v4(
             try:
                 old_m = json.loads(m_p.read_text(encoding="utf-8"))
                 start_epoch = int(old_m.get("epoch", 0))
-                best_score = float(old_m.get("best_score", -1e9))
+                if "mean_de2000" in (old_m.get("kodak24") or {}):
+                    best_score = float(old_m.get("best_score", -1e9))
             except Exception:
                 pass
     else:
