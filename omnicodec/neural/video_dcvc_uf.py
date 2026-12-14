@@ -1141,6 +1141,8 @@ class OmniVideoDCVCUF(nn.Module):
             z_arr[c] = dec_z.decode(cat_models[c], zh * zw) - DCVC_MAX_Z_SYM
         z_hat_int = torch.from_numpy(z_arr.reshape(1, HT_CH_Z, zh, zw).astype(np.float32)).to(dev)
 
+        if is_v2 and self._fast_fp16:
+            return self.decompress_chunk_batch([blob], reset_feature_memory=reset_feature_memory)[0]
         if is_v2:
             r_tot = torch.from_numpy(self._decode_rans_chunk_v2_cpu(y_bytes, yh, yw, self._qg_model)).unsqueeze(0).to(dev)
             if self._fast_bf16:

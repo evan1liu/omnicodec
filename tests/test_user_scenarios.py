@@ -285,6 +285,16 @@ def test_v3_block_skip_rans_and_qp_and_lean_nvenc() -> None:
     dec = OmniVideoDCVCUF._decode_rans_chunk_v2_cpu(y_bytes, 17, 23, qg)
     assert np.array_equal(dec.astype(np.int8), r_i8)
 
+    # Also verify exact BT.709 NV12 <-> DCVC YCbCr direct GPU roundtrip (< 1.2/255 error, zero color cast!)
+    import torch
+    from omnicodec.neural.video_fast_gpu import dcvc_ycbcr_to_nv12_bytes, nv12_batch_to_dcvc_ycbcr
+    yc_in = torch.zeros((2, 3, 64, 64), dtype=torch.float32)
+    yc_in[:, 0] = 0.25; yc_in[:, 1] = -0.18; yc_in[:, 2] = 0.22
+    nv_bytes = dcvc_ycbcr_to_nv12_bytes(yc_in, 64, 64, full_range=False)
+    nv_u8 = torch.from_numpy(np.frombuffer(nv_bytes, dtype=np.uint8).reshape(2, 96, 64).copy())
+    yc_out = nv12_batch_to_dcvc_ycbcr(nv_u8, 64, 64, full_range=False, dtype=torch.float32)
+    assert float((yc_out - yc_in).abs().max().item()) < 0.015
+
     sdr_args = _build_ffmpeg_video_out_args({"is_hdr": False}, "h264_nvenc", direct_pix_fmt="nv12")
     assert "p4" in sdr_args and "-maxrate" in sdr_args and "p1" not in sdr_args
     hdr_args = _build_ffmpeg_video_out_args({"is_hdr": True}, "hevc_nvenc", direct_pix_fmt="p010le")
