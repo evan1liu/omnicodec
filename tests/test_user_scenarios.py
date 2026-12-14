@@ -145,7 +145,7 @@ def test_public_studio_safari_picker_and_zero_dev_clutter() -> None:
     assert " hidden" not in media_tag.lower(), f"#fileIn must not have hidden attr: {media_tag}"
     assert omni_tag and "accept=" not in omni_tag.lower(), f"#omniIn must have zero accept= filter: {omni_tag}"
     assert 'for="fileIn"' in html and 'for="omniIn"' in html, "Must use native <label for=...> triggers for macOS Safari"
-    assert "let quality = 55;" in html and "Maximum Compression" in html and "Balanced" in html and "Highest Quality" in html
+    assert "let quality = 32;" in html and "Maximum Compression" in html and "Balanced" in html and "Highest Quality" in html
     assert "99% Match" not in html and "Sharpest" not in html, "Must use clean owner-chosen names: Maximum Compression / Balanced / Highest Quality"
     assert "blindBtn" not in html and "Blind test" not in html, "Blind test toggle and quiz UI must be removed from Public Studio"
     for dev_tok in ("DEV ONLY", "Stop Cloud GPU", "Start Cloud GPU", "CLOUD TRAINING", "MODELS & EVENTUAL TARGETS"):
@@ -334,10 +334,12 @@ def test_studio_and_dashboard_html_js_syntax() -> None:
     player_js = (static_dir / "media_player.js").read_text(encoding="utf-8")
     assert ".vbox video{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#000;z-index:0;opacity:1;transform:translateZ(0)" in studio_css
     assert 'id="audMore"' in studio_html and 'id="vidMore"' in studio_html and "renderCmpTable(" in studio_html
-    assert "function vpHydrate(" in player_js and "dataset.lazy" in player_js
+    assert "function vpHydrate(" in player_js and "function apHydrate(" in player_js and "dataset.lazy" in player_js
+    assert "decodeAudioData" not in player_js
+    assert 'data-q="16"' in studio_html and 'data-q="32" class="on"' in studio_html and 'data-q="55"' in studio_html
     assert 'src="/static/media_player.js"' in studio_html
     assert "v.preload = 'auto'" in player_js
-    assert "t + 0.003" in player_js and "alignAudioLag" in player_js and "pointerdown" in player_js
+    assert "t + 0.003" in player_js and "createMediaElementSource" in player_js and "pointerdown" in player_js
     assert "v.playbackRate = Math.max(0.90, Math.min(1.10" in player_js
     # Ensure EVERY ap*/vp* player helper referenced in index.html is exported by media_player.js and destructured
     used_syms = set(re.findall(r"\b(?:ap|vp)[A-Z]\w*\b", studio_html)) - {"vpStage"}
@@ -367,10 +369,9 @@ def test_async_job_disk_recovery_and_active_jobs_endpoint(tmp_path, monkeypatch)
     assert client.get("/api/active_jobs").json() == {"active": 0}
     r_js = client.get("/static/media_player.js")
     assert r_js.status_code == 200 and "createOmniMediaPlayers" in r_js.text
-    # Regression guard: video player must NEVER re-download/decodeAudioData full MP4s (causes 20-30s Safari audio cutoff!)
-    vp_sec = r_js.text.split("/* ===================== VIDEO PLAYER (VP)")[1]
-    assert "decodeTracksToWebAudio" not in vp_sec and "createMediaElementSource" in vp_sec
-    assert "sharedCtx.state === 'running'" in r_js.text
+    # Regression guard: BOTH audio & video players must NEVER use decodeAudioData (causes 10s-30s Safari audio cutoff!)
+    assert "decodeAudioData" not in r_js.text and "createMediaElementSource" in r_js.text
+    assert "function apHydrate(" in r_js.text and "function vpHydrate(" in r_js.text
 
     jid = "abc123456789"
     jdir = tmp_path / jid
@@ -462,6 +463,10 @@ def test_audio_and_video_baselines_comparison_tables(tmp_path: Path) -> None:
     assert vid["width"] == 160 and vid["height"] == 120
     assert {b["format"] for b in vid["baselines"]} == {"h264", "h265"}
     assert vid["metrics"]["omni"]["psnr_db"] >= 40.0 and vid["metrics"]["h264"]["ssim"] > 0.9
+
+    from omnicodec.server.app import _compute_waveform_peaks
+    pks = _compute_waveform_peaks(wav, n=160)
+    assert len(pks) == 160 and max(pks) == 1.0 and min(pks) >= 0.06
 
 
 

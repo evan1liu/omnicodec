@@ -325,7 +325,7 @@ async def api_sync_checkpoint(file: UploadFile = File(...), filename: str = Form
 async def api_compress(
     request: Request,
     file: UploadFile = File(...),
-    quality: int = Form(50),
+    quality: int = Form(32),
     target_kb: float | None = Form(None),
     route: str = Form("auto"),
     engine: str = Form("auto"),
@@ -606,7 +606,7 @@ async def api_internal_compress_uploaded(payload: dict[str, Any]) -> JSONRespons
 @app.post("/api/compress_async")
 async def api_compress_async(
     file: UploadFile = File(...),
-    quality: int = Form(50),
+    quality: int = Form(32),
     target_kb: float | None = Form(None),
     route: str = Form("auto"),
     engine: str = Form("auto"),
@@ -833,6 +833,19 @@ def _inspect_image_sync(
     }
 
 
+def _compute_waveform_peaks(wav: Any, n: int = 160) -> list[float]:
+    import numpy as np
+    ch = np.mean(wav, axis=1) if wav.ndim > 1 else wav
+    if len(ch) < n:
+        return [0.25] * n
+    step = len(ch) // n
+    blk = np.abs(ch[: step * n].reshape(n, step))
+    pks = np.max(blk, axis=1).astype(np.float64)
+    mx = float(np.max(pks)) if len(pks) else 1.0
+    mx = max(mx, 1e-4)
+    return [round(max(0.06, float(v) / mx), 3) for v in pks]
+
+
 def _inspect_audio_sync(
     job_id: str,
     job_dir: Path,
@@ -845,20 +858,23 @@ def _inspect_audio_sync(
     t_d0 = time.perf_counter()
     cont = OmniContainer.load(omni_path)
     full_dur_s = float(cont.header.duration_ms or 0) / 1000.0
-    preview_only = full_dur_s > 65.0
-    decoded_path = job_dir / "decoded.wav"
+    preview_only = full_dur_s > 3600.0
+    use_flac = full_dur_s > 45.0
+    dec_ext = ".flac" if use_flac else ".wav"
+    decoded_path = job_dir / f"decoded{dec_ext}"
     if decoded_path.exists() and decoded_path.stat().st_size > 0 and payload.get("decode_seconds") is not None:
         est_wav, sr = load_audio_file(decoded_path, target_sr=None, preserve_stereo=True)
         dec_s = float(payload["decode_seconds"])
     else:
-        est_wav, sr = decode_audio_container(cont, max_seconds=60.0 if preview_only else None)
+        est_wav, sr = decode_audio_container(cont, max_seconds=3600.0 if preview_only else None)
         save_audio_file(decoded_path, est_wav, sr)
         dec_s = round(time.perf_counter() - t_d0, 3)
     ref_wav, _ = load_audio_file(
-        in_path, target_sr=sr, preserve_stereo=True, max_seconds=60.0 if preview_only else None
+        in_path, target_sr=sr, preserve_stereo=True, max_seconds=3600.0 if preview_only else None
     )
-    orig_preview_path = job_dir / "original_preview.wav"
+    orig_preview_path = job_dir / f"original_preview{dec_ext}"
     save_audio_file(orig_preview_path, ref_wav, sr)
+    peaks = _compute_waveform_peaks(ref_wav, n=160)
     a_metrics = compute_audio_metrics(ref_wav, est_wav, sr, omni_bytes, original_bytes)
     if full_dur_s > 0.1:
         ch = int(cont.header.channels or 1)
@@ -875,8 +891,9 @@ def _inspect_audio_sync(
     )
     return {
         "preview_ready": True, "decode_seconds": dec_s,
-        "original_media_url": f"/api/files/{job_id}/original_preview.wav",
-        "decoded_media_url": f"/api/files/{job_id}/decoded.wav",
+        "original_media_url": f"/api/files/{job_id}/{orig_preview_path.name}",
+        "decoded_media_url": f"/api/files/{job_id}/{decoded_path.name}",
+        "waveform_peaks": peaks,
         "baselines": aud_cmp["baselines"], "metrics": {"omni": a_metrics, **aud_cmp["metrics"]},
         "preview_capped_60s": preview_only,
     }

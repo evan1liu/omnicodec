@@ -151,7 +151,7 @@ def save_audio_file(path: str | Path, waveform: np.ndarray, sample_rate: int) ->
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     clipped = np.clip(waveform.astype(np.float32), -1.0, 1.0)
-    if p.suffix.lower() == ".wav":
+    if p.suffix.lower() in {".wav", ".flac"}:
         sf.write(str(p), clipped, sample_rate, subtype="PCM_16")
     else:
         with tempfile.NamedTemporaryFile(suffix=".wav", delete=True) as tmp:

@@ -37,9 +37,9 @@
       <div class="drop-foot">
         <span class="lbl">Mode</span>
         <div class="seg" data-qbar>
-          <button type="button" data-q="32">Maximum Compression</button>
-          <button type="button" data-q="55" class="on">Balanced</button>
-          <button type="button" data-q="80">Highest Quality</button>
+          <button type="button" data-q="16">Maximum Compression</button>
+          <button type="button" data-q="32" class="on">Balanced</button>
+          <button type="button" data-q="55">Highest Quality</button>
         </div>
         <span class="qhint" data-qhint>Best balance of tiny files and crystal-clear fidelity</span>
       </div>
@@ -51,9 +51,9 @@
     <div class="filebar">
       <div class="fileinfo"><div class="fname" id="fName"></div><div class="fmeta num" id="fMeta"></div></div>
       <div class="seg" data-qbar id="qbarWork" title="Change compression mode and compress again">
-        <button type="button" data-q="32">Maximum Compression</button>
-        <button type="button" data-q="55" class="on">Balanced</button>
-        <button type="button" data-q="80">Highest Quality</button>
+        <button type="button" data-q="16">Maximum Compression</button>
+        <button type="button" data-q="32" class="on">Balanced</button>
+        <button type="button" data-q="55">Highest Quality</button>
       </div>
     </div>
 
@@ -222,8 +222,8 @@ const DEV_DASHBOARD = 'http://127.0.0.1:8080';
 const S = { run: 0, file: null, source: null, isOmni: false, jobId: null, decUrl: null, decScale: 1, retry: null };
 
 /* ================= Quality ================= */
-const Q_HINT = { 32: 'Smallest file — stays inside the indistinguishable envelope', 55: 'Best balance of tiny files and crystal-clear fidelity', 80: 'Maximum studio headroom for fine detail' };
-let quality = 55;
+const Q_HINT = { 16: 'Smallest file — stays inside the indistinguishable envelope', 32: 'Best balance of tiny files and crystal-clear fidelity', 55: 'Maximum studio headroom for fine detail' };
+let quality = 32;
 function syncQuality() {
   document.querySelectorAll('[data-qbar] button[data-q]').forEach(b => b.classList.toggle('on', Number(b.dataset.q) === quality));
   document.querySelectorAll('[data-qhint]').forEach(el => { el.textContent = Q_HINT[quality] || ''; });
@@ -1085,13 +1085,13 @@ async function renderImage(d) {
     const vals = [o[k], j[k], a[k]], nums = vals.filter(v => typeof v === 'number');
     const best = nums.length ? (dir === 'hi' ? Math.max(...nums) : Math.min(...nums)) : null;
     return `<tr><td>${esc(lab)}</td>${vals.map(v => `<td class="${v === best && nums.length > 1 ? 'best' : ''}">${esc(f(v))}</td>`).join('')}</tr>`;
-  }).join('') + `<tr><td>Compression mode</td><td>${esc(({ 32: 'Maximum Compression', 55: 'Balanced', 80: 'Highest Quality' })[quality] || 'Automatic')}</td><td>${d.matched_jpeg_q != null ? 'Standard (' + esc(d.matched_jpeg_q) + ' of 100)' : '—'}</td><td>${d.matched_avif_q != null ? 'Standard (' + esc(d.matched_avif_q) + ' of 100)' : '—'}</td></tr>`;
+  }).join('') + `<tr><td>Compression mode</td><td>${esc(Q_NAME(d.quality ?? quality))}</td><td>${d.matched_jpeg_q != null ? 'Standard (' + esc(d.matched_jpeg_q) + ' of 100)' : '—'}</td><td>${d.matched_avif_q != null ? 'Standard (' + esc(d.matched_avif_q) + ' of 100)' : '—'}</td></tr>`;
   $('svgSect').classList.toggle('hidden', !d.svg_download_url);
   if (d.svg_download_url) $('dlSvg').href = d.svg_download_url;
   renderBreakdown(d.layer_breakdown || {});
 }
 
-const Q_NAME = q => ({ 32: 'Maximum Compression', 55: 'Balanced', 80: 'Highest Quality' })[Number(q)] || 'Automatic';
+const Q_NAME = q => ({ 16: 'Maximum Compression', 32: 'Balanced', 55: 'Highest Quality', 80: 'Highest Quality' })[Number(q)] || 'Automatic';
 const LAYER_COL = ['#ededef', '#6d8dff', '#fbbf24', '#8b7bff', '#fb7185', '#71717a', '#34d399', '#fb923c'];
 const humanLayer = k => ({
   HEADER: 'File header', PHOTO_NEURAL_LATENT: 'Image data', PHOTO_BASE: 'Image data', BASE_SCAFFOLD: 'Compressed visual stream',
@@ -1260,7 +1260,7 @@ function renderAudio(d) {
   ];
   metrics($('audStats'), items);
   $('aNote').classList.toggle('hidden', !capped);
-  $('aNote').textContent = capped ? 'Preview covers the first 60 seconds. Your .omni file contains the full recording.' : '';
+  $('aNote').textContent = capped ? 'Preview covers the first hour. Your .omni file contains the full recording.' : '';
   const m = d.metrics || {}, mp3 = m.mp3 || {}, opus = m.opus || {};
   $('audB1Th').textContent = mp3.setting ? 'MP3 · 192 kbps' : 'MP3';
   $('audB2Th').textContent = opus.setting ? 'Opus · 96 kbps' : 'Opus';
@@ -1275,7 +1275,7 @@ function renderAudio(d) {
   renderBreakdown(d.layer_breakdown || {}, 'audBdSect', 'audBdbar', 'audLegend');
   $('audMore').open = false;
   $('audMore').classList.remove('hidden');
-  apLoad(tracks);
+  apLoad(tracks, d.waveform_peaks || null);
 }
 
 
