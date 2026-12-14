@@ -63,7 +63,7 @@ def load_image_rgb_clean(path: str | Path) -> Image.Image:
 def compress_file(
     input_path: str | Path,
     output_path: str | Path | None = None,
-    quality: int = 50,
+    quality: int = 32,
     target_kb: float | None = None,
     route_override: str | None = None,
     photo_engine: str = "auto",

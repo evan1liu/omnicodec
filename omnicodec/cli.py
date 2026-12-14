@@ -34,7 +34,7 @@ def _fmt_bytes(n: int) -> str:
 def compress(
     input_path: Path = typer.Argument(..., exists=True, help="Input image, audio, or video file."),
     output: Optional[Path] = typer.Option(None, "-o", "--output", help="Output .omni file path."),
-    quality: int = typer.Option(50, "-q", "--quality", min=1, max=100, help="Quality knob (1=extreme, 50=balanced, 90=archival)."),
+    quality: int = typer.Option(32, "-q", "--quality", min=1, max=100, help="Quality knob (16=max compression, 32=balanced, 55=highest quality)."),
     target_kb: Optional[float] = typer.Option(None, "--target-kb", help="Optional target file size in KB (for photos)."),
     route: Optional[str] = typer.Option(None, "--route", help="Optional modality route override."),
     engine: str = typer.Option("auto", "--engine", help="Photo engine (default: auto unified neural codec)."),

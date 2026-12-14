@@ -338,7 +338,7 @@ def _generate_extreme_everyday_images(out_dir: Path, n_samples: int = 240) -> li
     return items
 
 
-def run_image_audit() -> dict[str, Any]:
+def run_image_audit(quality: int = 32) -> dict[str, Any]:
     """Audit 1,650+ diverse real & extreme images with full pixel, color, ICC, and edge checks."""
     print("\n=== [1/3] RUNNING 1,650+ IMAGE RIGOROUS MULTI-DOMAIN AUDIT ===", flush=True)
     _ensure_hf_eval_stocks()
@@ -451,7 +451,7 @@ def run_image_audit() -> dict[str, Any]:
                 continue
             omni_p = td / f"img_{idx:04d}.omni"
             dec_p = td / f"img_{idx:04d}.png"
-            comp = compress_file(p, omni_p, quality=50)
+            comp = compress_file(p, omni_p, quality=quality)
             dec = decompress_file(omni_p, dec_p)
             dec_raw = Image.open(dec_p)
             dec_img = dec_raw.convert("RGB")
@@ -658,7 +658,7 @@ def _audio_band_and_stereo_analysis(ref: np.ndarray, est: np.ndarray, sr: int) -
     return out
 
 
-def run_audio_audit(target_clips: int = 600) -> dict[str, Any]:
+def run_audio_audit(target_clips: int = 600, quality: int = 32) -> dict[str, Any]:
     """Audit 600+ diverse real & extreme audio clips (4-band STFT, stereo corr, transient corr, SI-SDR)."""
     print(f"\n=== [2/3] RUNNING {target_clips}+ AUDIO RIGOROUS SPECTRAL & STEREO AUDIT ===", flush=True)
     _ensure_hf_eval_stocks()
@@ -848,7 +848,7 @@ def run_audio_audit(target_clips: int = 600) -> dict[str, Any]:
         try:
             omni_p = td / f"aud_{idx:04d}.omni"
             dec_p = td / f"aud_{idx:04d}.wav"
-            comp = compress_file(p, omni_p, quality=50)
+            comp = compress_file(p, omni_p, quality=quality)
             dec = decompress_file(omni_p, dec_p)
             est_w, sr_out = load_audio_file(dec_p, preserve_stereo=True)
             ref_w, _ = load_audio_file(p, target_sr=sr_out, preserve_stereo=True)
@@ -922,7 +922,7 @@ def run_audio_audit(target_clips: int = 600) -> dict[str, Any]:
     return {"summary": summary, "items": results}
 
 
-def run_video_audit(target_videos: int = 250) -> dict[str, Any]:
+def run_video_audit(target_videos: int = 250, quality: int = 32) -> dict[str, Any]:
     """Audit 250+ diverse real & extreme videos FRAME-BY-FRAME (PSNR, SSIM, CIELAB Delta-E, worst-frame drop)."""
     print(f"\n=== [3/3] RUNNING {target_videos}+ VIDEO FRAME-BY-FRAME RIGOROUS AUDIT ===", flush=True)
     _ensure_hf_eval_stocks()
@@ -1040,7 +1040,7 @@ def run_video_audit(target_videos: int = 250) -> dict[str, Any]:
         try:
             omni_p = td / f"vid_{idx:04d}.omni"
             dec_p = td / f"vid_{idx:04d}.mp4"
-            comp = compress_file(p, omni_p, quality=50)
+            comp = compress_file(p, omni_p, quality=quality)
             dec = decompress_file(omni_p, dec_p)
 
             cap_o, cap_d = cv2.VideoCapture(str(p)), cv2.VideoCapture(str(dec_p))
@@ -1153,10 +1153,15 @@ def run_video_audit(target_videos: int = 250) -> dict[str, Any]:
 
 
 def main() -> None:
+    import argparse
+
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--quality", type=int, default=32)
+    args = ap.parse_args()
     t0 = time.perf_counter()
-    img_res = run_image_audit()
-    aud_res = run_audio_audit()
-    vid_res = run_video_audit()
+    img_res = run_image_audit(quality=args.quality)
+    aud_res = run_audio_audit(quality=args.quality)
+    vid_res = run_video_audit(quality=args.quality)
     report = {
         "total_scenarios": img_res["summary"]["total"] + aud_res["summary"]["total"] + vid_res["summary"]["total"],
         "elapsed_seconds": round(time.perf_counter() - t0, 1),
