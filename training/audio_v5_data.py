@@ -66,7 +66,7 @@ def _human_weight(tag: str, ex: dict[str, Any]) -> float:
     return 1.0
 
 
-def build_or_load_v5_cache(device: torch.device, target_clips: int = 8000, batch_sz: int = 8) -> tuple[Path, list[Path]]:
+def build_or_load_v5_cache(device: torch.device, target_clips: int = 8000, batch_sz: int = 8, skip_moss: bool = False) -> tuple[Path, list[Path]]:
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     val_paths = sorted(p for p in Path("demo_stocks/audio").glob("*") if p.is_file() and not p.name.startswith("._") and p.suffix.lower() in {".wav", ".mp3", ".flac", ".ogg"})
     meta_p = CACHE_DIR / f"cache_n{target_clips}_meta.json"
@@ -79,12 +79,12 @@ def build_or_load_v5_cache(device: torch.device, target_clips: int = 8000, batch
     from huggingface_hub import HfFileSystem
     from transformers import AutoModel
 
-    tok = AutoModel.from_pretrained(MOSS_V2_REPO_ID, trust_remote_code=True, low_cpu_mem_usage=True).eval().to(device)
+    tok = None if skip_moss else AutoModel.from_pretrained(MOSS_V2_REPO_ID, trust_remote_code=True, low_cpu_mem_usage=True).eval().to(device)
     s2 = System2Qwen3OmniAudio().to(device).eval()
     hfs = HfFileSystem()
 
     wav_mm = np.lib.format.open_memmap(CACHE_DIR / "wavs.npy", mode="w+", dtype=np.int16, shape=(target_clips, 2, SEG_SAMPLES))
-    code_mm = np.lib.format.open_memmap(CACHE_DIR / "codes.npy", mode="w+", dtype=np.uint16, shape=(target_clips, MAX_ACTIVE_NQ, T_FRAMES))
+    code_mm = None if skip_moss else np.lib.format.open_memmap(CACHE_DIR / "codes.npy", mode="w+", dtype=np.uint16, shape=(target_clips, MAX_ACTIVE_NQ, T_FRAMES))
     s2_mm = np.lib.format.open_memmap(CACHE_DIR / "s2_feats.npy", mode="w+", dtype=np.float16, shape=(target_clips, 2048, T_FRAMES))
     hw_arr = np.ones((target_clips,), dtype=np.float32)
 
@@ -111,12 +111,15 @@ def build_or_load_v5_cache(device: torch.device, target_clips: int = 8000, batch
         segs, hws = pend_w[:b_cur], pend_hw[:b_cur]
         pend_w, pend_hw = [], []
         tw = torch.from_numpy(np.stack(segs, axis=0)).to(device)
-        ac = tok.encode(tw, num_quantizers=MAX_ACTIVE_NQ, return_dict=True).audio_codes
-        c_bkt = ac[:MAX_ACTIVE_NQ].permute(1, 0, 2) if ac.ndim == 3 else ac[:MAX_ACTIVE_NQ].unsqueeze(0)
+        c_bkt = None
+        if tok is not None:
+            ac = tok.encode(tw, num_quantizers=MAX_ACTIVE_NQ, return_dict=True).audio_codes
+            c_bkt = ac[:MAX_ACTIVE_NQ].permute(1, 0, 2) if ac.ndim == 3 else ac[:MAX_ACTIVE_NQ].unsqueeze(0)
         s2_b = s2.extract_aligned(tw, t_moss=T_FRAMES)
         for i in range(b_cur):
             wav_mm[n_done + i] = np.clip(np.round(segs[i] * 32767.0), -32768, 32767).astype(np.int16)
-            code_mm[n_done + i] = c_bkt[i, :, :T_FRAMES].cpu().numpy().astype(np.uint16)
+            if code_mm is not None and c_bkt is not None:
+                code_mm[n_done + i] = c_bkt[i, :, :T_FRAMES].cpu().numpy().astype(np.uint16)
             s2_mm[n_done + i] = s2_b[i, :, :T_FRAMES].half().cpu().numpy()
             hw_arr[n_done + i] = hws[i]
         n_done += b_cur
@@ -171,7 +174,8 @@ def build_or_load_v5_cache(device: torch.device, target_clips: int = 8000, batch
             _flush()
 
     wav_mm.flush()
-    code_mm.flush()
+    if code_mm is not None:
+        code_mm.flush()
     s2_mm.flush()
     np.save(CACHE_DIR / "human_w.npy", hw_arr[:n_done])
     meta_p.write_text(json.dumps({"count": n_done, "t_frames": T_FRAMES, "seg_samples": SEG_SAMPLES}, indent=2))

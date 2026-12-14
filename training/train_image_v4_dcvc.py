@@ -279,9 +279,10 @@ def train_omni_image_v4(
                 break
             x = x.to(device, non_blocking=True)
             b = x.shape[0]
-            # Multi-QP sampling biased toward the 3 Studio modes (24..52) so every quality preset shines!
-            qp = torch.randint(22, 55, (b,), device=device, dtype=torch.long)
-            w_qp = _qp_lambda_scale(qp).mean()
+            # Shared per-batch QP across 12..56 so each QP receives its exact true w_qp (prevents quality-dial collapse!)
+            qp_val = random.randint(12, 56)
+            qp = torch.full((b,), qp_val, device=device, dtype=torch.long)
+            w_qp = _qp_lambda_scale(qp)[0]
 
             with torch.no_grad():
                 s2_ref = codec._get_s2_grid(x, allow_grad=False)
@@ -387,7 +388,7 @@ def train_omni_image_v4(
                     + 3.5 * loss_pipal
                     + 1.8 * loss_sem
                     + 3.5 * loss_base_16
-                ) * w_qp.clamp(0.45, 2.2)
+                ) * w_qp.clamp(0.18, 2.8)
 
                 loss = (loss_dist + loss_rate) / float(grad_accum)
 

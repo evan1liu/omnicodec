@@ -205,7 +205,7 @@ def main() -> None:
     if args.build_cache_clips > 0 or not (CACHE_DIR / "wavs.npy").exists():
         from training.audio_v5_data import build_or_load_v5_cache
 
-        build_or_load_v5_cache(device=device, target_clips=max(2400, int(args.build_cache_clips or 3200)))
+        build_or_load_v5_cache(device=device, target_clips=max(2400, int(args.build_cache_clips or 3200)), skip_moss=True)
 
     train_ds, val_ds = CachedStereoAudioDataset(CACHE_DIR, "train"), CachedStereoAudioDataset(CACHE_DIR, "val")
     dl = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True, num_workers=4, pin_memory=True, drop_last=True)
@@ -262,7 +262,7 @@ def main() -> None:
         sched.step()
 
         if ep == 1 or ep % 2 == 0 or ep == args.epochs:
-            v_cmp, v_bal, v_hi = evaluate_v6_real_rans(net, val_ds, device, 32), evaluate_v6_real_rans(net, val_ds, device, 55), evaluate_v6_real_rans(net, val_ds, device, 80)
+            v_cmp, v_bal, v_hi = evaluate_v6_real_rans(net, val_ds, device, 16), evaluate_v6_real_rans(net, val_ds, device, 32), evaluate_v6_real_rans(net, val_ds, device, 55)
             score = (
                 v_bal["val_mr_sc"] * 16.0 + v_bal["val_side_sc"] * 6.0
                 + max(0.0, 18.0 - v_bal["val_sisdr_db"]) * 0.20 + max(0.0, v_bal["val_mr_sc"] - 0.09) * 45.0
@@ -277,7 +277,7 @@ def main() -> None:
             OUT_CKPT.with_suffix(".metrics.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
             if is_best:
                 net.save_checkpoint(OUT_CKPT.with_suffix(".best.pt"), extra_meta=meta)
-            print(f"=== [AudioV6.2 Ep {ep:02d}/{args.epochs}] {time.perf_counter()-t0:.1f}s | CMP32: {v_cmp['val_kbps']:.1f}k sc={v_cmp['val_mr_sc']:.4f} si={v_cmp['val_sisdr_db']:+.1f} | BAL55: {v_bal['val_kbps']:.1f}k sc={v_bal['val_mr_sc']:.4f} side={v_bal['val_side_sc']:.4f} si={v_bal['val_sisdr_db']:+.1f} hi={v_bal['val_hi8_16_db']:+.1f}dB | HI80: {v_hi['val_kbps']:.1f}k best={is_best} ===", flush=True)
+            print(f"=== [AudioV6.2 Ep {ep:02d}/{args.epochs}] {time.perf_counter()-t0:.1f}s | CMP16: {v_cmp['val_kbps']:.1f}k sc={v_cmp['val_mr_sc']:.4f} si={v_cmp['val_sisdr_db']:+.1f} | BAL32: {v_bal['val_kbps']:.1f}k sc={v_bal['val_mr_sc']:.4f} side={v_bal['val_side_sc']:.4f} si={v_bal['val_sisdr_db']:+.1f} hi={v_bal['val_hi8_16_db']:+.1f}dB | HI55: {v_hi['val_kbps']:.1f}k best={is_best} ===", flush=True)
         else:
             print(f"[AudioV6 Ep {ep:02d}/{args.epochs}] {time.perf_counter()-t0:.1f}s | tr_dist={acc['d']/max(1,acc['n']):.4f} tr_sc={acc['sc']/max(1,acc['n']):.4f} tr_kb={acc['kb']/max(1,acc['n']):.1f}", flush=True)
 

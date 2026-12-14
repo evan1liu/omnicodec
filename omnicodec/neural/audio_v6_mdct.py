@@ -28,7 +28,7 @@ from omnicodec.neural.audio_moss_v4 import AUDIO_V4_SAMPLE_RATE
 
 MDCT_N = 1024
 MDCT_HOP = 512  # 48000 / 512 = 93.75 Hz, 512 real spectral bins (46.875 Hz width)
-F_CODED = 416   # 0 .. 19,500 Hz exact-phase MDCT (416 = 104 * 4); full-band crisp treble (zero muffling!)
+F_CODED = 288   # 0 .. 13,500 Hz exact-phase MDCT (288 = 72 * 4); 13.5-24 kHz energy-locked Bark SBR air!
 NUM_BARK_BANDS = 24
 NUM_QP = 64
 V6_MAX_SYM = 127
