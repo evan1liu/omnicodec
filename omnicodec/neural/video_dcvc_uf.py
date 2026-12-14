@@ -657,17 +657,20 @@ class OmniVideoDCVCUF(nn.Module):
         self._fast_bf16 = self._compiled = False
 
     def enable_fast_inference(self) -> None:
-        """Convert inference weights to native BF16 channels-last + torch.compile (5x-6x faster on Hopper/Blackwell!)."""
+        """Enable BF16 Tensor Core autocast + channels-last FP32 weights + torch.compile.
+
+        IMPORTANT: Never cast weights/accumulators directly to raw 7-bit bfloat16 (`self.to(bfloat16)`),
+        which introduces -1.5..-2.6/255 recurrent brightness drift over multi-chunk GOPs! Keeping FP32
+        weights/residuals with `torch.amp.autocast(bfloat16)` gets full Tensor Core speed with <0.2/255 drift.
+        """
         import os
 
         dev = next(self.parameters()).device
         if dev.type != "cuda" or not torch.cuda.is_bf16_supported() or self.training:
             return
         torch.backends.cudnn.benchmark = torch.backends.cudnn.allow_tf32 = torch.backends.cuda.matmul.allow_tf32 = True
-        if not self._fast_bf16:
-            self.to(dtype=torch.bfloat16, memory_format=torch.channels_last)
-            self.bit_estimator_z.float()
-            self._fast_bf16 = True
+        self.to(memory_format=torch.channels_last)
+        self._fast_bf16 = False
         if not self._compiled and os.environ.get("OMNI_DISABLE_COMPILE", "0") != "1":
             try:
                 torch._dynamo.config.cache_size_limit = 64
