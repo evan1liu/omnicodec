@@ -238,7 +238,7 @@ def _iter_video_gops_stream(
                         k_s = (cur[0][:eh:8, ::8] if pix_fmt == "nv12" else cur[0][::8, ::8]).astype(np.float32)
                         mad_prev = float(np.abs(a_s - b_s).mean())
                         mad_kf = float(np.abs(a_s - k_s).mean())
-                        hard_cut = mad_prev > 35.0
+                        hard_cut = mad_prev > 35.0 or (mad_prev > 4.0 and float(np.percentile(np.abs(a_s - b_s), 98)) > 75.0)
                         fade_in = saw_blank and a_std > 16.0 and mad_prev < 12.0 and len(cur) >= 16
                         scene_repl = False
                         if (not hard_cut) and (not fade_in) and len(cur) >= 25 and mad_kf > 18.0 and mad_prev < 10.0:
