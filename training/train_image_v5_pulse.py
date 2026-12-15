@@ -222,7 +222,7 @@ def _eval_kodak_probe(model: OmniImageV5PulseROI, kodak_val: list[Path], device:
     from omnicodec.neural.image_v5_pulse_roi import pad_to_64
 
     model.eval()
-    stats = {False: [0.0, 0.0, 0.0], True: [0.0, 0.0, 0.0]}
+    stats = {False: [0.0, 0.0, 0.0, 0.0], True: [0.0, 0.0, 0.0, 0.0]}
     n_img = 0
     for p in kodak_val[:12]:
         arr01 = np.asarray(Image.open(p).convert("RGB"), dtype=np.float32) / 255.0
@@ -237,14 +237,15 @@ def _eval_kodak_probe(model: OmniImageV5PulseROI, kodak_val: list[Path], device:
             stats[use_roi][0] += bpp
             stats[use_roi][1] += de
             stats[use_roi][2] += float(gm.float().mean().item())
+            stats[use_roi][3] += float(gm.float().std().item())
         n_img += 1
     if n_img > 0:
-        b_off, d_off, _ = [v / n_img for v in stats[False]]
-        b_on, d_on, g_on = [v / n_img for v in stats[True]]
+        b_off, d_off, _, _ = [v / n_img for v in stats[False]]
+        b_on, d_on, g_on, g_std = [v / n_img for v in stats[True]]
         pct = (b_on - b_off) / max(b_off, 1e-6) * 100.0
         print(
             f"    [Kodak24 Val qp=0] ROI_OFF bpp={b_off:.3f} dE={d_off:.2f} | "
-            f"ROI_ON bpp={b_on:.3f} ({pct:+.1f}%) dE={d_on:.2f} g={g_on:.3f}",
+            f"ROI_ON bpp={b_on:.3f} ({pct:+.1f}%) dE={d_on:.2f} g={g_on:.3f} (std={g_std:.3f})",
             flush=True,
         )
     model.train()
@@ -257,8 +258,8 @@ def main() -> None:
     ap.add_argument("--patch", type=int, default=384)
     ap.add_argument("--max-steps-per-epoch", type=int, default=1200)
     ap.add_argument("--max-hours", type=float, default=10.0)
-    ap.add_argument("--rate-weight", type=float, default=2.60)
-    ap.add_argument("--g-max-mean", type=float, default=0.88)
+    ap.add_argument("--rate-weight", type=float, default=1.85)
+    ap.add_argument("--g-max-mean", type=float, default=0.94)
     ap.add_argument("--fresh", action="store_true")
     ap.add_argument("--postprocess-only", action="store_true")
     args = ap.parse_args()
@@ -329,8 +330,8 @@ def main() -> None:
                 d_out = loss_fn(rec, img_m11, g_map=g_map if use_roi else None)
                 rd_loss = (lambdas[qp_t] * d_out["dist_b"]).mean() + bpp.float().mean() * args.rate_weight
                 g_mean = g_map.float().mean()
-                budget_pen = F.relu(g_mean - args.g_max_mean).pow(2) * 4.0 + F.relu(0.78 - g_mean).pow(2) * 1.5
-                loss = rd_loss + 0.25 * d_out["gaze_align"] + budget_pen
+                budget_pen = F.relu(g_mean - args.g_max_mean).pow(2) * 4.0 + F.relu(0.84 - g_mean).pow(2) * 3.0
+                loss = rd_loss + 1.20 * d_out["gaze_align"] + budget_pen
             if not torch.isfinite(loss):
                 continue
             loss.backward()
