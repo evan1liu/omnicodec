@@ -364,7 +364,7 @@ def test_private_dev_blind_eval_isolated_from_public_studio() -> None:
 
     c = TestClient(lgp.dev_app)
     r = c.get("/eval")
-    assert r.status_code == 200 and "Private Blind Evaluation" in r.text
+    assert r.status_code == 200 and "Can You Tell the Difference?" in r.text
     r2 = c.get("/api/eval/suites")
     assert r2.status_code == 200 and "suites" in r2.json()
 

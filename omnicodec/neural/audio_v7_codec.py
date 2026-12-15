@@ -92,9 +92,9 @@ def compute_adaptive_ms_depths(
         pwr = np.abs(np.fft.rfft(m_f * win, axis=1)) ** 2 + 1e-12
         sfm = np.exp(np.mean(np.log(pwr[:, 4:]), axis=1)) / np.mean(pwr[:, 4:], axis=1)
         sfm_s = np.convolve(np.pad(sfm, 2, mode="edge"), k, mode="valid")
-        # Broadband noise-masked frames (>0.38 flatness) drop 1-2 upper books; tonal frames stay full
-        noise_hi = sfm_s > 0.48
-        noise_md = (sfm_s > 0.34) & (~noise_hi)
+        # Broadband noise-masked frames (>0.20 flatness) drop 1-2 upper books; tonal frames stay full
+        noise_hi = sfm_s > 0.34
+        noise_md = (sfm_s > 0.20) & (~noise_hi)
         nq_m = np.where(noise_hi, np.minimum(nq_m, max(min_m, max_m - 2)), nq_m)
         nq_m = np.where(noise_md, np.minimum(nq_m, max(min_m, max_m - 1)), nq_m)
         nq_s = np.where(noise_hi, np.maximum(0, nq_s.astype(np.int32) - 1).astype(np.uint8), nq_s)
@@ -134,6 +134,9 @@ class OmniAudioV7Codec:
 
     @torch.no_grad()
     def _decode_mono_var_depth(self, codes_9xT: torch.Tensor, nq_t: np.ndarray, orig_len_44k: int) -> torch.Tensor:
+        if not np.any(nq_t > 0):
+            # Critical: DAC decoder has non-zero biases (dac.decode(zeros) outputs +46 dB static noise!).
+            return torch.zeros(orig_len_44k, device=self.device, dtype=torch.float32)
         t_len = codes_9xT.shape[1]
         z_sum = None
         nq_tensor = torch.from_numpy(nq_t.astype(np.int64)).to(self.device)
@@ -142,7 +145,12 @@ class OmniAudioV7Codec:
             z_q = self.dac.quantizer.quantizers[q].out_proj(self.dac.quantizer.quantizers[q].decode_code(c_q))
             z_q = z_q * (nq_tensor > q).float().view(1, 1, t_len)
             z_sum = z_q if z_sum is None else (z_sum + z_q)
-        return self.dac.decode(z_sum)[0, 0, EDGE_PAD_44K : EDGE_PAD_44K + orig_len_44k]
+        wav = self.dac.decode(z_sum)[0, 0]
+        if not np.all(nq_t > 0):
+            act = (nq_tensor > 0).float().view(1, 1, t_len)
+            gate = F.interpolate(act, size=len(wav), mode="linear", align_corners=False)[0, 0]
+            wav = wav * gate
+        return wav[EDGE_PAD_44K : EDGE_PAD_44K + orig_len_44k]
 
     @torch.no_grad()
     def encode(

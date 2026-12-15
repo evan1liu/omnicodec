@@ -118,6 +118,10 @@ def _dac_decode_batch_48k(dac_m, up_48, codes: torch.Tensor, mask: torch.Tensor)
         zq = zq * m_ms[:, q : q + 1].float()
         z_sum = zq if z_sum is None else (z_sum + zq)
     w44 = dac_m.decode(z_sum)[:, 0, :SEG_44K]
+    # Zero-mute any nq==0 frames so DAC's non-zero biases never leak +46dB noise into mono/silent channels!
+    act_f = m_ms[:, 0:1, :].float()
+    gate44 = F.interpolate(act_f, size=SEG_44K, mode="linear", align_corners=False)[:, 0]
+    w44 = w44 * gate44
     lr48 = up_48(torch.stack([w44[:b] + w44[b:], w44[:b] - w44[b:]], dim=1))
     return F.pad(lr48, (0, max(0, SEG_48K - lr48.shape[-1])), mode="replicate")[..., :SEG_48K]
 

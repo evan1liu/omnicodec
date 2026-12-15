@@ -2,72 +2,96 @@
 <html lang="en">
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>.omni Private Blind ABX &amp; Human-JND Eval</title>
+<title>Can You Tell the Difference? · .omni Test</title>
 <style>
-  :root{--bg:#0b0c10;--card:#14161d;--line:#262936;--txt:#eef0f4;--mut:#8b92a5;--acc:#6d8dff;--ok:#34d399;--warn:#fbbf24;}
-  *{box-sizing:border-box} body{margin:0;background:var(--bg);color:var(--txt);font:14px/1.5 -apple-system,BlinkMacSystemFont,Inter,sans-serif;padding:24px}
-  .wrap{max-width:980px;margin:0 auto} .top{display:flex;justify-content:space-between;align-items:center;margin-bottom:20px;gap:12px;flex-wrap:wrap}
-  h1{font-size:19px;margin:0;font-weight:600} .sub{color:var(--mut);font-size:13px}
-  .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:20px;margin-bottom:16px}
+  :root{--bg:#0b0c10;--card:#14161d;--line:#262936;--txt:#f1f3f7;--mut:#9aa1b4;--acc:#5b7fff;--ok:#34d399;--warn:#fbbf24;}
+  *{box-sizing:border-box} body{margin:0;background:var(--bg);color:var(--txt);font:15px/1.55 -apple-system,BlinkMacSystemFont,Inter,sans-serif;padding:28px 20px}
+  .wrap{max-width:860px;margin:0 auto} .top{display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:22px;gap:12px;flex-wrap:wrap}
+  h1{font-size:24px;margin:0 0 4px;font-weight:700;letter-spacing:-.02em} .sub{color:var(--mut);font-size:14px}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:22px;margin-bottom:16px}
   .row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
-  button{background:#1d202b;color:var(--txt);border:1px solid var(--line);border-radius:10px;padding:9px 16px;font:inherit;cursor:pointer;transition:.12s}
+  .step{font-size:12px;text-transform:uppercase;letter-spacing:.06em;color:var(--acc);font-weight:700;margin:0 0 8px}
+  .explain{color:#cfd4e0;font-size:14px;margin:0 0 16px;background:#101219;border:1px solid #202432;border-radius:10px;padding:12px 14px}
+  button{background:#1d202c;color:var(--txt);border:1px solid var(--line);border-radius:11px;padding:10px 18px;font:inherit;font-weight:500;cursor:pointer;transition:.12s}
   button:hover{border-color:var(--acc)} button.on{background:var(--acc);border-color:var(--acc);color:#fff;font-weight:600}
-  button.ok{background:var(--ok);border-color:var(--ok);color:#091310;font-weight:600}
-  .stage{background:#090a0d;border:1px solid var(--line);border-radius:12px;padding:18px;margin:14px 0;min-height:180px;display:flex;flex-direction:column;align-items:center;justify-content:center}
-  .imgbox{overflow:auto;max-height:520px;width:100%;text-align:center}
-  .imgbox img{image-rendering:pixelated;border-radius:6px;transform-origin:top center}
-  video{max-width:100%;max-height:460px;border-radius:8px;background:#000}
-  table{width:100%;border-collapse:collapse;font-size:13px;margin-top:10px} th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--line)}
-  .pill{font-size:12px;padding:3px 9px;border-radius:999px;background:#1e2230;color:var(--mut)} .oktxt{color:var(--ok)} .warntxt{color:var(--warn)}
-  .hidden{display:none!important}
+  button.pick{background:#172b24;border-color:#265b48;color:#d6ffef;font-weight:600;padding:12px 20px}
+  button.pick:hover{background:var(--ok);border-color:var(--ok);color:#081711}
+  .stage{background:#090a0e;border:1px solid var(--line);border-radius:12px;padding:20px;margin:14px 0;min-height:140px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px}
+  .barwrap{width:100%;max-width:520px;display:flex;align-items:center;gap:10px}
+  .bar{flex:1;height:6px;background:#232736;border-radius:99px;overflow:hidden;cursor:pointer}
+  .barfill{height:100%;width:0;background:var(--acc);transition:width .08s linear}
+  .imgbox{overflow:auto;max-height:500px;width:100%;text-align:center}
+  .imgbox img{image-rendering:pixelated;border-radius:8px;transform-origin:top center}
+  video{max-width:100%;max-height:440px;border-radius:8px;background:#000}
+  table{width:100%;border-collapse:collapse;font-size:14px;margin-top:12px} th,td{text-align:left;padding:9px 10px;border-bottom:1px solid var(--line)}
+  th{color:var(--mut);font-weight:500} .pill{font-size:13px;padding:4px 11px;border-radius:999px;background:#1e2230;color:var(--mut)}
+  .oktxt{color:var(--ok);font-weight:600} .warntxt{color:var(--warn);font-weight:600} .hidden{display:none!important}
 </style>
 </head>
 <body>
 <div class="wrap">
   <div class="top">
-    <div><h1>.omni Private Blind Evaluation (:8080/eval)</h1><div class="sub">Zero labels until finished · Exact binomial p-values · Isolated from Public Studio (:8000)</div></div>
-    <div class="row"><a href="/" style="color:var(--mut);text-decoration:none">&larr; Dev Dashboard</a></div>
+    <div><h1>Can You Tell the Difference?</h1><div class="sub">Test whether compressed files look and sound identical to the original. Answers stay hidden until you finish.</div></div>
+    <a href="/" style="color:var(--mut);text-decoration:none;font-size:13px">&larr; Back to Dashboard</a>
   </div>
   <div class="card">
+    <div class="step">Choose a test</div>
     <div class="row" style="justify-content:space-between">
-      <div class="row" id="suiteBar"><span class="sub">Loading evaluation suites…</span></div>
-      <span class="pill" id="progPill">0 / 0</span>
+      <div class="row" id="suiteBar"><span class="sub">Loading tests…</span></div>
+      <span class="pill" id="progPill">Pick a test to start</span>
     </div>
   </div>
   <div class="card hidden" id="trialCard">
-    <div class="row" style="justify-content:space-between;margin-bottom:8px">
-      <strong id="trialTitle">Trial 1</strong>
-      <span class="sub" id="trialPrompt">Listen or inspect carefully — labels stay hidden until you finish.</span>
+    <div class="row" style="justify-content:space-between;margin-bottom:10px">
+      <strong id="trialTitle" style="font-size:17px">Round 1</strong>
+      <span class="pill" id="keyHint">Tip: press 1, 2, 3 to switch · Space to play/pause</span>
     </div>
+    <div class="explain" id="trialExplain"></div>
+    <div class="step" id="step1Lbl">Step 1 · Switch between the clips</div>
     <div class="row" id="switchBar" style="margin-bottom:10px"></div>
     <div class="stage" id="mediaStage"></div>
-    <div class="row" style="justify-content:space-between;margin-top:12px">
-      <div class="row" id="zoomBar"></div>
-      <div class="row" id="voteBar"></div>
-    </div>
+    <div class="row" id="zoomBar" style="margin-bottom:14px"></div>
+    <div class="step" id="step2Lbl">Step 2 · Make your choice</div>
+    <div class="row" id="voteBar"></div>
   </div>
   <div class="card hidden" id="resCard">
-    <h2 style="margin:0 0 8px;font-size:17px" id="resHead">Results</h2>
-    <div id="resSummary" class="sub" style="margin-bottom:12px"></div>
-    <table><thead><tr><th>Trial</th><th>Item</th><th>Your Choice</th><th>Hidden Truth</th><th>Outcome</th></tr></thead><tbody id="resRows"></tbody></table>
-    <div class="row" style="margin-top:14px"><button onclick="startSuite(curSuite)">Run Again (Fresh Shuffle)</button></div>
+    <h2 style="margin:0 0 6px;font-size:20px" id="resHead">Your Results</h2>
+    <div id="resSummary" style="color:#d6dce8;font-size:15px;margin-bottom:14px"></div>
+    <table><thead><tr><th>Round</th><th>Sample</th><th>Your Answer</th><th>What Was Actually Playing</th><th>Result</th></tr></thead><tbody id="resRows"></tbody></table>
+    <div class="row" style="margin-top:16px"><button class="on" onclick="startSuite(curSuite)">Try Again (New Random Order)</button></div>
   </div>
 </div>
 <script>
 (() => {
   const $ = id => document.getElementById(id);
   let suites = [], curSuite = null, trials = [], idx = 0, activeKey = 'A', zoom = 1;
-  let audioCtx = null, audioBufs = {}, audioSrc = null, playing = false, playStart = 0, playOffset = 0;
+  let audioCtx = null, audioBufs = {}, audioSrc = null, playing = false, playStart = 0, playOffset = 0, rafId = 0;
 
+  const fmt = s => `${Math.floor(s/60)}:${String(Math.floor(s%60)).padStart(2,'0')}`;
   function binomP(k, n) {
     const comb = (n, r) => { let c = 1; for (let i = 0; i < r; i++) c = c * (n - i) / (i + 1); return c; };
     let p = 0; for (let i = k; i <= n; i++) p += comb(n, i) * Math.pow(0.5, n); return p;
   }
 
+  function tickBar() {
+    cancelAnimationFrame(rafId);
+    const buf = audioBufs[activeKey];
+    if (!buf) return;
+    const dur = Math.max(0.01, buf.duration);
+    const pos = (playing && audioCtx ? (playOffset + (audioCtx.currentTime - playStart)) : playOffset) % dur;
+    const f = $('barFill'), tm = $('timeLbl');
+    if (f) f.style.width = `${(pos / dur) * 100}%`;
+    if (tm) tm.textContent = `${fmt(pos)} / ${fmt(dur)}`;
+    if (playing) rafId = requestAnimationFrame(tickBar);
+  }
+
   function stopAudio() {
+    cancelAnimationFrame(rafId);
     if (audioSrc) { try { audioSrc.stop(); } catch {} audioSrc.disconnect(); audioSrc = null; }
-    if (playing && audioCtx) playOffset = (playOffset + (audioCtx.currentTime - playStart));
+    if (playing && audioCtx) playOffset = playOffset + (audioCtx.currentTime - playStart);
     playing = false;
+    const pb = $('playBtn'); if (pb) pb.textContent = 'Play';
+    tickBar();
   }
 
   async function loadAudioSet(urls) {
@@ -75,43 +99,35 @@
     if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
     if (audioCtx.state === 'suspended') await audioCtx.resume();
     await Promise.all(Object.entries(urls).map(async ([k, u]) => {
-      const r = await fetch(u); const ab = await r.arrayBuffer();
-      audioBufs[k] = await audioCtx.decodeAudioData(ab);
+      const r = await fetch(u); audioBufs[k] = await audioCtx.decodeAudioData(await r.arrayBuffer());
     }));
+    tickBar();
   }
 
-  function playKey(k, resetPos = false) {
-    const wasPlaying = playing;
+  function playKey(k, forcePlay = false) {
+    const shouldPlay = playing || forcePlay;
     if (playing) stopAudio();
-    if (resetPos) playOffset = 0;
     activeKey = k;
     document.querySelectorAll('#switchBar button[data-k]').forEach(b => b.classList.toggle('on', b.dataset.k === k));
     const buf = audioBufs[k];
-    if (!buf) return;
-    if (wasPlaying || resetPos) {
-      const src = audioCtx.createBufferSource();
-      src.buffer = buf; src.loop = true; src.connect(audioCtx.destination);
-      const off = playOffset % Math.max(0.01, buf.duration);
-      src.start(0, off); playStart = audioCtx.currentTime; audioSrc = src; playing = true;
-      const pb = $('playBtn'); if (pb) pb.textContent = 'Pause';
-    }
-  }
-
-  function togglePlay() {
-    if (playing) { stopAudio(); const pb = $('playBtn'); if (pb) pb.textContent = 'Play'; }
-    else { playing = true; playKey(activeKey, false); }
+    if (!buf || !shouldPlay) return;
+    const src = audioCtx.createBufferSource();
+    src.buffer = buf; src.loop = true; src.connect(audioCtx.destination);
+    const off = playOffset % Math.max(0.01, buf.duration);
+    src.start(0, off); playStart = audioCtx.currentTime; audioSrc = src; playing = true;
+    const pb = $('playBtn'); if (pb) pb.textContent = 'Pause';
+    tickBar();
   }
 
   function renderVisual(k) {
     activeKey = k;
     document.querySelectorAll('#switchBar button[data-k]').forEach(b => b.classList.toggle('on', b.dataset.k === k));
-    const t = trials[idx];
-    const u = t.urls[k];
+    const t = trials[idx], u = t.urls[k];
     if (t.modality === 'image') {
       $('mediaStage').innerHTML = `<div class="imgbox"><img src="${u}" style="transform:scale(${zoom})"></div>`;
     } else if (t.modality === 'video') {
       const oldV = $('mediaStage').querySelector('video');
-      const ct = oldV ? oldV.currentTime : 0; const wasP = oldV ? !oldV.paused : true;
+      const ct = oldV ? oldV.currentTime : 0, wasP = oldV ? !oldV.paused : true;
       $('mediaStage').innerHTML = `<video controls loop playsinline src="${u}"></video>`;
       const nv = $('mediaStage').querySelector('video');
       nv.addEventListener('loadedmetadata', () => { nv.currentTime = ct; if (wasP) nv.play().catch(()=>{}); }, { once: true });
@@ -120,35 +136,44 @@
 
   async function showTrial() {
     stopAudio();
-    const t = trials[idx];
-    $('progPill').textContent = `Trial ${idx + 1} / ${trials.length}`;
-    $('trialTitle').textContent = `${curSuite.title} · Trial ${idx + 1}: ${t.label}`;
-    $('trialPrompt').textContent = t.mode === 'abx'
-      ? 'A and B are the two versions; X is randomly one of them. Decide whether X is A or B.'
-      : 'Ref is Original. Sample 1 and Sample 2 have matched file sizes (labels hidden). Pick which looks/sounds closer to Ref.';
+    const t = trials[idx], isAudio = t.modality === 'audio';
+    $('progPill').textContent = `Round ${idx + 1} of ${trials.length}`;
+    $('trialTitle').textContent = `Round ${idx + 1} · ${t.label}`;
+    $('trialExplain').innerHTML = t.mode === 'abx'
+      ? `One of <strong>Clip A</strong> or <strong>Clip B</strong> is the original file, and the other is compressed. The <strong>Mystery Clip</strong> is an exact copy of one of them. Switch between all three and tell us which one the Mystery Clip matches.`
+      : `Both <strong>Option 1</strong> and <strong>Option 2</strong> are compressed to the same smaller size. Compare them against the <strong>Original</strong> and pick whichever one feels closer to the Original.`;
+    $('step1Lbl').textContent = isAudio ? 'Step 1 · Press Play and switch clips anytime (seamless, zero delay)' : 'Step 1 · Switch between versions and zoom in to inspect details';
+    $('step2Lbl').textContent = t.mode === 'abx' ? 'Step 2 · Which clip does the Mystery Clip match?' : 'Step 2 · Which option feels closer to the Original?';
 
     const keys = t.mode === 'abx' ? ['A', 'B', 'X'] : ['Ref', 'S1', 'S2'];
-    const labels = t.mode === 'abx' ? { A: 'Listen / View A', B: 'Listen / View B', X: 'Hidden X' } : { Ref: 'Reference (Original)', S1: 'Sample 1 (Hidden)', S2: 'Sample 2 (Hidden)' };
+    const labels = t.mode === 'abx'
+      ? { A: '1 · Clip A', B: '2 · Clip B', X: '3 · Mystery Clip' }
+      : { Ref: '1 · Original', S1: '2 · Option 1', S2: '3 · Option 2' };
     $('switchBar').innerHTML = keys.map(k => `<button type="button" data-k="${k}">${labels[k]}</button>`).join('');
-    $('switchBar').querySelectorAll('button').forEach(b => b.onclick = () => {
-      if (t.modality === 'audio') { if (!playing) { activeKey = b.dataset.k; playing = true; playKey(b.dataset.k, false); } else playKey(b.dataset.k, false); }
-      else renderVisual(b.dataset.k);
-    });
+    $('switchBar').querySelectorAll('button').forEach(b => b.onclick = () => isAudio ? playKey(b.dataset.k, true) : renderVisual(b.dataset.k));
 
     $('zoomBar').innerHTML = t.modality === 'image'
       ? [1, 2, 4].map(z => `<button type="button" class="${z===zoom?'on':''}" data-z="${z}">${z}× Zoom</button>`).join('')
       : '';
-    $('zoomBar').querySelectorAll('button').forEach(b => b.onclick = () => { zoom = Number(b.dataset.z); showTrial(); });
+    $('zoomBar').querySelectorAll('button').forEach(b => b.onclick = () => { zoom = Number(b.dataset.z); renderVisual(activeKey); });
 
     $('voteBar').innerHTML = t.mode === 'abx'
-      ? `<button type="button" class="ok" data-v="A">Vote: X is A</button><button type="button" class="ok" data-v="B">Vote: X is B</button>`
-      : `<button type="button" class="ok" data-v="S1">Prefer Sample 1</button><button type="button" class="ok" data-v="TIE">Indistinguishable / Tie</button><button type="button" class="ok" data-v="S2">Prefer Sample 2</button>`;
+      ? `<button type="button" class="pick" data-v="A">Mystery Clip = Clip A</button><button type="button" class="pick" data-v="B">Mystery Clip = Clip B</button>`
+      : `<button type="button" class="pick" data-v="S1">Option 1 is closer</button><button type="button" class="pick" data-v="TIE">They feel identical</button><button type="button" class="pick" data-v="S2">Option 2 is closer</button>`;
     $('voteBar').querySelectorAll('button').forEach(b => b.onclick = () => recordVote(b.dataset.v));
 
-    if (t.modality === 'audio') {
-      $('mediaStage').innerHTML = `<div class="row"><button type="button" id="playBtn" class="on">Play</button><button type="button" id="rstBtn">Restart 0:00</button><span class="sub">Instant &lt;4ms sample-locked switching</span></div>`;
-      $('playBtn').onclick = togglePlay;
-      $('rstBtn').onclick = () => { playOffset = 0; playing = true; playKey(activeKey, true); };
+    if (isAudio) {
+      $('mediaStage').innerHTML = `
+        <div class="row"><button type="button" id="playBtn" class="on">Play</button><button type="button" id="rstBtn">Restart</button></div>
+        <div class="barwrap"><span id="timeLbl" class="sub" style="min-width:74px">0:00 / 0:00</span><div class="bar" id="seekBar"><div class="barfill" id="barFill"></div></div></div>`;
+      $('playBtn').onclick = () => playing ? stopAudio() : playKey(activeKey, true);
+      $('rstBtn').onclick = () => { playOffset = 0; playKey(activeKey, true); };
+      $('seekBar').onclick = e => {
+        const buf = audioBufs[activeKey]; if (!buf) return;
+        const rect = e.currentTarget.getBoundingClientRect();
+        playOffset = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width)) * buf.duration;
+        if (playing) playKey(activeKey, true); else tickBar();
+      };
       await loadAudioSet(t.urls);
       activeKey = keys[0];
       document.querySelector(`#switchBar button[data-k="${activeKey}"]`).classList.add('on');
@@ -158,44 +183,53 @@
   }
 
   async function recordVote(choice) {
-    stopAudio();
-    trials[idx].choice = choice;
-    idx++;
+    stopAudio(); trials[idx].choice = choice; idx++;
     if (idx < trials.length) return showTrial();
     await finishSuite();
   }
 
   async function finishSuite() {
-    $('trialCard').classList.add('hidden');
-    $('resCard').classList.remove('hidden');
+    $('trialCard').classList.add('hidden'); $('resCard').classList.remove('hidden');
     let wins = 0, dec = 0;
-    const rows = trials.map((t, i) => {
-      let okTxt = '', win = false;
+    $('resRows').innerHTML = trials.map((t, i) => {
+      let resHtml = '', ans = t.choice;
       if (t.mode === 'abx') {
-        dec++; win = (t.choice === t.truth); if (win) wins++;
-        okTxt = win ? '<span class="warntxt">Detected</span>' : '<span class="oktxt">Fooled (Transparent)</span>';
+        dec++; const hit = (t.choice === t.truth); if (hit) wins++;
+        ans = t.choice === 'A' ? 'Matched Clip A' : 'Matched Clip B';
+        resHtml = hit ? '<span class="warntxt">You spotted it</span>' : '<span class="oktxt">Couldn\'t tell!</span>';
       } else {
-        const picked = t.choice === 'TIE' ? 'Tie' : t.hiddenNames[t.choice];
-        if (t.choice !== 'TIE') { dec++; if (t.choice === t.targetKey) { wins++; win = true; } }
-        okTxt = t.choice === 'TIE' ? 'Tie' : (win ? '<span class="oktxt">Target Won</span>' : '<span class="warntxt">Control Won</span>');
-        t.pickedLabel = picked;
+        ans = t.choice === 'TIE' ? 'Identical' : t.hiddenNames[t.choice];
+        if (t.choice !== 'TIE') { dec++; if (t.choice === t.targetKey) wins++; }
+        resHtml = t.choice === 'TIE' ? 'Tie' : (t.choice === t.targetKey ? '<span class="oktxt">Picked our method</span>' : '<span class="warntxt">Picked baseline</span>');
       }
-      const truthStr = t.mode === 'abx' ? `X=${t.truth} (A=${t.hiddenNames.A}, B=${t.hiddenNames.B})` : `S1=${t.hiddenNames.S1} · S2=${t.hiddenNames.S2}`;
-      return `<tr><td>#${i+1}</td><td>${t.label}</td><td>${t.mode==='abx'?t.choice:t.pickedLabel}</td><td>${truthStr}</td><td>${okTxt}</td></tr>`;
+      const truth = t.mode === 'abx'
+        ? `Mystery was Clip ${t.truth} (A = ${t.hiddenNames.A} · B = ${t.hiddenNames.B})`
+        : `Option 1 = ${t.hiddenNames.S1} · Option 2 = ${t.hiddenNames.S2}`;
+      return `<tr><td>${i+1}</td><td>${t.label}</td><td>${ans}</td><td>${truth}</td><td>${resHtml}</td></tr>`;
     }).join('');
-    $('resRows').innerHTML = rows;
-    const pval = dec > 0 ? binomP(wins, dec) : 1.0;
+    const pval = dec > 0 ? binomP(wins, dec) : 1.0, pct = dec > 0 ? Math.round((wins / dec) * 100) : 0;
     $('resHead').textContent = curSuite.mode === 'abx'
-      ? `ABX Score: ${wins}/${dec} detected (one-sided binomial p = ${pval.toFixed(4)})`
-      : `Human-JND Preference: ${wins}/${dec} non-tie wins (p = ${pval.toFixed(4)})`;
+      ? `You matched ${wins} out of ${dec} (${pct}%)`
+      : `Our method won ${wins} out of ${dec} decided rounds (${pct}%)`;
     $('resSummary').textContent = curSuite.mode === 'abx'
-      ? (pval > 0.05 ? 'Statistically indistinguishable from random guessing (p > 0.05)!' : 'Difference was statistically detectable (p <= 0.05) — inspect detected trials.')
-      : (pval <= 0.05 ? 'Statistically significant human preference for treatment!' : 'No statistically significant preference yet — check per-trial breakdown.');
+      ? (pval > 0.05 ? `That's statistically the same as a coin flip (p = ${pval.toFixed(3)}) — you couldn't reliably tell the compressed file from the original!` : `You reliably spotted a difference (p = ${pval.toFixed(3)}). Check the rounds marked "You spotted it" below so we can fix them.`)
+      : (pval <= 0.05 ? `Clear win for our compression method at the same file size (p = ${pval.toFixed(3)}).` : `Close result across these rounds (p = ${pval.toFixed(3)}) — inspect each round below.`);
     await fetch('/api/eval/submit', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ suite_id: curSuite.id, mode: curSuite.mode, wins, decided: dec, p_value: pval, trials }),
     }).catch(() => {});
   }
+
+  window.addEventListener('keydown', e => {
+    if ($('trialCard').classList.contains('hidden')) return;
+    const t = trials[idx], keys = t.mode === 'abx' ? ['A', 'B', 'X'] : ['Ref', 'S1', 'S2'];
+    if (e.key === '1' || e.key === '2' || e.key === '3') {
+      const k = keys[Number(e.key) - 1];
+      if (t.modality === 'audio') playKey(k, true); else renderVisual(k);
+    } else if (e.key === ' ' && t.modality === 'audio') {
+      e.preventDefault(); playing ? stopAudio() : playKey(activeKey, true);
+    }
+  });
 
   window.startSuite = function(suite) {
     curSuite = suite; idx = 0; zoom = 1;
@@ -210,15 +244,14 @@
       const urls = { Ref: it.orig, S1: flip ? it.treatment : it.control, S2: flip ? it.control : it.treatment };
       return { mode: 'pref', modality: suite.modality, label: it.label, urls, targetKey: flip ? 'S1' : 'S2', hiddenNames: { S1: flip ? it.treatment_label : it.control_label, S2: flip ? it.control_label : it.treatment_label } };
     }).sort(() => Math.random() - 0.5);
-    $('resCard').classList.add('hidden');
-    $('trialCard').classList.remove('hidden');
+    $('resCard').classList.add('hidden'); $('trialCard').classList.remove('hidden');
     showTrial();
   };
 
   fetch('/api/eval/suites').then(r => r.json()).then(d => {
     suites = d.suites || [];
-    if (!suites.length) { $('suiteBar').innerHTML = '<span class="sub">No blind evaluation suites generated yet — they populate automatically as each Blackwell modality finishes training.</span>'; return; }
-    $('suiteBar').innerHTML = suites.map((s, i) => `<button type="button" data-i="${i}">${s.title} (${s.items.length} trials)</button>`).join('');
+    if (!suites.length) { $('suiteBar').innerHTML = '<span class="sub">No tests ready yet — they appear automatically as each model finishes training.</span>'; return; }
+    $('suiteBar').innerHTML = suites.map((s, i) => `<button type="button" data-i="${i}">${s.title} (${s.items.length} rounds)</button>`).join('');
     $('suiteBar').querySelectorAll('button').forEach(b => b.onclick = () => {
       $('suiteBar').querySelectorAll('button').forEach(x => x.classList.remove('on'));
       b.classList.add('on'); startSuite(suites[Number(b.dataset.i)]);
