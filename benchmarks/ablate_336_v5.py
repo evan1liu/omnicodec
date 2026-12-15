@@ -122,7 +122,7 @@ def run_audio_ablation(device: torch.device, prior_ckpt: Path, flow_ckpt: Path) 
     return report
 
 
-def run_image_ablation(device: torch.device, base_bundle: Path, v5_bundle: Path) -> dict[str, Any]:
+def run_image_ablation(device: torch.device, base_bundle: Path, v5_bundle: Path, include_kodak: bool = False) -> dict[str, Any]:
     from PIL import Image
     from omnicodec.neural.image_v5_pulse_roi import OmniImageV5PulseROI, ensure_pulse_importable
 
@@ -138,16 +138,23 @@ def run_image_ablation(device: torch.device, base_bundle: Path, v5_bundle: Path)
         m_v5.roi_net.load_state_dict(torch.load(v5_bundle / "roi_net.pt", map_location="cpu", weights_only=False)["state_dict"])
 
     imgs = sorted(Path("/workspace/bench_inputs/images").glob("*"))[:6]
+    if include_kodak:
+        kodak_dir = Path("/content/omnicodec/train_cache_photo/kodak24")
+        if kodak_dir.is_dir():
+            imgs = imgs + sorted(kodak_dir.glob("kodim*.png"))
     report: dict[str, Any] = {}
+    agg: dict[str, list[tuple[float, float, float, float, float]]] = {}
     for p in imgs:
         if p.suffix.lower() not in {".jpg", ".jpeg", ".png"}:
             continue
         orig = np.asarray(Image.open(p).convert("RGB"), dtype=np.uint8)
         o_t = torch.from_numpy(orig.astype(np.float32) / 255.0).permute(2, 0, 1).unsqueeze(0).to(device)
         report[p.name] = {}
+        is_main = p.parent.name == "images"
         print(f"\n=== IMAGE ABLATION: {p.name} ({orig.shape[1]}x{orig.shape[0]}) ===", flush=True)
         for tag, model, qp, roi in [
             ("I0_stock_pulse_qp0", m_base, 0, False),
+            ("I0_stock_pulse_qp1", m_base, 1, False),
             ("I1_v5_roiOFF_qp0", m_v5, 0, False),
             ("I2_v5_roiON_qp0", m_v5, 0, True),
             ("I3_v5_roiON_qp1", m_v5, 1, True),
@@ -167,13 +174,14 @@ def run_image_ablation(device: torch.device, base_bundle: Path, v5_bundle: Path)
                     topiq_sc = float(topiq(r_t, o_t).item())
             report[p.name][tag] = {"meta": meta, "passed": ev["passed"], "fails": ev["fails"], "unseen_topiq_pipal": round(topiq_sc, 4), "metrics": ev["metrics"]}
             m = ev["metrics"]
+            agg.setdefault(tag, []).append((meta["bpp"], topiq_sc, m.get("ciede2000_mean", 0.0), abs(m.get("luma_bias", 0.0)), m.get("text_edge_retention", 0.0)))
             print(
                 f"  {tag:20s} | bpp={meta['bpp']:.3f} | TOPIQ={topiq_sc:.3f} PSNR={m.get('psnr_rgb',0):5.2f} "
                 f"dE={m.get('ciede2000_mean',0):.2f} luma={m.get('luma_bias',0):+.2f} txt={m.get('text_edge_retention',0):.3f} "
                 f"dec={dec_ms:.1f}ms | fails={ev['fails']}",
                 flush=True,
             )
-            if tag in ("I0_stock_pulse_qp0", "I1_v5_roiOFF_qp0", "I2_v5_roiON_qp0", "I3_v5_roiON_qp1"):
+            if is_main and tag in ("I0_stock_pulse_qp0", "I1_v5_roiOFF_qp0", "I2_v5_roiON_qp0", "I3_v5_roiON_qp1"):
                 Image.fromarray(rec).save(out_dir / f"{p.stem}_{tag}_full.png")
                 h, w = orig.shape[:2]
                 cy, cx = h // 2, w // 2
@@ -181,6 +189,10 @@ def run_image_ablation(device: torch.device, base_bundle: Path, v5_bundle: Path)
                 y0, x0 = max(0, cy - s // 2), max(0, cx - s // 2)
                 strip = np.concatenate([orig[y0 : y0 + s, x0 : x0 + s], rec[y0 : y0 + s, x0 : x0 + s]], axis=1)
                 Image.fromarray(strip).save(out_dir / f"{p.stem}_{tag}_zoom.png")
+    print(f"\n=== IMAGE ABLATION SUMMARY ({len(report)} images) ===", flush=True)
+    for tag, rows in agg.items():
+        arr = np.asarray(rows, dtype=np.float64)
+        print(f"  {tag:20s} | mean_bpp={arr[:,0].mean():.3f} | mean_TOPIQ={arr[:,1].mean():.3f} | mean_dE={arr[:,2].mean():.2f} | mean_|luma|={arr[:,3].mean():.2f} | mean_txt={arr[:,4].mean():.3f}", flush=True)
     (OUT_ROOT / "ablation_image_110.json").write_text(json.dumps(report, indent=2))
     return report
 
@@ -262,6 +274,15 @@ def run_video_ablation(device: torch.device, dcvc_ckpt: Path, refiner_ckpt: Path
                     f"boil={m.get('static_bg_boil',0):.3f} flk={m.get('exposure_flicker',0):.3f} | fails={ev['fails']}",
                     flush=True,
                 )
+                if qp == 22 and mode in ("raw", "full"):
+                    from PIL import Image
+
+                    fi = min(12, len(rec_u8) - 1)
+                    h, w = orig_u8.shape[1:3]
+                    s = min(256, h, w)
+                    y0, x0 = max(0, h // 2 - s // 2), max(0, w // 2 - s // 2)
+                    strip = np.concatenate([orig_u8[fi, y0 : y0 + s, x0 : x0 + s], rec_u8[fi, y0 : y0 + s, x0 : x0 + s]], axis=1)
+                    Image.fromarray(strip).save(out_dir / f"{mp4.stem}_{tag}_zoom.png")
     (OUT_ROOT / "ablation_video_110.json").write_text(json.dumps(report, indent=2))
     return report
 
@@ -269,13 +290,14 @@ def run_video_ablation(device: torch.device, dcvc_ckpt: Path, refiner_ckpt: Path
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--modality", choices=["audio", "image", "video", "all"], default="all")
+    ap.add_argument("--include-kodak", action="store_true")
     args = ap.parse_args()
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     OUT_ROOT.mkdir(parents=True, exist_ok=True)
     if args.modality in ("audio", "all"):
         run_audio_ablation(dev, Path("/content/omnicodec/models/omni_audio_v7_prior.pt"), Path("/content/omnicodec/models/omni_audio_v7_flow.pt"))
     if args.modality in ("image", "all"):
-        run_image_ablation(dev, Path("/workspace/hf_models/pulse_repo/pulse-l-perceptual"), Path("/content/omnicodec/models/omni_image_v5_pulse"))
+        run_image_ablation(dev, Path("/workspace/hf_models/pulse_repo/pulse-l-perceptual"), Path("/content/omnicodec/models/omni_image_v5_pulse"), include_kodak=args.include_kodak)
     if args.modality in ("video", "all"):
         run_video_ablation(dev, Path("/content/omnicodec/models/omni_video_dcvc_uf.pt"), Path("/content/omnicodec/models/omni_video_v5_refiner.pt"))
 
