@@ -995,7 +995,7 @@ def dev_blind_eval_suites() -> JSONResponse:
     return JSONResponse({"suites": []})
 
 
-@dev_app.get("/api/eval/media/{rel_path:path}")
+@dev_app.api_route("/api/eval/media/{rel_path:path}", methods=["GET", "HEAD"])
 def dev_blind_eval_media(rel_path: str) -> Response:
     target = (EVAL_SUITES_DIR / rel_path).resolve()
     root = EVAL_SUITES_DIR.resolve()
