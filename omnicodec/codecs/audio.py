@@ -32,6 +32,7 @@ from omnicodec.neural.audio_moss_v4 import (
 )
 from omnicodec.neural.audio_v5_codec import MAGIC_AUD5, MAGIC_AUD5_MS, OmniAudioV5Codec, find_audio_v5_checkpoint
 from omnicodec.neural.audio_v6_codec import MAGIC_AUD6, OmniAudioV6Codec, find_audio_v6_checkpoint
+from omnicodec.neural.audio_v7_codec import MAGIC_V7, OmniAudioV7Codec, find_audio_v7_checkpoints
 from omnicodec.router import RouteDecision, route_audio
 
 _AUDIO_PROGRESS_TLS = threading.local()
@@ -41,6 +42,8 @@ _AUDIO_V5_CODEC: OmniAudioV5Codec | None = None
 _AUDIO_V5_MTIME: float = 0.0
 _AUDIO_V6_CODEC: OmniAudioV6Codec | None = None
 _AUDIO_V6_MTIME: float = 0.0
+_AUDIO_V7_CODEC: OmniAudioV7Codec | None = None
+_AUDIO_V7_MTIME: tuple[float, float] = (0.0, 0.0)
 
 
 def set_audio_progress_callback(cb: Callable[[float, str], None] | None) -> None:
@@ -57,9 +60,22 @@ def _emit_audio_progress(pct: float, msg: str) -> None:
 
 
 def clear_audio_codec_cache() -> None:
-    global _AUDIO_V4_CODEC, _AUDIO_V4_PRED_MTIME, _AUDIO_V5_CODEC, _AUDIO_V5_MTIME, _AUDIO_V6_CODEC, _AUDIO_V6_MTIME
-    _AUDIO_V4_CODEC = _AUDIO_V5_CODEC = _AUDIO_V6_CODEC = None
+    global _AUDIO_V4_CODEC, _AUDIO_V4_PRED_MTIME, _AUDIO_V5_CODEC, _AUDIO_V5_MTIME, _AUDIO_V6_CODEC, _AUDIO_V6_MTIME, _AUDIO_V7_CODEC, _AUDIO_V7_MTIME
+    _AUDIO_V4_CODEC = _AUDIO_V5_CODEC = _AUDIO_V6_CODEC = _AUDIO_V7_CODEC = None
     _AUDIO_V4_PRED_MTIME = _AUDIO_V5_MTIME = _AUDIO_V6_MTIME = 0.0
+    _AUDIO_V7_MTIME = (0.0, 0.0)
+
+
+def _get_audio_v7_codec() -> OmniAudioV7Codec | None:
+    global _AUDIO_V7_CODEC, _AUDIO_V7_MTIME
+    prior_p, flow_p = find_audio_v7_checkpoints()
+    if prior_p is None:
+        return None
+    mt = (prior_p.stat().st_mtime, flow_p.stat().st_mtime if flow_p is not None else 0.0)
+    if _AUDIO_V7_CODEC is None or mt != _AUDIO_V7_MTIME:
+        _AUDIO_V7_CODEC = OmniAudioV7Codec(device=get_device(), prior_ckpt=prior_p, flow_ckpt=flow_p)
+        _AUDIO_V7_MTIME = mt
+    return _AUDIO_V7_CODEC
 
 
 def _get_audio_v6_codec() -> OmniAudioV6Codec | None:
@@ -191,8 +207,15 @@ def encode_audio_array(
     orig_samples = int(stereo.shape[1])
     dur_ms = int(round((orig_samples / float(AUDIO_V4_SAMPLE_RATE)) * 1000.0))
 
-    v6 = _get_audio_v6_codec()
-    if v6 is not None:
+    v7 = _get_audio_v7_codec()
+    if v7 is not None:
+        _emit_audio_progress(40.0, "Encoding 48 kHz stereo neural audio (OmniAudio-V7)…")
+        blob, meta = v7.encode(stereo, sr=AUDIO_V4_SAMPLE_RATE, quality=quality)
+        prior_p, _ = find_audio_v7_checkpoints()
+        model_sha8 = hashlib.sha256(prior_p.read_bytes()).hexdigest()[:8] if prior_p else "v7"
+        model_id, codec_name = "omni-audio-v7-bihier-flow-rans", "omni_audio_v7_flow"
+        eng = "OmniAudio-V7 (MIT DAC + 8-Pass BiHier Rust rANS + 48 kHz Stereo Rectified Flow)"
+    elif (v6 := _get_audio_v6_codec()) is not None:
         _emit_audio_progress(40.0, "Encoding 48 kHz stereo neural audio (OmniAudio-V6)…")
         blob, meta = v6.encode_stereo_48k(stereo, quality=quality)
         model_sha8 = hashlib.sha256(v6.ckpt_path.read_bytes()).hexdigest()[:8]
@@ -229,7 +252,14 @@ def decode_audio_container(container: OmniContainer, max_seconds: float | None =
     blob = container.get_chunk(ChunkType.AUDIO_TOKENS)
     if blob is None:
         raise ValueError("Missing AUDIO_TOKENS chunk in .omni container")
-    if blob[:4] == MAGIC_AUD6:
+    if blob[:4] == MAGIC_V7:
+        v7 = _get_audio_v7_codec()
+        if v7 is None:
+            raise RuntimeError("Missing models/omni_audio_v7_prior.pt required to decode OAV7 audio stream.")
+        wav_2n, sr = v7.decode(blob)
+        if max_seconds is not None and max_seconds > 0:
+            wav_2n = wav_2n[:, : int(round(max_seconds * sr))]
+    elif blob[:4] == MAGIC_AUD6:
         v6 = _get_audio_v6_codec()
         if v6 is None:
             raise RuntimeError("Missing models/omni_audio_v6_mdct.pt required to decode OA6 audio stream.")
@@ -286,6 +316,11 @@ def make_streaming_wav_header(sample_rate: int, channels: int, total_samples: in
 def get_audio_stream_info(container: OmniContainer) -> dict[str, Any]:
     blob = container.get_chunk(ChunkType.AUDIO_TOKENS)
     ch = int(container.header.extra.get("orig_channels", container.header.channels or 2))
+    if blob is not None and blob[:4] == MAGIC_V7:
+        _, _, n_48, _, _ = struct.unpack("<4sBIII", blob[:17])
+        return {"sample_rate": AUDIO_V4_SAMPLE_RATE, "channels": ch, "total_samples": int(n_48),
+                "duration_sec": round(float(n_48) / float(AUDIO_V4_SAMPLE_RATE), 3),
+                "codec": "omni_audio_v7_flow", "streamable": True}
     if blob is not None and blob[:4] == MAGIC_AUD6 and (v6_info := _get_audio_v6_codec()) is not None:
         st = v6_info.parse_oa6(blob)
         return {"sample_rate": AUDIO_V4_SAMPLE_RATE, "channels": ch, "total_samples": int(st["orig_samples"]),
@@ -312,6 +347,15 @@ def iter_decode_audio_chunks(container: OmniContainer, *, start_sec: float = 0.0
     """Yield progressive PCM16 stereo/mono chunks directly from OmniAudio-V5/V4 causal streaming decode."""
     blob = container.get_chunk(ChunkType.AUDIO_TOKENS)
     orig_ch = int(container.header.extra.get("orig_channels", container.header.channels or 2))
+    if blob is not None and blob[:4] == MAGIC_V7:
+        wav_np, sr = decode_audio_container(container)
+        s0 = max(0, int(round(max(0.0, start_sec) * sr)))
+        s1 = len(wav_np) if end_sec is None else min(len(wav_np), max(s0, int(round(end_sec * sr))))
+        step = max(4096, int(round(chunk_sec * sr)))
+        for p0 in range(s0, s1, step):
+            sl = wav_np[p0 : min(s1, p0 + step)]
+            yield np.clip(np.round(np.clip(sl, -1.0, 1.0) * 32767.0), -32768, 32767).astype("<i2").tobytes()
+        return
     if blob is not None and blob[:4] == MAGIC_AUD6:
         v6 = _get_audio_v6_codec()
         if v6 is None:

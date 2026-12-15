@@ -37,9 +37,43 @@ from omnicodec.neural.image_dcvc_uf import (
     find_dcvc_intra_base_checkpoint,
     find_omni_image_v4_checkpoint,
 )
+from omnicodec.neural.image_v5_pulse_roi import MAGIC_IMG5, OmniImageV5PulseROI, ensure_pulse_importable
 
 _V4_CACHE: dict[str, Any] = {"path": None, "mtime": 0.0, "sha8": "", "enc": None, "dec": None}
 _V4_ARCHIVE: dict[str, OmniImageV4Codec] = {}
+_V5_IMG_CACHE: dict[str, Any] = {"path": None, "mtime": 0.0, "sha8": "", "model": None}
+
+
+def _find_image_v5_bundle() -> Path | None:
+    for r in (Path("models/omni_image_v5_pulse"), Path(__file__).resolve().parents[2] / "models/omni_image_v5_pulse"):
+        if (r / "model.pt").exists() and (r / "entropy_control_int.pt").exists():
+            return r
+    return None
+
+
+def _load_v5_image_codec() -> tuple[OmniImageV5PulseROI | None, str]:
+    bdir = _find_image_v5_bundle()
+    if bdir is None:
+        return None, ""
+    mt = (bdir / "model.pt").stat().st_mtime
+    if _V5_IMG_CACHE["path"] != str(bdir) or _V5_IMG_CACHE["mtime"] != mt:
+        try:
+            ensure_pulse_importable()
+            from codec.checkpoint import load_model
+
+            dev = get_device()
+            pulse = load_model(bdir, device=dev, entropy=True)
+            m = OmniImageV5PulseROI(pulse).to(dev).eval()
+            if (bdir / "roi_net.pt").exists():
+                m.roi_net.load_state_dict(torch.load(bdir / "roi_net.pt", map_location="cpu", weights_only=False)["state_dict"])
+            _V5_IMG_CACHE.update({"path": str(bdir), "mtime": mt, "sha8": _file_sha8(bdir / "model.pt"), "model": m})
+        except Exception:
+            return None, ""
+    return _V5_IMG_CACHE["model"], str(_V5_IMG_CACHE["sha8"])
+
+
+def _quality_to_pulse_qp(q: int) -> int:
+    return 0 if q <= 20 else (1 if q <= 38 else (3 if q <= 60 else min(7, 3 + (q - 60) // 10)))
 
 
 def _file_sha8(path: Path) -> str:
@@ -255,25 +289,41 @@ def encode_photo_image(
     q = max(1, min(100, int(quality)))
     ef = edge_flags or {}
 
-    v4, v4_sha8 = _load_v4_codec(for_encode=not fast_video_keyframe)
-    bitstream, rec, neural_meta = _encode_neural_tiled(v4, rgb, need_rec=return_recon, quality=q)
-    header = OmniHeader(
-        route=OmniRoute.IMAGE_PHOTO,
-        quality=q,
-        width=orig_w,
-        height=orig_h,
-        original_size_bytes=original_size_bytes,
-        original_format=original_format,
-        model_id="omni-image-v4-dcvc-uf-qwen4-rans",
-        extra={
-            "engine": "omni-image-v4",
-            "actual_engine": "OmniImage-V4 (Microsoft CVPR 2026 DCVC-UF-Intra + Dec-2026 Qwen4 Vision + Sparse 8x · Zero-Drift rANS)",
-            "pure_neural_v4": True,
-            "model_sha8": v4_sha8,
-            **neural_meta,
-            "edge_flags": ef,
-        },
-    )
+    v5, v5_sha8 = _load_v5_image_codec()
+    if v5 is not None:
+        pqp = _quality_to_pulse_qp(q)
+        bitstream, v5_meta = v5.compress_rgb_u8(np.asarray(rgb, dtype=np.uint8), qp=pqp, use_roi=True)
+        rec = Image.fromarray(v5.decompress_rgb_u8(bitstream), mode="RGB") if return_recon else None
+        header = OmniHeader(
+            route=OmniRoute.IMAGE_PHOTO, quality=q, width=orig_w, height=orig_h,
+            original_size_bytes=original_size_bytes, original_format=original_format,
+            model_id="omni-image-v5-pulse-roi-rans",
+            extra={
+                "engine": "omni-image-v5",
+                "actual_engine": "OmniImage-V5 (MIT PULSE-L Perceptual + Spatial Semantic ROI + CIELAB/Anti-Banding Lock)",
+                "pure_neural_v4": True, "model_sha8": v5_sha8, "pulse_qp": pqp, **v5_meta, "edge_flags": ef,
+            },
+        )
+    else:
+        v4, v4_sha8 = _load_v4_codec(for_encode=not fast_video_keyframe)
+        bitstream, rec, neural_meta = _encode_neural_tiled(v4, rgb, need_rec=return_recon, quality=q)
+        header = OmniHeader(
+            route=OmniRoute.IMAGE_PHOTO,
+            quality=q,
+            width=orig_w,
+            height=orig_h,
+            original_size_bytes=original_size_bytes,
+            original_format=original_format,
+            model_id="omni-image-v4-dcvc-uf-qwen4-rans",
+            extra={
+                "engine": "omni-image-v4",
+                "actual_engine": "OmniImage-V4 (Microsoft CVPR 2026 DCVC-UF-Intra + Dec-2026 Qwen4 Vision + Sparse 8x · Zero-Drift rANS)",
+                "pure_neural_v4": True,
+                "model_sha8": v4_sha8,
+                **neural_meta,
+                "edge_flags": ef,
+            },
+        )
     container = OmniContainer(header=header)
     container.add_chunk(ChunkType.BASE_SCAFFOLD, bitstream, compress=False)
     if icc_blob:
@@ -300,16 +350,22 @@ def decode_photo_image(
     if bitstream is None:
         raise ValueError("Missing BASE_SCAFFOLD neural bitstream in .omni container")
     tiled = bool(container.header.extra.get("tiled", False))
-    if not tiled and bitstream[:4] != MAGIC_V4:
-        raise ValueError("Unsupported legacy image stream; re-compress with OmniImage-V4.")
-    want_sha8 = str(container.header.extra.get("model_sha8") or "").strip()
-    v4_dec, loaded_sha8 = _load_v4_codec(for_encode=False, target_sha8=want_sha8 or None)
-    if want_sha8 and loaded_sha8 and loaded_sha8 != want_sha8:
-        raise ValueError(
-            f"This .omni file was created with an earlier training checkpoint ({want_sha8}) replaced by ({loaded_sha8}). "
-            "Please re-compress the original file with the current model."
-        )
-    img = _decode_neural_tiled(v4_dec, bitstream, tiled=tiled)
+    if not tiled and bitstream[:4] == MAGIC_IMG5:
+        v5_dec, _ = _load_v5_image_codec()
+        if v5_dec is None:
+            raise RuntimeError("Missing models/omni_image_v5_pulse bundle required to decode OI5P image.")
+        img = Image.fromarray(v5_dec.decompress_rgb_u8(bitstream), mode="RGB")
+    else:
+        if not tiled and bitstream[:4] != MAGIC_V4:
+            raise ValueError("Unsupported legacy image stream; re-compress with OmniImage-V5/V4.")
+        want_sha8 = str(container.header.extra.get("model_sha8") or "").strip()
+        v4_dec, loaded_sha8 = _load_v4_codec(for_encode=False, target_sha8=want_sha8 or None)
+        if want_sha8 and loaded_sha8 and loaded_sha8 != want_sha8:
+            raise ValueError(
+                f"This .omni file was created with an earlier training checkpoint ({want_sha8}) replaced by ({loaded_sha8}). "
+                "Please re-compress the original file with the current model."
+            )
+        img = _decode_neural_tiled(v4_dec, bitstream, tiled=tiled)
     icc_blob = container.get_chunk(ChunkType.ICC_PROFILE)
     if icc_blob:
         img.info["icc_profile"] = icc_blob
@@ -325,14 +381,32 @@ def encode_video_keyframes_batch(
     quality: int = 32,
     r_pool: Any | None = None,
 ) -> tuple[list[bytes], torch.Tensor]:
-    """Encode a batch of equal-sized video keyframes on GPU in ONE BF16 pass + parallel Rust rANS."""
-    v4, v4_sha8 = _load_v4_codec(for_encode=False)
+    """Encode a batch of equal-sized video keyframes on GPU via OmniImage-V5 (or V4 fallback)."""
     q = max(1, min(100, int(quality)))
+    v5, v5_sha8 = _load_v5_image_codec()
+    if v5 is not None:
+        pqp = _quality_to_pulse_qp(q)
+        out_bytes, recs = [], []
+        for fr in frames_rgb:
+            eh, ew = int(fr.shape[0]), int(fr.shape[1])
+            bs, _ = v5.compress_rgb_u8(fr, qp=pqp, use_roi=True)
+            recs.append(torch.from_numpy(v5.decompress_rgb_u8(bs).astype(np.float32) / 255.0).permute(2, 0, 1))
+            hdr = OmniHeader(
+                route=OmniRoute.IMAGE_PHOTO, quality=q, width=ew, height=eh,
+                model_id="omni-image-v5-pulse-roi-rans",
+                extra={"engine": "omni-image-v5", "pure_neural_v4": True, "model_sha8": v5_sha8, "tiled": False},
+            )
+            c = OmniContainer(header=hdr)
+            c.add_chunk(ChunkType.BASE_SCAFFOLD, bs, compress=False)
+            out_bytes.append(c.to_bytes())
+        return out_bytes, torch.stack(recs, dim=0)
+
+    v4, v4_sha8 = _load_v4_codec(for_encode=False)
     arr = np.stack(frames_rgb, axis=0)
     eh, ew = int(arr.shape[1]), int(arr.shape[2])
     x_t = torch.from_numpy(arr).permute(0, 3, 1, 2).float().mul_(1.0 / 255.0)
     blobs, recon_t = v4.compress_batch_rgb(x_t, quality=q, r_pool=r_pool)
-    out_bytes: list[bytes] = []
+    out_bytes = []
     for bs in blobs:
         hdr = OmniHeader(
             route=OmniRoute.IMAGE_PHOTO, quality=q, width=ew, height=eh,
@@ -349,8 +423,14 @@ def decode_video_keyframes_batch(
     kf_omni_bytes: list[bytes],
     r_pool: Any | None = None,
 ) -> torch.Tensor:
-    """Decode a batch of equal-sized video keyframes on GPU in ONE BF16 pass + parallel Rust rANS."""
+    """Decode a batch of equal-sized video keyframes (supports both OI5P V5 & V4 bitstreams)."""
     containers = [OmniContainer.from_bytes(b) for b in kf_omni_bytes]
+    if any((c.get_chunk(ChunkType.BASE_SCAFFOLD) or b"")[:4] == MAGIC_IMG5 for c in containers):
+        ts = []
+        for c in containers:
+            im, _ = decode_photo_image(c)
+            ts.append(torch.from_numpy(np.asarray(im, dtype=np.float32) / 255.0).permute(2, 0, 1).unsqueeze(0))
+        return torch.cat(ts, dim=0)
     sha8s = {str(c.header.extra.get("model_sha8") or "").strip() for c in containers}
     want_sha8 = next(iter(sha8s)) if len(sha8s) == 1 else None
     tiled_any = any(bool(c.header.extra.get("tiled", False)) for c in containers)

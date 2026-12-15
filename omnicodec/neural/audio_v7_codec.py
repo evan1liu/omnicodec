@@ -39,6 +39,14 @@ def quality_to_tier(quality: int) -> str:
     return "max_compression" if quality <= 22 else ("balanced" if quality <= 44 else "highest_quality")
 
 
+def find_audio_v7_checkpoints() -> tuple[Path | None, Path | None]:
+    """Locate trained OmniAudio-V7 prior & stereo flow checkpoints if present."""
+    roots = (Path("models"), Path(__file__).resolve().parents[2] / "models")
+    prior = next((r / "omni_audio_v7_prior.pt" for r in roots if (r / "omni_audio_v7_prior.pt").exists()), None)
+    flow = next((r / "omni_audio_v7_flow.pt" for r in roots if (r / "omni_audio_v7_flow.pt").exists()), None)
+    return prior, flow
+
+
 def compute_adaptive_ms_depths(
     mid_44k: np.ndarray, side_44k: np.ndarray, n_frames: int, quality: int = 16, adaptive: bool = True
 ) -> tuple[np.ndarray, np.ndarray]:

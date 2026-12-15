@@ -43,7 +43,27 @@ from omnicodec.router import RouteDecision, probe_video, route_video
 
 _VIDEO_UF_CACHE: dict[str, Any] = {"path": None, "mtime": 0.0, "sha8": "", "model": None}
 _VIDEO_UF_ARCHIVE: dict[str, Any] = {}  # sha8 -> cached model (max 2) for bit-exact hot-swap safety
+_VIDEO_V5_REF_CACHE: dict[str, Any] = {"path": None, "mtime": 0.0, "model": None}
 _VIDEO_PROGRESS_TLS = threading.local()
+
+
+def _get_video_v5_refiner() -> Any | None:
+    """Load trained OmniVideo-V5 TemporalStaticLockRefinerV5 if present on disk."""
+    p = next(
+        (r / "omni_video_v5_refiner.pt" for r in (Path("models"), Path(__file__).resolve().parents[2] / "models") if (r / "omni_video_v5_refiner.pt").exists()),
+        None,
+    )
+    if p is None:
+        return None
+    mt = p.stat().st_mtime
+    if _VIDEO_V5_REF_CACHE["path"] != str(p) or _VIDEO_V5_REF_CACHE["mtime"] != mt:
+        from omnicodec.neural.video_v5_refiner import TemporalStaticLockRefinerV5
+
+        ck = torch.load(p, map_location="cpu", weights_only=False)
+        m = TemporalStaticLockRefinerV5(**ck.get("cfg", {"base_ch": 96})).to(get_device()).eval()
+        m.load_state_dict(ck["state_dict"])
+        _VIDEO_V5_REF_CACHE.update({"path": str(p), "mtime": mt, "model": m})
+    return _VIDEO_V5_REF_CACHE["model"]
 
 
 def set_video_progress_callback(cb: Callable[[float, str], None] | None) -> None:
@@ -816,10 +836,15 @@ def decode_video_container(
                     if n_ch0 > 0:
                         model.set_keyframe_rgb(kf_t_batch)
 
-                    direct_ycbcr_nv12 = bool(direct_pix == "nv12" and not is_hdr and ffmpeg_swscale_matrix(str(cm.get("color_space") or "bt709")) == "bt709")
+                    v5_ref = _get_video_v5_refiner()
+                    direct_ycbcr_nv12 = bool(v5_ref is None and direct_pix == "nv12" and not is_hdr and ffmpeg_swscale_matrix(str(cm.get("color_space") or "bt709")) == "bt709")
                     nv12_full_dec = ffmpeg_swscale_range(str(cm.get("color_range") or "tv")) == "full"
                     if direct_ycbcr_nv12:
                         from omnicodec.neural.video_fast_gpu import dcvc_ycbcr_to_nv12_bytes
+
+                    prev_dec_b = kf_t_batch.float()
+                    prev_enh_b = kf_t_batch.float()
+                    qp_norm_v5 = float(meta.get("dcvc_qp", 32)) / 63.0
 
                     if direct_pix:
                         per_gop_frames: list[list[bytes]] = [[_gpu_rgb_to_yuv_frames(kf_t_batch[bi : bi + 1], cm, direct_pix)] for bi in range(b_sz)]
@@ -843,6 +868,16 @@ def decode_video_container(
                             blobs_c, reset_feature_memory=reset_mem, r_pool=rans_pool,
                             prefetched_zy=cur_pf, return_stacked=not direct_ycbcr_nv12, return_ycbcr=direct_ycbcr_nv12,
                         )
+                        if v5_ref is not None and not direct_ycbcr_nv12:
+                            all_t = batch_out if isinstance(batch_out, torch.Tensor) else torch.stack([torch.cat(batch_out[bi], dim=0) for bi in range(b_sz)], dim=0)
+                            enh_list = []
+                            with torch.no_grad(), torch.amp.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=dev.type == "cuda"):
+                                for fi in range(all_t.shape[1]):
+                                    cur_f = all_t[:, fi].float().clamp(0.0, 1.0)
+                                    enh_f = v5_ref.forward_frame(cur_f, prev_dec_b, prev_enh_b, qp_norm_v5, use_static_lock=True)
+                                    prev_dec_b, prev_enh_b = cur_f, enh_f
+                                    enh_list.append(enh_f)
+                            batch_out = torch.stack(enh_list, dim=1)
                         if direct_ycbcr_nv12:
                             for bi, gi in enumerate(cur_gops):
                                 valid = int(gops_list[gi]["valids"][c_idx])
@@ -1167,12 +1202,21 @@ def decode_video_gop_segment(
     if chunks:
         kf_t = torch.from_numpy(kf_u8.astype(np.float32) / 255.0).permute(2, 0, 1).unsqueeze(0).to(dev)
         model.set_keyframe_rgb(kf_t)
+        v5_ref = _get_video_v5_refiner()
+        prev_dec_t, prev_enh_t = kf_t, kf_t
+        qp_norm = float(meta.get("dcvc_qp", 32)) / 63.0
         for ci, blob_c in enumerate(chunks):
             out_frames = model.decompress_chunk(blob_c, reset_feature_memory=bool(resets[ci]))
             valid = int(valids[ci])
             for fi in range(min(valid, len(out_frames))):
+                fr_t = out_frames[fi].detach().float().clamp(0.0, 1.0)
+                if v5_ref is not None:
+                    with torch.no_grad():
+                        enh_t = v5_ref.forward_frame(fr_t, prev_dec_t, prev_enh_t, qp_norm, use_static_lock=True)
+                    prev_dec_t, prev_enh_t = fr_t, enh_t
+                    fr_t = enh_t
                 u8 = (
-                    out_frames[fi][0].detach().float().mul(255.0).round().clamp(0, 255).to(torch.uint8)
+                    fr_t[0].mul(255.0).round().clamp(0, 255).to(torch.uint8)
                     .permute(1, 2, 0).contiguous().cpu().numpy()
                 )
                 frames_bytes.append(u8.tobytes())
