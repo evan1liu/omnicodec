@@ -581,6 +581,32 @@ def test_per_modality_quality_presets_and_file_head_support(tmp_path: Path, monk
     assert rh.status_code == 200 and rh.headers.get("accept-ranges") == "bytes"
 
 
+def test_local_gpu_proxy_returns_clean_503_when_cloud_offline(monkeypatch) -> None:
+    """When Cloud GPU upstream is offline, /api/compress_async returns clean 503 JSON, never raw 500."""
+    from fastapi.testclient import TestClient
+    import httpx
+    from omnicodec.server import local_gpu_proxy as proxy
+
+    class _DeadClient:
+        async def post(self, *args, **kwargs):
+            raise httpx.ConnectError("upstream offline")
+
+        async def request(self, *args, **kwargs):
+            raise httpx.ConnectError("upstream offline")
+
+    monkeypatch.setattr(proxy, "_discover_cf_url_sync", lambda force=False: None)
+    monkeypatch.setattr(proxy, "_get_http_client", lambda: _DeadClient())
+    monkeypatch.setattr(proxy, "_USER_STOPPED", False)
+    with proxy._STATE_LOCK:
+        proxy._GPU_STATE["state"] = "online"
+
+    client = TestClient(proxy.app)
+    r = client.post("/api/compress_async", files={"file": ("clip.mp4", b"0000", "video/mp4")})
+    assert r.status_code == 503
+    assert "reconnecting or offline" in r.json()["detail"].lower()
+
+
+
 
 
 

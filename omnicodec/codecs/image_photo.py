@@ -20,7 +20,12 @@ from typing import Any
 
 import msgpack
 import numpy as np
-import pillow_avif  # noqa: F401
+import importlib
+
+try:
+    importlib.import_module("pillow_avif")
+except ImportError:
+    pass
 import torch
 from PIL import Image
 

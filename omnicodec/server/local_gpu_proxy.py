@@ -111,9 +111,9 @@ def _discover_cf_url_sync(force: bool = False) -> str | None:
             [
                 "ssh", "-S", TRAIN_CTL, "-o", "BatchMode=yes", f"root@{TRAIN_SESSION}",
                 "python3 -c 'import re, subprocess, time, os; "
-                "p=\"/tmp/cf_h2.log\"; "
+                "p1=\"/tmp/cf_h2.log\"; p2=\"/workspace/cloudflared.log\"; "
                 "ps=subprocess.run([\"pgrep\",\"-f\",\"cloudflared tunnel\"],capture_output=True).returncode==0; "
-                "txt=open(p,\"rb\").read().decode(\"utf-8\",\"ignore\") if (ps and os.path.exists(p)) else \"\"; "
+                "txt=\"\".join(open(p,\"rb\").read().decode(\"utf-8\",\"ignore\") for p in (p1, p2) if ps and os.path.exists(p)); "
                 "m=re.search(r\"https://[a-z0-9-]+\\.trycloudflare\\.com\", txt); "
                 "print(m.group(0)) if m else print(\"NEED_START\")'",
             ],
@@ -795,8 +795,14 @@ async def proxy_compress_async_fast(
     data_arg: dict[str, Any] = {"quality": str(quality), "preset_tier": preset_tier, "route": route, "engine": engine, "prompt": prompt}
     if target_kb is not None:
         data_arg["target_kb"] = str(target_kb)
-    r_fb = await http_client.post("/api/compress_async", files=files_arg, data=data_arg, timeout=None)
-    return Response(content=r_fb.content, status_code=r_fb.status_code, media_type=r_fb.headers.get("content-type", "application/json"))
+    try:
+        r_fb = await http_client.post("/api/compress_async", files=files_arg, data=data_arg, timeout=None)
+        return Response(content=r_fb.content, status_code=r_fb.status_code, media_type=r_fb.headers.get("content-type", "application/json"))
+    except httpx.HTTPError:
+        return JSONResponse(
+            status_code=503,
+            content={"detail": "Cloud GPU backend is reconnecting or offline — please wait a moment and try again."},
+        )
 
 
 @app.api_route("/api/{path:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD"])
@@ -883,7 +889,7 @@ async def proxy_api(path: str, request: Request) -> Response:
                     await asyncio.sleep(0.45 * (attempt + 1))
         if last_resp is not None:
             return Response(content=last_resp.content, status_code=last_resp.status_code, media_type=last_resp.headers.get("content-type"))
-        return JSONResponse(status_code=502, content={"detail": f"Cloud GPU connection interrupted: {last_exc}"})
+        return JSONResponse(status_code=503, content={"detail": "Cloud GPU backend is reconnecting or offline — please wait a moment and try again."})
 
     async def _req_body():
         async for chunk in request.stream():
@@ -892,8 +898,8 @@ async def proxy_api(path: str, request: Request) -> Response:
     try:
         req = http_client.build_request(request.method, url, headers=headers, content=_req_body())
         resp = await http_client.send(req, stream=True)
-    except Exception as exc:
-        return JSONResponse(status_code=502, content={"detail": f"Cloud GPU connection interrupted: {exc}"})
+    except Exception:
+        return JSONResponse(status_code=503, content={"detail": "Cloud GPU backend is reconnecting or offline — please wait a moment and try again."})
 
     resp_headers = {
         k: v for k, v in resp.headers.items()

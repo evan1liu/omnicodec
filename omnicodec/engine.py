@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import importlib
 import io
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-import pillow_avif  # noqa: F401
+try:
+    importlib.import_module("pillow_avif")
+except ImportError:
+    pass
 from PIL import Image
 
 from omnicodec.codecs.audio import (
