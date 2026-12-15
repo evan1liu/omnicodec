@@ -214,14 +214,53 @@ def run_pulse_postprocess(
     return True
 
 
+@torch.no_grad()
+def _eval_kodak_probe(model: OmniImageV5PulseROI, kodak_val: list[Path], device: torch.device) -> None:
+    """Fast 3s held-out Kodak24 ON-vs-OFF ROI probe at qp=0 (zero leakage, pure eval)."""
+    from PIL import Image
+    import numpy as np
+    from omnicodec.neural.image_v5_pulse_roi import pad_to_64
+
+    model.eval()
+    stats = {False: [0.0, 0.0, 0.0], True: [0.0, 0.0, 0.0]}
+    n_img = 0
+    for p in kodak_val[:12]:
+        arr = np.asarray(Image.open(p).convert("RGB"), dtype=np.float32) / 127.5 - 1.0
+        x = torch.from_numpy(arr).permute(2, 0, 1).unsqueeze(0).to(device)
+        xp, h, w = pad_to_64(x)
+        for use_roi in (False, True):
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                rec, cres, gm = model.forward_train(xp, 0, use_roi=use_roi)
+            rec01 = ((rec[:, :, :h, :w].float() + 1.0) * 0.5).clamp(0.0, 1.0)
+            tgt01 = ((x.float() + 1.0) * 0.5).clamp(0.0, 1.0)
+            de = torch.sqrt(((_rgb01_to_lab(rec01) - _rgb01_to_lab(tgt01)) ** 2).sum(dim=1) + 1e-4).mean().item()
+            bpp = float((cres["sq_loss"] if isinstance(cres, dict) and "sq_loss" in cres else cres["bpp"]).float().mean().item())
+            stats[use_roi][0] += bpp
+            stats[use_roi][1] += de
+            stats[use_roi][2] += float(gm.float().mean().item())
+        n_img += 1
+    if n_img > 0:
+        b_off, d_off, _ = [v / n_img for v in stats[False]]
+        b_on, d_on, g_on = [v / n_img for v in stats[True]]
+        pct = (b_on - b_off) / max(b_off, 1e-6) * 100.0
+        print(
+            f"    [Kodak24 Val qp=0] ROI_OFF bpp={b_off:.3f} dE={d_off:.2f} | "
+            f"ROI_ON bpp={b_on:.3f} ({pct:+.1f}%) dE={d_on:.2f} g={g_on:.3f}",
+            flush=True,
+        )
+    model.train()
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--epochs", type=int, default=24)
+    ap.add_argument("--epochs", type=int, default=30)
     ap.add_argument("--batch-size", type=int, default=16)
     ap.add_argument("--patch", type=int, default=384)
     ap.add_argument("--max-steps-per-epoch", type=int, default=1200)
     ap.add_argument("--max-hours", type=float, default=13.0)
-    ap.add_argument("--rate-weight", type=float, default=1.08)
+    ap.add_argument("--rate-weight", type=float, default=1.95)
+    ap.add_argument("--g-max-mean", type=float, default=0.90)
+    ap.add_argument("--fresh", action="store_true")
     ap.add_argument("--postprocess-only", action="store_true")
     args = ap.parse_args()
 
@@ -251,7 +290,7 @@ def main() -> None:
     OUT_BUNDLE_RAW.mkdir(parents=True, exist_ok=True)
     roi_ckpt = OUT_BUNDLE_RAW / "roi_net.pt"
     start_ep = 0
-    if (OUT_BUNDLE_RAW / "model.pt").exists() and roi_ckpt.exists():
+    if not args.fresh and (OUT_BUNDLE_RAW / "model.pt").exists() and roi_ckpt.exists():
         model.pulse = load_model(OUT_BUNDLE_RAW, device=device, entropy=False)
         model.pulse.entropy_model.meta_prior = None
         rc = torch.load(roi_ckpt, map_location="cpu", weights_only=False)
@@ -290,7 +329,9 @@ def main() -> None:
                 bpp = cres["sq_loss"] if isinstance(cres, dict) and "sq_loss" in cres else (cres["bpp"] if isinstance(cres, dict) else cres.bpp)
                 d_out = loss_fn(rec, img_m11, g_map=g_map if use_roi else None)
                 rd_loss = (lambdas[qp_t] * d_out["dist_b"]).mean() + bpp.float().mean() * args.rate_weight
-                loss = rd_loss + 0.15 * d_out["gaze_align"] + F.relu(0.78 - g_map.float().mean()).pow(2) * 1.0
+                g_mean = g_map.float().mean()
+                budget_pen = F.relu(g_mean - args.g_max_mean).pow(2) * 4.0 + F.relu(0.78 - g_mean).pow(2) * 1.5
+                loss = rd_loss + 0.25 * d_out["gaze_align"] + budget_pen
             if not torch.isfinite(loss):
                 continue
             loss.backward()
@@ -340,6 +381,8 @@ def main() -> None:
             save_model(model.pulse, model.pulse.release_config, OUT_BUNDLE_RAW)
             torch.save({"state_dict": model.roi_net.state_dict(), "epoch": ep}, roi_ckpt)
             torch.save({"state_dict": model.roi_net.state_dict(), "epoch": ep}, OUT_BUNDLE_RAW / "roi_net.best.pt")
+        if kodak_val and (ep == 1 or ep % 3 == 0 or ep == args.epochs):
+            _eval_kodak_probe(model, kodak_val, device)
 
     run_pulse_postprocess(OUT_BUNDLE_RAW, OUT_BUNDLE, unique_train, roi_ckpt)
     print(">>> OmniImage-V5 (ROI-PULSE) TRAINING COMPLETE!", flush=True)
