@@ -128,7 +128,10 @@ def main() -> None:
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.allow_tf32 = True
 
-    clips = prepare_video_corpus(VIDEO_CACHE_DIR, target_clips=12000)
+    clips_7f, clips_3f, _, _ = prepare_video_corpus(scaled_vid=True, crop=args.crop)
+    clips = list(clips_7f) + list(clips_3f)
+    if not clips:
+        raise RuntimeError("No cached open-world video clips returned by prepare_video_corpus()")
     ds = EverydayVideo9FrameDataset(clips, crop_size=args.crop, epoch_size=args.epoch_size)
     dl = DataLoader(ds, batch_size=args.batch_size, shuffle=True, num_workers=4, pin_memory=True, drop_last=True)
 
@@ -152,21 +155,23 @@ def main() -> None:
             print(f">>> Stopping OmniVideo-V5 cleanly: {reason}", flush=True)
             break
         refiner.train()
-        t0, acc = time.perf_counter(), {"tot": 0.0, "boil": 0.0, "halo": 0.0, "lp": 0.0, "n": 0}
+        t0, acc = time.perf_counter(), {"tot": 0.0, "boil": 0.0, "halo": 0.0, "lp": 0.0, "cv": 0.0, "n": 0}
         for step, seq in enumerate(dl):
             seq = seq.to(device, non_blocking=True)
             kf, orig_p = seq[:, 0], [seq[:, i] for i in range(1, 1 + HT_FRAME_DELAY)]
-            qp = random.randint(10, 48)
+            qp = random.randint(14, 46)
             with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
                 dcvc.set_keyframe_rgb(kf)
-                dec_p, _ = dcvc.forward_chunk(orig_p, qp=qp, reset_feature_memory=False)
-            dec_p = [f.float().clamp(0.0, 1.0) for f in dec_p]
+                dec_out = dcvc.forward_chunk_train(orig_p, qp=qp, reset_feature_memory=False)
+            dec_p = [f.float().clamp(0.0, 1.0) for f in dec_out["x_hat_rgb"]]
 
             opt.zero_grad(set_to_none=True)
             with torch.amp.autocast("cuda", dtype=torch.bfloat16):
                 enh_p = refiner.refine_sequence(dec_p, kf, qp_norm=qp / 63.0, use_static_lock=(step % 8 != 0))
                 out = loss_fn([f.float() for f in enh_p], [f.float() for f in orig_p], kf.float())
                 loss = out["total"]
+            if not torch.isfinite(loss):
+                continue
             loss.backward()
             torch.nn.utils.clip_grad_norm_(refiner.parameters(), 1.0)
             opt.step()
@@ -174,12 +179,20 @@ def main() -> None:
             acc["boil"] += float(out["boil"].item())
             acc["halo"] += float(out["halo"].item())
             acc["lp"] += float(out["lp"].item())
+            acc["cv"] += float(out["cv"].item())
             acc["n"] += 1
+            if (step + 1) % 300 == 0:
+                n = acc["n"]
+                print(
+                    f"    [VidV5 Ep {ep:02d} step {step+1}/{len(dl)}] loss={acc['tot']/n:.4f} "
+                    f"boil={acc['boil']/n:.5f} halo={acc['halo']/n:.5f} LP={acc['lp']/n:.4f} cv={acc['cv']/n:.4f} ({time.perf_counter()-t0:.0f}s)",
+                    flush=True,
+                )
         sched.step()
         n = max(acc["n"], 1)
         al = acc["tot"] / n
-        print(f"  [VidV5 Ep {ep:02d}/{args.epochs}] loss={al:.4f} boil={acc['boil']/n:.5f} halo={acc['halo']/n:.5f} LP={acc['lp']/n:.4f} | {time.perf_counter()-t0:.1f}s", flush=True)
-        STATUS_JSON.write_text(json.dumps({"epoch": ep, "total_epochs": args.epochs, "loss": al, "boil": acc["boil"] / n, "halo": acc["halo"] / n, "lp": acc["lp"] / n, "ts": time.time()}, indent=2))
+        print(f"  [VidV5 Ep {ep:02d}/{args.epochs}] loss={al:.4f} boil={acc['boil']/n:.5f} halo={acc['halo']/n:.5f} LP={acc['lp']/n:.4f} cv={acc['cv']/n:.4f} | {time.perf_counter()-t0:.1f}s", flush=True)
+        STATUS_JSON.write_text(json.dumps({"epoch": ep, "total_epochs": args.epochs, "loss": al, "boil": acc["boil"] / n, "halo": acc["halo"] / n, "lp": acc["lp"] / n, "cv": acc["cv"] / n, "ts": time.time()}))
         if al < best_l or ep % 2 == 0 or ep == args.epochs:
             is_best = al < best_l
             best_l = min(best_l, al)
