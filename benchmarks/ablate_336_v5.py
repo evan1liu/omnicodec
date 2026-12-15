@@ -29,11 +29,42 @@ from benchmarks.forensic100.video_110 import score_video_100plus
 OUT_ROOT = Path("/workspace/ablation_336_v5")
 
 
+def _init_unseen_audio_judge():
+    """Method 1 held-out audio judge: Meta Audiobox Aesthetics (NEVER trained on!)."""
+    try:
+        from audiobox_aesthetics.infer import initialize_predictor
+
+        return initialize_predictor()
+    except Exception:
+        return None
+
+
+def _score_unseen_audio(predictor, wav_2xN: np.ndarray, sr: int = 48000) -> dict[str, float]:
+    if predictor is None:
+        return {}
+    try:
+        res = predictor.forward([{"path": torch.from_numpy(wav_2xN.astype(np.float32)), "sample_rate": sr}])[0]
+        return {f"unseen_abx_{k}": round(float(v), 4) for k, v in res.items()}
+    except Exception:
+        return {}
+
+
+def _init_unseen_image_judge(device: torch.device):
+    """Method 1 held-out image judge: TOPIQ-FR-PIPAL (1.13M human pairwise comparisons, NEVER trained on!)."""
+    try:
+        import pyiqa
+
+        return pyiqa.create_metric("topiq_fr-pipal", device=device).eval()
+    except Exception:
+        return None
+
+
 def run_audio_ablation(device: torch.device, prior_ckpt: Path, flow_ckpt: Path) -> dict[str, Any]:
     from omnicodec.neural.audio_v7_codec import OmniAudioV7Codec
 
     out_dir = OUT_ROOT / "audio"
     out_dir.mkdir(parents=True, exist_ok=True)
+    abx_judge = _init_unseen_audio_judge()
     codec = OmniAudioV7Codec(
         device=device,
         prior_ckpt=prior_ckpt if prior_ckpt.exists() else None,
@@ -46,13 +77,14 @@ def run_audio_ablation(device: torch.device, prior_ckpt: Path, flow_ckpt: Path) 
         ("orig_0_12s", Path("/workspace/sci_bench_336/artifacts/audio/orig_0_12s_orig.wav")),
         ("orig_worst", Path("/workspace/sci_bench_336/artifacts/audio/orig_worst_orig.wav")),
     ]
+    # Controlled ON/OFF ablation ladder (Method 1 unseen judge + Method 2 bitrate savings!)
     configs = [
-        ("A0_fixed_raw_q55", 55, False, False, False),
-        ("A1_adaptMS_raw_q16", 16, True, False, False),
-        ("A2_adaptMS_rANS_q16", 16, True, True, False),
-        ("A3_full_V7_maxcomp_q16", 16, True, True, True),
-        ("A4_full_V7_balanced_q32", 32, True, True, True),
-        ("A5_full_V7_highest_q55", 55, True, True, True),
+        ("A0_fixed_raw_q55", 55, False, False, False, False),
+        ("A1_adaptMS_jndOFF_q16", 16, True, False, True, False),
+        ("A2_adaptMS_jndON_q16", 16, True, True, True, False),
+        ("A3_full_V7_maxcomp_q16", 16, True, True, True, True),
+        ("A4_full_V7_balanced_q32", 32, True, True, True, True),
+        ("A5_full_V7_highest_q55", 55, True, False, True, True),
     ]
     report: dict[str, Any] = {}
     for name, path in clips:
@@ -63,25 +95,28 @@ def run_audio_ablation(device: torch.device, prior_ckpt: Path, flow_ckpt: Path) 
         if wav.shape[1] == 1:
             wav = np.repeat(wav, 2, axis=1)
         ref = torchaudio.functional.resample(torch.from_numpy(wav.T), sr, 48000).numpy() if sr != 48000 else wav.T
-        report[name] = {}
-        print(f"\n=== AUDIO ABLATION: {name} ({ref.shape[1]/48000:.1f}s) ===", flush=True)
-        for tag, q, adapt, prior, flow in configs:
+        ref_abx = _score_unseen_audio(abx_judge, ref, 48000)
+        report[name] = {"orig_unseen_abx": ref_abx}
+        print(f"\n=== AUDIO ABLATION: {name} ({ref.shape[1]/48000:.1f}s) | orig_PQ={ref_abx.get('unseen_abx_PQ',0):.3f} ===", flush=True)
+        for tag, q, adapt, pjnd, prior, flow in configs:
             t0 = time.perf_counter()
-            blob, meta = codec.encode(ref, sr=48000, quality=q, use_adaptive_ms=adapt, use_prior=prior, use_flow=flow)
+            blob, meta = codec.encode(ref, sr=48000, quality=q, use_adaptive_ms=adapt, psycho_jnd=pjnd, use_prior=prior, use_flow=flow)
             enc_ms = (time.perf_counter() - t0) * 1000.0
             t1 = time.perf_counter()
             rec, _ = codec.decode(blob, flow_steps=2, force_no_flow=not flow)
             dec_ms = (time.perf_counter() - t1) * 1000.0
             ev = score_audio_100plus(ref, rec, sr=48000, compressed_bytes=len(blob), enc_ms=enc_ms, dec_ms=dec_ms)
-            report[name][tag] = {"meta": meta, "passed": ev["passed"], "fails": ev["fails"], "metrics": ev["metrics"]}
+            unseen = _score_unseen_audio(abx_judge, rec, 48000)
+            pq_d = unseen.get("unseen_abx_PQ", 0.0) - ref_abx.get("unseen_abx_PQ", 0.0) if ref_abx else 0.0
+            report[name][tag] = {"meta": meta, "passed": ev["passed"], "fails": ev["fails"], "unseen": unseen, "pq_delta": round(pq_d, 4), "metrics": ev["metrics"]}
             m = ev["metrics"]
             print(
                 f"  {tag:24s} | kbps={meta['kbps']:5.2f} | nqM={meta['mean_nq_m']:.1f} nqS={meta['mean_nq_s']:.1f} | "
-                f"mel={m.get('mel_128_db',0):.2f} voc={m.get('vocal_band_lsd_db',0):.2f} pan={m.get('pan_err_max_db',0):.2f} | "
+                f"dPQ={pq_d:+.3f} pan={m.get('pan_err_max_db',0):.2f} | "
                 f"decRTF={(ref.shape[1]/48000)/(dec_ms/1000):.1f}x | fails={ev['fails']}",
                 flush=True,
             )
-            if tag in ("A2_adaptMS_rANS_q16", "A3_full_V7_maxcomp_q16", "A4_full_V7_balanced_q32", "A5_full_V7_highest_q55"):
+            if tag in ("A1_adaptMS_jndOFF_q16", "A2_adaptMS_jndON_q16", "A3_full_V7_maxcomp_q16", "A4_full_V7_balanced_q32", "A5_full_V7_highest_q55"):
                 sf.write(out_dir / f"{name}_{tag}.wav", np.clip(rec.T, -1.0, 1.0), 48000)
     (OUT_ROOT / "ablation_audio_116.json").write_text(json.dumps(report, indent=2))
     return report
@@ -96,6 +131,7 @@ def run_image_ablation(device: torch.device, base_bundle: Path, v5_bundle: Path)
 
     out_dir = OUT_ROOT / "images"
     out_dir.mkdir(parents=True, exist_ok=True)
+    topiq = _init_unseen_image_judge(device)
     m_base = OmniImageV5PulseROI(load_model(base_bundle, device=device, entropy=True)).to(device).eval()
     m_v5 = OmniImageV5PulseROI(load_model(v5_bundle, device=device, entropy=True)).to(device).eval()
     if (v5_bundle / "roi_net.pt").exists():
@@ -107,6 +143,7 @@ def run_image_ablation(device: torch.device, base_bundle: Path, v5_bundle: Path)
         if p.suffix.lower() not in {".jpg", ".jpeg", ".png"}:
             continue
         orig = np.asarray(Image.open(p).convert("RGB"), dtype=np.uint8)
+        o_t = torch.from_numpy(orig.astype(np.float32) / 255.0).permute(2, 0, 1).unsqueeze(0).to(device)
         report[p.name] = {}
         print(f"\n=== IMAGE ABLATION: {p.name} ({orig.shape[1]}x{orig.shape[0]}) ===", flush=True)
         for tag, model, qp, roi in [
@@ -123,15 +160,21 @@ def run_image_ablation(device: torch.device, base_bundle: Path, v5_bundle: Path)
             rec = model.decompress_rgb_u8(blob)
             dec_ms = (time.perf_counter() - t1) * 1000.0
             ev = score_image_100plus(orig, rec, compressed_bytes=len(blob), enc_ms=enc_ms, dec_ms=dec_ms)
-            report[p.name][tag] = {"meta": meta, "passed": ev["passed"], "fails": ev["fails"], "metrics": ev["metrics"]}
+            topiq_sc = 0.0
+            if topiq is not None:
+                with torch.no_grad():
+                    r_t = torch.from_numpy(rec.astype(np.float32) / 255.0).permute(2, 0, 1).unsqueeze(0).to(device)
+                    topiq_sc = float(topiq(r_t, o_t).item())
+            report[p.name][tag] = {"meta": meta, "passed": ev["passed"], "fails": ev["fails"], "unseen_topiq_pipal": round(topiq_sc, 4), "metrics": ev["metrics"]}
             m = ev["metrics"]
             print(
-                f"  {tag:20s} | bpp={meta['bpp']:.3f} | PSNR={m.get('psnr_rgb',0):5.2f} LP={m.get('lpips',0):.3f} "
+                f"  {tag:20s} | bpp={meta['bpp']:.3f} | TOPIQ={topiq_sc:.3f} PSNR={m.get('psnr_rgb',0):5.2f} "
                 f"dE={m.get('ciede2000_mean',0):.2f} luma={m.get('luma_bias',0):+.2f} txt={m.get('text_edge_retention',0):.3f} "
                 f"dec={dec_ms:.1f}ms | fails={ev['fails']}",
                 flush=True,
             )
-            if tag in ("I0_stock_pulse_qp0", "I2_v5_roiON_qp0", "I3_v5_roiON_qp1"):
+            if tag in ("I0_stock_pulse_qp0", "I1_v5_roiOFF_qp0", "I2_v5_roiON_qp0", "I3_v5_roiON_qp1"):
+                Image.fromarray(rec).save(out_dir / f"{p.stem}_{tag}_full.png")
                 h, w = orig.shape[:2]
                 cy, cx = h // 2, w // 2
                 s = min(256, h, w)

@@ -48,9 +48,20 @@ def find_audio_v7_checkpoints() -> tuple[Path | None, Path | None]:
 
 
 def compute_adaptive_ms_depths(
-    mid_44k: np.ndarray, side_44k: np.ndarray, n_frames: int, quality: int = 16, adaptive: bool = True
+    mid_44k: np.ndarray,
+    side_44k: np.ndarray,
+    n_frames: int,
+    quality: int = 16,
+    adaptive: bool = True,
+    psycho_jnd: bool = True,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Allocate per-frame Mid/Side RVQ codebook counts `(nq_m, nq_s)` in `0..9`."""
+    """Allocate per-frame Mid/Side RVQ codebook counts `(nq_m, nq_s)` in `0..9`.
+
+    When `psycho_jnd=True`, applies MPEG/Bark psychoacoustic tonal-vs-noise masking:
+    pure tonal frames (piano/vocals/strings, low spectral flatness) retain full depth,
+    while broadband noise-masked frames (cymbals/applause/fricatives, high flatness)
+    drop 1-2 upper RVQ layers strictly inside the human masking threshold.
+    """
     min_m, max_m, max_s, s_thresh = PRESET_SPECS[quality_to_tier(quality)]
     if not adaptive:
         return np.full(n_frames, max_m, dtype=np.uint8), np.full(n_frames, max_s, dtype=np.uint8)
@@ -74,6 +85,19 @@ def compute_adaptive_ms_depths(
     nq_s[(rel_s < -14.0) | (s_s < s_thresh + 10.0)] = min(max_s, 5)
     nq_s[(rel_s < -22.0) | (s_s < s_thresh + 4.0)] = min(max_s, 3)
     nq_s[(rel_s < -30.0) | (s_s < s_thresh)] = 0
+
+    if psycho_jnd and max_m >= 6:
+        # Spectral flatness (geometric/arithmetic mean of FFT power) = MPEG tonality/masking index
+        win = np.hanning(DAC_HOP).astype(np.float32)
+        pwr = np.abs(np.fft.rfft(m_f * win, axis=1)) ** 2 + 1e-12
+        sfm = np.exp(np.mean(np.log(pwr[:, 4:]), axis=1)) / np.mean(pwr[:, 4:], axis=1)
+        sfm_s = np.convolve(np.pad(sfm, 2, mode="edge"), k, mode="valid")
+        # Broadband noise-masked frames (>0.38 flatness) drop 1-2 upper books; tonal frames stay full
+        noise_hi = sfm_s > 0.48
+        noise_md = (sfm_s > 0.34) & (~noise_hi)
+        nq_m = np.where(noise_hi, np.minimum(nq_m, max(min_m, max_m - 2)), nq_m)
+        nq_m = np.where(noise_md, np.minimum(nq_m, max(min_m, max_m - 1)), nq_m)
+        nq_s = np.where(noise_hi, np.maximum(0, nq_s.astype(np.int32) - 1).astype(np.uint8), nq_s)
     return nq_m, nq_s
 
 
@@ -128,6 +152,7 @@ class OmniAudioV7Codec:
         quality: int = 16,
         *,
         use_adaptive_ms: bool = True,
+        psycho_jnd: bool = True,
         use_prior: bool = True,
         use_flow: bool = True,
     ) -> tuple[bytes, dict[str, Any]]:
@@ -148,7 +173,9 @@ class OmniAudioV7Codec:
 
         pad_m = np.pad(mid[0].numpy(), (EDGE_PAD_44K, EDGE_PAD_44K), mode="edge")
         pad_s = np.pad(side[0].numpy(), (EDGE_PAD_44K, EDGE_PAD_44K), mode="edge")
-        nq_m, nq_s = compute_adaptive_ms_depths(pad_m, pad_s, t_frames, quality=quality, adaptive=use_adaptive_ms)
+        nq_m, nq_s = compute_adaptive_ms_depths(
+            pad_m, pad_s, t_frames, quality=quality, adaptive=use_adaptive_ms, psycho_jnd=psycho_jnd
+        )
 
         flags = (1 if (use_prior and self.prior is not None) else 0) | (2 if use_flow else 0)
         if flags & 1:

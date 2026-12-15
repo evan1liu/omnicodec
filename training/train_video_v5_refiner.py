@@ -39,13 +39,21 @@ STATUS_JSON = Path("/workspace/train_video_v5_status.json")
 
 
 class ForensicVideoLoss(nn.Module):
-    """Anti-boil + Anti-ringing halo + Text-edge + Oklab + Zero-Luma + LPIPS video loss."""
+    """Spatiotemporal ColorVideoVDP Human-JND + Anti-boil + Anti-ringing + Text-edge + Oklab + LPIPS."""
 
     def __init__(self, device: torch.device) -> None:
         super().__init__()
         self.lpips = lpips.LPIPS(net="vgg").to(device).eval()
         for p in self.lpips.parameters():
             p.requires_grad_(False)
+        self.cvvdp = None
+        try:
+            import pycvvdp
+
+            self.cvvdp = pycvvdp.cvvdp(display_name="standard_4k", device=device)
+            print(">>> ForensicVideoLoss: 30fps Spatiotemporal ColorVideoVDP (human JND) ENABLED", flush=True)
+        except Exception as exc:
+            print(f">>> ForensicVideoLoss: ColorVideoVDP unavailable ({exc})", flush=True)
 
     @staticmethod
     def _grad_mag(x: torch.Tensor) -> torch.Tensor:
@@ -73,12 +81,22 @@ class ForensicVideoLoss(nn.Module):
                 tot_lp = tot_lp + self.lpips(e * 2.0 - 1.0, o * 2.0 - 1.0).mean()
             prev_e, prev_o = e, o
 
+        cv_l = kf.new_tensor(0.0)
+        if self.cvvdp is not None:
+            try:
+                # BCFHW 30 fps spatiotemporal human JND score
+                e_vid = torch.stack([kf] + enh_seq, dim=2).clamp(0.0, 1.0)
+                o_vid = torch.stack([kf] + orig_seq, dim=2).clamp(0.0, 1.0)
+                jod = self.cvvdp.predict(e_vid, o_vid, dim_order="BCFHW", frames_per_second=30.0)[0].mean()
+                cv_l = (10.0 - jod).clamp(min=0.0) * 0.25
+            except Exception:
+                pass
         n = float(len(enh_seq))
         total = (
             18.0 * (tot_mse / n) + 2.5 * (tot_ok / n) + 18.0 * (tot_edge / n)
-            + 24.0 * (tot_halo / n) + 22.0 * (tot_boil / n) + 5.0 * (tot_temp / n) + 0.35 * (tot_lp / 3.0)
+            + 24.0 * (tot_halo / n) + 22.0 * (tot_boil / n) + 5.0 * (tot_temp / n) + 0.35 * (tot_lp / 3.0) + cv_l
         )
-        return {"total": total, "boil": tot_boil / n, "halo": tot_halo / n, "edge": tot_edge / n, "lp": tot_lp / 3.0}
+        return {"total": total, "boil": tot_boil / n, "halo": tot_halo / n, "edge": tot_edge / n, "lp": tot_lp / 3.0, "cv": cv_l}
 
 
 def _load_frozen_dcvc(device: torch.device) -> OmniVideoDCVCUF:

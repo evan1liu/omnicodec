@@ -50,18 +50,55 @@ def _rgb01_to_lab(rgb: torch.Tensor) -> torch.Tensor:
 
 
 class ForensicImageLoss(nn.Module):
-    """Perceptual + CIELAB Delta-E + Zero-Luma-Bias + Anti-Banding + Text-Edge loss."""
+    """Human-JND (ColorVideoVDP) + Human Eye-Tracking (DeepGazeIIE) + CIELAB + Anti-Banding + UI Edge loss."""
 
     def __init__(self, device: torch.device) -> None:
         super().__init__()
         self.lpips = lpips.LPIPS(net="vgg").to(device).eval()
         for p in self.lpips.parameters():
             p.requires_grad_(False)
+        self.cvvdp = None
+        try:
+            import pycvvdp
 
-    def forward(self, rec_m11: torch.Tensor, tgt_m11: torch.Tensor) -> dict[str, torch.Tensor]:
+            self.cvvdp = pycvvdp.cvvdp(display_name="standard_4k", device=device)
+            print(">>> ForensicImageLoss: ColorVideoVDP (real human JND psychophysics) ENABLED", flush=True)
+        except Exception as exc:
+            print(f">>> ForensicImageLoss: ColorVideoVDP unavailable ({exc})", flush=True)
+        self.gaze = None
+        try:
+            import deepgaze_pytorch
+
+            self.gaze = deepgaze_pytorch.DeepGazeIIE(pretrained=True).to(device).eval()
+            for p in self.gaze.parameters():
+                p.requires_grad_(False)
+            print(">>> ForensicImageLoss: DeepGazeIIE (real SALICON/MIT1003 human eye-tracking) ENABLED", flush=True)
+        except Exception as exc:
+            print(f">>> ForensicImageLoss: DeepGazeIIE unavailable ({exc})", flush=True)
+
+    @torch.no_grad()
+    def human_gaze_target_16x(self, tgt01: torch.Tensor) -> torch.Tensor | None:
+        """Compute normalized human fixation importance map [B, 1, H/16, W/16] in [0.74, 1.48]."""
+        if self.gaze is None:
+            return None
+        b, _, h, w = tgt01.shape
+        x255 = F.interpolate(tgt01 * 255.0, size=(256, 256), mode="bilinear", align_corners=False)
+        cb = torch.zeros((b, 256, 256), device=tgt01.device, dtype=torch.float32)
+        log_d = self.gaze(x255, cb)  # [B, 1, 256, 256]
+        p = torch.exp(log_d)
+        p_norm = p / p.mean(dim=(2, 3), keepdim=True).clamp(min=1e-6)
+        w_map = (0.74 + 0.32 * p_norm).clamp(0.74, 1.48)
+        return F.interpolate(w_map, size=(h // 16, w // 16), mode="area")
+
+    def forward(self, rec_m11: torch.Tensor, tgt_m11: torch.Tensor, g_map: torch.Tensor | None = None) -> dict[str, torch.Tensor]:
         rec01 = ((rec_m11.float() + 1.0) * 0.5).clamp(0.0, 1.0)
         tgt01 = ((tgt_m11.float() + 1.0) * 0.5).clamp(0.0, 1.0)
-        mse = F.mse_loss(rec01, tgt01)
+        gaze_16 = self.human_gaze_target_16x(tgt01)
+        if gaze_16 is not None:
+            w_px = F.interpolate(gaze_16, size=rec01.shape[-2:], mode="bilinear", align_corners=False)
+            mse = ((rec01 - tgt01).pow(2) * w_px).mean()
+        else:
+            mse = F.mse_loss(rec01, tgt01)
         worst_l1 = _worst_patch_minimax_loss(rec01, tgt01, patch=32)
 
         lab_r, lab_t = _rgb01_to_lab(rec01), _rgb01_to_lab(tgt01)
@@ -80,8 +117,16 @@ class ForensicImageLoss(nn.Module):
         edge_l = ((gx_r - gx_t).abs() * sh_x).mean() + ((gy_r - gy_t).abs() * sh_y).mean()
 
         lp = self.lpips(rec_m11.float(), tgt_m11.float()).mean()
-        total = 12.0 * mse + 1.8 * worst_l1 + 0.03 * de_mean + 4.0 * luma_bias + 14.0 * band_l + 16.0 * edge_l + 0.45 * lp
-        return {"total": total, "de": de_mean, "luma": luma_bias * 255.0, "lp": lp}
+        cv_loss = rec01.new_tensor(0.0)
+        if self.cvvdp is not None:
+            try:
+                jod = self.cvvdp.predict(rec01, tgt01, dim_order="BCHW")[0].mean()
+                cv_loss = (10.0 - jod).clamp(min=0.0) * 0.25
+            except Exception:
+                pass
+        gaze_align = F.l1_loss(g_map.float(), gaze_16) * 0.25 if (gaze_16 is not None and g_map is not None) else rec01.new_tensor(0.0)
+        total = 12.0 * mse + 1.8 * worst_l1 + 0.03 * de_mean + 4.0 * luma_bias + 14.0 * band_l + 16.0 * edge_l + 0.45 * lp + cv_loss + gaze_align
+        return {"total": total, "de": de_mean, "luma": luma_bias * 255.0, "lp": lp, "cv": cv_loss}
 
 
 def main() -> None:
@@ -146,7 +191,7 @@ def main() -> None:
                 rec, cres, g_map = model.forward_train(img_m11, qp_t, use_roi=use_roi)
                 bpp = cres["bpp"] if isinstance(cres, dict) else cres.bpp
                 rate_term = (bpp.float() * lambdas[qp_t]).mean() if bpp.ndim > 0 else bpp.float() * lambdas[qp_t].mean()
-                d_out = loss_fn(rec, img_m11)
+                d_out = loss_fn(rec, img_m11, g_map=g_map if use_roi else None)
                 loss = d_out["total"] + rate_term * 8.0 + (g_map.float().mean() - 1.0).pow(2) * 0.15
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
