@@ -37,11 +37,11 @@
       <div class="drop-foot">
         <span class="lbl">Mode</span>
         <div class="seg" data-qbar>
-          <button type="button" data-tier="max_compression" data-q="16">Maximum Compression</button>
-          <button type="button" data-tier="balanced" data-q="32" class="on">Balanced</button>
+          <button type="button" data-tier="max_compression" data-q="16" class="on">Maximum Compression</button>
+          <button type="button" data-tier="balanced" data-q="32">Balanced</button>
           <button type="button" data-tier="highest_quality" data-q="55">Highest Quality</button>
         </div>
-        <span class="qhint" data-qhint>Best balance of tiny files and crystal-clear fidelity</span>
+        <span class="qhint" data-qhint>Smallest file — stays inside the indistinguishable envelope</span>
       </div>
     </div>
   </section>
@@ -51,8 +51,8 @@
     <div class="filebar">
       <div class="fileinfo"><div class="fname" id="fName"></div><div class="fmeta num" id="fMeta"></div></div>
       <div class="seg" data-qbar id="qbarWork" title="Change compression mode and compress again">
-        <button type="button" data-tier="max_compression" data-q="16">Maximum Compression</button>
-        <button type="button" data-tier="balanced" data-q="32" class="on">Balanced</button>
+        <button type="button" data-tier="max_compression" data-q="16" class="on">Maximum Compression</button>
+        <button type="button" data-tier="balanced" data-q="32">Balanced</button>
         <button type="button" data-tier="highest_quality" data-q="55">Highest Quality</button>
       </div>
     </div>
@@ -224,8 +224,8 @@ const S = { run: 0, file: null, source: null, isOmni: false, jobId: null, decUrl
 /* ================= Quality ================= */
 const Q_HINT = { max_compression: 'Smallest file — stays inside the indistinguishable envelope', balanced: 'Best balance of tiny files and crystal-clear fidelity', highest_quality: 'Maximum studio headroom for fine detail' };
 const Q_TIER_BY_NUM = { 16: 'max_compression', 32: 'balanced', 55: 'highest_quality' };
-let quality = 32;
-let presetTier = 'balanced';
+let quality = 16;
+let presetTier = 'max_compression';
 let livePresets = { image: { max_compression: 16, balanced: 32, highest_quality: 55 }, audio: { max_compression: 16, balanced: 32, highest_quality: 55 }, video: { max_compression: 16, balanced: 32, highest_quality: 55 } };
 function syncQuality() {
   document.querySelectorAll('[data-qbar] button[data-q]').forEach(b => b.classList.toggle('on', (b.dataset.tier || Q_TIER_BY_NUM[Number(b.dataset.q)]) === presetTier));
