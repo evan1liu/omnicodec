@@ -141,16 +141,16 @@ class ForensicImageLoss(nn.Module):
         else:
             gaze_align = rec01.new_tensor(0.0)
 
-        # Matched to official MIT PULSE-L scale: 20*mse_01 == 5*mse_m11, 1.0*lpips
+        # Matched to official MIT PULSE-L [0,1] scale + surgical targeting of dE, banding, UI edges, and ColorVideoVDP JND
         dist_b = (
             20.0 * mse_b
-            + 0.60 * worst_l1
-            + 0.012 * de_b
+            + 0.45 * worst_l1
+            + 0.025 * de_b
             + 1.50 * luma_b
-            + 4.00 * band_b
-            + 5.00 * edge_b
+            + 8.00 * band_b
+            + 8.00 * edge_b
             + 1.00 * lp_b
-            + 0.15 * cv_scalar
+            + 0.22 * cv_scalar
         )
         return {
             "dist_b": dist_b,
@@ -252,12 +252,12 @@ def _eval_kodak_probe(model: OmniImageV5PulseROI, kodak_val: list[Path], device:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--epochs", type=int, default=30)
+    ap.add_argument("--epochs", type=int, default=20)
     ap.add_argument("--batch-size", type=int, default=16)
     ap.add_argument("--patch", type=int, default=384)
     ap.add_argument("--max-steps-per-epoch", type=int, default=1200)
-    ap.add_argument("--max-hours", type=float, default=13.0)
-    ap.add_argument("--rate-weight", type=float, default=1.95)
+    ap.add_argument("--max-hours", type=float, default=10.0)
+    ap.add_argument("--rate-weight", type=float, default=1.35)
     ap.add_argument("--g-max-mean", type=float, default=0.90)
     ap.add_argument("--fresh", action="store_true")
     ap.add_argument("--postprocess-only", action="store_true")
@@ -299,10 +299,10 @@ def main() -> None:
 
     loss_fn = ForensicImageLoss(device)
     opt = torch.optim.AdamW(
-        [{"params": model.roi_net.parameters(), "lr": 3e-4}, {"params": model.pulse.parameters(), "lr": 3e-5}],
+        [{"params": model.roi_net.parameters(), "lr": 3e-4}, {"params": model.pulse.parameters(), "lr": 1.5e-5}],
         weight_decay=1e-4,
     )
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, args.epochs - start_ep), eta_min=4e-6)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, args.epochs - start_ep), eta_min=2e-6)
     guard = BudgetGuard(max_hours=args.max_hours, name="image_v5_pulse")
     lambdas = torch.exp(torch.linspace(math.log(PULSE_LAMBDA_MIN), math.log(PULSE_LAMBDA_MAX), 8, device=device))
 
