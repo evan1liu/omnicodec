@@ -31,7 +31,7 @@ import httpx
 import uvicorn
 from fastapi import FastAPI, File, Form, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 
 from omnicodec import __version__
 from omnicodec.presets import DEFAULT_PRESETS, load_quality_presets, save_quality_presets

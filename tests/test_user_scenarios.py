@@ -357,17 +357,22 @@ def test_studio_and_dashboard_html_js_syntax() -> None:
     assert "pe.status === 404 && retry < 2" in studio_html
 
 
-def test_private_dev_blind_eval_isolated_from_public_studio() -> None:
-    """Private :8080/eval blind ABX page works on dev_app while Public Studio (:8000) stays clean."""
+def test_private_dev_blind_eval_isolated_from_public_studio(tmp_path, monkeypatch) -> None:
+    """Private :8080/eval blind ABX page + media GET/HEAD/Range work on dev_app while Public Studio (:8000) stays clean."""
     from fastapi.testclient import TestClient
     from omnicodec.server import local_gpu_proxy as lgp
 
+    monkeypatch.setattr(lgp, "EVAL_SUITES_DIR", tmp_path)
+    (tmp_path / "sample.wav").write_bytes(b"RIFF" + b"\x00" * 128)
     c = TestClient(lgp.dev_app)
     r = c.get("/eval")
     assert r.status_code == 200 and "Can You Tell the Difference?" in r.text
     assert "decodeAudioData" not in r.text and "AudioContext" not in r.text
     r2 = c.get("/api/eval/suites")
     assert r2.status_code == 200 and "suites" in r2.json()
+    assert c.get("/api/eval/media/sample.wav").status_code == 200
+    assert c.head("/api/eval/media/sample.wav").status_code == 200
+    assert c.get("/api/eval/media/sample.wav", headers={"Range": "bytes=0-31"}).status_code == 206
 
 
 def test_async_job_disk_recovery_and_active_jobs_endpoint(tmp_path, monkeypatch) -> None:
