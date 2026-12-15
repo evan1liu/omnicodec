@@ -40,12 +40,15 @@ from omnicodec.neural.audio_v5_codec import OmniAudioV5Module, find_audio_v5_che
 from omnicodec.neural.audio_v5_predictor import FastVariableDepthPredictor
 from omnicodec.neural.audio_v6_codec import find_audio_v6_checkpoint
 from omnicodec.neural.audio_v6_mdct import OmniAudioV6Net
+from omnicodec.neural.audio_v7_codec import find_audio_v7_checkpoints
+from omnicodec.neural.audio_v7_flow import OmniStereoFlowV7
 from omnicodec.neural.image_dcvc_uf import (
     DMCI_CH_Y,
     OmniImageV4Codec,
     find_dcvc_intra_base_checkpoint,
     find_omni_image_v4_checkpoint,
 )
+from omnicodec.neural.image_v5_pulse_roi import SpatialROIGainNet
 from omnicodec.neural.video_dcvc_uf import (
     HT_CH_D,
     HT_CH_Y,
@@ -53,6 +56,7 @@ from omnicodec.neural.video_dcvc_uf import (
     find_video_dcvc_uf_checkpoint,
     ycbcr_to_rgb,
 )
+from omnicodec.neural.video_v5_refiner import TemporalStaticLockRefinerV5
 from omnicodec.neural.vision_qwen4 import RES8_CHANNELS, Sparse8xDetailResidual
 
 MANIFEST_SCHEMA_VERSION = "2.0.0"
@@ -169,6 +173,42 @@ class OmniVideoDCVCUFDecoderWrapper(nn.Module):
         feature = self.decoder(y_hat, ctx, q_dec)
         rgb_list = [ycbcr_to_rgb(xf + 0.5, clamp=True) for xf in self.recon_head(feature)]
         return torch.stack(rgb_list, dim=1), feature
+
+
+class OmniImageV5ROINetWrapper(nn.Module):
+    """Encoder-side 145K-param 16x16 Human-Gaze Spatial ROI Gain Predictor."""
+
+    def __init__(self, roi_net: SpatialROIGainNet) -> None:
+        super().__init__()
+        self.roi_net = roi_net
+
+    def forward(self, img_m11: torch.Tensor) -> torch.Tensor:
+        g_ste, _, _ = self.roi_net(img_m11)
+        return g_ste
+
+
+class OmniAudioV7FlowVelocityWrapper(nn.Module):
+    """Pure System-1 OmniAudio-V7 48 kHz Stereo 2-Step Rectified Flow Velocity Backbone."""
+
+    def __init__(self, flow: OmniStereoFlowV7) -> None:
+        super().__init__()
+        self.flow = flow
+
+    def forward(self, x_t: torch.Tensor, y_dac: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+        return self.flow.predict_velocity(x_t, y_dac, t)
+
+
+class OmniVideoV5RefinerWrapper(nn.Module):
+    """Pure System-1 OmniVideo-V5 >150 FPS Temporal Static-Region Lock Post-Enhancer."""
+
+    def __init__(self, refiner: TemporalStaticLockRefinerV5) -> None:
+        super().__init__()
+        self.refiner = refiner
+
+    def forward(
+        self, x_dec_t: torch.Tensor, x_dec_prev: torch.Tensor, x_prev_enh: torch.Tensor, qp_norm: torch.Tensor
+    ) -> torch.Tensor:
+        return self.refiner.forward_frame(x_dec_t, x_dec_prev, x_prev_enh, qp_norm, use_static_lock=True)
 
 
 @dataclass
@@ -617,6 +657,17 @@ def _build_jobs(modalities: tuple[str, ...], lightweight: bool) -> list[dict[str
                                "mu_8": {0: "batch", 2: "h8", 3: "w8"}, "sigma_8": {0: "batch", 2: "h8", 3: "w8"}},
                  peak_value=20.0, checkpoint_path=v4_ckpt, extra_meta={"architecture": "Sparse8xDetailResidual.prior_net"}),
         ])
+        v5_roi_p = None if lightweight else next((r / "omni_image_v5_pulse" / "roi_net.pt" for r in (Path("models"), Path(__file__).resolve().parents[2] / "models") if (r / "omni_image_v5_pulse" / "roi_net.pt").exists()), None)
+        if lightweight or v5_roi_p is not None:
+            roi_net = SpatialROIGainNet().eval()
+            if v5_roi_p is not None:
+                roi_net.load_state_dict(torch.load(v5_roi_p, map_location="cpu", weights_only=False)["state_dict"])
+            jobs.append(dict(
+                name="image_v5_roi_net", modality="image", model=OmniImageV5ROINetWrapper(roi_net),
+                inputs=(torch.randn(1, 3, 64, 64),), input_names=["img_m11"], output_names=["roi_gain_16"],
+                dynamic_axes={"img_m11": {0: "batch", 2: "h", 3: "w"}, "roi_gain_16": {0: "batch", 2: "h16", 3: "w16"}},
+                peak_value=2.0, checkpoint_path=v5_roi_p, extra_meta={"architecture": "OmniImageV5-SpatialROIGainNet", "stride": 16},
+            ))
 
     if "audio" in modalities:
         ckpt = None if lightweight else find_audio_v4_predictor_checkpoint()
@@ -683,6 +734,23 @@ def _build_jobs(modalities: tuple[str, ...], lightweight: bool) -> list[dict[str
                 peak_value=6.0, checkpoint_path=v6_ckpt,
                 extra_meta={"architecture": "OmniAudioV6-ResidualMDCT-48kStereo", "sample_rate": AUDIO_V4_SAMPLE_RATE},
             ))
+        _, v7_flow_ckpt = (None, None) if lightweight else find_audio_v7_checkpoints()
+        if lightweight or v7_flow_ckpt is not None:
+            if v7_flow_ckpt is not None:
+                ck = torch.load(v7_flow_ckpt, map_location="cpu", weights_only=False)
+                v7_flow = OmniStereoFlowV7(**ck.get("cfg", {"base_ch": 64})).eval()
+                v7_flow.load_state_dict(ck["state_dict"])
+            else:
+                v7_flow = OmniStereoFlowV7(base_ch=16).eval()
+            torch.manual_seed(207)
+            jobs.append(dict(
+                name="audio_v7_stereo_flow", modality="audio", model=OmniAudioV7FlowVelocityWrapper(v7_flow),
+                inputs=(torch.randn(1, 4, 1025, 8), torch.randn(1, 4, 1025, 8), torch.tensor([0.25], dtype=torch.float32)),
+                input_names=["x_t", "y_dac", "t"], output_names=["v_pred"],
+                dynamic_axes={"x_t": {0: "batch", 3: "frames"}, "y_dac": {0: "batch", 3: "frames"}, "t": {0: "batch"}, "v_pred": {0: "batch", 3: "frames"}},
+                peak_value=4.0, checkpoint_path=v7_flow_ckpt,
+                extra_meta={"architecture": "OmniAudioV7-StereoFlow2Step", "sample_rate": AUDIO_V4_SAMPLE_RATE},
+            ))
 
     if "video" in modalities:
         ckpt = None if lightweight else find_video_dcvc_uf_checkpoint()
@@ -700,6 +768,24 @@ def _build_jobs(modalities: tuple[str, ...], lightweight: bool) -> list[dict[str
             peak_value=1.0, checkpoint_path=ckpt,
             extra_meta={"architecture": f"OmniVideoDCVCUF-{vid_struct}", "model_structure": vid_struct.lower(), "params_m": vid_params_m, "frame_delay": 8},
         ))
+        v5_ref_p = None if lightweight else next((r / "omni_video_v5_refiner.pt" for r in (Path("models"), Path(__file__).resolve().parents[2] / "models") if (r / "omni_video_v5_refiner.pt").exists()), None)
+        if lightweight or v5_ref_p is not None:
+            if v5_ref_p is not None:
+                ck = torch.load(v5_ref_p, map_location="cpu", weights_only=False)
+                v5_ref = TemporalStaticLockRefinerV5(**ck.get("cfg", {"base_ch": 96})).eval()
+                v5_ref.load_state_dict(ck["state_dict"])
+            else:
+                v5_ref = TemporalStaticLockRefinerV5(base_ch=16).eval()
+            torch.manual_seed(305)
+            jobs.append(dict(
+                name="video_v5_static_refiner", modality="video", model=OmniVideoV5RefinerWrapper(v5_ref),
+                inputs=(torch.rand(1, 3, 64, 64), torch.rand(1, 3, 64, 64), torch.rand(1, 3, 64, 64), torch.tensor([0.5], dtype=torch.float32)),
+                input_names=["x_dec_t", "x_dec_prev", "x_prev_enh", "qp_norm"], output_names=["x_enh_t"],
+                dynamic_axes={"x_dec_t": {0: "batch", 2: "h", 3: "w"}, "x_dec_prev": {0: "batch", 2: "h", 3: "w"},
+                              "x_prev_enh": {0: "batch", 2: "h", 3: "w"}, "qp_norm": {0: "batch"}, "x_enh_t": {0: "batch", 2: "h", 3: "w"}},
+                peak_value=1.0, checkpoint_path=v5_ref_p,
+                extra_meta={"architecture": "OmniVideoV5-TemporalStaticLockRefiner"},
+            ))
     return jobs
 
 

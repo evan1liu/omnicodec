@@ -46,9 +46,11 @@ HF_WEIGHTS_REPO = os.environ.get("OMNI_HF_WEIGHTS_REPO", "evan1liu/omnicodec-wei
 def _ensure_weights() -> None:
     models_dir = Path("models")
     if (
-        (models_dir / "omni_image_v4_dcvc.pt").exists()
-        and (models_dir / "omni_audio_v6_mdct.pt").exists()
+        (models_dir / "omni_image_v5_pulse" / "model.pt").exists()
+        and (models_dir / "omni_audio_v7_prior.pt").exists()
+        and (models_dir / "omni_audio_v7_flow.pt").exists()
         and (models_dir / "omni_video_dcvc_uf.pt").exists()
+        and (models_dir / "omni_video_v5_refiner.pt").exists()
     ):
         return
     try:
@@ -58,13 +60,13 @@ def _ensure_weights() -> None:
             repo_id=HF_WEIGHTS_REPO,
             local_dir=str(models_dir),
             allow_patterns=[
-                "omni_image_v4_dcvc*",
-                "omni_audio_v6_mdct*",
-                "omni_audio_v5_hyper*",
-                "omni_audio_v4_predictor*",
-                "omni_video_dcvc_uf*",
+                "omni_image_v5_pulse/*",
+                "omni_audio_v7_prior.pt",
+                "omni_audio_v7_flow.pt",
+                "omni_video_dcvc_uf.pt",
+                "omni_video_v5_refiner.pt",
+                "omni_image_v4_dcvc.pt",
                 "base_weights/cvpr2026_image.pth.tar",
-                "base_weights/qwen4_vision_s2*",
             ],
         )
     except Exception:

@@ -550,8 +550,8 @@ def test_onnx_export_v4_fp16_int8_webgpu_coreml_and_rust_ort_inference(tmp_path:
     summary = verify_runtime_manifest(manifest_path)
     assert summary["valid"] is True
     assert summary["frozen_release_tag"] == "omni-runtime-v4-test-v2.0.0"
-    assert summary["models_count"] == 8
-    assert summary["artifacts_verified"] == 48
+    assert summary["models_count"] == 11
+    assert summary["artifacts_verified"] == 66
 
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     assert manifest["zero_vlm_decode_verified"] is True
@@ -560,11 +560,14 @@ def test_onnx_export_v4_fp16_int8_webgpu_coreml_and_rust_ort_inference(tmp_path:
         "image_base_decoder": "DCVC-UF-Intra-DMCI",
         "image_res8_decoder": "Sparse8xDetailResidual.dec",
         "image_res8_prior": "Sparse8xDetailResidual.prior_net",
+        "image_v5_roi_net": "OmniImageV5-SpatialROIGainNet",
         "audio_v4_predictor": "OmniAudioPredictorV4-MOSSv2",
         "audio_v5_decoder_adapter": "OmniAudioV5-Rank128WeightAdapter",
         "audio_v5_temporal_predictor": "OmniAudioV5-FastVariableDepthPredictor",
         "audio_v6_mdct_restorer": "OmniAudioV6-ResidualMDCT-48kStereo",
+        "audio_v7_stereo_flow": "OmniAudioV7-StereoFlow2Step",
         "video_dcvc_uf_decoder": "OmniVideoDCVCUF-HTL",
+        "video_v5_static_refiner": "OmniVideoV5-TemporalStaticLockRefiner",
     }
     expected_formats = {
         "onnx_fp32",

@@ -27,20 +27,21 @@ tags:
   - omnicodec
 ---
 
-# OmniCodec (`.omni`) — Trained 2026 Frontier Neural Codec Weights
+# OmniCodec (`.omni`) — Trained 2026 Frontier Neural Codec Weights (`v1.0.0`)
 
-Official trained checkpoints for **OmniCodec V4 (`.omni`)**:
+Official MIT / Apache-2.0 open-source trained checkpoints for **OmniCodec `v1.0.0` (`.omni`)**:
 
-1. **Images (`OmniImage-V4`, `omni_image_v4_dcvc.pt`)**:
-   - **System 2 (Encode-Only, NEVER loaded on decode):** Frozen Dec-2026 Alibaba `Qwen4-35B-A3B` Vision Tower (`446.6M`, 27 layers, `1152`-dim).
-   - **System 1 (Fast Zero-VLM Decoder):** Microsoft CVPR 2026 `DCVC-UF-Intra` (`42.2M`, `~21 MB` 8-bit decoder) + `SpatialImportanceController` + `Sparse8xDetailResidual` + Universal Zero-Drift Rust `rANS`.
-   - Trained on pure open-world real media (`DIV2K` + `COCO` + `Flickr2K` + `FineVision`) with `ColorVideoVDP` (normal & 1:1 zoom), distilled `DeepGazeIIE -> Qwen4` fixations, `TOPIQ-FR-PIPAL`, and evaluated with `DeQA-Score` / `VisualQuality-R1` / `Qwen4` critic.
-2. **Audio (`OmniAudio-V6.3`, `omni_audio_v6_mdct.pt`)**:
-   - 48 kHz Native True Stereo Zero-Noise Psychoacoustic Neural MDCT (`0–13.5 kHz` exact-phase Mid, `0–4.5 kHz` exact-phase Side, binaural Intensity Stereo + phase-coherent Harmonic SBR `13.5–21 kHz`, 25-band Bark RMS + 10.67 ms transient envelope) + encode-only `Qwen3-Omni` Audio Tower (`648M`) quality-safe perceptual step controller + viewer-only `~2.8M` (`~2.8 MB`) 2D TF ConvNeXt U-Net restorer + Universal Zero-Drift 4×4 Block-Skip Laplace Rust `rANS`.
-   - Validated with Meta 2025 `Audiobox Aesthetics` (PQ/PC/CE/CU) + `Fraunhofer-IIS ODAQ` / `SongEval` / sliced 250 ms & 100 ms hiss-guarded Forensic QC.
-3. **Video (`OmniVideo-V4`, `omni_video_dcvc_uf.pt`)**:
-   - Microsoft CVPR 2026 `DCVC-UF HT-L` (`120.54M` flagship, 8-frame joint spatiotemporal chunks, native 64-level continuous QP quality dial, Equal Paused-Frame Fix eliminating Issue #167, Universal Zero-Drift `v4` Sparse Rust `rANS`, Native FP16 + NHWC Linear1x1 GPU acceleration) + Dec-2026 `Qwen4` 3D Vision anchor + `OmniImage-V4` keyframes + `OmniAudio-V6.3` 48 kHz stereo soundtracks.
-   - Fine-tuned end-to-end with 30 fps `ColorVideoVDP` spatiotemporal & paused-frame JOD, `TOPIQ-FR-PIPAL`, `FineVQ`, and `Qwen4` paused-frame critic on broad everyday real video.
+1. **Images (`OmniImage-V5` ROI-PULSE, `omni_image_v5_pulse/`)**:
+   - Fine-tuned MIT `PULSE-L Perceptual` + encoder-only 145K-param `SpatialROIGainNet` (0 ms decode overhead, 15–25 ms GPU decode).
+   - Trained on broad open-world real corpora (`DIV2K + Flickr2K + COCO + FineVision`) with `DeepGazeIII` human eye-tracking fixations + differentiable `ColorVideoVDP` human JND + CIELAB Delta-E + zero-luma-bias + anti-banding + UI edge preservation.
+   - Verified non-circularly on unseen `TOPIQ-FR-PIPAL` (1.13M human pairwise comparisons) + controlled ON-vs-OFF ROI bitrate-savings ablations + 110 forensic image criteria.
+2. **Audio (`OmniAudio-V7`, `omni_audio_v7_prior.pt` + `omni_audio_v7_flow.pt`)**:
+   - MIT `DAC-44k` + Adaptive Mid/Side Variable-Rate RVQ with `4–16 kHz` Bark psychoacoustic masking + 8-pass Bidirectional Hierarchical RVQ Transformer (`BiHierAudioPriorV7`) + vectorized Zero-Drift Rust `rANS` (`5.5–13.7 kbps`, `10×–15×` smaller than 128k AAC/MP3).
+   - Paired with a 48 kHz Joint-Stereo 2-Step Rectified Conditional Flow Refiner (`OmniStereoFlowV7`) trained on 10,000 open-world + real human-rated (`SongEval`, `MusicEval`, `MUSDB18HQ`, `Jamendo`, `LibriSpeech`) stereo clips with phase-coherent `0–6 kHz` + phase-invariant anti-muffle `6–24 kHz` flow matching.
+   - Verified non-circularly on unseen `Meta Audiobox Aesthetics` + 116 forensic audio criteria.
+3. **Video (`OmniVideo-V5`, `omni_video_dcvc_uf.pt` + `omni_video_v5_refiner.pt`)**:
+   - Microsoft CVPR 2026 `DCVC-UF HT-L` (`120.54M`, 8-frame joint spatiotemporal chunks, Zero-Drift Rust `rANS`, `OmniImage-V5` keyframes, `OmniAudio-V7` 48 kHz stereo soundtracks) + fast >150 FPS `TemporalStaticLockRefinerV5` trained with 30 fps spatiotemporal `ColorVideoVDP` human JND + anti-boil + anti-mosquito-ringing + UI text-edge preservation.
+   - Verified non-circularly on unseen per-frame `TOPIQ-FR-PIPAL` + 110 forensic video criteria.
 
 - **Codebase & Interactive Studio:** https://github.com/evan1liu/omnicodec
 """
