@@ -191,6 +191,7 @@ def run_video_ablation(device: torch.device, dcvc_ckpt: Path, refiner_ckpt: Path
 
     out_dir = OUT_ROOT / "video"
     out_dir.mkdir(parents=True, exist_ok=True)
+    topiq = _init_unseen_image_judge(device)
     dcvc = OmniVideoDCVCUF(model_structure="htl").to(device).eval()
     dcvc.load_state_dict(torch.load(dcvc_ckpt, map_location="cpu", weights_only=False).get("state_dict", {}), strict=False)
     ck = torch.load(refiner_ckpt, map_location="cpu", weights_only=False)
@@ -246,10 +247,17 @@ def run_video_ablation(device: torch.device, dcvc_ckpt: Path, refiner_ckpt: Path
                 ref_s = time.perf_counter() - t2
                 rec_u8 = np.stack([frs[0]] + [(x[0].permute(1, 2, 0).cpu().numpy() * 255.0).round().clip(0, 255).astype(np.uint8) for x in seq_t], axis=0)
                 ev = score_video_100plus(orig_u8, rec_u8, fps=fps, compressed_bytes=tot_bytes, enc_ms=t_enc * 1000, dec_ms=(t_dec + ref_s) * 1000)
-                report[mp4.name][tag] = {"passed": ev["passed"], "fails": ev["fails"], "metrics": ev["metrics"]}
+                topiq_v = 0.0
+                if topiq is not None:
+                    with torch.no_grad():
+                        idxs = list(range(1, len(rec_u8), 4))
+                        r_b = torch.from_numpy(rec_u8[idxs].astype(np.float32) / 255.0).permute(0, 3, 1, 2).to(device)
+                        o_b = torch.from_numpy(orig_u8[idxs].astype(np.float32) / 255.0).permute(0, 3, 1, 2).to(device)
+                        topiq_v = float(topiq(r_b, o_b).mean().item())
+                report[mp4.name][tag] = {"passed": ev["passed"], "fails": ev["fails"], "unseen_topiq_pipal": round(topiq_v, 4), "metrics": ev["metrics"]}
                 m = ev["metrics"]
                 print(
-                    f"  {tag:26s} | kbps={m.get('kbps',0):6.1f} | PSNR={m.get('psnr_mean_db',0):5.2f} "
+                    f"  {tag:26s} | kbps={m.get('kbps',0):6.1f} | TOPIQ={topiq_v:.3f} PSNR={m.get('psnr_mean_db',0):5.2f} "
                     f"txt={m.get('text_edge_ret_mean',0):.3f} ring={m.get('mosquito_ringing_mean',0):4.1f} "
                     f"boil={m.get('static_bg_boil',0):.3f} flk={m.get('exposure_flicker',0):.3f} | fails={ev['fails']}",
                     flush=True,

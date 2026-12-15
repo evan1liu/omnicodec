@@ -150,14 +150,16 @@ class OmniImageV5PulseROI(nn.Module):
             roi_blob = b""
             y_enc = y
         res = self.pulse.entropy_model.compress(y_enc, qp=qp_idx)
-        stream = res["bit_stream"] if isinstance(res, dict) else res.bit_stream
+        stream = res["stream"] if isinstance(res, dict) else res.stream
         z_sh = res["z_shape"] if isinstance(res, dict) else res.z_shape
         y_sh = res["y_shape"] if isinstance(res, dict) else res.y_shape
+        cz, zh, zw = (int(z_sh[1]), int(z_sh[2]), int(z_sh[3])) if len(z_sh) == 4 else (0, int(z_sh[0]), int(z_sh[1]))
+        cy, yh, yw = (int(y_sh[1]), int(y_sh[2]), int(y_sh[3])) if len(y_sh) == 4 else (0, int(y_sh[0]), int(y_sh[1]))
         flags = 1 if use_roi else 0
         hdr = struct.pack(
-            "<4sBBHHHHHHII",
+            "<4sBBHHHHHHHHII",
             MAGIC_IMG5, flags, int(qp), orig_h, orig_w,
-            int(z_sh[0]), int(z_sh[1]), int(y_sh[0]), int(y_sh[1]),
+            cz, zh, zw, cy, yh, yw,
             len(roi_blob), len(stream),
         )
         payload = hdr + roi_blob + stream
@@ -168,11 +170,13 @@ class OmniImageV5PulseROI(nn.Module):
         """Decode `.omni` V5 payload -> uint8 `[H, W, 3]` RGB image (0ms semantic overhead)."""
         self.eval()
         dev = next(self.pulse.parameters()).device
-        magic, flags, qp, orig_h, orig_w, zh, zw, yh, yw, r_len, s_len = struct.unpack("<4sBBHHHHHHII", payload[:26])
+        magic, flags, qp, orig_h, orig_w, cz, zh, zw, cy, yh, yw, r_len, s_len = struct.unpack("<4sBBHHHHHHHHII", payload[:30])
         assert magic == MAGIC_IMG5, f"Bad OmniImage-V5 magic: {magic!r}"
-        roi_blob = payload[26 : 26 + r_len]
-        stream = payload[26 + r_len : 26 + r_len + s_len]
-        y_hat = self.pulse.decompress(stream, (zh, zw), (yh, yw), qp=int(qp))
+        roi_blob = payload[30 : 30 + r_len]
+        stream = payload[30 + r_len : 30 + r_len + s_len]
+        z_shape = (1, cz, zh, zw) if cz > 0 else (zh, zw)
+        y_shape = (1, cy, yh, yw) if cy > 0 else (yh, yw)
+        y_hat = self.pulse.decompress(stream, z_shape, y_shape, qp=int(qp))
         if flags & 1:
             idx = self.roi_net.unpack_indices(roi_blob, yh, yw)
             g = self.roi_net.levels[torch.from_numpy(idx.astype(np.int64)).to(dev)].view(1, 1, yh, yw)

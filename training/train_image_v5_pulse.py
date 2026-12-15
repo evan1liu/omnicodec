@@ -58,23 +58,26 @@ class ForensicImageLoss(nn.Module):
         for p in self.lpips.parameters():
             p.requires_grad_(False)
         self.cvvdp = None
+        self._cv_warned = False
         try:
             import pycvvdp
 
-            self.cvvdp = pycvvdp.cvvdp(display_name="standard_4k", device=device)
-            print(">>> ForensicImageLoss: ColorVideoVDP (real human JND psychophysics) ENABLED", flush=True)
+            self.cvvdp = pycvvdp.cvvdp(display_name="standard_4k", device=device, quiet=True)
+            print(">>> ForensicImageLoss: ColorVideoVDP.loss (real human JND psychophysics) ENABLED", flush=True)
         except Exception as exc:
             print(f">>> ForensicImageLoss: ColorVideoVDP unavailable ({exc})", flush=True)
         self.gaze = None
+        self._gaze_needs_hist = False
         try:
             import deepgaze_pytorch
 
-            self.gaze = deepgaze_pytorch.DeepGazeIIE(pretrained=True).to(device).eval()
+            self.gaze = deepgaze_pytorch.DeepGazeIII(pretrained=True).to(device).eval()
+            self._gaze_needs_hist = True
             for p in self.gaze.parameters():
                 p.requires_grad_(False)
-            print(">>> ForensicImageLoss: DeepGazeIIE (real SALICON/MIT1003 human eye-tracking) ENABLED", flush=True)
+            print(">>> ForensicImageLoss: DeepGazeIII (real MIT1003/SALICON human eye-tracking) ENABLED", flush=True)
         except Exception as exc:
-            print(f">>> ForensicImageLoss: DeepGazeIIE unavailable ({exc})", flush=True)
+            print(f">>> ForensicImageLoss: DeepGazeIII unavailable ({exc})", flush=True)
 
     @torch.no_grad()
     def human_gaze_target_16x(self, tgt01: torch.Tensor) -> torch.Tensor | None:
@@ -84,10 +87,14 @@ class ForensicImageLoss(nn.Module):
         b, _, h, w = tgt01.shape
         x255 = F.interpolate(tgt01 * 255.0, size=(256, 256), mode="bilinear", align_corners=False)
         cb = torch.zeros((b, 256, 256), device=tgt01.device, dtype=torch.float32)
-        log_d = self.gaze(x255, cb)  # [B, 1, 256, 256]
+        if self._gaze_needs_hist:
+            c128 = torch.full((b, 4), 128.0, device=tgt01.device, dtype=torch.float32)
+            log_d = self.gaze(x255, cb, c128, c128)
+        else:
+            log_d = self.gaze(x255, cb)
         p = torch.exp(log_d)
         p_norm = p / p.mean(dim=(2, 3), keepdim=True).clamp(min=1e-6)
-        w_map = (0.74 + 0.32 * p_norm).clamp(0.74, 1.48)
+        w_map = (0.74 + 0.28 * p_norm).clamp(0.74, 1.48)
         return F.interpolate(w_map, size=(h // 16, w // 16), mode="area")
 
     def forward(self, rec_m11: torch.Tensor, tgt_m11: torch.Tensor, g_map: torch.Tensor | None = None) -> dict[str, torch.Tensor]:
@@ -120,11 +127,18 @@ class ForensicImageLoss(nn.Module):
         cv_loss = rec01.new_tensor(0.0)
         if self.cvvdp is not None:
             try:
-                jod = self.cvvdp.predict(rec01, tgt01, dim_order="BCHW")[0].mean()
-                cv_loss = (10.0 - jod).clamp(min=0.0) * 0.25
-            except Exception:
-                pass
-        gaze_align = F.l1_loss(g_map.float(), gaze_16) * 0.25 if (gaze_16 is not None and g_map is not None) else rec01.new_tensor(0.0)
+                cv_loss = self.cvvdp.loss(rec01[:4], tgt01[:4], dim_order="BCHW").mean() * 0.30
+            except Exception as exc:
+                if not self._cv_warned:
+                    self._cv_warned = True
+                    print(f">>> WARN ColorVideoVDP.loss failed: {exc}", flush=True)
+        if gaze_16 is not None and g_map is not None:
+            # Zero-mean spatial alignment: guides WHERE bits go without forcing mean(g_map)==1.0 (allows real bit savings!)
+            gm_c = g_map.float() - g_map.float().mean(dim=(2, 3), keepdim=True)
+            gz_c = gaze_16 - gaze_16.mean(dim=(2, 3), keepdim=True)
+            gaze_align = F.l1_loss(gm_c, gz_c) * 0.30
+        else:
+            gaze_align = rec01.new_tensor(0.0)
         total = 12.0 * mse + 1.8 * worst_l1 + 0.03 * de_mean + 4.0 * luma_bias + 14.0 * band_l + 16.0 * edge_l + 0.45 * lp + cv_loss + gaze_align
         return {"total": total, "de": de_mean, "luma": luma_bias * 255.0, "lp": lp, "cv": cv_loss}
 
@@ -192,7 +206,7 @@ def main() -> None:
                 bpp = cres["bpp"] if isinstance(cres, dict) else cres.bpp
                 rate_term = (bpp.float() * lambdas[qp_t]).mean() if bpp.ndim > 0 else bpp.float() * lambdas[qp_t].mean()
                 d_out = loss_fn(rec, img_m11, g_map=g_map if use_roi else None)
-                loss = d_out["total"] + rate_term * 8.0 + (g_map.float().mean() - 1.0).pow(2) * 0.15
+                loss = d_out["total"] + rate_term * 8.0 + F.relu(0.80 - g_map.float().mean()).pow(2) * 2.0
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
@@ -214,6 +228,7 @@ def main() -> None:
         if ep % 2 == 0 or ep == args.epochs:
             save_model(model.pulse, model.pulse.release_config, OUT_BUNDLE)
             torch.save({"state_dict": model.roi_net.state_dict(), "epoch": ep}, roi_ckpt)
+            torch.save({"state_dict": model.roi_net.state_dict(), "epoch": ep}, OUT_BUNDLE / "roi_net.best.pt")
 
     print(">>> Running PULSE postprocess.py to export cross-platform integer CDFs...", flush=True)
     subprocess.run([sys.executable, str(PULSE_REPO / "postprocess.py"), str(OUT_BUNDLE)], check=False)

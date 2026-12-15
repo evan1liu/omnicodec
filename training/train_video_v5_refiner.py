@@ -47,11 +47,12 @@ class ForensicVideoLoss(nn.Module):
         for p in self.lpips.parameters():
             p.requires_grad_(False)
         self.cvvdp = None
+        self._cv_warned = False
         try:
             import pycvvdp
 
-            self.cvvdp = pycvvdp.cvvdp(display_name="standard_4k", device=device)
-            print(">>> ForensicVideoLoss: 30fps Spatiotemporal ColorVideoVDP (human JND) ENABLED", flush=True)
+            self.cvvdp = pycvvdp.cvvdp(display_name="standard_4k", device=device, quiet=True)
+            print(">>> ForensicVideoLoss: 30fps Spatiotemporal ColorVideoVDP.loss (human JND) ENABLED", flush=True)
         except Exception as exc:
             print(f">>> ForensicVideoLoss: ColorVideoVDP unavailable ({exc})", flush=True)
 
@@ -84,13 +85,14 @@ class ForensicVideoLoss(nn.Module):
         cv_l = kf.new_tensor(0.0)
         if self.cvvdp is not None:
             try:
-                # BCFHW 30 fps spatiotemporal human JND score
-                e_vid = torch.stack([kf] + enh_seq, dim=2).clamp(0.0, 1.0)
-                o_vid = torch.stack([kf] + orig_seq, dim=2).clamp(0.0, 1.0)
-                jod = self.cvvdp.predict(e_vid, o_vid, dim_order="BCFHW", frames_per_second=30.0)[0].mean()
-                cv_l = (10.0 - jod).clamp(min=0.0) * 0.25
-            except Exception:
-                pass
+                # BCFHW 30 fps differentiable spatiotemporal human JND loss (on [:2] sub-batch for speed)
+                e_vid = torch.stack([kf[:2]] + [x[:2] for x in enh_seq], dim=2).clamp(0.0, 1.0)
+                o_vid = torch.stack([kf[:2]] + [x[:2] for x in orig_seq], dim=2).clamp(0.0, 1.0)
+                cv_l = self.cvvdp.loss(e_vid, o_vid, dim_order="BCFHW", frames_per_second=30.0).mean() * 0.30
+            except Exception as exc:
+                if not self._cv_warned:
+                    self._cv_warned = True
+                    print(f">>> WARN Video ColorVideoVDP.loss failed: {exc}", flush=True)
         n = float(len(enh_seq))
         total = (
             18.0 * (tot_mse / n) + 2.5 * (tot_ok / n) + 18.0 * (tot_edge / n)
@@ -179,8 +181,12 @@ def main() -> None:
         print(f"  [VidV5 Ep {ep:02d}/{args.epochs}] loss={al:.4f} boil={acc['boil']/n:.5f} halo={acc['halo']/n:.5f} LP={acc['lp']/n:.4f} | {time.perf_counter()-t0:.1f}s", flush=True)
         STATUS_JSON.write_text(json.dumps({"epoch": ep, "total_epochs": args.epochs, "loss": al, "boil": acc["boil"] / n, "halo": acc["halo"] / n, "lp": acc["lp"] / n, "ts": time.time()}, indent=2))
         if al < best_l or ep % 2 == 0 or ep == args.epochs:
+            is_best = al < best_l
             best_l = min(best_l, al)
-            torch.save({"cfg": cfg, "state_dict": refiner.state_dict(), "epoch": ep, "best_loss": best_l}, OUT_CKPT)
+            payload = {"cfg": cfg, "state_dict": refiner.state_dict(), "epoch": ep, "best_loss": best_l}
+            torch.save(payload, OUT_CKPT)
+            if is_best:
+                torch.save(payload, OUT_CKPT.with_suffix(".best.pt"))
     print(">>> OmniVideo-V5 REFINER TRAINING COMPLETE!", flush=True)
 
 
