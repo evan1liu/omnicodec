@@ -128,11 +128,14 @@ def compute_laplace_priors_np(net: OmniAudioV6Net, qp_val: int, idx_m2: np.ndarr
     smr, q_s, sr = smr_t.detach().cpu().numpy().astype(np.float64), float(qps_t[qp_val].detach().cpu().item()), float(sr_t.detach().cpu().item())
     lut = AUD6_STEP_LUT.astype(np.float64)
     tr_g = np.power(10.0, (tr_q.astype(np.float64) * TR_DB_STEP + TR_DB_MIN) / 20.0)
-    rms_m = np.maximum(np.repeat(np.power(10.0, (idx_m2.astype(np.float64) * ENV_DB_STEP + ENV_DB_MIN) / 20.0), 2, axis=1) * tr_g, 3.0e-6)
+    tr_band = np.concatenate([np.repeat(tr_g, 20, axis=0), np.repeat(np.clip(tr_g, 0.65, 1.15), NUM_BARK_BANDS - 20, axis=0)], axis=0)
+    rms_m = np.maximum(np.repeat(np.power(10.0, (idx_m2.astype(np.float64) * ENV_DB_STEP + ENV_DB_MIN) / 20.0), 2, axis=1) * tr_band, 3.0e-6)
     rms_s = np.maximum(np.repeat(np.power(10.0, (idx_s2.astype(np.float64) * ENV_DB_STEP + ENV_DB_MIN) / 20.0), 2, axis=1) * tr_g, 3.0e-6)
     thr_m_24 = np.sqrt((ISO_SPREAD_NP @ (rms_m ** 2)) * np.power(10.0, smr[:, None] / 10.0) + ISO_ATH_P_NP[:, None]) * math.sqrt(12.0) * q_s
     pr_m_24 = (rms_m / np.maximum(thr_m_24 * np.repeat(lut[s2_idx[0]], 4, axis=1), 3.0e-6)) * LAPLACE_PRIOR_CAL
-    pr_s_18 = (rms_s / np.maximum(np.maximum(thr_m_24[:SIDE_BAND_CUT] * sr, rms_s * (0.26 * q_s)) * np.repeat(lut[s2_idx[1, :SIDE_BAND_CUT]], 4, axis=1), 3.0e-6)) * LAPLACE_PRIOR_CAL
+    s_ath = np.sqrt(ISO_ATH_P_NP[:SIDE_BAND_CUT, None]) * (6.0 * q_s)
+    step_s_18 = np.maximum(np.maximum(np.minimum(thr_m_24[:SIDE_BAND_CUT] * sr, rms_s * (0.78 * q_s)), s_ath) * np.repeat(lut[s2_idx[1, :SIDE_BAND_CUT]], 4, axis=1), 3.0e-6)
+    pr_s_18 = (rms_s / step_s_18) * LAPLACE_PRIOR_CAL
     t_full = rms_m.shape[1]
     pr_m, pr_s = np.empty((f_mid, t_full), dtype=np.float64), np.empty((f_side, t_full), dtype=np.float64)
     for bi, (f0, f1) in enumerate(BARK_SLICES):
@@ -210,7 +213,7 @@ class OmniAudioV6Codec:
         st = self.parse_oa6(blob)
         t4, tf = st["t4_tot"], st["t_full"]
         idx_m2, idx_s2 = _unpack_delta_u8(st["bm2"], (st["n_bark"], t4 * 2), 43), _unpack_delta_u8(st["bs2"], (SIDE_BAND_CUT, t4 * 2), 43)
-        tr_q, th_q, sm_q = _unpack_delta_u8(st["btr"], (1, tf), 14), _unpack_delta_u8(st["bth"], (NUM_HI_BANDS, t4), 15), _unpack_delta_u8(st["bsm"], (NUM_HI_BANDS, t4), 15)
+        tr_q, th_q, sm_q = _unpack_delta_u8(st["btr"], (1, tf), 14), _unpack_delta_u8(st["bth"], (NUM_HI_BANDS, t4), 14), _unpack_delta_u8(st["bsm"], (NUM_HI_BANDS, t4), 15)
         s2_idx = _unpack_delta_u8(st["bs2i"], (2, st["n_bark"], t4), 7)
         pr_m, pr_s = compute_laplace_priors_np(self.net, st["qp"], idx_m2, idx_s2, tr_q, s2_idx, f_mid=st["f_mid"], f_side=st["f_side"])
         qm_np, qs_np = decode_v6_laplace_rans(st["bqm"], st["f_mid"], tf, pr_m), decode_v6_laplace_rans(st["bqs"], st["f_side"], tf, pr_s)

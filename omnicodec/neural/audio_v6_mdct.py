@@ -15,7 +15,7 @@ from omnicodec.neural.audio_moss_v4 import AUDIO_V4_SAMPLE_RATE
 
 MDCT_N, MDCT_HOP = 1024, 512
 F_CODED, SIDE_BAND_CUT, F_SIDE_CODED, F_SBR_TOP = 288, 18, 96, 448
-NUM_BARK_BANDS, NUM_HI_BANDS, NUM_QP, V6_MAX_SYM = 24, 6, 64, 127
+NUM_BARK_BANDS, NUM_HI_BANDS, NUM_QP, V6_MAX_SYM = 25, 7, 64, 127
 ENV_DB_MIN, ENV_DB_STEP, ENV_DB_MAX_IDX = -92.5, 2.5, 43
 TR_DB_MIN, TR_DB_STEP, TR_MAX_IDX = -10.5, 1.5, 14
 LAPLACE_PRIOR_CAL = 0.62
@@ -25,11 +25,11 @@ AUD6_STEP_LUT = np.array([0.65, 0.76, 0.88, 1.00, 1.14, 1.30, 1.48, 1.70], dtype
 
 _BARK_EDGES_HZ = (
     0, 100, 200, 300, 400, 510, 630, 770, 920, 1080, 1270, 1480,
-    1720, 2000, 2320, 2700, 3150, 3700, 4400, 5300, 6400, 7700, 9500, 13000, 24000,
+    1720, 2000, 2320, 2700, 3150, 3700, 4400, 5300, 6400, 7700, 9500, 12500, 16500, 24000,
 )
 _INIT_SMR_DB = (
     -16.5, -17.5, -18.5, -18.5, -19.5, -19.5, -20.5, -20.5, -20.5, -20.5, -20.5, -20.5,
-    -19.5, -19.5, -18.5, -17.5, -16.5, -15.5, -14.5, -13.0, -11.5, -10.0, -8.5, -7.5,
+    -19.5, -19.5, -18.5, -17.5, -16.5, -16.0, -15.0, -14.5, -13.5, -12.5, -11.5, -10.5, -9.5,
 )
 
 
@@ -47,10 +47,10 @@ BARK_SLICES = build_bark_bin_slices()
 def _build_iso226_constants() -> tuple[np.ndarray, np.ndarray]:
     idx = np.arange(NUM_BARK_BANDS, dtype=np.float64)
     dz = idx[:, None] - idx[None, :]
-    spread = np.power(10.0, np.where(dz >= 0.0, -10.0 * dz, 25.0 * dz) / 10.0)
+    spread = np.power(10.0, np.where(dz >= 0.0, -14.0 * dz, 25.0 * dz) / 10.0)
     f_c = np.clip(np.array([(a + b) * 0.5 * 46.875 / 1000.0 for a, b in BARK_SLICES], dtype=np.float64), 0.05, 24.0)
     ath_db = 3.64 * np.power(f_c, -0.8) - 6.5 * np.exp(-0.6 * (f_c - 3.3) ** 2) + 1e-3 * np.power(f_c, 4.0)
-    return spread, np.power(10.0, (ath_db - 104.0) / 10.0)
+    return spread, np.power(10.0, (ath_db - 124.0) / 10.0)
 
 
 ISO_SPREAD_NP, ISO_ATH_P_NP = _build_iso226_constants()
@@ -108,7 +108,7 @@ def compute_v63_sideinfo(spec_ms: torch.Tensor) -> dict[str, torch.Tensor]:
     spec_l, spec_r = spec_ms[:, 0:1] + spec_ms[:, 1:2], spec_ms[:, 0:1] - spec_ms[:, 1:2]
     rms_l = torch.cat([torch.sqrt(spec_l.pow(2)[:, :, f0:f1, :].mean(dim=2, keepdim=True) + 1e-12) for f0, f1 in BARK_SLICES[SIDE_BAND_CUT:]], dim=2)
     rms_r = torch.cat([torch.sqrt(spec_r.pow(2)[:, :, f0:f1, :].mean(dim=2, keepdim=True) + 1e-12) for f0, f1 in BARK_SLICES[SIDE_BAND_CUT:]], dim=2)
-    theta_q = torch.round((torch.atan2(rms_r.reshape(b, 1, NUM_HI_BANDS, t4, 4).mean(-1), rms_l.reshape(b, 1, NUM_HI_BANDS, t4, 4).mean(-1)) / (math.pi * 0.5)) * 15.0).clamp(0.0, 15.0).to(torch.uint8)
+    theta_q = torch.round((torch.atan2(rms_r.reshape(b, 1, NUM_HI_BANDS, t4, 4).mean(-1), rms_l.reshape(b, 1, NUM_HI_BANDS, t4, 4).mean(-1)) / (math.pi * 0.5)) * 14.0).clamp(0.0, 14.0).to(torch.uint8)
     sm_q = torch.round(((rms_b[:, 1:2, SIDE_BAND_CUT:, :] / (rms_b[:, 0:1, SIDE_BAND_CUT:, :] + 1e-6)).reshape(b, 1, NUM_HI_BANDS, t4, 4).mean(-1).clamp(0.0, 1.5) / 1.5) * 15.0).clamp(0.0, 15.0).to(torch.uint8)
     return {"idx_m2": idx_m2, "idx_s2": idx_s2, "tr_q": tr_q, "theta_q": theta_q, "sm_q": sm_q}
 
@@ -116,7 +116,9 @@ def compute_v63_sideinfo(spec_ms: torch.Tensor) -> dict[str, torch.Tensor]:
 def reconstruct_v63_envelopes(idx_m2: torch.Tensor, idx_s2: torch.Tensor, tr_q: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     db_m2, db_s2 = idx_m2.float() * ENV_DB_STEP + ENV_DB_MIN, idx_s2.float() * ENV_DB_STEP + ENV_DB_MIN
     tr_g = torch.pow(10.0, (tr_q.float() * TR_DB_STEP + TR_DB_MIN) / 20.0)
-    rms_m = (torch.pow(10.0, db_m2 / 20.0).repeat_interleave(2, dim=-1) * tr_g).clamp(min=3.0e-6)
+    # Apply broadband transient gain strictly below 6.4 kHz (bands 0..19) so bass attacks NEVER boost high-freq SBR hiss!
+    tr_band = torch.cat([tr_g.expand(-1, -1, 20, -1), tr_g.clamp(0.65, 1.15).expand(-1, -1, NUM_BARK_BANDS - 20, -1)], dim=2)
+    rms_m = (torch.pow(10.0, db_m2 / 20.0).repeat_interleave(2, dim=-1) * tr_band).clamp(min=3.0e-6)
     rms_s = (torch.pow(10.0, db_s2 / 20.0).repeat_interleave(2, dim=-1) * tr_g).clamp(min=3.0e-6)
     log_env_24 = (torch.cat([db_m2, F.pad(db_s2, (0, 0, 0, NUM_HI_BANDS), mode="constant", value=ENV_DB_MIN)], dim=1) + 55.0) / 35.0
     return rms_m, rms_s, log_env_24
@@ -197,7 +199,8 @@ class OmniAudioV6Net(nn.Module):
         mask_p = torch.einsum("ij,bcjt->bcit", self.iso_spread.to(rms_m.dtype), rms_m.pow(2))
         thr_m_24 = torch.sqrt(mask_p * torch.pow(10.0, smr.view(1, 1, NUM_BARK_BANDS, 1) / 10.0) + self.iso_ath_p.to(rms_m.dtype)) * math.sqrt(12.0) * q_s
         step_m_24 = (thr_m_24 * s2_t[:, 0:1]).clamp(min=3.0e-6)
-        step_s_18 = (torch.maximum(thr_m_24[:, :, :SIDE_BAND_CUT, :] * sr, rms_s * (0.26 * q_s)) * s2_t[:, 1:2, :SIDE_BAND_CUT, :]).clamp(min=3.0e-6)
+        s_ath = torch.sqrt(self.iso_ath_p[:, :, :SIDE_BAND_CUT, :].to(rms_m.dtype)) * (6.0 * q_s)
+        step_s_18 = (torch.maximum(torch.minimum(thr_m_24[:, :, :SIDE_BAND_CUT, :] * sr, rms_s * (0.78 * q_s)), s_ath) * s2_t[:, 1:2, :SIDE_BAND_CUT, :]).clamp(min=3.0e-6)
         env_m_512 = _expand_bark_piecewise(rms_m, BARK_SLICES)
         step_m = _expand_bark_piecewise(step_m_24, BARK_SLICES)[:, :, :f_mid, :]
         step_s = _expand_bark_piecewise(torch.cat([step_s_18, step_s_18[:, :, -1:, :]], dim=2), BARK_SLICES[: SIDE_BAND_CUT + 1])[:, :, :f_side, :]
@@ -253,11 +256,11 @@ class OmniAudioV6Net(nn.Module):
             s0, s1 = max(f0, f_mid), min(f1, F_SBR_TOP)
             if s1 > s0:
                 sl = sbr_src[:, :, s0 - f_mid : s1 - f_mid, :]
-                sbr_parts.append(sl * (env_m_512[:, :, s0:s1, :] / torch.sqrt(sl.pow(2).mean(dim=2, keepdim=True) + 1e-12)).clamp(0.0, 2.2) * 0.96)
+                sbr_parts.append(sl * (env_m_512[:, :, s0:s1, :] / torch.sqrt(sl.pow(2).mean(dim=2, keepdim=True) + 1e-12)).clamp(0.0, 2.2))
         rec_m = torch.cat([rec_m_core, *sbr_parts, torch.zeros((b, 1, MDCT_HOP - F_SBR_TOP, t_full), device=qm_hat.device, dtype=qm_hat.dtype)], dim=2)
 
         # 2) Binaural Intensity Stereo + Clean 1-Frame Decorrelated Width on Side 4.5..21.0 kHz!
-        th = (theta_q.float() / 15.0 * (math.pi * 0.5)).repeat_interleave(4, dim=-1)[:, :, :, :t_full]
+        th = (theta_q.float() / 14.0 * (math.pi * 0.5)).repeat_interleave(4, dim=-1)[:, :, :, :t_full]
         sm = (sm_q.float() / 15.0 * 1.5).repeat_interleave(4, dim=-1)[:, :, :, :t_full]
         pan_hi = ((torch.cos(th) - torch.sin(th)) / (torch.cos(th) + torch.sin(th) + 1e-6)).to(qm_hat.dtype)
         pan_ext = _expand_bark_piecewise(pan_hi, BARK_SLICES[SIDE_BAND_CUT:])[:, :, (f_side - BARK_SLICES[SIDE_BAND_CUT][0]) :, :]

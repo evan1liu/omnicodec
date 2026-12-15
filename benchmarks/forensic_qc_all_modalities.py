@@ -146,7 +146,7 @@ def score_audio_forensic(o: np.ndarray, d: np.ndarray, sr: int = 48000) -> dict[
         So5 = torch.stft(torch.from_numpy(os_), 512, 128, window=w512, return_complex=True).abs()
         Sd5 = torch.stft(torch.from_numpy(ds_), 512, 128, window=w512, return_complex=True).abs()
         eo_h, ed_h = float(So5[:, m_hiss512].pow(2).mean()), float(Sd5[:, m_hiss512].pow(2).mean())
-        if ed_h > clip_p * 1.5e-4 and eo_h > clip_p * 1e-7:
+        if ed_h > max(clip_p * 1.5e-4, 2.5e-5) and eo_h > clip_p * 1e-7:
             h_db = 10.0 * math.log10((ed_h + 1e-12) / (eo_h + 1e-12))
             if h_db > w_hiss: w_hiss, w_hiss_t = h_db, st / float(sr)
     for st in range(0, max(1, n - sr // 4 + 1), sr // 8):
@@ -165,7 +165,7 @@ def score_audio_forensic(o: np.ndarray, d: np.ndarray, sr: int = 48000) -> dict[
         f"w1s={w1_sc:.3f}@{w1_t:.1f}s" if w1_sc > 0.11 else "", f"w250={w250_sc:.3f}@{w250_t:.2f}s" if w250_sc > 0.15 else "",
         f"wSDR={w_sdr:+.1f}dB" if w_sdr < 15.0 else "", f"band={max_bdb:.1f}dB({b_worst})" if max_bdb > 1.8 else "",
         f"muffled(harm={b_worst.get('harm',0):+.1f},air={b_worst.get('air',0):+.1f})" if (b_worst.get("harm", 0.0) < -1.2 or b_worst.get("air", 0.0) < -1.5) else "",
-        f"hiss={w_hiss:+.1f}dB@{w_hiss_t:.1f}s" if w_hiss > 3.5 else "",
+        f"hiss={w_hiss:+.1f}dB@{w_hiss_t:.1f}s" if w_hiss > 2.5 else "",
         f"side={w_side:.3f}" if w_side > 0.25 else "", f"lrBal={w_lr:.1f}dB" if w_lr > 1.8 else "", f"width={w_sw:.1f}dB" if w_sw > 2.0 else "",
         f"lufs={w_lufs:.2f}dB" if w_lufs > 0.8 else "", f"trans={tr_ret:.2f}" if not (0.82 <= tr_ret <= 1.18) else "",
     ) if x]
