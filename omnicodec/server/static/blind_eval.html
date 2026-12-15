@@ -80,6 +80,17 @@
     if (!el) return;
     const dur = isFinite(el.duration) && el.duration > 0 ? el.duration : 0;
     const pos = el.currentTime || 0;
+    if (playing && !el.seeking) {
+      if (el.playbackRate !== 1) el.playbackRate = 1;
+      Object.entries(audEls).forEach(([k, a]) => {
+        if (k === activeKey || a.seeking) return;
+        const d = pos - (a.currentTime || 0);
+        if (Math.abs(d) > 0.25) { a.playbackRate = 1; try { a.currentTime = pos; } catch {} }
+        else if (Math.abs(d) > 0.010) a.playbackRate = Math.max(0.92, Math.min(1.08, 1 + d * 2.5));
+        else if (a.playbackRate !== 1) a.playbackRate = 1;
+        if (a.paused && !a.ended) a.play().catch(() => {});
+      });
+    }
     $('barFill').style.width = dur > 0 ? `${Math.min(100, (pos / dur) * 100)}%` : '0%';
     $('timeLbl').textContent = `${fmt(pos)} / ${fmt(dur)}`;
     if (playing) rafId = requestAnimationFrame(tickBar);
@@ -97,7 +108,7 @@
     audEls = {};
     Object.entries(urls).forEach(([k, u]) => {
       const a = new Audio(u);
-      a.preload = 'auto'; a.loop = true; a.muted = (k !== activeKey);
+      a.preload = 'auto'; a.loop = true; a.muted = false; a.volume = (k === activeKey ? 1 : 0);
       a.addEventListener('loadedmetadata', tickBar);
       a.load();
       audEls[k] = a;
@@ -111,10 +122,11 @@
     activeKey = k;
     document.querySelectorAll('#switchBar button').forEach(b => b.classList.toggle('on', b.dataset.k === k));
     const shouldPlay = playing || forcePlay;
-    // Flip mute synchronously across all 3 preloaded <audio> elements (100% Safari-safe, <1ms switch)
+    // Keep all 3 <audio> elements unmuted & running in CoreAudio; toggle volume=1/0 on pointerdown (<2 ms switch, zero seek stutter!)
     Object.entries(audEls).forEach(([key, el]) => {
-      el.muted = (key !== k);
-      if (Math.abs((el.currentTime || 0) - tNow) > 0.04) { try { el.currentTime = tNow; } catch {} }
+      el.muted = false;
+      el.volume = (key === k ? 1 : 0);
+      if (!playing && Math.abs((el.currentTime || 0) - tNow) > 0.05) { try { el.currentTime = tNow; } catch {} }
       if (shouldPlay && el.paused) { el.play().catch(() => {}); }
     });
     if (shouldPlay) { playing = true; $('playBtn').innerHTML = '&#10074;&#10074;'; tickBar(); }
@@ -144,7 +156,10 @@
     const keys = t.mode === 'abx' ? ['A', 'B', 'X'] : ['Ref', 'S1', 'S2'];
     const labels = t.mode === 'abx' ? { A: 'A', B: 'B', X: 'Mystery' } : { Ref: 'Original', S1: 'Option 1', S2: 'Option 2' };
     $('switchBar').innerHTML = keys.map(k => `<button type="button" class="sw" data-k="${k}">${labels[k]}</button>`).join('');
-    $('switchBar').querySelectorAll('button').forEach(b => b.onclick = () => isAudio ? playKey(b.dataset.k, true) : renderVisual(b.dataset.k));
+    $('switchBar').querySelectorAll('button').forEach(b => {
+      b.addEventListener('pointerdown', e => { if (e.button) return; e.preventDefault(); isAudio ? playKey(b.dataset.k, true) : renderVisual(b.dataset.k); });
+      b.addEventListener('click', e => { if (!e.detail) { isAudio ? playKey(b.dataset.k, true) : renderVisual(b.dataset.k); } });
+    });
 
     $('voteBar').innerHTML = t.mode === 'abx'
       ? `<button type="button" data-v="A">Mystery is A</button><button type="button" data-v="B">Mystery is B</button>`
@@ -160,6 +175,7 @@
       loadAudioSet(t.urls);
     } else {
       if (t.modality === 'image') {
+        Object.values(t.urls).forEach(u => { const im = new Image(); im.src = u; });
         $('zoomBar').innerHTML = [1, 2, 4].map(z => `<button type="button" class="${z===zoom?'on':''}" data-z="${z}">${z}×</button>`).join('');
         $('zoomBar').querySelectorAll('button').forEach(b => b.onclick = () => { zoom = Number(b.dataset.z); $('zoomBar').querySelectorAll('button').forEach(x => x.classList.toggle('on', Number(x.dataset.z)===zoom)); renderVisual(activeKey); });
       }
