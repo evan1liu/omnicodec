@@ -1,0 +1,233 @@
+"""Controlled ON-vs-OFF A/B Ablation Harness across ALL 336 Forensic Criteria.
+
+Scientifically proves each individual OmniCodec breakthrough contribution on:
+  - Audio (116 criteria): Stock MIT DAC-44k vs +Adaptive M/S vs +BiHierPrior Rust rANS vs +OmniStereoFlowV7
+  - Image (110 criteria): Stock MIT PULSE-L vs Fine-Tuned (ROI OFF) vs OmniImage-V5 (ROI ON)
+  - Video (110 criteria): DCVC-UF Pass 72 vs Refiner (Static-Lock OFF) vs OmniVideo-V5 (Static-Lock ON)
+
+Saves exact JSON metrics + decoded WAVs / 1:1 zoomed crops for direct eye/ear inspection.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import time
+from pathlib import Path
+from typing import Any
+
+import cv2
+import numpy as np
+import soundfile as sf
+import torch
+import torchaudio
+
+from benchmarks.forensic100.audio_116 import score_audio_100plus
+from benchmarks.forensic100.image_110 import score_image_100plus
+from benchmarks.forensic100.video_110 import score_video_100plus
+
+OUT_ROOT = Path("/workspace/ablation_336_v5")
+
+
+def run_audio_ablation(device: torch.device, prior_ckpt: Path, flow_ckpt: Path) -> dict[str, Any]:
+    from omnicodec.neural.audio_v7_codec import OmniAudioV7Codec
+
+    out_dir = OUT_ROOT / "audio"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    codec = OmniAudioV7Codec(
+        device=device,
+        prior_ckpt=prior_ckpt if prior_ckpt.exists() else None,
+        flow_ckpt=flow_ckpt if flow_ckpt.exists() else None,
+    )
+    clips = [
+        ("01_human_speech", Path("/workspace/sci_bench_336/artifacts/audio/01_human_speech_orig.wav")),
+        ("02_piano_music", Path("/workspace/sci_bench_336/artifacts/audio/02_piano_music_orig.wav")),
+        ("06_music_orchestra", Path("/workspace/sci_bench_336/artifacts/audio/06_music_orchestra_orig.wav")),
+        ("orig_0_12s", Path("/workspace/sci_bench_336/artifacts/audio/orig_0_12s_orig.wav")),
+        ("orig_worst", Path("/workspace/sci_bench_336/artifacts/audio/orig_worst_orig.wav")),
+    ]
+    configs = [
+        ("A0_fixed_raw_q55", 55, False, False, False),
+        ("A1_adaptMS_raw_q16", 16, True, False, False),
+        ("A2_adaptMS_rANS_q16", 16, True, True, False),
+        ("A3_full_V7_maxcomp_q16", 16, True, True, True),
+        ("A4_full_V7_balanced_q32", 32, True, True, True),
+        ("A5_full_V7_highest_q55", 55, True, True, True),
+    ]
+    report: dict[str, Any] = {}
+    for name, path in clips:
+        if not path.exists():
+            continue
+        wav, sr = sf.read(path, always_2d=True)
+        wav = wav.astype(np.float32)
+        if wav.shape[1] == 1:
+            wav = np.repeat(wav, 2, axis=1)
+        ref = torchaudio.functional.resample(torch.from_numpy(wav.T), sr, 48000).numpy() if sr != 48000 else wav.T
+        report[name] = {}
+        print(f"\n=== AUDIO ABLATION: {name} ({ref.shape[1]/48000:.1f}s) ===", flush=True)
+        for tag, q, adapt, prior, flow in configs:
+            t0 = time.perf_counter()
+            blob, meta = codec.encode(ref, sr=48000, quality=q, use_adaptive_ms=adapt, use_prior=prior, use_flow=flow)
+            enc_ms = (time.perf_counter() - t0) * 1000.0
+            t1 = time.perf_counter()
+            rec, _ = codec.decode(blob, flow_steps=2, force_no_flow=not flow)
+            dec_ms = (time.perf_counter() - t1) * 1000.0
+            ev = score_audio_100plus(ref, rec, sr=48000, compressed_bytes=len(blob), enc_ms=enc_ms, dec_ms=dec_ms)
+            report[name][tag] = {"meta": meta, "passed": ev["passed"], "fails": ev["fails"], "metrics": ev["metrics"]}
+            m = ev["metrics"]
+            print(
+                f"  {tag:24s} | kbps={meta['kbps']:5.2f} | nqM={meta['mean_nq_m']:.1f} nqS={meta['mean_nq_s']:.1f} | "
+                f"mel={m.get('mel_128_db',0):.2f} voc={m.get('vocal_band_lsd_db',0):.2f} pan={m.get('pan_err_max_db',0):.2f} | "
+                f"decRTF={(ref.shape[1]/48000)/(dec_ms/1000):.1f}x | fails={ev['fails']}",
+                flush=True,
+            )
+            if tag in ("A2_adaptMS_rANS_q16", "A3_full_V7_maxcomp_q16", "A4_full_V7_balanced_q32", "A5_full_V7_highest_q55"):
+                sf.write(out_dir / f"{name}_{tag}.wav", np.clip(rec.T, -1.0, 1.0), 48000)
+    (OUT_ROOT / "ablation_audio_116.json").write_text(json.dumps(report, indent=2))
+    return report
+
+
+def run_image_ablation(device: torch.device, base_bundle: Path, v5_bundle: Path) -> dict[str, Any]:
+    from PIL import Image
+    from omnicodec.neural.image_v5_pulse_roi import OmniImageV5PulseROI, ensure_pulse_importable
+
+    ensure_pulse_importable()
+    from codec.checkpoint import load_model
+
+    out_dir = OUT_ROOT / "images"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    m_base = OmniImageV5PulseROI(load_model(base_bundle, device=device, entropy=True)).to(device).eval()
+    m_v5 = OmniImageV5PulseROI(load_model(v5_bundle, device=device, entropy=True)).to(device).eval()
+    if (v5_bundle / "roi_net.pt").exists():
+        m_v5.roi_net.load_state_dict(torch.load(v5_bundle / "roi_net.pt", map_location="cpu", weights_only=False)["state_dict"])
+
+    imgs = sorted(Path("/workspace/bench_inputs/images").glob("*"))[:6]
+    report: dict[str, Any] = {}
+    for p in imgs:
+        if p.suffix.lower() not in {".jpg", ".jpeg", ".png"}:
+            continue
+        orig = np.asarray(Image.open(p).convert("RGB"), dtype=np.uint8)
+        report[p.name] = {}
+        print(f"\n=== IMAGE ABLATION: {p.name} ({orig.shape[1]}x{orig.shape[0]}) ===", flush=True)
+        for tag, model, qp, roi in [
+            ("I0_stock_pulse_qp0", m_base, 0, False),
+            ("I1_v5_roiOFF_qp0", m_v5, 0, False),
+            ("I2_v5_roiON_qp0", m_v5, 0, True),
+            ("I3_v5_roiON_qp1", m_v5, 1, True),
+            ("I4_v5_roiON_qp2", m_v5, 2, True),
+        ]:
+            t0 = time.perf_counter()
+            blob, meta = model.compress_rgb_u8(orig, qp=qp, use_roi=roi)
+            enc_ms = (time.perf_counter() - t0) * 1000.0
+            t1 = time.perf_counter()
+            rec = model.decompress_rgb_u8(blob)
+            dec_ms = (time.perf_counter() - t1) * 1000.0
+            ev = score_image_100plus(orig, rec, compressed_bytes=len(blob), enc_ms=enc_ms, dec_ms=dec_ms)
+            report[p.name][tag] = {"meta": meta, "passed": ev["passed"], "fails": ev["fails"], "metrics": ev["metrics"]}
+            m = ev["metrics"]
+            print(
+                f"  {tag:20s} | bpp={meta['bpp']:.3f} | PSNR={m.get('psnr_rgb',0):5.2f} LP={m.get('lpips',0):.3f} "
+                f"dE={m.get('ciede2000_mean',0):.2f} luma={m.get('luma_bias',0):+.2f} txt={m.get('text_edge_retention',0):.3f} "
+                f"dec={dec_ms:.1f}ms | fails={ev['fails']}",
+                flush=True,
+            )
+            if tag in ("I0_stock_pulse_qp0", "I2_v5_roiON_qp0", "I3_v5_roiON_qp1"):
+                h, w = orig.shape[:2]
+                cy, cx = h // 2, w // 2
+                s = min(256, h, w)
+                y0, x0 = max(0, cy - s // 2), max(0, cx - s // 2)
+                strip = np.concatenate([orig[y0 : y0 + s, x0 : x0 + s], rec[y0 : y0 + s, x0 : x0 + s]], axis=1)
+                Image.fromarray(strip).save(out_dir / f"{p.stem}_{tag}_zoom.png")
+    (OUT_ROOT / "ablation_image_110.json").write_text(json.dumps(report, indent=2))
+    return report
+
+
+def run_video_ablation(device: torch.device, dcvc_ckpt: Path, refiner_ckpt: Path) -> dict[str, Any]:
+    from omnicodec.neural.video_dcvc_uf import HT_FRAME_DELAY, OmniVideoDCVCUF
+    from omnicodec.neural.video_v5_refiner import TemporalStaticLockRefinerV5
+
+    out_dir = OUT_ROOT / "video"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    dcvc = OmniVideoDCVCUF(model_structure="htl").to(device).eval()
+    dcvc.load_state_dict(torch.load(dcvc_ckpt, map_location="cpu", weights_only=False).get("state_dict", {}), strict=False)
+    ck = torch.load(refiner_ckpt, map_location="cpu", weights_only=False)
+    refiner = TemporalStaticLockRefinerV5(**ck.get("cfg", {"base_ch": 96})).to(device).eval()
+    refiner.load_state_dict(ck["state_dict"])
+
+    mp4s = sorted(Path("/workspace/bench_inputs/video").glob("*.mp4"))[:4]
+    report: dict[str, Any] = {}
+    for mp4 in mp4s:
+        cap = cv2.VideoCapture(str(mp4))
+        fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
+        frs = []
+        while len(frs) < 25:
+            ok, bgr = cap.read()
+            if not ok:
+                break
+            frs.append(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+        cap.release()
+        if len(frs) < 17:
+            continue
+        report[mp4.name] = {}
+        print(f"\n=== VIDEO ABLATION: {mp4.name} ({len(frs)} frames) ===", flush=True)
+        for qp in (22, 32):
+            dcvc.set_keyframe_rgb(torch.from_numpy(frs[0].astype(np.float32) / 255.0).permute(2, 0, 1).unsqueeze(0).to(device))
+            tot_bytes, raw_dec = 0, [frs[0]]
+            t_enc = t_dec = 0.0
+            for ci in range((len(frs) - 1) // HT_FRAME_DELAY):
+                c0 = 1 + ci * HT_FRAME_DELAY
+                ch = [torch.from_numpy(f.astype(np.float32) / 255.0).permute(2, 0, 1).unsqueeze(0).to(device) for f in frs[c0 : c0 + HT_FRAME_DELAY]]
+                t0 = time.perf_counter()
+                blob, _ = dcvc.compress_chunk(ch, qp=qp, reset_feature_memory=False)
+                t_enc += time.perf_counter() - t0
+                tot_bytes += len(blob)
+            dcvc.set_keyframe_rgb(torch.from_numpy(frs[0].astype(np.float32) / 255.0).permute(2, 0, 1).unsqueeze(0).to(device))
+            dec_tensors = []
+            for ci in range((len(frs) - 1) // HT_FRAME_DELAY):
+                c0 = 1 + ci * HT_FRAME_DELAY
+                ch = [torch.from_numpy(f.astype(np.float32) / 255.0).permute(2, 0, 1).unsqueeze(0).to(device) for f in frs[c0 : c0 + HT_FRAME_DELAY]]
+                blob, _ = dcvc.compress_chunk(ch, qp=qp, reset_feature_memory=False)
+                t1 = time.perf_counter()
+                out_ch = dcvc.decompress_chunk(blob, reset_feature_memory=False)
+                t_dec += time.perf_counter() - t1
+                dec_tensors.extend([x.clamp(0, 1) for x in out_ch])
+            kf_t = torch.from_numpy(frs[0].astype(np.float32) / 255.0).permute(2, 0, 1).unsqueeze(0).to(device)
+            orig_u8 = np.stack(frs[: 1 + len(dec_tensors)], axis=0)
+            for tag, mode in [(f"V0_dcvc_qp{qp}", "raw"), (f"V1_refiner_lockOFF_qp{qp}", "nolock"), (f"V2_full_V5_lockON_qp{qp}", "full")]:
+                t2 = time.perf_counter()
+                with torch.no_grad():
+                    if mode == "raw":
+                        seq_t = dec_tensors
+                    else:
+                        seq_t = refiner.refine_sequence(dec_tensors, kf_t, qp_norm=qp / 63.0, use_static_lock=(mode == "full"))
+                ref_s = time.perf_counter() - t2
+                rec_u8 = np.stack([frs[0]] + [(x[0].permute(1, 2, 0).cpu().numpy() * 255.0).round().clip(0, 255).astype(np.uint8) for x in seq_t], axis=0)
+                ev = score_video_100plus(orig_u8, rec_u8, fps=fps, compressed_bytes=tot_bytes, enc_ms=t_enc * 1000, dec_ms=(t_dec + ref_s) * 1000)
+                report[mp4.name][tag] = {"passed": ev["passed"], "fails": ev["fails"], "metrics": ev["metrics"]}
+                m = ev["metrics"]
+                print(
+                    f"  {tag:26s} | kbps={m.get('kbps',0):6.1f} | PSNR={m.get('psnr_mean_db',0):5.2f} "
+                    f"txt={m.get('text_edge_ret_mean',0):.3f} ring={m.get('mosquito_ringing_mean',0):4.1f} "
+                    f"boil={m.get('static_bg_boil',0):.3f} flk={m.get('exposure_flicker',0):.3f} | fails={ev['fails']}",
+                    flush=True,
+                )
+    (OUT_ROOT / "ablation_video_110.json").write_text(json.dumps(report, indent=2))
+    return report
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--modality", choices=["audio", "image", "video", "all"], default="all")
+    args = ap.parse_args()
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    OUT_ROOT.mkdir(parents=True, exist_ok=True)
+    if args.modality in ("audio", "all"):
+        run_audio_ablation(dev, Path("/content/omnicodec/models/omni_audio_v7_prior.pt"), Path("/content/omnicodec/models/omni_audio_v7_flow.pt"))
+    if args.modality in ("image", "all"):
+        run_image_ablation(dev, Path("/workspace/hf_models/pulse_repo/pulse-l-perceptual"), Path("/content/omnicodec/models/omni_image_v5_pulse"))
+    if args.modality in ("video", "all"):
+        run_video_ablation(dev, Path("/content/omnicodec/models/omni_video_dcvc_uf.pt"), Path("/content/omnicodec/models/omni_video_v5_refiner.pt"))
+
+
+if __name__ == "__main__":
+    main()
