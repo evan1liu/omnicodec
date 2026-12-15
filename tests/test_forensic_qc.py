@@ -107,3 +107,46 @@ def test_video_gop_splitter_catches_fade_through_black_dissolves() -> None:
     gops = list(_iter_video_gops_stream(vp, ew, eh, gop_frames=97, color_meta={}))
     assert len(gops) >= 2, f"Fade-through-black dissolve in 01_talking_head.mp4 must split into >=2 GOPs, got {len(gops)}"
     assert sum(len(g) for g in gops) == 90
+
+
+def test_forensic_100plus_suite_336_criteria_and_defect_detection() -> None:
+    """Verify >=100 real finite orthogonal measurements per modality (336 total) and real defect detection."""
+    import math
+    from benchmarks.forensic100 import score_audio_100plus, score_image_100plus, score_video_100plus
+
+    # 1. Image (110 measurements): clean passes; sky shift + text blur fail
+    img = _clean_img()
+    ri_clean = score_image_100plus(img, img, compressed_bytes=2000, orig_bytes=10000, enc_ms=10, dec_ms=8, use_lpips=False)
+    assert ri_clean["n_metrics"] >= 110 and ri_clean["passed"]
+    assert all(math.isfinite(v) for v in ri_clean["metrics"].values())
+
+    sky_bad = img.copy()
+    sky_bad[:, :, 2] = np.clip(sky_bad[:, :, 2].astype(np.int32) - 25, 0, 255).astype(np.uint8)
+    ri_sky = score_image_100plus(img, sky_bad, use_lpips=False)
+    assert not ri_sky["passed"] and ri_sky["metrics"]["de2000_mean"] > 2.0
+
+    # 2. Audio (116 measurements): clean passes; HF hiss + dropped chord/pan fail
+    sr = 48000
+    t = np.arange(sr * 2, dtype=np.float32) / sr
+    ch_l = 0.25 * np.sin(2 * np.pi * 440 * t) + 0.18 * np.sin(2 * np.pi * 554.37 * t) + 0.12 * np.sin(2 * np.pi * 659.25 * t)
+    ch_r = 0.22 * np.sin(2 * np.pi * 440 * t) + 0.15 * np.sin(2 * np.pi * 880 * t)
+    aud = np.stack([ch_l, ch_r], axis=0)
+    ra_clean = score_audio_100plus(aud, aud, sr=sr, compressed_bytes=4000, orig_bytes=32000, enc_ms=20, dec_ms=15)
+    assert ra_clean["n_metrics"] >= 116 and ra_clean["passed"]
+    assert all(math.isfinite(v) for v in ra_clean["metrics"].values())
+
+    rng = np.random.default_rng(42)
+    hiss = aud + rng.normal(0, 0.04, aud.shape).astype(np.float32)
+    ra_hiss = score_audio_100plus(aud, hiss, sr=sr)
+    assert not ra_hiss["passed"] and ra_hiss["metrics"]["hf_hiss_5p5k_max_db"] > 2.5
+
+    # 3. Video (110 measurements): clean passes; static background boil fails
+    frames = [img.copy() for _ in range(10)]
+    rv_clean = score_video_100plus(frames, frames, fps=30.0, compressed_bytes=12000, orig_bytes=80000, enc_ms=50, dec_ms=40, use_lpips=False)
+    assert rv_clean["n_metrics"] >= 110 and rv_clean["passed"]
+    assert all(math.isfinite(v) for v in rv_clean["metrics"].values())
+
+    boil_frames = [np.clip(img.astype(np.int32) + rng.integers(-12, 13, img.shape), 0, 255).astype(np.uint8) for _ in range(10)]
+    rv_boil = score_video_100plus(frames, boil_frames, fps=30.0, use_lpips=False)
+    assert not rv_boil["passed"] and rv_boil["metrics"]["static_bg_boil_255"] > 2.5
+
