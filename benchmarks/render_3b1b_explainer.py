@@ -1120,7 +1120,7 @@ class Chapter3(Chapter):
             trace = signal(1.93, y, 7.72, .46, a, IVORY)
             self.show(mathtex(expr, -4.06, y, 45, c), trace)
             self.go(m.Transform(trace, signal(1.93, y, 7.72, .46, b, c)))
-        self.takeaway("OmniAudio-V6.2   ·   native 48 kHz true stereo residual neural MDCT", MUTED, -2.54)
+        self.takeaway("OmniAudio-V6.3   ·   native 48 kHz true stereo zero-noise psychoacoustic MDCT", MUTED, -2.54)
         self.cue("rlfq", "48 kHz Mid/Side MDCT   /   24 Human Bark Bands")
         point = pos(-2.35, 1.02)
         self.show(dot(*point[:2], IVORY, .1), mono("target", -2.35, 1.54, 21, IVORY))

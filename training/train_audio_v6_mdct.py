@@ -243,7 +243,7 @@ def main() -> None:
 
     n_tot = sum(p.numel() for p in net.parameters()) / 1e6
     n_dec = sum(p.numel() for n, p in net.named_parameters() if not n.startswith("s2_")) / 1e6
-    print(f">>> OmniAudio-V6.1 Residual MDCT: {n_tot:.2f}M total, {n_dec:.2f}M viewer decoder | train={len(train_ds)}, val={len(val_ds)}", flush=True)
+    print(f">>> OmniAudio-V6.3 Zero-Noise Psychoacoustic MDCT: {n_tot:.2f}M total, {n_dec:.2f}M viewer decoder | train={len(train_ds)}, val={len(val_ds)}", flush=True)
 
     loss_fn = PsychoacousticReferenceLoss(device)
     opt = torch.optim.AdamW(net.parameters(), lr=args.lr, weight_decay=1e-4)
