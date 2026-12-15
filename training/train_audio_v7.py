@@ -99,11 +99,14 @@ class _PerceptualAudioLoss(torch.nn.Module):
             loss = loss + 0.35 * ((ps - ts).abs().mean() / (ts.mean() + 1e-4) + (torch.log(ps + 1e-5) - torch.log(ts + 1e-5)).abs().mean())
             if n_fft == 2048:
                 loss = loss + 0.45 * (torch.log(ps[:, 9:172] + 1e-5) - torch.log(ts[:, 9:172] + 1e-5)).abs().mean()
-                loss = loss + 0.45 * (torch.log(ps[:, 512:940] + 1e-5) - torch.log(ts[:, 512:940] + 1e-5)).abs().mean()
+                loss = loss + 0.70 * (torch.log(ps[:, 340:940] + 1e-5) - torch.log(ts[:, 340:940] + 1e-5)).abs().mean()
+                # Direct anti-hole / anti-muffle penalty on 8-22 kHz air band (never attenuate cymbal sparkle!)
+                loss = loss + 0.65 * F.relu(torch.log(ts[:, 340:940] + 1e-5) - torch.log(ps[:, 340:940] + 1e-5)).mean()
         mp, mt = torch.log(self.mel(pred.float()).clamp(min=1e-6)), torch.log(self.mel(tgt.float()).clamp(min=1e-6))
-        loss = loss + 0.8 * ((mp - mt).abs().mean(dim=(1, 2, 3)) * hw).mean()
-        dp, dt = pred[:, :, 1:] - pred[:, :, :-1], tgt[:, :, 1:] - tgt[:, :, :-1]
-        loss = loss + 2.5 * ((dp - dt).abs().mean(dim=(1, 2)) * hw).mean()
+        loss = loss + 0.85 * ((mp - mt).abs().mean(dim=(1, 2, 3)) * hw).mean()
+        # Click-peak suppression without phase-sensitive high-frequency waveform cancellation
+        dp, dt = (pred[:, :, 1:] - pred[:, :, :-1]).abs(), (tgt[:, :, 1:] - tgt[:, :, :-1]).abs()
+        loss = loss + 0.8 * (dp.amax(dim=-1) - dt.amax(dim=-1)).abs().mean()
         return loss + 0.5 * (pred.pow(2).mean(dim=2).sqrt() - tgt.pow(2).mean(dim=2).sqrt()).abs().mean()
 
 
@@ -142,7 +145,8 @@ def train_stage_b_flow(ds: AudioV7Dataset, device: torch.device, epochs: int = 6
     if ckpt_p.exists():
         ck = torch.load(ckpt_p, map_location="cpu", weights_only=False)
         model.load_state_dict(ck["state_dict"])
-        start_ep, best_l = int(ck.get("epoch", 0)), float(ck.get("best_loss", 1e9))
+        start_ep = int(ck.get("epoch", 0))
+        print(f">>> Resuming Stage B Flow cleanly from epoch {start_ep}", flush=True)
 
     ploss = _PerceptualAudioLoss(device)
     opt = torch.optim.AdamW(model.parameters(), lr=2.5e-4, weight_decay=1e-4, betas=(0.9, 0.98))
@@ -172,10 +176,16 @@ def train_stage_b_flow(ds: AudioV7Dataset, device: torch.device, epochs: int = 6
             opt.zero_grad(set_to_none=True)
             with torch.amp.autocast("cuda", dtype=torch.bfloat16):
                 v_pred = model.predict_velocity(x_t, y_sp, t) * (0.05 + 0.95 * gate)
-                rf_l = F.l1_loss(v_pred.float(), v_tgt.float())
-                pred_w = model.ms_spec_to_wav(x_t.float() + (1.0 - tv) * v_pred.float(), SEG_48K)
+                # Phase-coherent complex flow loss ONLY on 0-6 kHz (bins 0..256); phase-invariant mag + anti-muffle on 6-24 kHz!
+                x_hat = x_t.float() + (1.0 - tv) * v_pred.float()
+                rf_lo = F.l1_loss(v_pred[:, :, :256].float(), v_tgt[:, :, :256].float())
+                mag_p = torch.sqrt(x_hat[:, 0::2, 256:] ** 2 + x_hat[:, 1::2, 256:] ** 2 + 1e-8)
+                mag_t = torch.sqrt(x1.float()[:, 0::2, 256:] ** 2 + x1.float()[:, 1::2, 256:] ** 2 + 1e-8)
+                rf_hi = F.l1_loss(mag_p, mag_t) + 1.5 * F.relu(mag_t - mag_p).mean()
+                rf_l = rf_lo + rf_hi
+                pred_w = model.ms_spec_to_wav(x_hat, SEG_48K)
                 perc_l = ploss(pred_w, wav48.float(), hw.float())
-                loss = rf_l * 6.0 + perc_l
+                loss = rf_lo * 3.0 + rf_hi * 2.5 + perc_l
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
@@ -187,9 +197,13 @@ def train_stage_b_flow(ds: AudioV7Dataset, device: torch.device, epochs: int = 6
         al, arf, ap = tl / max(ni, 1), trf / max(ni, 1), tp / max(ni, 1)
         print(f"  [Flow Ep {ep:02d}/{epochs}] total={al:.4f} rf={arf:.4f} perc={ap:.4f} | {time.perf_counter()-t0:.1f}s", flush=True)
         _write_status("flow", ep, epochs, {"total": al, "rf": arf, "perc": ap})
-        if al < best_l or ep % 5 == 0 or ep == epochs:
+        if al < best_l or ep % 2 == 0 or ep == epochs:
+            is_best = al < best_l
             best_l = min(best_l, al)
-            torch.save({"cfg": cfg, "state_dict": model.state_dict(), "epoch": ep, "best_loss": best_l}, ckpt_p)
+            payload = {"cfg": cfg, "state_dict": model.state_dict(), "epoch": ep, "best_loss": best_l}
+            torch.save(payload, ckpt_p)
+            if is_best:
+                torch.save(payload, ckpt_p.with_suffix(".best.pt"))
     return ckpt_p
 
 

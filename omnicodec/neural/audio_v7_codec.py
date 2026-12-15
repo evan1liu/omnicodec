@@ -29,7 +29,7 @@ EDGE_PAD_44K = 2048  # Kills DAC stride-512 tail/head boundary spikes cleanly
 
 # Quality presets: (min_m, max_m, max_s, side_energy_thresh_db)
 PRESET_SPECS: dict[str, tuple[int, int, int, float]] = {
-    "max_compression": (0, 9, 5, -44.0),
+    "max_compression": (2, 9, 5, -44.0),
     "balanced": (2, 9, 7, -48.0),
     "highest_quality": (4, 9, 9, -54.0),
 }
@@ -87,14 +87,15 @@ def compute_adaptive_ms_depths(
     nq_s[(rel_s < -30.0) | (s_s < s_thresh)] = 0
 
     if psycho_jnd and max_m >= 6:
-        # Spectral flatness (geometric/arithmetic mean of FFT power) = MPEG tonality/masking index
+        # 4-16 kHz high-band spectral flatness (MPEG/Bark tonality-vs-noise masking index)
         win = np.hanning(DAC_HOP).astype(np.float32)
         pwr = np.abs(np.fft.rfft(m_f * win, axis=1)) ** 2 + 1e-12
-        sfm = np.exp(np.mean(np.log(pwr[:, 4:]), axis=1)) / np.mean(pwr[:, 4:], axis=1)
+        hi = pwr[:, 46:186]
+        sfm = np.exp(np.mean(np.log(hi), axis=1)) / np.mean(hi, axis=1)
         sfm_s = np.convolve(np.pad(sfm, 2, mode="edge"), k, mode="valid")
-        # Broadband noise-masked frames (>0.20 flatness) drop 1-2 upper books; tonal frames stay full
-        noise_hi = sfm_s > 0.34
-        noise_md = (sfm_s > 0.20) & (~noise_hi)
+        # Pure tonal frames (piano ~0.08) keep 100% depth; broadband noise-masked frames (>0.25) drop 1-2 upper books
+        noise_hi = sfm_s > 0.36
+        noise_md = (sfm_s > 0.25) & (~noise_hi)
         nq_m = np.where(noise_hi, np.minimum(nq_m, max(min_m, max_m - 2)), nq_m)
         nq_m = np.where(noise_md, np.minimum(nq_m, max(min_m, max_m - 1)), nq_m)
         nq_s = np.where(noise_hi, np.maximum(0, nq_s.astype(np.int32) - 1).astype(np.uint8), nq_s)

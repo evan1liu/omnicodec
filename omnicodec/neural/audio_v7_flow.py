@@ -186,7 +186,7 @@ class OmniStereoFlowV7(nn.Module):
         dt = 1.0 / max(int(n_steps), 1)
         bsz = x.shape[0]
         for s in range(int(n_steps)):
-            t_val = torch.full((bsz,), (s + 0.5) * dt if n_steps > 1 else 0.0, device=x.device)
+            t_val = torch.full((bsz,), s * dt, device=x.device)
             v = self.predict_velocity(x, y_spec, t_val)
             # Gate residual strictly by active signal envelope so silence stays bit-clean
             x = x + dt * v * (0.05 + 0.95 * gate)
