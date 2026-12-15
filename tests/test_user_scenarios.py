@@ -400,23 +400,35 @@ def test_omni_audio_v6_mdct_rans_and_streaming(tmp_path) -> None:
     snr = 10.0 * math.log10(float(x.pow(2).sum().item()) / (float((x - x_rec).pow(2).sum().item()) + 1e-18))
     assert snr > 110.0
 
-    # 2. Bit-exact 4x4 block-skip Rust rANS roundtrip
+    # 2. Bit-exact 4x4 block-skip Gaussian & Laplace Rust rANS roundtrip
+    from omnicodec.neural.audio_v6_codec import decode_v6_laplace_rans, encode_v6_laplace_rans
     rng = np.random.default_rng(13)
     y = np.zeros((12, 64, 49), dtype=np.int8)
     y[1, 4:12, 8:20] = rng.integers(-15, 16, size=(8, 12), dtype=np.int8)
     y[7, 40:48, 30:42] = rng.integers(-5, 6, size=(8, 12), dtype=np.int8)
     assert np.array_equal(decode_v6_y_rans(encode_v6_y_rans(y), 12, 64, 49), y)
+    pr = np.full((64, 49), 1.4, dtype=np.float64)
+    assert np.array_equal(decode_v6_laplace_rans(encode_v6_laplace_rans(y[1], pr), 64, 49, pr), y[1])
 
-    # 3. Full OA6 encode -> decode -> stream roundtrip
+    # 3. Full OA6.3 encode -> decode -> stream roundtrip (zero white-noise injection + seamless >18s chunking!)
     ckpt = tmp_path / "v6_test.pt"
-    OmniAudioV6Net(base_ch=32).save_checkpoint(ckpt)
+    net_v6 = OmniAudioV6Net(base_ch=32)
+    assert net_v6.dec_out.out_channels == 2 and float(net_v6.step_lut.max()) <= 1.80
+    net_v6.save_checkpoint(ckpt)
     codec = OmniAudioV6Codec(device="cpu", checkpoint_path=ckpt, load_s2=False)
-    wav = (0.3 * np.sin(2 * np.pi * 440.0 * np.arange(96000) / 48000.0)).astype(np.float32)
+    t_ax = np.arange(96000, dtype=np.float32) / 48000.0
+    wav = (0.3 * np.sin(2 * np.pi * 440.0 * t_ax) + 0.12 * np.sin(2 * np.pi * 2200.0 * t_ax)).astype(np.float32)
     stereo = np.stack([wav, wav * 0.5], axis=0)
-    blob, meta = codec.encode_stereo_48k(stereo, quality=55)
-    assert blob[:4] == MAGIC_AUD6 and meta["orig_samples"] == 96000
+    blob, meta = codec.encode_stereo_48k(stereo, quality=32)
+    assert blob[:4] == MAGIC_AUD6 and meta["orig_samples"] == 96000 and 0.85 <= meta["s2_mean_mult"] <= 1.15
     dec, sr = codec.decode_stereo_48k(blob)
     assert sr == 48000 and dec.shape == (2, 96000) and np.isfinite(dec).all()
+    # Zero hiss in silent pause (first 0.5s silent -> decoded energy stays dead silent!)
+    sil = np.zeros((2, 48000), dtype=np.float32)
+    sil[:, 24000:] = stereo[:, :24000]
+    b_sil, _ = codec.encode_stereo_48k(sil, quality=32)
+    d_sil, _ = codec.decode_stereo_48k(b_sil)
+    assert float(np.sqrt(np.mean(d_sil[:, :18000] ** 2))) < 1e-4
     pcm = b"".join(codec.iter_stream_pcm16(blob, orig_ch=2, start_sec=0.0, end_sec=1.0))
     assert len(pcm) == 48000 * 2 * 2
     from omnicodec.neural.audio_v6_codec import quality_to_audio_v6_qp

@@ -104,8 +104,9 @@ def score_image_forensic(orig_u8: np.ndarray, dec_u8: np.ndarray) -> dict[str, A
 def score_audio_forensic(o: np.ndarray, d: np.ndarray, sr: int = 48000) -> dict[str, Any]:
     n = min(o.shape[1], d.shape[1]); o, d = o[:, :n].astype(np.float32), d[:, :n].astype(np.float32)
     w2048, w512, freqs = torch.hann_window(2048), torch.hann_window(512), np.linspace(0.0, sr / 2.0, 1025)
-    s1_sdr, s1_side, s1_sw, s1_lufs, b_worst = [], [], [], [], {b[0]: 0.0 for b in AUDIO_BANDS}
-    w1_sc, w1_t, w250_sc, w250_t = 0.0, 0.0, 0.0, 0.0
+    m_side_lo, m_hi_bal, m_hiss = (freqs >= 80) & (freqs <= 4500), (freqs > 4500) & (freqs <= 18000), (freqs >= 5500) & (freqs <= 16000)
+    s1_sdr, s1_side, s1_sw, s1_lr, s1_lufs, b_worst = [], [], [], [], [], {b[0]: 0.0 for b in AUDIO_BANDS}
+    w1_sc, w1_t, w250_sc, w250_t, w_hiss, w_hiss_t = 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
     for st in range(0, max(1, n - sr + 1), sr // 2):
         os_, ds_ = o[:, st : st + sr], d[:, st : st + sr]
         if float(np.sqrt(np.mean(os_ ** 2))) < 5e-3: continue
@@ -126,8 +127,28 @@ def score_audio_forensic(o: np.ndarray, d: np.ndarray, sr: int = 48000) -> dict[
         so, sd = 0.5 * (ot[0] - ot[1]), 0.5 * (dt[0] - dt[1])
         if float(so.pow(2).mean().sqrt()) > 2e-3:
             Sso, Ssd = torch.stft(so.unsqueeze(0), 2048, 512, window=w2048, return_complex=True).abs(), torch.stft(sd.unsqueeze(0), 2048, 512, window=w2048, return_complex=True).abs()
-            s1_side.append(float((torch.norm(Sso - Ssd) / (torch.norm(Sso) + 1e-6)).item()))
+            Sso_lo, Ssd_lo = Sso[:, m_side_lo, :], Ssd[:, m_side_lo, :]
+            if float(torch.norm(Sso_lo)) > 1e-3:
+                s1_side.append(float((torch.norm(Sso_lo - Ssd_lo) / (torch.norm(Sso_lo) + 1e-6)).item()))
             s1_sw.append(20.0 * math.log10((float(sd.pow(2).mean().sqrt()) + 1e-8) / (float(so.pow(2).mean().sqrt()) + 1e-8)))
+        # Binaural L/R pan balance error on >4.5 kHz (Intensity Stereo band)
+        p_ol, p_or = float(So[0, m_hi_bal].pow(2).mean()), float(So[1, m_hi_bal].pow(2).mean())
+        p_dl, p_dr = float(Sd[0, m_hi_bal].pow(2).mean()), float(Sd[1, m_hi_bal].pow(2).mean())
+        if max(p_ol, p_or) > rp * 1e-4:
+            s1_lr.append(abs(10.0 * math.log10((p_dl + 1e-12) / (p_dr + 1e-12)) - 10.0 * math.log10((p_ol + 1e-12) / (p_or + 1e-12))))
+    # Quiet-gap / pre-echo 100ms high-frequency hiss guard (5.5-16 kHz) — catches static hiss injection!
+    h100 = sr // 10
+    f512 = np.linspace(0.0, sr / 2.0, 257)
+    m_hiss512 = (f512 >= 5500) & (f512 <= 16000)
+    clip_p = float(np.mean(o ** 2)) + 1e-10
+    for st in range(0, max(1, n - h100 + 1), h100):
+        os_, ds_ = o[:, st : st + h100], d[:, st : st + h100]
+        So5 = torch.stft(torch.from_numpy(os_), 512, 128, window=w512, return_complex=True).abs()
+        Sd5 = torch.stft(torch.from_numpy(ds_), 512, 128, window=w512, return_complex=True).abs()
+        eo_h, ed_h = float(So5[:, m_hiss512].pow(2).mean()), float(Sd5[:, m_hiss512].pow(2).mean())
+        if ed_h > clip_p * 1.5e-4 and eo_h > clip_p * 1e-7:
+            h_db = 10.0 * math.log10((ed_h + 1e-12) / (eo_h + 1e-12))
+            if h_db > w_hiss: w_hiss, w_hiss_t = h_db, st / float(sr)
     for st in range(0, max(1, n - sr // 4 + 1), sr // 8):
         os_, ds_ = o[:, st : st + sr // 4], d[:, st : st + sr // 4]
         if float(np.sqrt(np.mean(os_ ** 2))) < 8e-3: continue
@@ -139,15 +160,16 @@ def score_audio_forensic(o: np.ndarray, d: np.ndarray, sr: int = 48000) -> dict[
     fd = np.maximum(0, np.diff(np.sqrt(np.mean(d[:, : nf * h10].reshape(2, nf, h10) ** 2, axis=(0, 2)))))
     om = fo >= max(float(np.percentile(fo, 92)), 0.01)
     tr_ret = float((fd[om].mean() + 1e-6) / (fo[om].mean() + 1e-6)) if om.sum() >= 3 else 1.0
-    w_sdr, w_side, w_sw, w_lufs, max_bdb = float(min(s1_sdr, default=30.0)), float(max(s1_side, default=0.0)), float(max((abs(x) for x in s1_sw), default=0.0)), float(max((abs(x) for x in s1_lufs), default=0.0)), max(abs(v) for v in b_worst.values())
+    w_sdr, w_side, w_sw, w_lr, w_lufs, max_bdb = float(min(s1_sdr, default=30.0)), float(max(s1_side, default=0.0)), float(max((abs(x) for x in s1_sw), default=0.0)), float(max(s1_lr, default=0.0)), float(max((abs(x) for x in s1_lufs), default=0.0)), max(abs(v) for v in b_worst.values())
     fails = [x for x in (
         f"w1s={w1_sc:.3f}@{w1_t:.1f}s" if w1_sc > 0.11 else "", f"w250={w250_sc:.3f}@{w250_t:.2f}s" if w250_sc > 0.15 else "",
         f"wSDR={w_sdr:+.1f}dB" if w_sdr < 15.0 else "", f"band={max_bdb:.1f}dB({b_worst})" if max_bdb > 1.8 else "",
         f"muffled(harm={b_worst.get('harm',0):+.1f},air={b_worst.get('air',0):+.1f})" if (b_worst.get("harm", 0.0) < -1.2 or b_worst.get("air", 0.0) < -1.5) else "",
-        f"side={w_side:.3f}" if w_side > 0.25 else "", f"width={w_sw:.1f}dB" if w_sw > 2.0 else "",
+        f"hiss={w_hiss:+.1f}dB@{w_hiss_t:.1f}s" if w_hiss > 3.5 else "",
+        f"side={w_side:.3f}" if w_side > 0.25 else "", f"lrBal={w_lr:.1f}dB" if w_lr > 1.8 else "", f"width={w_sw:.1f}dB" if w_sw > 2.0 else "",
         f"lufs={w_lufs:.2f}dB" if w_lufs > 0.8 else "", f"trans={tr_ret:.2f}" if not (0.82 <= tr_ret <= 1.18) else "",
     ) if x]
-    return {"w1s_sc": round(w1_sc, 4), "w250_sc": round(w250_sc, 4), "w1s_sisdr_db": round(w_sdr, 2), "w1s_side_sc": round(w_side, 4), "sw_drift_db": round(w_sw, 2), "lufs_drift_db": round(w_lufs, 2), "trans_ret": round(tr_ret, 3), "band_worst_db": b_worst, "passed": len(fails) == 0, "fails": fails}
+    return {"w1s_sc": round(w1_sc, 4), "w250_sc": round(w250_sc, 4), "w1s_sisdr_db": round(w_sdr, 2), "w1s_side_sc": round(w_side, 4), "lr_bal_db": round(w_lr, 2), "hf_hiss_db": round(w_hiss, 2), "sw_drift_db": round(w_sw, 2), "lufs_drift_db": round(w_lufs, 2), "trans_ret": round(tr_ret, 3), "band_worst_db": b_worst, "passed": len(fails) == 0, "fails": fails}
 
 
 def score_video_forensic(orig_p: Path, dec_p: Path, max_frames: int = 80) -> dict[str, Any]:

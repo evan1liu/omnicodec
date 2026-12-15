@@ -62,6 +62,14 @@ def test_audio_forensic_catches_short_glitch_missing_band_and_stereo_collapse() 
     r_s = score_audio_forensic(orig, np.stack([mono, mono], axis=0), sr=sr)
     assert not r_s["passed"] and any("side" in f or "width" in f for f in r_s["fails"])
 
+    # 4. High-frequency white-noise hiss injection (5.5-16 kHz) MUST fail hf_hiss_db check!
+    hissy = orig.copy()
+    hi_n = rng.standard_normal((2, len(t))).astype(np.float32)
+    hi_n = hi_n - np.roll(hi_n, 1, axis=1)  # high-pass static hiss
+    hissy += 0.03 * hi_n
+    r_h = score_audio_forensic(orig, hissy, sr=sr)
+    assert not r_h["passed"] and any("hiss" in f for f in r_h["fails"])
+
 
 def test_video_decoder_ffmpeg_never_crushes_preview_bitrate() -> None:
     from omnicodec.codecs.video import _build_ffmpeg_video_out_args

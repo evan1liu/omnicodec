@@ -82,17 +82,27 @@ class PsychoacousticReferenceLoss(nn.Module):
         o_ms = torch.cat([0.5 * (o[:, 0:1] + o[:, 1:2]), 0.5 * (o[:, 0:1] - o[:, 1:2])], dim=1)
         d_ms = torch.cat([0.5 * (d[:, 0:1] + d[:, 1:2]), 0.5 * (d[:, 0:1] - d[:, 1:2])], dim=1)
         sc_m, lm_m = self._stft_pair(o_ms[:, 0:1], d_ms[:, 0:1])
-        sc_s, lm_s = self._stft_pair(o_ms[:, 1:2], d_ms[:, 1:2])
         has_side = (o_ms[:, 1:2].pow(2).mean(dim=(1, 2)) > 2e-5).float()
 
         b = o.shape[0]
         So = torch.stft(o.reshape(b * 2, -1), 2048, 512, window=self.win_2048, return_complex=True)
         Sd = torch.stft(d.reshape(b * 2, -1), 2048, 512, window=self.win_2048, return_complex=True)
+        # Binaural-accurate Side loss: exact phase on 0..4.5 kHz (bins 0..192) + L/R energy balance on 4.5..18 kHz!
+        Sso = torch.stft(o_ms[:, 1], 2048, 512, window=self.win_2048, return_complex=True).abs()
+        Ssd = torch.stft(d_ms[:, 1], 2048, 512, window=self.win_2048, return_complex=True).abs()
+        sc_s = torch.norm(Sso[:, :192] - Ssd[:, :192], dim=(1, 2)) / (torch.norm(Sso[:, :192], dim=(1, 2)) + 1e-5)
+        lm_s = F.l1_loss(torch.log(Sso[:, :192] + 1e-5), torch.log(Ssd[:, :192] + 1e-5), reduction="none").mean(dim=(1, 2))
+        sw_hi_err = torch.abs(torch.log((Ssd[:, 192:768].pow(2).mean(dim=(1, 2)) + 1e-9) / (Sso[:, 192:768].pow(2).mean(dim=(1, 2)) + 1e-9)))
         po, pe = So.abs().pow(2), (So - Sd).abs().pow(2)
         bo = torch.stack([po[:, f0 * 2 : f1 * 2, :].mean(dim=1) for f0, f1 in BARK_SLICES], dim=1)
         be = torch.stack([pe[:, f0 * 2 : f1 * 2, :].mean(dim=1) for f0, f1 in BARK_SLICES], dim=1)
         ath_b = torch.stack([self.ath_pow[f0 * 2 : f1 * 2].mean() for f0, f1 in BARK_SLICES]).view(1, NUM_BARK_BANDS, 1)
         nmr = F.relu(torch.log10((be + 1e-10) / (0.08 * (torch.einsum("ij,bjt->bit", self.spread, bo) + ath_b) + 1e-10))).reshape(b, 2, -1).mean(dim=(1, 2))
+
+        # Quiet-gap high-frequency hiss penalty (5.5..16 kHz = bins 235..683) -> keeps pauses/transients 100% hiss-free!
+        eh_o = po.reshape(b, 2, 1025, -1)[:, :, 235:683].mean(dim=(1, 2))
+        eh_d = Sd.abs().pow(2).reshape(b, 2, 1025, -1)[:, :, 235:683].mean(dim=(1, 2))
+        hiss_pen = F.relu(torch.log10((eh_d + 1e-9) / (eh_o + 1e-9)) - 0.12).mean(dim=1)
 
         wav_l1 = F.l1_loss(d, o, reduction="none").mean(dim=(1, 2))
         mdct_l1 = F.l1_loss(spec_d, spec_o, reduction="none").mean(dim=(1, 2, 3))
@@ -117,8 +127,8 @@ class PsychoacousticReferenceLoss(nn.Module):
 
         dist = (
             1.80 * sc_lr + 0.55 * lm_lr + 0.80 * sc_m + 0.30 * lm_m
-            + has_side * (1.50 * sc_s + 0.50 * lm_s) + 0.45 * nmr
-            + 4.5 * wav_l1 + 3.0 * mdct_l1 + 1.60 * band_err + 1.25 * worst_250
+            + has_side * (1.50 * sc_s + 0.45 * lm_s + 0.35 * sw_hi_err) + 0.45 * nmr
+            + 4.5 * wav_l1 + 2.5 * mdct_l1 + 1.60 * band_err + 1.25 * worst_250 + 2.50 * hiss_pen
         )
         return {"dist": dist, "sc_lr": sc_lr.mean(), "sc_lr_v": sc_lr, "sc_s_v": sc_s, "has_side": has_side, "nmr": nmr.mean()}
 
@@ -134,8 +144,8 @@ def _score_pair(o: np.ndarray, d: np.ndarray) -> dict[str, float]:
     sisdr = 10.0 * math.log10(float((a * mo).pow(2).sum() + 1e-8) / float((md - a * mo).pow(2).sum() + 1e-8))
     sr_o = float(so.pow(2).mean().sqrt().item())
     if sr_o > 1e-4:
-        Ss_o = torch.stft(so.unsqueeze(0), 2048, 512, window=win, return_complex=True).abs()
-        Ss_d = torch.stft(sd.unsqueeze(0), 2048, 512, window=win, return_complex=True).abs()
+        Ss_o = torch.stft(so.unsqueeze(0), 2048, 512, window=win, return_complex=True).abs()[:, :192]
+        Ss_d = torch.stft(sd.unsqueeze(0), 2048, 512, window=win, return_complex=True).abs()[:, :192]
         s_sc = float((torch.norm(Ss_o - Ss_d) / (torch.norm(Ss_o) + 1e-6)).item())
     else:
         s_sc = 0.0
@@ -150,12 +160,13 @@ def evaluate_v6_real_rans(net: OmniAudioV6Net, val_ds: CachedStereoAudioDataset,
     tmp_ckpt = Path("/tmp/eval_v6_tmp.pt")
     net.save_checkpoint(tmp_ckpt)
     codec = OmniAudioV6Codec(device=device, checkpoint_path=tmp_ckpt, load_s2=False)
-    rows = []
+    rows, s2ms = [], []
     for idx in range(min(12, len(val_ds))):
-        w_np = val_ds[idx][0].numpy()
-        blob, meta = codec.encode_stereo_48k(w_np, quality=quality)
+        w_t, s2_t, _ = val_ds[idx]
+        w_np = w_t.numpy()
+        blob, meta = codec.encode_stereo_48k(w_np, quality=quality, s2_seq_override=s2_t.unsqueeze(0))
         dec, _ = codec.decode_stereo_48k(blob)
-        sc = _score_pair(w_np, dec); sc["kbps"] = float(meta["kbps"]); rows.append(sc)
+        sc = _score_pair(w_np, dec); sc["kbps"] = float(meta["kbps"]); rows.append(sc); s2ms.append(float(meta.get("s2_mean_mult", 1.0)))
     for fn in ("01_human_speech.wav", "02_piano_music.wav", "07_music_acoustic_guitar.wav", "12_mixed_movie_track.wav"):
         p = Path("demo_stocks/audio") / fn
         if p.exists():
@@ -172,6 +183,7 @@ def evaluate_v6_real_rans(net: OmniAudioV6Net, val_ds: CachedStereoAudioDataset,
         "val_sisdr_db": round(float(np.mean([r["sisdr"] for r in rows])), 2),
         "val_side_sc": round(float(np.mean(side_vals)) if side_vals else 0.0, 4),
         "val_hi8_16_db": round(float(np.mean([r["hi8_16_db"] for r in rows])), 2),
+        "val_s2_mult": round(float(np.mean(s2ms)) if s2ms else 1.0, 3),
     }
     # Optional zero-shot dense stereo electronic eval if present on VM (never in training!)
     hub_p = Path("/tmp/omnicodec_studio/3a01fe1f053d/hub_orig_10s.wav")
@@ -214,18 +226,20 @@ def main() -> None:
     start_ep, best_score = 0, 1e9
     ckpt_in = Path(args.resume_from) if args.resume_from else OUT_CKPT
     if (args.resume or args.resume_from) and ckpt_in.exists():
-        net = OmniAudioV6Net.from_checkpoint(ckpt_in, device=device)
-        mp = OUT_CKPT.with_suffix(".metrics.json")
-        if mp.exists() and not args.reset_best:
-            m0 = json.loads(mp.read_text())
-            start_ep = int(m0.get("epoch", 0))
-            # Never carry over stale mono-val best_score (where val_side_sc was 0.0)!
-            if float(m0.get("balanced", {}).get("val_side_sc", 0.0)) > 0.0:
-                best_score = float(m0.get("best_score", 1e9))
-        elif args.resume_from:
-            raw_m = torch.load(str(ckpt_in), map_location="cpu", weights_only=False).get("meta", {})
-            start_ep = int(raw_m.get("epoch", 0))
-        print(f">>> Resumed OmniAudio-V6 from {ckpt_in.name} Ep {start_ep} (best_score={best_score:.4f}, rw={args.rate_weight})", flush=True)
+        raw_chk = torch.load(str(ckpt_in), map_location="cpu", weights_only=False)
+        if int(raw_chk.get("version", 0)) >= 63:
+            net = OmniAudioV6Net.from_checkpoint(ckpt_in, device=device)
+            mp = OUT_CKPT.with_suffix(".metrics.json")
+            if mp.exists() and not args.reset_best:
+                m0 = json.loads(mp.read_text())
+                start_ep = int(m0.get("epoch", 0))
+                if float(m0.get("balanced", {}).get("val_side_sc", 0.0)) > 0.0:
+                    best_score = float(m0.get("best_score", 1e9))
+            elif args.resume_from:
+                start_ep = int(raw_chk.get("meta", {}).get("epoch", 0))
+            print(f">>> Resumed OmniAudio-V6.3 from {ckpt_in.name} Ep {start_ep} (best_score={best_score:.4f}, rw={args.rate_weight})", flush=True)
+        else:
+            print(f">>> Starting fresh OmniAudio-V6.3 (replacing older v{raw_chk.get('version', 0)} checkpoint)", flush=True)
 
     n_tot = sum(p.numel() for p in net.parameters()) / 1e6
     n_dec = sum(p.numel() for n, p in net.named_parameters() if not n.startswith("s2_")) / 1e6
@@ -253,8 +267,9 @@ def main() -> None:
                 out = net.forward_train(wav, qp=qp, s2_seq=s2_in)
             with torch.amp.autocast("cuda", enabled=False):
                 ld = loss_fn(wav.float(), out["wav_hat"].float(), out["spec_ms_orig"].float(), out["spec_ms_hat"].float())
-                jnd_barrier = 18.0 * F.relu(ld["sc_lr_v"] - 0.085).pow(2) + 10.0 * ld["has_side"] * F.relu(ld["sc_s_v"] - 0.155).pow(2)
-                loss = (hw * (ld["dist"] + jnd_barrier) + rw_cur * qp_rate_mult[qp] * out["kbps_est"].float()).mean()
+                jnd_barrier = 18.0 * F.relu(ld["sc_lr_v"] - 0.080).pow(2) + 10.0 * ld["has_side"] * F.relu(ld["sc_s_v"] - 0.145).pow(2)
+                s2_bal = 3.0 * torch.log(out["s2_mult"].float().clamp(min=0.5)).mean(dim=(1, 2, 3)).pow(2)
+                loss = (hw * (ld["dist"] + jnd_barrier) + s2_bal + rw_cur * qp_rate_mult[qp] * out["kbps_est"].float()).mean()
             if not torch.isfinite(loss):
                 continue
             loss.backward(); torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0); opt.step()
@@ -277,7 +292,7 @@ def main() -> None:
             OUT_CKPT.with_suffix(".metrics.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
             if is_best:
                 net.save_checkpoint(OUT_CKPT.with_suffix(".best.pt"), extra_meta=meta)
-            print(f"=== [AudioV6.2 Ep {ep:02d}/{args.epochs}] {time.perf_counter()-t0:.1f}s | CMP16: {v_cmp['val_kbps']:.1f}k sc={v_cmp['val_mr_sc']:.4f} si={v_cmp['val_sisdr_db']:+.1f} | BAL32: {v_bal['val_kbps']:.1f}k sc={v_bal['val_mr_sc']:.4f} side={v_bal['val_side_sc']:.4f} si={v_bal['val_sisdr_db']:+.1f} hi={v_bal['val_hi8_16_db']:+.1f}dB | HI55: {v_hi['val_kbps']:.1f}k best={is_best} ===", flush=True)
+            print(f"=== [AudioV6.3 Ep {ep:02d}/{args.epochs}] {time.perf_counter()-t0:.1f}s | CMP16: {v_cmp['val_kbps']:.1f}k sc={v_cmp['val_mr_sc']:.4f} si={v_cmp['val_sisdr_db']:+.1f} | BAL32: {v_bal['val_kbps']:.1f}k sc={v_bal['val_mr_sc']:.4f} side={v_bal['val_side_sc']:.4f} si={v_bal['val_sisdr_db']:+.1f} hi={v_bal['val_hi8_16_db']:+.1f}dB s2m={v_bal['val_s2_mult']:.2f} | HI55: {v_hi['val_kbps']:.1f}k best={is_best} ===", flush=True)
         else:
             print(f"[AudioV6 Ep {ep:02d}/{args.epochs}] {time.perf_counter()-t0:.1f}s | tr_dist={acc['d']/max(1,acc['n']):.4f} tr_sc={acc['sc']/max(1,acc['n']):.4f} tr_kb={acc['kb']/max(1,acc['n']):.1f}", flush=True)
 
