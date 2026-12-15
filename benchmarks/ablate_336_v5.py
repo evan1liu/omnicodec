@@ -174,11 +174,11 @@ def run_image_ablation(device: torch.device, base_bundle: Path, v5_bundle: Path,
                     topiq_sc = float(topiq(r_t, o_t).item())
             report[p.name][tag] = {"meta": meta, "passed": ev["passed"], "fails": ev["fails"], "unseen_topiq_pipal": round(topiq_sc, 4), "metrics": ev["metrics"]}
             m = ev["metrics"]
-            agg.setdefault(tag, []).append((meta["bpp"], topiq_sc, m.get("ciede2000_mean", 0.0), abs(m.get("luma_bias", 0.0)), m.get("text_edge_retention", 0.0)))
+            agg.setdefault(tag, []).append((meta["bpp"], topiq_sc, m.get("de2000_mean", 0.0), abs(m.get("luma_bias_255", 0.0)), m.get("text_edge_ret_p98", 0.0), m.get("smooth_banding_p99", 0.0)))
             print(
                 f"  {tag:20s} | bpp={meta['bpp']:.3f} | TOPIQ={topiq_sc:.3f} PSNR={m.get('psnr_rgb',0):5.2f} "
-                f"dE={m.get('ciede2000_mean',0):.2f} luma={m.get('luma_bias',0):+.2f} txt={m.get('text_edge_retention',0):.3f} "
-                f"dec={dec_ms:.1f}ms | fails={ev['fails']}",
+                f"dE={m.get('de2000_mean',0):.2f} luma={m.get('luma_bias_255',0):+.2f} band={m.get('smooth_banding_p99',0):5.2f} "
+                f"txt={m.get('text_edge_ret_p98',0):.3f} dec={dec_ms:.1f}ms | fails={ev['fails']}",
                 flush=True,
             )
             if is_main and tag in ("I0_stock_pulse_qp0", "I1_v5_roiOFF_qp0", "I2_v5_roiON_qp0", "I3_v5_roiON_qp1"):
@@ -192,7 +192,7 @@ def run_image_ablation(device: torch.device, base_bundle: Path, v5_bundle: Path,
     print(f"\n=== IMAGE ABLATION SUMMARY ({len(report)} images) ===", flush=True)
     for tag, rows in agg.items():
         arr = np.asarray(rows, dtype=np.float64)
-        print(f"  {tag:20s} | mean_bpp={arr[:,0].mean():.3f} | mean_TOPIQ={arr[:,1].mean():.3f} | mean_dE={arr[:,2].mean():.2f} | mean_|luma|={arr[:,3].mean():.2f} | mean_txt={arr[:,4].mean():.3f}", flush=True)
+        print(f"  {tag:20s} | mean_bpp={arr[:,0].mean():.3f} | mean_TOPIQ={arr[:,1].mean():.3f} | mean_dE={arr[:,2].mean():.2f} | mean_|luma|={arr[:,3].mean():.2f} | mean_txt={arr[:,4].mean():.3f} | mean_band={arr[:,5].mean():.2f}", flush=True)
     (OUT_ROOT / "ablation_image_110.json").write_text(json.dumps(report, indent=2))
     return report
 

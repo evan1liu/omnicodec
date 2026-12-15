@@ -117,17 +117,18 @@ class OmniImageV5PulseROI(nn.Module):
         self.roi_net = roi_net if roi_net is not None else SpatialROIGainNet()
 
     def forward_train(
-        self, img_m11: torch.Tensor, qp: torch.Tensor | int, use_roi: bool = True
+        self, img01: torch.Tensor, qp: torch.Tensor | int, use_roi: bool = True
     ) -> tuple[torch.Tensor, dict[str, Any], torch.Tensor]:
-        """Differentiable forward pass on `[-1, 1]` images returning `(rec_m11, codec_res, g_map)`."""
-        bsz, _, h, w = img_m11.shape
-        qp_idx = self.pulse._qp_index(qp, bsz, img_m11.device)
+        """Differentiable forward pass on `[0, 1]` RGB images returning `(rec_m11, codec_res, g_map)`."""
+        bsz, _, h, w = img01.shape
+        qp_idx = self.pulse._qp_index(qp, bsz, img01.device)
         q_scale = self.pulse._encoder_q_scale(qp_idx)
-        y = self.pulse.encoder(img_m11, q_scale)
+        # Official MIT PULSE contract: encoder consumes [0, 1], decoder outputs [-1, 1]
+        y = self.pulse.encoder(img01, q_scale)
         if use_roi:
-            g_map, _, _ = self.roi_net(img_m11)
+            g_map, _, _ = self.roi_net(img01 * 2.0 - 1.0)
         else:
-            g_map = torch.ones((bsz, 1, y.shape[2], y.shape[3]), device=img_m11.device, dtype=y.dtype)
+            g_map = torch.ones((bsz, 1, y.shape[2], y.shape[3]), device=img01.device, dtype=y.dtype)
         y_hat_roi, codec_res = self.pulse.entropy_model(y * g_map, num_pixels=h * w, qp=qp_idx)
         rec = self.pulse.decoder(y_hat_roi / g_map.clamp(min=0.5), qp_idx=qp_idx)
         return rec, codec_res, g_map
@@ -137,13 +138,14 @@ class OmniImageV5PulseROI(nn.Module):
         """Encode uint8 `[H, W, 3]` RGB image -> `.omni` V5 image payload."""
         self.eval()
         dev = next(self.pulse.parameters()).device
-        x = torch.from_numpy(rgb_u8.astype(np.float32) / 127.5 - 1.0).permute(2, 0, 1).unsqueeze(0).to(dev)
-        x_pad, orig_h, orig_w = pad_to_64(x)
+        # Official MIT PULSE contract: encoder consumes [0, 1] RGB
+        x01 = torch.from_numpy(rgb_u8.astype(np.float32) / 255.0).permute(2, 0, 1).unsqueeze(0).to(dev)
+        x_pad, orig_h, orig_w = pad_to_64(x01)
         qp_idx = self.pulse._qp_index(int(qp), 1, dev)
         q_scale = self.pulse._encoder_q_scale(qp_idx).float()
         y = self.pulse.encoder(x_pad.float(), q_scale)
         if use_roi:
-            g_map, idx, _ = self.roi_net(x_pad.float())
+            g_map, idx, _ = self.roi_net(x_pad.float() * 2.0 - 1.0)
             roi_blob = self.roi_net.pack_indices(idx[0].cpu().numpy())
             y_enc = y * g_map.float()
         else:

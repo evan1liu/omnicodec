@@ -225,15 +225,14 @@ def _eval_kodak_probe(model: OmniImageV5PulseROI, kodak_val: list[Path], device:
     stats = {False: [0.0, 0.0, 0.0], True: [0.0, 0.0, 0.0]}
     n_img = 0
     for p in kodak_val[:12]:
-        arr = np.asarray(Image.open(p).convert("RGB"), dtype=np.float32) / 127.5 - 1.0
-        x = torch.from_numpy(arr).permute(2, 0, 1).unsqueeze(0).to(device)
-        xp, h, w = pad_to_64(x)
+        arr01 = np.asarray(Image.open(p).convert("RGB"), dtype=np.float32) / 255.0
+        x01 = torch.from_numpy(arr01).permute(2, 0, 1).unsqueeze(0).to(device)
+        xp, h, w = pad_to_64(x01)
         for use_roi in (False, True):
             with torch.amp.autocast("cuda", dtype=torch.bfloat16):
                 rec, cres, gm = model.forward_train(xp, 0, use_roi=use_roi)
             rec01 = ((rec[:, :, :h, :w].float() + 1.0) * 0.5).clamp(0.0, 1.0)
-            tgt01 = ((x.float() + 1.0) * 0.5).clamp(0.0, 1.0)
-            de = torch.sqrt(((_rgb01_to_lab(rec01) - _rgb01_to_lab(tgt01)) ** 2).sum(dim=1) + 1e-4).mean().item()
+            de = torch.sqrt(((_rgb01_to_lab(rec01) - _rgb01_to_lab(x01)) ** 2).sum(dim=1) + 1e-4).mean().item()
             bpp = float((cres["sq_loss"] if isinstance(cres, dict) and "sq_loss" in cres else cres["bpp"]).float().mean().item())
             stats[use_roi][0] += bpp
             stats[use_roi][1] += de
@@ -318,14 +317,14 @@ def main() -> None:
         for step, batch in enumerate(dl):
             if step >= args.max_steps_per_epoch:
                 break
-            img01 = batch[0] if isinstance(batch, (list, tuple)) else batch
-            img_m11 = img01.to(device, non_blocking=True) * 2.0 - 1.0
-            qp_t = torch.randint(0, 5 if step % 5 != 0 else 8, (img_m11.shape[0],), device=device)
+            img01 = (batch[0] if isinstance(batch, (list, tuple)) else batch).to(device, non_blocking=True)
+            img_m11 = img01 * 2.0 - 1.0
+            qp_t = torch.randint(0, 5 if step % 5 != 0 else 8, (img01.shape[0],), device=device)
             use_roi = (step % 10) != 0
 
             opt.zero_grad(set_to_none=True)
             with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-                rec, cres, g_map = model.forward_train(img_m11, qp_t, use_roi=use_roi)
+                rec, cres, g_map = model.forward_train(img01, qp_t, use_roi=use_roi)
                 bpp = cres["sq_loss"] if isinstance(cres, dict) and "sq_loss" in cres else (cres["bpp"] if isinstance(cres, dict) else cres.bpp)
                 d_out = loss_fn(rec, img_m11, g_map=g_map if use_roi else None)
                 rd_loss = (lambdas[qp_t] * d_out["dist_b"]).mean() + bpp.float().mean() * args.rate_weight
