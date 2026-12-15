@@ -99,14 +99,14 @@ class _PerceptualAudioLoss(torch.nn.Module):
             loss = loss + 0.35 * ((ps - ts).abs().mean() / (ts.mean() + 1e-4) + (torch.log(ps + 1e-5) - torch.log(ts + 1e-5)).abs().mean())
             if n_fft == 2048:
                 loss = loss + 0.45 * (torch.log(ps[:, 9:172] + 1e-5) - torch.log(ts[:, 9:172] + 1e-5)).abs().mean()
-                loss = loss + 0.70 * (torch.log(ps[:, 340:940] + 1e-5) - torch.log(ts[:, 340:940] + 1e-5)).abs().mean()
-                # Direct anti-hole / anti-muffle penalty on 8-22 kHz air band (never attenuate cymbal sparkle!)
-                loss = loss + 0.65 * F.relu(torch.log(ts[:, 340:940] + 1e-5) - torch.log(ps[:, 340:940] + 1e-5)).mean()
+                loss = loss + 0.65 * (torch.log(ps[:, 340:940] + 1e-5) - torch.log(ts[:, 340:940] + 1e-5)).abs().mean()
+                # Anti-hiss ceiling: strongly penalize excess >8kHz energy above ground truth (kills +5..12dB hiss!)
+                loss = loss + 0.80 * F.relu(torch.log(ps[:, 340:940] + 1e-5) - torch.log(ts[:, 340:940] + 1e-5) - 0.15).mean()
         mp, mt = torch.log(self.mel(pred.float()).clamp(min=1e-6)), torch.log(self.mel(tgt.float()).clamp(min=1e-6))
         loss = loss + 0.85 * ((mp - mt).abs().mean(dim=(1, 2, 3)) * hw).mean()
-        # Click-peak suppression without phase-sensitive high-frequency waveform cancellation
+        # Symmetric anti-click ceiling: penalize any sample-to-sample jump taller than ground truth
         dp, dt = (pred[:, :, 1:] - pred[:, :, :-1]).abs(), (tgt[:, :, 1:] - tgt[:, :, :-1]).abs()
-        loss = loss + 0.8 * (dp.amax(dim=-1) - dt.amax(dim=-1)).abs().mean()
+        loss = loss + 3.0 * F.relu(dp - dt * 1.05 - 0.004).mean() + 0.8 * (dp.amax(dim=-1) - dt.amax(dim=-1)).abs().mean()
         return loss + 0.5 * (pred.pow(2).mean(dim=2).sqrt() - tgt.pow(2).mean(dim=2).sqrt()).abs().mean()
 
 
@@ -175,13 +175,13 @@ def train_stage_b_flow(ds: AudioV7Dataset, device: torch.device, epochs: int = 6
 
             opt.zero_grad(set_to_none=True)
             with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-                v_pred = model.predict_velocity(x_t, y_sp, t) * (0.05 + 0.95 * gate)
-                # Phase-coherent complex flow loss ONLY on 0-6 kHz (bins 0..256); phase-invariant mag + anti-muffle on 6-24 kHz!
+                v_pred = model.predict_velocity(x_t, y_sp, t) * gate
+                # Phase-coherent 0-6 kHz flow loss + symmetric magnitude matching on 6-24 kHz (zero bias, zero hiss!)
                 x_hat = x_t.float() + (1.0 - tv) * v_pred.float()
                 rf_lo = F.l1_loss(v_pred[:, :, :256].float(), v_tgt[:, :, :256].float())
                 mag_p = torch.sqrt(x_hat[:, 0::2, 256:] ** 2 + x_hat[:, 1::2, 256:] ** 2 + 1e-8)
                 mag_t = torch.sqrt(x1.float()[:, 0::2, 256:] ** 2 + x1.float()[:, 1::2, 256:] ** 2 + 1e-8)
-                rf_hi = F.l1_loss(mag_p, mag_t) + 1.5 * F.relu(mag_t - mag_p).mean()
+                rf_hi = F.l1_loss(mag_p, mag_t) + 1.0 * F.relu(mag_p - mag_t * 1.10).mean()
                 rf_l = rf_lo + rf_hi
                 pred_w = model.ms_spec_to_wav(x_hat, SEG_48K)
                 perc_l = ploss(pred_w, wav48.float(), hw.float())

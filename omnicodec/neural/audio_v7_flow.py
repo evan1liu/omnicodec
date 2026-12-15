@@ -143,11 +143,10 @@ class OmniStereoFlowV7(nn.Module):
         return torch.stack([left, right], dim=1)
 
     def silence_gate(self, y_spec: torch.Tensor) -> torch.Tensor:
-        """Per-frame energy gate in [0, 1] -> 0 on quiet gaps (<-48 dB), 1 on active music."""
-        # Energy over Mid+Side bins per frame: [B, 1, 1, T]
+        """Per-frame energy gate in [0, 1] -> 0.0 on quiet gaps (<-42 dB), 1.0 on active music."""
         e = y_spec.float().pow(2).mean(dim=(1, 2), keepdim=True)
         db = 10.0 * torch.log10(e + 1e-10)
-        return torch.sigmoid((db + 36.0) / 4.0)
+        return torch.sigmoid((db + 30.0) / 3.0)
 
     def predict_velocity(self, x_t: torch.Tensor, y_dac: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
         """Predict rectified-flow velocity field v_theta(x_t, y_dac, t) in [B, 4, F, T]."""
@@ -188,6 +187,6 @@ class OmniStereoFlowV7(nn.Module):
         for s in range(int(n_steps)):
             t_val = torch.full((bsz,), s * dt, device=x.device)
             v = self.predict_velocity(x, y_spec, t_val)
-            # Gate residual strictly by active signal envelope so silence stays bit-clean
-            x = x + dt * v * (0.05 + 0.95 * gate)
+            # Gate residual strictly by active signal envelope (0.0 in quiet gaps -> zero quiet hiss!)
+            x = x + dt * v * gate
         return self.ms_spec_to_wav(x, orig_len)
