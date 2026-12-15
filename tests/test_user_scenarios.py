@@ -145,7 +145,7 @@ def test_public_studio_safari_picker_and_zero_dev_clutter() -> None:
     assert " hidden" not in media_tag.lower(), f"#fileIn must not have hidden attr: {media_tag}"
     assert omni_tag and "accept=" not in omni_tag.lower(), f"#omniIn must have zero accept= filter: {omni_tag}"
     assert 'for="fileIn"' in html and 'for="omniIn"' in html, "Must use native <label for=...> triggers for macOS Safari"
-    assert "let quality = 32;" in html and "Maximum Compression" in html and "Balanced" in html and "Highest Quality" in html
+    assert "let quality = 16;" in html and "Maximum Compression" in html and "Balanced" in html and "Highest Quality" in html
     assert "99% Match" not in html and "Sharpest" not in html, "Must use clean owner-chosen names: Maximum Compression / Balanced / Highest Quality"
     assert "blindBtn" not in html and "Blind test" not in html, "Blind test toggle and quiz UI must be removed from Public Studio"
     for dev_tok in ("DEV ONLY", "Stop Cloud GPU", "Start Cloud GPU", "CLOUD TRAINING", "MODELS & EVENTUAL TARGETS"):
@@ -336,7 +336,7 @@ def test_studio_and_dashboard_html_js_syntax() -> None:
     assert 'id="audMore"' in studio_html and 'id="vidMore"' in studio_html and "renderCmpTable(" in studio_html
     assert "function vpHydrate(" in player_js and "function apHydrate(" in player_js and "dataset.lazy" in player_js
     assert "decodeAudioData" not in player_js
-    assert 'data-q="16"' in studio_html and 'data-q="32" class="on"' in studio_html and 'data-q="55"' in studio_html
+    assert 'data-q="16" class="on"' in studio_html and 'data-q="32"' in studio_html and 'data-q="55"' in studio_html
     assert 'src="/static/media_player.js"' in studio_html
     assert "v.preload = 'auto'" in player_js
     assert "t + 0.003" in player_js and "createMediaElementSource" in player_js and "pointerdown" in player_js
