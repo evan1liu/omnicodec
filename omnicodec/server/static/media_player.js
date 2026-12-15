@@ -1,5 +1,5 @@
 /* Zero-cutoff (<4 ms) MediaElement + GainNode Audio & GPU-composited Video A/B player for .omni Studio */
-window.createOmniMediaPlayers = function createOmniMediaPlayers({ $, esc, fmtB, fmtT, segPick, ICON_PLAY, ICON_PAUSE }) {
+window.createOmniMediaPlayers = function createOmniMediaPlayers({ $, esc, fmtB, fmtT, segPick, ICON_PLAY, ICON_PAUSE, eagerCount = 2, loopOnEnd = false }) {
   const wave = $('wave'), audEls = $('audEls'), vBox = $('vBox');
   const IS_SAFARI = typeof navigator !== 'undefined' && /safari/i.test(navigator.userAgent || '') && !/chrome|chromium|crios|edg|android/i.test(navigator.userAgent || '');
   let sharedCtx = null;
@@ -84,12 +84,12 @@ window.createOmniMediaPlayers = function createOmniMediaPlayers({ $, esc, fmtB, 
     apUnload(); AP.seq++; AP.tracks = tracks; AP.active = 0; AP.peaks = Array.isArray(peaks) && peaks.length ? peaks : null;
     AP.els = tracks.map((t, i) => {
       const a = new Audio(); a.muted = i !== 0;
-      if (i < 2) { a.preload = 'auto'; a.src = t.url; } else { a.preload = 'none'; a.dataset.lazy = '1'; }
+      if (i < eagerCount) { a.preload = 'auto'; a.src = t.url; } else { a.preload = 'none'; a.dataset.lazy = '1'; }
       a.addEventListener('loadedmetadata', apDraw); a.addEventListener('durationchange', apDraw);
       a.addEventListener('seeked', () => { if (a === aMaster()) { AP.seekTarget = null; apDraw(); } });
-      a.addEventListener('ended', () => { if (a === aMaster()) { apPause(); apLiveEls().forEach(e => { try { e.currentTime = 0; } catch {} }); apDraw(); } });
+      a.addEventListener('ended', () => { if (a === aMaster()) { const wasP = AP.playing; apPause(); apLiveEls().forEach(e => { try { e.currentTime = 0; } catch {} }); apDraw(); if (loopOnEnd && wasP) apPlay(); } });
       a.addEventListener('error', () => { if (a.dataset.lazy) return; if (t.fallbackUrl && a.src !== t.fallbackUrl) { a.src = t.fallbackUrl; a.load(); return; } const b = $('aSeg').querySelector(`[data-i="${i}"]`); if (b) { b.disabled = true; b.title = "This format can't play in your browser"; } });
-      audEls.appendChild(a); if (i < 2) { try { a.load(); } catch {} } return a;
+      audEls.appendChild(a); if (i < eagerCount) { try { a.load(); } catch {} } return a;
     });
     renderTrackSeg($('aSeg'), $('aSingle'), tracks, 0); apUI(); apDraw();
   }
@@ -201,14 +201,14 @@ window.createOmniMediaPlayers = function createOmniMediaPlayers({ $, esc, fmtB, 
     vpUnload(); VP.seq++; VP.tracks = tracks; VP.active = 0;
     VP.els = tracks.map((t, i) => {
       const v = document.createElement('video'); v.playsInline = true; v.muted = i !== 0;
-      if (i < 2) { v.preload = 'auto'; v.src = t.url; } else { v.preload = 'none'; v.dataset.lazy = '1'; }
+      if (i < eagerCount) { v.preload = 'auto'; v.src = t.url; } else { v.preload = 'none'; v.dataset.lazy = '1'; }
       if (i === 0) v.classList.add('on');
       const onReady = () => { if (i === 0 && v.videoWidth && v.videoHeight) vBox.style.aspectRatio = `${v.videoWidth} / ${v.videoHeight}`; vpTick(); };
       v.addEventListener('loadedmetadata', onReady); v.addEventListener('durationchange', vpTick); v.addEventListener('canplay', onReady);
       v.addEventListener('seeked', () => { if (v === vMaster()) { VP.seekTarget = null; vpTick(); } });
-      v.addEventListener('ended', () => { if (v === vMaster()) vpPause(); });
+      v.addEventListener('ended', () => { if (v === vMaster()) { const wasP = VP.playing; vpPause(); if (loopOnEnd && wasP) { vpLiveEls().forEach(x => { try { x.currentTime = 0; } catch {} }); vpPlay(); } } });
       v.addEventListener('error', () => { if (v.dataset.lazy) return; if (t.fallbackUrl && v.src !== t.fallbackUrl) { v.src = t.fallbackUrl; v.load(); return; } const b = $('vSeg').querySelector(`[data-i="${i}"]`); if (b) { b.disabled = true; b.title = "This format can't play in your browser"; } });
-      vBox.appendChild(v); if (i < 2) { try { v.load(); } catch {} } return v;
+      vBox.appendChild(v); if (i < eagerCount) { try { v.load(); } catch {} } return v;
     });
     renderTrackSeg($('vSeg'), $('vSingle'), tracks, 0); vpPill(); vpUI(); vpTick();
   }
@@ -291,5 +291,5 @@ window.createOmniMediaPlayers = function createOmniMediaPlayers({ $, esc, fmtB, 
   const scrubUp = e => { if (VP.scrub == null) return; const t = VP.scrub; VP.scrub = null; try { vScrub.releasePointerCapture(e.pointerId); } catch {} vpSeek(t); };
   vScrub.addEventListener('pointerup', scrubUp); vScrub.addEventListener('pointercancel', scrubUp);
 
-  return { AP, VP, apLoad, apUnload, apPlay, apPause, apUI, apDraw, vpLoad, vpUnload, vpPlay, vpPause, vpUI, renderTrackSeg };
+  return { AP, VP, apLoad, apUnload, apPlay, apPause, apUI, apDraw, apSetActive, vpLoad, vpUnload, vpPlay, vpPause, vpUI, vpSetActive, renderTrackSeg };
 };

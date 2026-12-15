@@ -14,16 +14,21 @@
   .card{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:26px}
   .hdr{display:flex;justify-content:space-between;align-items:baseline;margin-bottom:6px}
   h1{font-size:20px;margin:0;font-weight:600;letter-spacing:-.01em} .mut{color:var(--mut);font-size:13px}
-  .prompt{color:#c9d0df;font-size:14px;margin:0 0 20px}
-  .seg{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-bottom:18px}
-  button.sw{background:#1b1f2b;color:var(--txt);border:1px solid var(--line);border-radius:11px;padding:12px 10px;font:inherit;font-weight:500;cursor:pointer;transition:.12s}
-  button.sw:hover{border-color:var(--acc)} button.sw.on{background:var(--acc);border-color:var(--acc);color:#fff;font-weight:600}
-  .player{display:flex;align-items:center;gap:12px;background:#0e1016;border:1px solid var(--line);border-radius:12px;padding:12px 14px;margin-bottom:20px}
+  .prompt{color:#c9d0df;font-size:14px;margin:0 0 18px}
+  .seg{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-bottom:16px}
+  .seg button{background:#1b1f2b;color:var(--txt);border:1px solid var(--line);border-radius:11px;padding:12px 10px;font:inherit;font-weight:500;cursor:pointer;transition:.12s}
+  .seg button:hover{border-color:var(--acc)} .seg button.on{background:var(--acc);border-color:var(--acc);color:#fff;font-weight:600}
+  .player{background:#0e1016;border:1px solid var(--line);border-radius:12px;padding:14px;margin-bottom:20px}
+  .prow{display:flex;align-items:center;gap:12px;margin-bottom:10px}
   .pbtn{width:38px;height:38px;border-radius:999px;border:0;background:#fff;color:#0b0c10;font-size:15px;font-weight:700;cursor:pointer;flex:none;display:grid;place-items:center}
-  .bar{flex:1;height:6px;background:#262b3b;border-radius:99px;overflow:hidden;cursor:pointer}
-  .barfill{height:100%;width:0;background:var(--acc)}
-  .vis{margin-bottom:18px;text-align:center} .vis img{max-width:100%;max-height:460px;border-radius:10px;image-rendering:pixelated}
-  .vis video{max-width:100%;max-height:420px;border-radius:10px;background:#000}
+  #wave{width:100%;height:56px;display:block;cursor:pointer;touch-action:none}
+  .vbox{position:relative;width:100%;aspect-ratio:16/9;background:#000;border-radius:10px;overflow:hidden;margin-bottom:12px}
+  .vbox video{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#000;z-index:0;opacity:1;transform:translateZ(0);pointer-events:none}
+  .vbox video.on{z-index:2}
+  .vscrub{flex:1;height:8px;background:#262b3b;border-radius:99px;position:relative;cursor:pointer;touch-action:none}
+  .vfill{height:100%;width:0;background:var(--acc);border-radius:99px}
+  .vthumb{position:absolute;top:50%;width:12px;height:12px;border-radius:999px;background:#fff;transform:translate(-50%,-50%)}
+  .vis{margin-bottom:16px;text-align:center} .vis img{max-width:100%;max-height:460px;border-radius:10px;image-rendering:pixelated}
   .zrow{display:flex;justify-content:center;gap:6px;margin-bottom:16px}
   .zrow button{background:#1b1f2b;color:var(--mut);border:1px solid var(--line);border-radius:8px;padding:5px 11px;font-size:13px;cursor:pointer}
   .zrow button.on{color:#fff;border-color:var(--acc)}
@@ -43,18 +48,39 @@
     <span class="mut" id="progPill"></span>
   </div>
   <div class="card hidden" id="trialCard">
-    <div class="hdr"><h1 id="trialTitle"></h1><span class="mut" id="statusLbl"></span></div>
+    <div class="hdr"><h1 id="trialTitle"></h1><span class="mut" id="vPill" style="display:none"></span></div>
     <p class="prompt" id="trialPrompt"></p>
-    <div class="seg" id="switchBar"></div>
-    <div class="player hidden" id="audRow">
-      <button type="button" class="pbtn" id="playBtn">&#9654;</button>
-      <span class="mut" id="timeLbl" style="min-width:72px">0:00 / 0:00</span>
-      <div class="bar" id="seekBar"><div class="barfill" id="barFill"></div></div>
+
+    <div id="audView" class="hidden">
+      <div class="seg" id="aSeg"></div><span id="aSingle" class="hidden"></span>
+      <div class="player">
+        <div class="prow"><button type="button" class="pbtn" id="aPlay">&#9654;</button><span class="mut" id="aTime">0:00 / 0:00</span></div>
+        <canvas id="wave"></canvas>
+      </div>
+      <div id="audEls" class="hidden"></div>
     </div>
-    <div class="vis hidden" id="visStage"></div>
-    <div class="zrow hidden" id="zoomBar"></div>
+
+    <div id="vidView" class="hidden">
+      <div class="seg" id="vSeg"></div><span id="vSingle" class="hidden"></span>
+      <div class="vbox" id="vBox"></div>
+      <div class="player">
+        <div class="prow" style="margin:0">
+          <button type="button" class="pbtn" id="vPlay">&#9654;</button>
+          <span class="mut" id="vTime" style="min-width:76px">0:00 / 0:00</span>
+          <div class="vscrub" id="vScrub"><div class="vfill" id="vFill"></div><div class="vthumb" id="vThumb"></div></div>
+        </div>
+      </div>
+    </div>
+
+    <div id="imgView" class="hidden">
+      <div class="seg" id="iSeg"></div>
+      <div class="vis" id="visStage"></div>
+      <div class="zrow" id="zoomBar"></div>
+    </div>
+
     <div class="votes" id="voteBar"></div>
   </div>
+
   <div class="card hidden" id="resCard">
     <h1 id="resHead" style="margin-bottom:6px"></h1>
     <p class="prompt" id="resSummary" style="margin-bottom:10px"></p>
@@ -62,138 +88,67 @@
     <button type="button" class="again" onclick="startSuite(curSuite)">Try Again</button>
   </div>
 </div>
+<script src="/static/media_player.js"></script>
 <script>
 (() => {
   const $ = id => document.getElementById(id);
-  let suites = [], curSuite = null, trials = [], idx = 0, activeKey = 'A', zoom = 1;
-  let audEls = {}, playing = false, rafId = 0;
+  const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const fmtT = s => !isFinite(s) || s < 0 ? '0:00' : `${Math.floor(s/60)}:${String(Math.floor(s%60)).padStart(2,'0')}`;
+  const segPick = (seg, btn) => { if (!seg) return; seg.querySelectorAll('button').forEach(b => b.classList.toggle('on', b === btn)); };
+  const withSlot = (url, slot) => url + (url.includes('?') ? '&' : '?') + 'slot=' + encodeURIComponent(slot);
+  const { AP, VP, apLoad, apUnload, apPlay, apPause, apSetActive, vpLoad, vpUnload, vpPlay, vpPause, vpSetActive } =
+    window.createOmniMediaPlayers({ $, esc, fmtB: () => '', fmtT, segPick, ICON_PLAY: '&#9654;', ICON_PAUSE: '&#10074;&#10074;', eagerCount: 3, loopOnEnd: true });
 
-  const fmt = s => !isFinite(s) || s < 0 ? '0:00' : `${Math.floor(s/60)}:${String(Math.floor(s%60)).padStart(2,'0')}`;
+  let suites = [], curSuite = null, trials = [], idx = 0, zoom = 1, imgKey = 'A';
   function binomP(k, n) {
     const comb = (n, r) => { let c = 1; for (let i = 0; i < r; i++) c = c * (n - i) / (i + 1); return c; };
     let p = 0; for (let i = k; i <= n; i++) p += comb(n, i) * Math.pow(0.5, n); return p;
   }
 
-  function tickBar() {
-    cancelAnimationFrame(rafId);
-    const el = audEls[activeKey];
-    if (!el) return;
-    const dur = isFinite(el.duration) && el.duration > 0 ? el.duration : 0;
-    const pos = el.currentTime || 0;
-    if (playing && !el.seeking) {
-      if (el.playbackRate !== 1) el.playbackRate = 1;
-      Object.entries(audEls).forEach(([k, a]) => {
-        if (k === activeKey || a.seeking) return;
-        const d = pos - (a.currentTime || 0);
-        if (Math.abs(d) > 0.25) { a.playbackRate = 1; try { a.currentTime = pos; } catch {} }
-        else if (Math.abs(d) > 0.010) a.playbackRate = Math.max(0.92, Math.min(1.08, 1 + d * 2.5));
-        else if (a.playbackRate !== 1) a.playbackRate = 1;
-        if (a.paused && !a.ended) a.play().catch(() => {});
-      });
-    }
-    $('barFill').style.width = dur > 0 ? `${Math.min(100, (pos / dur) * 100)}%` : '0%';
-    $('timeLbl').textContent = `${fmt(pos)} / ${fmt(dur)}`;
-    if (playing) rafId = requestAnimationFrame(tickBar);
+  function renderImg(k) {
+    imgKey = k;
+    const t = trials[idx];
+    $('iSeg').querySelectorAll('button').forEach(b => b.classList.toggle('on', b.dataset.k === k));
+    $('visStage').innerHTML = `<img src="${t.urls[k]}" style="transform:scale(${zoom})">`;
   }
 
-  function stopAudio() {
-    cancelAnimationFrame(rafId);
-    Object.values(audEls).forEach(el => { try { el.pause(); } catch {} });
-    playing = false; $('playBtn').innerHTML = '&#9654;'; tickBar();
-  }
-
-  function loadAudioSet(urls) {
-    stopAudio();
-    Object.values(audEls).forEach(el => { el.src = ''; });
-    audEls = {};
-    Object.entries(urls).forEach(([k, u]) => {
-      const a = new Audio(u);
-      a.preload = 'auto'; a.loop = true; a.muted = false; a.volume = (k === activeKey ? 1 : 0);
-      a.addEventListener('loadedmetadata', tickBar);
-      a.load();
-      audEls[k] = a;
-    });
-    tickBar();
-  }
-
-  function playKey(k, forcePlay = false) {
-    const prevEl = audEls[activeKey];
-    const tNow = prevEl ? (prevEl.currentTime || 0) : 0;
-    activeKey = k;
-    document.querySelectorAll('#switchBar button').forEach(b => b.classList.toggle('on', b.dataset.k === k));
-    const shouldPlay = playing || forcePlay;
-    // Keep all 3 <audio> elements unmuted & running in CoreAudio; toggle volume=1/0 on pointerdown (<2 ms switch, zero seek stutter!)
-    Object.entries(audEls).forEach(([key, el]) => {
-      el.muted = false;
-      el.volume = (key === k ? 1 : 0);
-      if (!playing && Math.abs((el.currentTime || 0) - tNow) > 0.05) { try { el.currentTime = tNow; } catch {} }
-      if (shouldPlay && el.paused) { el.play().catch(() => {}); }
-    });
-    if (shouldPlay) { playing = true; $('playBtn').innerHTML = '&#10074;&#10074;'; tickBar(); }
-  }
-
-  function renderVisual(k) {
-    activeKey = k;
-    document.querySelectorAll('#switchBar button').forEach(b => b.classList.toggle('on', b.dataset.k === k));
-    const t = trials[idx], u = t.urls[k];
-    if (t.modality === 'image') $('visStage').innerHTML = `<img src="${u}" style="transform:scale(${zoom})">`;
-    else {
-      const oldV = $('visStage').querySelector('video');
-      const ct = oldV ? oldV.currentTime : 0, wasP = oldV ? !oldV.paused : true;
-      $('visStage').innerHTML = `<video controls loop playsinline src="${u}"></video>`;
-      const nv = $('visStage').querySelector('video');
-      nv.addEventListener('loadedmetadata', () => { nv.currentTime = ct; if (wasP) nv.play().catch(()=>{}); }, { once: true });
-    }
-  }
-
-  async function showTrial() {
-    stopAudio();
-    const t = trials[idx], isAudio = t.modality === 'audio';
+  function showTrial() {
+    apUnload(); vpUnload();
+    const t = trials[idx];
     $('progPill').textContent = `${idx + 1} / ${trials.length}`;
     $('trialTitle').textContent = t.label;
     $('trialPrompt').textContent = t.mode === 'abx' ? 'Mystery matches either A or B. Which one?' : 'Which option is closer to Original?';
 
     const keys = t.mode === 'abx' ? ['A', 'B', 'X'] : ['Ref', 'S1', 'S2'];
     const labels = t.mode === 'abx' ? { A: 'A', B: 'B', X: 'Mystery' } : { Ref: 'Original', S1: 'Option 1', S2: 'Option 2' };
-    $('switchBar').innerHTML = keys.map(k => `<button type="button" class="sw" data-k="${k}">${labels[k]}</button>`).join('');
-    $('switchBar').querySelectorAll('button').forEach(b => {
-      b.addEventListener('pointerdown', e => { if (e.button) return; e.preventDefault(); isAudio ? playKey(b.dataset.k, true) : renderVisual(b.dataset.k); });
-      b.addEventListener('click', e => { if (!e.detail) { isAudio ? playKey(b.dataset.k, true) : renderVisual(b.dataset.k); } });
-    });
-
     $('voteBar').innerHTML = t.mode === 'abx'
       ? `<button type="button" data-v="A">Mystery is A</button><button type="button" data-v="B">Mystery is B</button>`
       : `<button type="button" data-v="S1">Option 1</button><button type="button" data-v="TIE">Identical</button><button type="button" data-v="S2">Option 2</button>`;
     $('voteBar').querySelectorAll('button').forEach(b => b.onclick = () => recordVote(b.dataset.v));
 
-    $('audRow').classList.toggle('hidden', !isAudio);
-    $('visStage').classList.toggle('hidden', isAudio);
-    $('zoomBar').classList.toggle('hidden', t.modality !== 'image');
-    if (isAudio) {
-      activeKey = keys[0];
-      document.querySelector(`#switchBar button[data-k="${activeKey}"]`).classList.add('on');
-      loadAudioSet(t.urls);
-    } else {
-      if (t.modality === 'image') {
-        Object.values(t.urls).forEach(u => { const im = new Image(); im.src = u; });
-        $('zoomBar').innerHTML = [1, 2, 4].map(z => `<button type="button" class="${z===zoom?'on':''}" data-z="${z}">${z}×</button>`).join('');
-        $('zoomBar').querySelectorAll('button').forEach(b => b.onclick = () => { zoom = Number(b.dataset.z); $('zoomBar').querySelectorAll('button').forEach(x => x.classList.toggle('on', Number(x.dataset.z)===zoom)); renderVisual(activeKey); });
-      }
-      renderVisual(keys[0]);
+    $('audView').classList.toggle('hidden', t.modality !== 'audio');
+    $('vidView').classList.toggle('hidden', t.modality !== 'video');
+    $('imgView').classList.toggle('hidden', t.modality !== 'image');
+
+    const tracks = keys.map(k => ({ label: labels[k], url: withSlot(t.urls[k], k) }));
+    if (t.modality === 'audio') apLoad(tracks);
+    else if (t.modality === 'video') vpLoad(tracks);
+    else {
+      Object.values(t.urls).forEach(u => { const im = new Image(); im.src = u; });
+      $('iSeg').innerHTML = keys.map((k, i) => `<button type="button" data-k="${k}" class="${i===0?'on':''}">${labels[k]}</button>`).join('');
+      $('iSeg').querySelectorAll('button').forEach(b => b.addEventListener('pointerdown', e => { if (!e.button) { e.preventDefault(); renderImg(b.dataset.k); } }));
+      $('zoomBar').innerHTML = [1, 2, 4].map(z => `<button type="button" class="${z===zoom?'on':''}" data-z="${z}">${z}×</button>`).join('');
+      $('zoomBar').querySelectorAll('button').forEach(b => b.onclick = () => {
+        zoom = Number(b.dataset.z);
+        $('zoomBar').querySelectorAll('button').forEach(x => x.classList.toggle('on', Number(x.dataset.z) === zoom));
+        renderImg(imgKey);
+      });
+      renderImg(keys[0]);
     }
   }
 
-  $('playBtn').onclick = () => playing ? stopAudio() : playKey(activeKey, true);
-  $('seekBar').onclick = e => {
-    const el = audEls[activeKey]; if (!el || !isFinite(el.duration) || el.duration <= 0) return;
-    const rect = e.currentTarget.getBoundingClientRect();
-    const tSeek = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width)) * el.duration;
-    Object.values(audEls).forEach(a => { try { a.currentTime = tSeek; } catch {} });
-    tickBar();
-  };
-
   async function recordVote(choice) {
-    stopAudio(); trials[idx].choice = choice; idx++;
+    apUnload(); vpUnload(); trials[idx].choice = choice; idx++;
     if (idx < trials.length) return showTrial();
     $('trialCard').classList.add('hidden'); $('resCard').classList.remove('hidden');
     let wins = 0, dec = 0;
@@ -221,8 +176,15 @@
   window.addEventListener('keydown', e => {
     if ($('trialCard').classList.contains('hidden')) return;
     const t = trials[idx], keys = t.mode === 'abx' ? ['A', 'B', 'X'] : ['Ref', 'S1', 'S2'];
-    if (e.key === '1' || e.key === '2' || e.key === '3') { const k = keys[Number(e.key) - 1]; t.modality === 'audio' ? playKey(k, true) : renderVisual(k); }
-    else if (e.key === ' ' && t.modality === 'audio') { e.preventDefault(); playing ? stopAudio() : playKey(activeKey, true); }
+    if (e.key === '1' || e.key === '2' || e.key === '3') {
+      const i = Number(e.key) - 1;
+      if (t.modality === 'audio') apSetActive(i);
+      else if (t.modality === 'video') vpSetActive(i);
+      else renderImg(keys[i]);
+    } else if (e.key === ' ') {
+      if (t.modality === 'audio') { e.preventDefault(); AP.playing ? apPause() : apPlay(); }
+      else if (t.modality === 'video') { e.preventDefault(); VP.playing ? vpPause() : vpPlay(); }
+    }
   });
 
   window.startSuite = function(suite) {

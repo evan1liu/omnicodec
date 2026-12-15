@@ -984,6 +984,11 @@ def dev_blind_eval_page() -> HTMLResponse:
     return HTMLResponse(p.read_text(encoding="utf-8"), headers={"Cache-Control": "no-store"})
 
 
+@dev_app.get("/static/media_player.js")
+def dev_media_player_js() -> FileResponse:
+    return FileResponse(STATIC_DIR / "media_player.js", media_type="application/javascript", headers={"Cache-Control": "no-store"})
+
+
 @dev_app.get("/api/eval/suites")
 def dev_blind_eval_suites() -> JSONResponse:
     mp = EVAL_SUITES_DIR / "manifest.json"
