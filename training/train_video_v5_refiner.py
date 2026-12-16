@@ -205,6 +205,7 @@ def main() -> None:
     ap.add_argument("--cvvdp-weight", type=float, default=0.45)
     ap.add_argument("--init-ckpt", type=Path, default=None)
     ap.add_argument("--out-ckpt", type=Path, default=OUT_CKPT)
+    ap.add_argument("--non-recursive", action="store_true")
     args = ap.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -224,7 +225,16 @@ def main() -> None:
     dl = DataLoader(ds, batch_size=args.batch_size, shuffle=True, num_workers=4, pin_memory=True, drop_last=True)
 
     dcvc = _load_frozen_dcvc(device)
-    cfg = {"base_ch": 96}
+    img_kf = None
+    kf_ckpt = Path("/content/omnicodec/models/omni_image_v4_dcvc.pt")
+    if args.non_recursive and kf_ckpt.exists():
+        from omnicodec.neural.image_dcvc_uf import OmniImageV4Codec
+
+        img_kf = OmniImageV4Codec.from_checkpoint(kf_ckpt, device=device, load_encoder_vlm=False).eval()
+        for p in img_kf.parameters():
+            p.requires_grad_(False)
+        print(f">>> Realistic compressed-keyframe training ENABLED via {kf_ckpt.name}", flush=True)
+    cfg = {"base_ch": 96, "non_recursive": bool(args.non_recursive)}
     refiner = TemporalStaticLockRefinerV5(**cfg).to(device)
     out_ckpt = args.out_ckpt
     start_ep, best_l = 0, 1e9
@@ -258,9 +268,14 @@ def main() -> None:
         t0, acc = time.perf_counter(), {"tot": 0.0, "boil": 0.0, "halo": 0.0, "lp": 0.0, "cv": 0.0, "n": 0}
         for step, seq in enumerate(dl):
             seq = seq.to(device, non_blocking=True)
-            kf, orig_p = seq[:, 0], [seq[:, i] for i in range(1, 1 + HT_FRAME_DELAY)]
+            kf_orig, orig_p = seq[:, 0], [seq[:, i] for i in range(1, 1 + HT_FRAME_DELAY)]
             qp = random.randint(14, 46)
             with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                if img_kf is not None:
+                    kf_qp = torch.full((kf_orig.shape[0],), random.randint(36, 56), device=device, dtype=torch.long)
+                    kf = img_kf.forward_train(kf_orig, qp=kf_qp)["x_hat"].float().clamp(0.0, 1.0)
+                else:
+                    kf = kf_orig
                 dcvc.set_keyframe_rgb(kf)
                 dec_out = dcvc.forward_chunk_train(orig_p, qp=qp, reset_feature_memory=False)
             dec_p = [f.float().clamp(0.0, 1.0) for f in dec_out["x_hat_rgb"]]
@@ -268,7 +283,7 @@ def main() -> None:
             opt.zero_grad(set_to_none=True)
             with torch.amp.autocast("cuda", dtype=torch.bfloat16):
                 enh_p = refiner.refine_sequence(dec_p, kf, qp_norm=qp / 63.0, use_static_lock=(step % 8 != 0))
-                out = loss_fn([f.float() for f in enh_p], [f.float() for f in orig_p], kf.float())
+                out = loss_fn([f.float() for f in enh_p], [f.float() for f in orig_p], kf_orig.float())
                 loss = out["total"]
             if not torch.isfinite(loss):
                 continue

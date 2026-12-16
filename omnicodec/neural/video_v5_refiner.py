@@ -34,9 +34,10 @@ class _ConvNeXt2d(nn.Module):
 class TemporalStaticLockRefinerV5(nn.Module):
     """Lightweight (~4.5M param, >150 FPS 1080p) temporal anti-ringing + static-lock refiner."""
 
-    def __init__(self, base_ch: int = 48) -> None:
+    def __init__(self, base_ch: int = 48, non_recursive: bool = False) -> None:
         super().__init__()
-        # Input: [x_dec_t(3), x_prev_enh(3), diff_dec(3), edge_t(1), qp_norm(1)] = 11 ch
+        self.non_recursive = bool(non_recursive)
+        # Input: [x_dec_t(3), x_ref_prev(3), diff_dec(3), edge_t(1), qp_norm(1)] = 11 ch
         self.stem = nn.Conv2d(11, base_ch, kernel_size=3, padding=1)
         self.enc1 = _ConvNeXt2d(base_ch)
         self.down1 = nn.Conv2d(base_ch, base_ch * 2, kernel_size=3, stride=2, padding=1)
@@ -65,14 +66,26 @@ class TemporalStaticLockRefinerV5(nn.Module):
         return torch.sqrt(gx * gx + gy * gy + 1e-6)
 
     @staticmethod
-    def _static_prior(x_dec_t: torch.Tensor, x_dec_prev: torch.Tensor) -> torch.Tensor:
-        """Hard physical motion prior in (0, 1]: ~1 on static pixels, ->0 on motion/scene cuts."""
-        diff = (x_dec_t - x_dec_prev).abs().amax(dim=1, keepdim=True)
+    def _static_prior(
+        x_dec_t: torch.Tensor,
+        x_dec_prev: torch.Tensor,
+        x_cur_enh: torch.Tensor,
+        x_prev_enh: torch.Tensor,
+        tau: float = 0.010,
+    ) -> torch.Tensor:
+        """Hard physical motion prior in (0, 1]: ~1 on static pixels, ->0 on motion, slow pan drift, or cuts.
+
+        Bounds BOTH single-frame motion (`|x_dec_t - x_dec_prev|`) AND cumulative drift against the
+        locked buffer (`|x_cur_enh - x_prev_enh|`) so slow pans/fades NEVER lag or ghost over 48-1000+ frames!
+        """
+        diff_step = (x_dec_t - x_dec_prev).abs().amax(dim=1, keepdim=True)
+        diff_cum = (x_cur_enh - x_prev_enh).abs().amax(dim=1, keepdim=True)
+        diff = torch.maximum(diff_step, diff_cum)
         # Smooth 3x3 max-pool so moving edges never ghost
         diff_s = F.max_pool2d(F.pad(diff, (1, 1, 1, 1), mode="replicate"), 3, stride=1)
         # Also detect global scene cut (>0.08 mean diff -> lock=0 everywhere)
         cut_gate = (diff.mean(dim=(1, 2, 3), keepdim=True) < 0.08).float()
-        return torch.exp(-diff_s / 0.018) * cut_gate
+        return torch.exp(-diff_s / tau) * cut_gate
 
     def forward_frame(
         self,
@@ -100,7 +113,8 @@ class TemporalStaticLockRefinerV5(nn.Module):
             qp_map = qp_norm.view(b, 1, 1, 1).expand(b, 1, hp, wp).to(x_dec_t.dtype)
 
         edge = self._edge_map(x_dec_t_p)
-        inp = torch.cat([x_dec_t_p, x_prev_enh_p, x_dec_t_p - x_dec_prev_p, edge, qp_map], dim=1)
+        prev_in = x_dec_prev_p if self.non_recursive else x_prev_enh_p
+        inp = torch.cat([x_dec_t_p, prev_in, x_dec_t_p - x_dec_prev_p, edge, qp_map], dim=1)
 
         h1 = self.enc1(self.stem(inp))
         h2 = self.enc2(self.down1(h1))
@@ -111,8 +125,9 @@ class TemporalStaticLockRefinerV5(nn.Module):
         res = 0.20 * torch.tanh(self.res_head(u1))
         spatial_enh = (x_dec_t_p + res).clamp(0.0, 1.0)
         if use_static_lock:
-            prior = self._static_prior(x_dec_t_p, x_dec_prev_p)
-            alpha = torch.sigmoid(self.gate_head(u1)) * prior * 0.92
+            prior = self._static_prior(x_dec_t_p, x_dec_prev_p, spatial_enh, x_prev_enh_p, tau=0.010 if self.non_recursive else 0.014)
+            cap = 0.65 if self.non_recursive else 0.92
+            alpha = torch.sigmoid(self.gate_head(u1)) * prior * cap
             out = alpha * x_prev_enh_p + (1.0 - alpha) * spatial_enh
         else:
             out = spatial_enh
