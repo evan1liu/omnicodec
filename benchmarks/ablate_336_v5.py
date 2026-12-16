@@ -70,13 +70,8 @@ def run_audio_ablation(device: torch.device, prior_ckpt: Path, flow_ckpt: Path) 
         prior_ckpt=prior_ckpt if prior_ckpt.exists() else None,
         flow_ckpt=flow_ckpt if flow_ckpt.exists() else None,
     )
-    clips = [
-        ("01_human_speech", Path("/workspace/sci_bench_336/artifacts/audio/01_human_speech_orig.wav")),
-        ("02_piano_music", Path("/workspace/sci_bench_336/artifacts/audio/02_piano_music_orig.wav")),
-        ("06_music_orchestra", Path("/workspace/sci_bench_336/artifacts/audio/06_music_orchestra_orig.wav")),
-        ("orig_0_12s", Path("/workspace/sci_bench_336/artifacts/audio/orig_0_12s_orig.wav")),
-        ("orig_worst", Path("/workspace/sci_bench_336/artifacts/audio/orig_worst_orig.wav")),
-    ]
+    audio_dir = Path("/workspace/sci_bench_336/artifacts/audio")
+    clips = [(p.stem.replace("_orig", ""), p) for p in sorted(audio_dir.glob("*_orig.wav"))][:8]
     # Controlled ON/OFF ablation ladder (Method 1 unseen judge + Method 2 bitrate savings!)
     configs = [
         ("A0_fixed_raw_q55", 55, False, False, False, False),
@@ -277,9 +272,9 @@ def run_video_ablation(device: torch.device, dcvc_ckpt: Path, refiner_ckpt: Path
                 report[mp4.name][tag] = {"passed": ev["passed"], "fails": ev["fails"], "unseen_topiq_pipal": round(topiq_v, 4), "metrics": ev["metrics"]}
                 m = ev["metrics"]
                 print(
-                    f"  {tag:26s} | kbps={m.get('kbps',0):6.1f} | TOPIQ={topiq_v:.3f} PSNR={m.get('psnr_mean_db',0):5.2f} "
-                    f"txt={m.get('text_edge_ret_mean',0):.3f} ring={m.get('mosquito_ringing_mean',0):4.1f} "
-                    f"boil={m.get('static_bg_boil',0):.3f} flk={m.get('exposure_flicker',0):.3f} | fails={ev['fails']}",
+                    f"  {tag:26s} | kbps={m.get('total_kbps',0):6.1f} | TOPIQ={topiq_v:.3f} PSNR={m.get('psnr_mean',0):5.2f} "
+                    f"txt={m.get('text_edge_ret_mean',0):.3f} ring={m.get('mosquito_ringing_max',0):4.1f} "
+                    f"boil={m.get('static_bg_boil_255',0):.3f} flk={m.get('exposure_flicker_max_255',0):.3f} | fails={ev['fails']}",
                     flush=True,
                 )
                 if qp == 22 and mode in ("raw", "full"):
