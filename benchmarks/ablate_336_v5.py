@@ -202,12 +202,15 @@ def run_image_ablation(device: torch.device, base_bundle: Path, refiner_ckpt: Pa
 
 
 def run_video_ablation(device: torch.device, dcvc_ckpt: Path, refiner_ckpt: Path) -> dict[str, Any]:
+    from PIL import Image
+    from omnicodec.neural.image_dcvc_uf import OmniImageV4Codec
     from omnicodec.neural.video_dcvc_uf import HT_FRAME_DELAY, OmniVideoDCVCUF
     from omnicodec.neural.video_v5_refiner import TemporalStaticLockRefinerV5
 
     out_dir = OUT_ROOT / "video"
     out_dir.mkdir(parents=True, exist_ok=True)
     topiq = _init_unseen_image_judge(device)
+    img_kf = OmniImageV4Codec.from_checkpoint("/content/omnicodec/models/omni_image_v4_dcvc.pt", device=device, load_encoder_vlm=False).eval()
     dcvc = OmniVideoDCVCUF(model_structure="htl").to(device).eval()
     dcvc.load_state_dict(torch.load(dcvc_ckpt, map_location="cpu", weights_only=False).get("state_dict", {}), strict=False)
     ck = torch.load(refiner_ckpt, map_location="cpu", weights_only=False)
@@ -231,9 +234,15 @@ def run_video_ablation(device: torch.device, dcvc_ckpt: Path, refiner_ckpt: Path
         report[mp4.name] = {}
         print(f"\n=== VIDEO ABLATION: {mp4.name} ({len(frs)} frames) ===", flush=True)
         for qp in (22, 32):
-            dcvc.set_keyframe_rgb(torch.from_numpy(frs[0].astype(np.float32) / 255.0).permute(2, 0, 1).unsqueeze(0).to(device))
-            tot_bytes, blobs = 0, []
-            t_enc = t_dec = 0.0
+            t0_kf = time.perf_counter()
+            kf_blob, _ = img_kf.compress_pil(Image.fromarray(frs[0]), quality=55)
+            t_enc = time.perf_counter() - t0_kf
+            t1_kf = time.perf_counter()
+            kf_u8 = np.asarray(img_kf.decompress_pil(kf_blob), dtype=np.uint8)
+            t_dec = time.perf_counter() - t1_kf
+            kf_t = torch.from_numpy(kf_u8.astype(np.float32) / 255.0).permute(2, 0, 1).unsqueeze(0).to(device)
+            dcvc.set_keyframe_rgb(kf_t)
+            tot_bytes, blobs = len(kf_blob), []
             for ci in range((len(frs) - 1) // HT_FRAME_DELAY):
                 c0 = 1 + ci * HT_FRAME_DELAY
                 ch = [torch.from_numpy(f.astype(np.float32) / 255.0).permute(2, 0, 1).unsqueeze(0).to(device) for f in frs[c0 : c0 + HT_FRAME_DELAY]]
@@ -243,14 +252,13 @@ def run_video_ablation(device: torch.device, dcvc_ckpt: Path, refiner_ckpt: Path
                 tot_bytes += len(blob)
                 blobs.append(blob)
             # True 2-pass ctx separation: reset keyframe ctx before decoding all encoded blobs
-            dcvc.set_keyframe_rgb(torch.from_numpy(frs[0].astype(np.float32) / 255.0).permute(2, 0, 1).unsqueeze(0).to(device))
+            dcvc.set_keyframe_rgb(kf_t)
             dec_tensors = []
             for blob in blobs:
                 t1 = time.perf_counter()
                 out_ch = dcvc.decompress_chunk(blob, reset_feature_memory=False)
                 t_dec += time.perf_counter() - t1
                 dec_tensors.extend([x.clamp(0, 1) for x in out_ch])
-            kf_t = torch.from_numpy(frs[0].astype(np.float32) / 255.0).permute(2, 0, 1).unsqueeze(0).to(device)
             orig_u8 = np.stack(frs[: 1 + len(dec_tensors)], axis=0)
             for tag, mode in [(f"V0_dcvc_qp{qp}", "raw"), (f"V1_refiner_lockOFF_qp{qp}", "nolock"), (f"V2_full_V5_lockON_qp{qp}", "full")]:
                 t2 = time.perf_counter()
@@ -260,7 +268,7 @@ def run_video_ablation(device: torch.device, dcvc_ckpt: Path, refiner_ckpt: Path
                     else:
                         seq_t = refiner.refine_sequence(dec_tensors, kf_t, qp_norm=qp / 63.0, use_static_lock=(mode == "full"))
                 ref_s = time.perf_counter() - t2
-                rec_u8 = np.stack([frs[0]] + [(x[0].permute(1, 2, 0).cpu().numpy() * 255.0).round().clip(0, 255).astype(np.uint8) for x in seq_t], axis=0)
+                rec_u8 = np.stack([kf_u8] + [(x[0].permute(1, 2, 0).cpu().numpy() * 255.0).round().clip(0, 255).astype(np.uint8) for x in seq_t], axis=0)
                 ev = score_video_100plus(orig_u8, rec_u8, fps=fps, compressed_bytes=tot_bytes, enc_ms=t_enc * 1000, dec_ms=(t_dec + ref_s) * 1000)
                 topiq_v = 0.0
                 if topiq is not None:
