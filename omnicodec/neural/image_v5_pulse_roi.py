@@ -109,12 +109,18 @@ def pad_to_64(img: torch.Tensor) -> tuple[torch.Tensor, int, int]:
 
 
 class OmniImageV5PulseROI(nn.Module):
-    """MIT PULSE-L Perceptual wrapped with SpatialROIGainNet for adaptive ROI quantization."""
+    """Frozen bit-exact MIT PULSE-L Perceptual wrapped with optional zero-bit `OmniImageRefinerV5`."""
 
-    def __init__(self, pulse_model: nn.Module, roi_net: SpatialROIGainNet | None = None) -> None:
+    def __init__(
+        self,
+        pulse_model: nn.Module,
+        roi_net: SpatialROIGainNet | None = None,
+        refiner: nn.Module | None = None,
+    ) -> None:
         super().__init__()
         self.pulse = pulse_model
         self.roi_net = roi_net if roi_net is not None else SpatialROIGainNet()
+        self.refiner = refiner
 
     def forward_train(
         self, img01: torch.Tensor, qp: torch.Tensor | int, use_roi: bool = True
@@ -134,7 +140,7 @@ class OmniImageV5PulseROI(nn.Module):
         return rec, codec_res, g_map
 
     @torch.no_grad()
-    def compress_rgb_u8(self, rgb_u8: np.ndarray, qp: int = 1, use_roi: bool = True) -> tuple[bytes, dict[str, Any]]:
+    def compress_rgb_u8(self, rgb_u8: np.ndarray, qp: int = 1, use_roi: bool = False) -> tuple[bytes, dict[str, Any]]:
         """Encode uint8 `[H, W, 3]` RGB image -> `.omni` V5 image payload."""
         self.eval()
         dev = next(self.pulse.parameters()).device
@@ -168,8 +174,8 @@ class OmniImageV5PulseROI(nn.Module):
         return payload, {"bpp": len(payload) * 8.0 / (orig_h * orig_w), "roi_bytes": len(roi_blob), "used_roi": use_roi}
 
     @torch.no_grad()
-    def decompress_rgb_u8(self, payload: bytes) -> np.ndarray:
-        """Decode `.omni` V5 payload -> uint8 `[H, W, 3]` RGB image (0ms semantic overhead)."""
+    def decompress_rgb_u8(self, payload: bytes, *, use_refiner: bool = True, y_scale: float | None = None) -> np.ndarray:
+        """Decode `.omni` V5 payload -> uint8 `[H, W, 3]` RGB image (+ optional ~4 ms band-separated refiner)."""
         self.eval()
         dev = next(self.pulse.parameters()).device
         magic, flags, qp, orig_h, orig_w, cz, zh, zw, cy, yh, yw, r_len, s_len = struct.unpack("<4sBBHHHHHHHHII", payload[:30])
@@ -183,6 +189,9 @@ class OmniImageV5PulseROI(nn.Module):
             idx = self.roi_net.unpack_indices(roi_blob, yh, yw)
             g = self.roi_net.levels[torch.from_numpy(idx.astype(np.int64)).to(dev)].view(1, 1, yh, yw)
             y_hat = y_hat / g.clamp(min=0.5)
-        rec = self.pulse.decode(y_hat, qp=int(qp))[0, :, :orig_h, :orig_w]
-        u8 = ((rec.float().clamp(-1.0, 1.0) + 1.0) * 127.5).round().clamp(0, 255).byte()
+        rec = self.pulse.decode(y_hat, qp=int(qp))[:, :, :orig_h, :orig_w]
+        rec01 = ((rec.float().clamp(-1.0, 1.0) + 1.0) * 0.5).clamp(0.0, 1.0)
+        if use_refiner and self.refiner is not None:
+            rec01 = self.refiner(rec01, qp_norm=float(qp) / 7.0, y_scale=y_scale).clamp(0.0, 1.0)
+        u8 = (rec01[0] * 255.0).round().clamp(0, 255).byte()
         return u8.permute(1, 2, 0).cpu().numpy()

@@ -12,12 +12,34 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import random
 import time
 from pathlib import Path
 
 import lpips
+import numpy as np
 import torch
+
+
+def _sync_hf_checkpoint(path: Path, repo_id: str = "evan1liu/omnicodec-weights") -> None:
+    """Non-fatal HF Hub backup so a Colab VM disconnect NEVER loses trained weights."""
+    try:
+        tok = os.environ.get("HF_TOKEN") or (Path.home() / ".cache/huggingface/token").read_text().strip()
+        if not tok or not path.exists():
+            return
+        from huggingface_hub import HfApi
+
+        HfApi(token=tok).upload_file(
+            path_or_fileobj=str(path),
+            path_in_repo=path.name,
+            repo_id=repo_id,
+            repo_type="model",
+            commit_message=f"Auto-backup {path.name}",
+        )
+        print(f"    >>> Backed up {path.name} ({path.stat().st_size/1e6:.1f} MB) -> HF {repo_id}", flush=True)
+    except Exception as exc:
+        print(f"    >>> HF backup skipped ({exc})", flush=True)
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
@@ -115,6 +137,59 @@ def _load_frozen_dcvc(device: torch.device) -> OmniVideoDCVCUF:
     return model
 
 
+@torch.no_grad()
+def _eval_video_val(
+    dcvc: OmniVideoDCVCUF,
+    refiner: TemporalStaticLockRefinerV5,
+    val_seqs: list[torch.Tensor],
+    topiq,
+    device: torch.device,
+) -> dict[str, float]:
+    """Held-out unseen TOPIQ-FR-PIPAL + PSNR + static_bg_boil check during training."""
+    if not val_seqs:
+        return {}
+    refiner.eval()
+    btq, etq, bpsnr, epsnr, bboil, eboil = [], [], [], [], [], []
+    for seq in val_seqs:
+        seq = seq.unsqueeze(0).to(device)
+        kf, orig_p = seq[:, 0], [seq[:, i] for i in range(1, 1 + HT_FRAME_DELAY)]
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            dcvc.set_keyframe_rgb(kf)
+            dec_out = dcvc.forward_chunk_train(orig_p, qp=28, reset_feature_memory=False)
+            dec_p = [f.float().clamp(0.0, 1.0) for f in dec_out["x_hat_rgb"]]
+            enh_p = refiner.refine_sequence(dec_p, kf, qp_norm=28.0 / 63.0, use_static_lock=True)
+        prev_o, prev_d, prev_e = kf, kf, kf
+        for idx, (o, d, e) in enumerate(zip(orig_p, dec_p, enh_p)):
+            e = e.float().clamp(0.0, 1.0)
+            bpsnr.append(float(-10.0 * torch.log10(((d - o) ** 2).mean().clamp(min=1e-10)).item()))
+            epsnr.append(float(-10.0 * torch.log10(((e - o) ** 2).mean().clamp(min=1e-10)).item()))
+            sm = ((o - prev_o).abs().amax(dim=1, keepdim=True) < 0.012).float()
+            if float(sm.mean().item()) > 0.05:
+                bboil.append(float(((d - prev_d).abs() * sm).sum().item() / sm.sum().clamp(min=1.0).item()))
+                eboil.append(float(((e - prev_e).abs() * sm).sum().item() / sm.sum().clamp(min=1.0).item()))
+            if topiq is not None and idx in (1, 4, 7):
+                btq.append(float(topiq(d, o).item()))
+                etq.append(float(topiq(e, o).item()))
+            prev_o, prev_d, prev_e = o, d, e
+    res = {
+        "base_topiq": float(np.mean(btq)) if btq else 0.0,
+        "enh_topiq": float(np.mean(etq)) if etq else 0.0,
+        "base_psnr": float(np.mean(bpsnr)),
+        "enh_psnr": float(np.mean(epsnr)),
+        "base_boil": float(np.mean(bboil)) if bboil else 0.0,
+        "enh_boil": float(np.mean(eboil)) if eboil else 0.0,
+    }
+    print(
+        f"    [HeldOut Video Val qp=28] DCVC-UF TOPIQ={res['base_topiq']:.4f} PSNR={res['base_psnr']:.2f} boil={res['base_boil']:.4f} | "
+        f"V5Refiner TOPIQ={res['enh_topiq']:.4f} ({res['enh_topiq']-res['base_topiq']:+.4f}) "
+        f"PSNR={res['enh_psnr']:.2f} ({res['enh_psnr']-res['base_psnr']:+.2f}) "
+        f"boil={res['enh_boil']:.4f} ({res['enh_boil']-res['base_boil']:+.4f})",
+        flush=True,
+    )
+    refiner.train()
+    return res
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--epochs", type=int, default=30)
@@ -132,7 +207,12 @@ def main() -> None:
     clips = list(clips_7f) + list(clips_3f)
     if not clips:
         raise RuntimeError("No cached open-world video clips returned by prepare_video_corpus()")
-    ds = EverydayVideo9FrameDataset(clips, crop_size=args.crop, epoch_size=args.epoch_size)
+    # Hold out deterministic 12-clip validation slice (never trained on) for unseen TOPIQ/boil check
+    val_clips = clips[-12:] if len(clips) > 64 else []
+    train_clips = clips[:-12] if val_clips else clips
+    ds = EverydayVideo9FrameDataset(train_clips, crop_size=args.crop, epoch_size=args.epoch_size)
+    val_ds = EverydayVideo9FrameDataset(val_clips, crop_size=args.crop, epoch_size=len(val_clips)) if val_clips else None
+    val_seqs = [val_ds[i] for i in range(min(8, len(val_ds)))] if val_ds is not None else []
     dl = DataLoader(ds, batch_size=args.batch_size, shuffle=True, num_workers=4, pin_memory=True, drop_last=True)
 
     dcvc = _load_frozen_dcvc(device)
@@ -145,6 +225,13 @@ def main() -> None:
         start_ep, best_l = int(ck.get("epoch", 0)), float(ck.get("best_loss", 1e9))
 
     loss_fn = ForensicVideoLoss(device)
+    topiq = None
+    try:
+        import pyiqa
+
+        topiq = pyiqa.create_metric("topiq_fr-pipal", device=device).eval()
+    except Exception:
+        pass
     opt = torch.optim.AdamW(refiner.parameters(), lr=3e-4, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, args.epochs - start_ep), eta_min=1e-5)
     guard = BudgetGuard(max_hours=args.max_hours, name="video_v5_refiner")
@@ -192,14 +279,17 @@ def main() -> None:
         n = max(acc["n"], 1)
         al = acc["tot"] / n
         print(f"  [VidV5 Ep {ep:02d}/{args.epochs}] loss={al:.4f} boil={acc['boil']/n:.5f} halo={acc['halo']/n:.5f} LP={acc['lp']/n:.4f} cv={acc['cv']/n:.4f} | {time.perf_counter()-t0:.1f}s", flush=True)
-        STATUS_JSON.write_text(json.dumps({"epoch": ep, "total_epochs": args.epochs, "loss": al, "boil": acc["boil"] / n, "halo": acc["halo"] / n, "lp": acc["lp"] / n, "cv": acc["cv"] / n, "ts": time.time()}))
+        val_m = _eval_video_val(dcvc, refiner, val_seqs, topiq, device) if (ep == 1 or ep % 3 == 0 or ep == args.epochs) else {}
+        STATUS_JSON.write_text(json.dumps({"epoch": ep, "total_epochs": args.epochs, "loss": al, "boil": acc["boil"] / n, "halo": acc["halo"] / n, "lp": acc["lp"] / n, "cv": acc["cv"] / n, "val": val_m, "ts": time.time()}))
         if al < best_l or ep % 2 == 0 or ep == args.epochs:
             is_best = al < best_l
             best_l = min(best_l, al)
-            payload = {"cfg": cfg, "state_dict": refiner.state_dict(), "epoch": ep, "best_loss": best_l}
+            payload = {"cfg": cfg, "state_dict": refiner.state_dict(), "epoch": ep, "best_loss": best_l, "val": val_m}
             torch.save(payload, OUT_CKPT)
             if is_best:
                 torch.save(payload, OUT_CKPT.with_suffix(".best.pt"))
+            if is_best or ep % 5 == 0 or ep == args.epochs:
+                _sync_hf_checkpoint(OUT_CKPT)
     print(">>> OmniVideo-V5 REFINER TRAINING COMPLETE!", flush=True)
 
 

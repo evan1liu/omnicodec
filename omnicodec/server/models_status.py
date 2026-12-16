@@ -78,16 +78,18 @@ def build_models_status() -> dict[str, Any]:
     audio_data, audio_target = "SongEval & MusicEval human ratings + MUSDB18HQ, Jamendo, Speech & SFX", "116/116 forensic PASS · 6–12 kbps stereo (8×–16× smaller than M4A/Opus)"
     video_data, video_target = "15,000+ clips (phone, screen recordings, action) + 30fps ColorVideoVDP", "110/110 forensic PASS · 2.5×–5× smaller than H.265/AV1"
 
+    img_v5_ref = mdir / "omni_image_v5_refiner.pt"
     img_v5_p = mdir / "omni_image_v5_pulse" / "model.pt"
     img_v4 = _ckpt_meta(mdir / "omni_image_v4_dcvc.pt", default_mb=170.0)
-    if img_v5_p.exists():
-        sz = round(img_v5_p.stat().st_size / (1024 * 1024), 1)
+    if img_v5_ref.exists() or img_v5_p.exists():
+        p_use = img_v5_ref if img_v5_ref.exists() else img_v5_p
+        sz = round(p_use.stat().st_size / (1024 * 1024), 1)
         img_active = {
-            "name": "OmniImage-V5 (ROI-PULSE)", "serving_now": "OmniImage-V5 · MIT PULSE-L + Human-Gaze Spatial ROI",
-            "status_badge": _badge(("V5-IMG", "V4-IMG")), "active_summary": "MIT PULSE-L Perceptual + 145K SpatialROIGainNet (DeepGazeIIE/ColorVideoVDP bit allocation, 0ms decode overhead).",
-            "current_size": f"{sz} MB", "final_size": "~28 MB viewer", "training_data": image_data,
-            "current_score": "0.08–0.19 bpp · 15–25 ms decode", "eventual_target": image_target,
-            "updated_sec_ago": max(0, int(now - img_v5_p.stat().st_mtime)), "is_custom": True,
+            "name": "OmniImage-V5 (Band-Separated PULSE-L)", "serving_now": "OmniImage-V5 · Frozen MIT PULSE-L + Band-Separated Human-JND Refiner",
+            "status_badge": _badge(("V5-IMG", "V4-IMG")), "active_summary": "Frozen bit-exact MIT PULSE-L + ~4 ms band-separated chroma & smooth-sky refiner (DeepGazeIII + ColorVideoVDP).",
+            "current_size": f"{sz} MB refiner", "final_size": "~28 MB viewer", "training_data": image_data,
+            "current_score": "0.09–0.19 bpp · 15–25 ms decode", "eventual_target": image_target,
+            "updated_sec_ago": max(0, int(now - p_use.stat().st_mtime)), "is_custom": True,
         }
     elif img_v4:
         m = img_v4["metrics"]

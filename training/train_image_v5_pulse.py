@@ -14,10 +14,31 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import time
 from pathlib import Path
 
 import lpips
+
+
+def _sync_hf_checkpoint(path: Path, repo_id: str = "evan1liu/omnicodec-weights") -> None:
+    """Non-fatal HF Hub backup so a Colab VM disconnect NEVER loses trained weights."""
+    try:
+        tok = os.environ.get("HF_TOKEN") or (Path.home() / ".cache/huggingface/token").read_text().strip()
+        if not tok or not path.exists():
+            return
+        from huggingface_hub import HfApi
+
+        HfApi(token=tok).upload_file(
+            path_or_fileobj=str(path),
+            path_in_repo=path.name,
+            repo_id=repo_id,
+            repo_type="model",
+            commit_message=f"Auto-backup {path.name}",
+        )
+        print(f"    >>> Backed up {path.name} ({path.stat().st_size/1e6:.1f} MB) -> HF {repo_id}", flush=True)
+    except Exception as exc:
+        print(f"    >>> HF backup skipped ({exc})", flush=True)
 import numpy as np
 import torch
 import torch.nn as nn
@@ -192,7 +213,7 @@ def main() -> None:
     for p in pulse.parameters():
         p.requires_grad_(False)
 
-    cfg = {"base_ch": 64}
+    cfg = {"base_ch": 64, "y_scale": 1.0}
     refiner = OmniImageRefinerV5(**cfg).to(device)
     start_ep, best_tq = 0, -1.0
     if not args.fresh and OUT_CKPT.exists():
@@ -268,6 +289,8 @@ def main() -> None:
             torch.save(payload, OUT_CKPT)
             if is_best:
                 torch.save(payload, OUT_CKPT.with_suffix(".best.pt"))
+            if is_best or ep == args.epochs:
+                _sync_hf_checkpoint(OUT_CKPT)
     print(">>> OmniImageRefinerV5 TRAINING COMPLETE!", flush=True)
 
 

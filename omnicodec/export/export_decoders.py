@@ -48,7 +48,7 @@ from omnicodec.neural.image_dcvc_uf import (
     find_dcvc_intra_base_checkpoint,
     find_omni_image_v4_checkpoint,
 )
-from omnicodec.neural.image_v5_pulse_roi import SpatialROIGainNet
+from omnicodec.neural.image_v5_refiner import OmniImageRefinerV5, find_image_v5_refiner_checkpoint
 from omnicodec.neural.video_dcvc_uf import (
     HT_CH_D,
     HT_CH_Y,
@@ -175,16 +175,15 @@ class OmniVideoDCVCUFDecoderWrapper(nn.Module):
         return torch.stack(rgb_list, dim=1), feature
 
 
-class OmniImageV5ROINetWrapper(nn.Module):
-    """Encoder-side 145K-param 16x16 Human-Gaze Spatial ROI Gain Predictor."""
+class OmniImageV5RefinerWrapper(nn.Module):
+    """Pure System-1 ~4 ms 1080p Band-Separated Human-JND Image Post-Enhancer (Zero VLM!)."""
 
-    def __init__(self, roi_net: SpatialROIGainNet) -> None:
+    def __init__(self, refiner: OmniImageRefinerV5) -> None:
         super().__init__()
-        self.roi_net = roi_net
+        self.refiner = refiner
 
-    def forward(self, img_m11: torch.Tensor) -> torch.Tensor:
-        g_ste, _, _ = self.roi_net(img_m11)
-        return g_ste
+    def forward(self, rgb01: torch.Tensor, qp_norm: torch.Tensor) -> torch.Tensor:
+        return self.refiner(rgb01, qp_norm=qp_norm)
 
 
 class OmniAudioV7FlowVelocityWrapper(nn.Module):
@@ -657,16 +656,20 @@ def _build_jobs(modalities: tuple[str, ...], lightweight: bool) -> list[dict[str
                                "mu_8": {0: "batch", 2: "h8", 3: "w8"}, "sigma_8": {0: "batch", 2: "h8", 3: "w8"}},
                  peak_value=20.0, checkpoint_path=v4_ckpt, extra_meta={"architecture": "Sparse8xDetailResidual.prior_net"}),
         ])
-        v5_roi_p = None if lightweight else next((r / "omni_image_v5_pulse" / "roi_net.pt" for r in (Path("models"), Path(__file__).resolve().parents[2] / "models") if (r / "omni_image_v5_pulse" / "roi_net.pt").exists()), None)
-        if lightweight or v5_roi_p is not None:
-            roi_net = SpatialROIGainNet().eval()
-            if v5_roi_p is not None:
-                roi_net.load_state_dict(torch.load(v5_roi_p, map_location="cpu", weights_only=False)["state_dict"])
+        v5_ref_p = None if lightweight else find_image_v5_refiner_checkpoint()
+        if lightweight or v5_ref_p is not None:
+            if v5_ref_p is not None:
+                ck = torch.load(v5_ref_p, map_location="cpu", weights_only=False)
+                img_ref = OmniImageRefinerV5(**ck.get("cfg", {"base_ch": 64})).eval()
+                img_ref.load_state_dict(ck["state_dict"])
+            else:
+                img_ref = OmniImageRefinerV5(base_ch=16).eval()
             jobs.append(dict(
-                name="image_v5_roi_net", modality="image", model=OmniImageV5ROINetWrapper(roi_net),
-                inputs=(torch.randn(1, 3, 64, 64),), input_names=["img_m11"], output_names=["roi_gain_16"],
-                dynamic_axes={"img_m11": {0: "batch", 2: "h", 3: "w"}, "roi_gain_16": {0: "batch", 2: "h16", 3: "w16"}},
-                peak_value=2.0, checkpoint_path=v5_roi_p, extra_meta={"architecture": "OmniImageV5-SpatialROIGainNet", "stride": 16},
+                name="image_v5_refiner", modality="image", model=OmniImageV5RefinerWrapper(img_ref),
+                inputs=(torch.rand(1, 3, 64, 64), torch.tensor([0.0], dtype=torch.float32)),
+                input_names=["rgb01", "qp_norm"], output_names=["rgb01_enh"],
+                dynamic_axes={"rgb01": {0: "batch", 2: "h", 3: "w"}, "qp_norm": {0: "batch"}, "rgb01_enh": {0: "batch", 2: "h", 3: "w"}},
+                peak_value=1.0, checkpoint_path=v5_ref_p, extra_meta={"architecture": "OmniImageV5-PerceptualRefiner"},
             ))
 
     if "audio" in modalities:

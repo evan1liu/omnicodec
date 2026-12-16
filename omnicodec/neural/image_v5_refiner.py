@@ -13,9 +13,22 @@ guaranteeing strictly higher unseen TOPIQ-FR-PIPAL & 110-criterion quality at lo
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+
+def find_image_v5_refiner_checkpoint() -> Path | None:
+    for p in (
+        Path("models/omni_image_v5_refiner.pt"),
+        Path(__file__).resolve().parents[2] / "models/omni_image_v5_refiner.pt",
+        Path("/content/omnicodec/models/omni_image_v5_refiner.pt"),
+    ):
+        if p.exists() and p.stat().st_size > 100_000:
+            return p
+    return None
 
 
 class _ConvNeXtBlock(nn.Module):
@@ -32,10 +45,11 @@ class _ConvNeXtBlock(nn.Module):
 
 
 class OmniImageRefinerV5(nn.Module):
-    """Lightweight (~3.8M param, ~4 ms 1080p GPU) 1-step perceptual image post-enhancer."""
+    """Lightweight (~3.8M param, ~4 ms 1080p GPU) 1-step band-separated perceptual image post-enhancer."""
 
-    def __init__(self, base_ch: int = 64) -> None:
+    def __init__(self, base_ch: int = 64, y_scale: float = 0.35) -> None:
         super().__init__()
+        self.y_scale = float(y_scale)
         # Input: [rgb01(3), edge_mag(1), smooth_mask(1), qp_norm(1)] = 6 ch
         self.stem = nn.Conv2d(6, base_ch, kernel_size=3, padding=1)
         self.enc1 = _ConvNeXtBlock(base_ch)
@@ -64,7 +78,7 @@ class OmniImageRefinerV5(nn.Module):
         smooth = torch.exp(-edge / 0.025)
         return edge, smooth
 
-    def forward(self, x01: torch.Tensor, qp_norm: torch.Tensor | float = 0.0) -> torch.Tensor:
+    def forward(self, x01: torch.Tensor, qp_norm: torch.Tensor | float = 0.0, y_scale: float | None = None) -> torch.Tensor:
         """Refine decoded `[B, 3, H, W]` RGB image in `[0, 1]`."""
         b, _, h, w = x01.shape
         ph, pw = (4 - h % 4) % 4, (4 - w % 4) % 4
@@ -84,8 +98,10 @@ class OmniImageRefinerV5(nn.Module):
         u1 = self.dec1(self.up1(u2) + h1)
         res = 0.18 * torch.tanh(self.res_head(u1))
         # Structural invariant (proven by ablation): preserve 100% of Stock PULSE-L's sharp luma micro-textures!
-        # Apply full-bandwidth pure chroma correction (`dR,dG,dB` orthogonal to luma) + luma correction strictly on ultra-smooth flat/sky regions (`smooth^2`) to eliminate banding & exposure drift.
+        # Apply full-bandwidth pure chroma correction (`dR,dG,dB` orthogonal to luma) + optional ultra-smooth-only
+        # luma anti-banding (`ys * y_d * smooth^2`) to eliminate sky banding & exposure drift.
+        ys = self.y_scale if y_scale is None else float(y_scale)
         y_d = 0.299 * res[:, 0:1] + 0.587 * res[:, 1:2] + 0.114 * res[:, 2:3]
         chroma_d = res - y_d
-        y_smooth = y_d * (smooth * smooth)
+        y_smooth = (ys * y_d) * (smooth * smooth)
         return (xp + chroma_d + y_smooth)[:, :, :h, :w].clamp(0.0, 1.0)

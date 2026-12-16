@@ -560,7 +560,7 @@ def test_onnx_export_v4_fp16_int8_webgpu_coreml_and_rust_ort_inference(tmp_path:
         "image_base_decoder": "DCVC-UF-Intra-DMCI",
         "image_res8_decoder": "Sparse8xDetailResidual.dec",
         "image_res8_prior": "Sparse8xDetailResidual.prior_net",
-        "image_v5_roi_net": "OmniImageV5-SpatialROIGainNet",
+        "image_v5_refiner": "OmniImageV5-PerceptualRefiner",
         "audio_v4_predictor": "OmniAudioPredictorV4-MOSSv2",
         "audio_v5_decoder_adapter": "OmniAudioV5-Rank128WeightAdapter",
         "audio_v5_temporal_predictor": "OmniAudioV5-FastVariableDepthPredictor",

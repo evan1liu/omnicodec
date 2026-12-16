@@ -38,6 +38,7 @@ from omnicodec.neural.image_dcvc_uf import (
     find_omni_image_v4_checkpoint,
 )
 from omnicodec.neural.image_v5_pulse_roi import MAGIC_IMG5, OmniImageV5PulseROI, ensure_pulse_importable
+from omnicodec.neural.image_v5_refiner import OmniImageRefinerV5, find_image_v5_refiner_checkpoint
 
 _V4_CACHE: dict[str, Any] = {"path": None, "mtime": 0.0, "sha8": "", "enc": None, "dec": None}
 _V4_ARCHIVE: dict[str, OmniImageV4Codec] = {}
@@ -45,7 +46,11 @@ _V5_IMG_CACHE: dict[str, Any] = {"path": None, "mtime": 0.0, "sha8": "", "model"
 
 
 def _find_image_v5_bundle() -> Path | None:
-    for r in (Path("models/omni_image_v5_pulse"), Path(__file__).resolve().parents[2] / "models/omni_image_v5_pulse"):
+    for r in (
+        Path("models/omni_image_v5_pulse"),
+        Path(__file__).resolve().parents[2] / "models/omni_image_v5_pulse",
+        Path("/workspace/hf_models/pulse_repo/pulse-l-perceptual"),
+    ):
         if (r / "model.pt").exists() and (r / "entropy_control_int.pt").exists():
             return r
     return None
@@ -55,7 +60,8 @@ def _load_v5_image_codec() -> tuple[OmniImageV5PulseROI | None, str]:
     bdir = _find_image_v5_bundle()
     if bdir is None:
         return None, ""
-    mt = (bdir / "model.pt").stat().st_mtime
+    ref_p = find_image_v5_refiner_checkpoint()
+    mt = (bdir / "model.pt").stat().st_mtime + (ref_p.stat().st_mtime if ref_p is not None else 0.0)
     if _V5_IMG_CACHE["path"] != str(bdir) or _V5_IMG_CACHE["mtime"] != mt:
         try:
             ensure_pulse_importable()
@@ -63,9 +69,12 @@ def _load_v5_image_codec() -> tuple[OmniImageV5PulseROI | None, str]:
 
             dev = get_device()
             pulse = load_model(bdir, device=dev, entropy=True)
-            m = OmniImageV5PulseROI(pulse).to(dev).eval()
-            if (bdir / "roi_net.pt").exists():
-                m.roi_net.load_state_dict(torch.load(bdir / "roi_net.pt", map_location="cpu", weights_only=False)["state_dict"])
+            refiner = None
+            if ref_p is not None:
+                ck = torch.load(ref_p, map_location="cpu", weights_only=False)
+                refiner = OmniImageRefinerV5(**ck.get("cfg", {"base_ch": 64})).to(dev).eval()
+                refiner.load_state_dict(ck["state_dict"])
+            m = OmniImageV5PulseROI(pulse, refiner=refiner).to(dev).eval()
             _V5_IMG_CACHE.update({"path": str(bdir), "mtime": mt, "sha8": _file_sha8(bdir / "model.pt"), "model": m})
         except Exception:
             return None, ""
@@ -292,15 +301,15 @@ def encode_photo_image(
     v5, v5_sha8 = _load_v5_image_codec()
     if v5 is not None:
         pqp = _quality_to_pulse_qp(q)
-        bitstream, v5_meta = v5.compress_rgb_u8(np.asarray(rgb, dtype=np.uint8), qp=pqp, use_roi=True)
+        bitstream, v5_meta = v5.compress_rgb_u8(np.asarray(rgb, dtype=np.uint8), qp=pqp, use_roi=False)
         rec = Image.fromarray(v5.decompress_rgb_u8(bitstream), mode="RGB") if return_recon else None
         header = OmniHeader(
             route=OmniRoute.IMAGE_PHOTO, quality=q, width=orig_w, height=orig_h,
             original_size_bytes=original_size_bytes, original_format=original_format,
-            model_id="omni-image-v5-pulse-roi-rans",
+            model_id="omni-image-v5-pulse-refiner-rans",
             extra={
                 "engine": "omni-image-v5",
-                "actual_engine": "OmniImage-V5 (MIT PULSE-L Perceptual + Spatial Semantic ROI + CIELAB/Anti-Banding Lock)",
+                "actual_engine": "OmniImage-V5 (Frozen MIT PULSE-L + Band-Separated Human-JND Post-Enhancer)",
                 "pure_neural_v4": True, "model_sha8": v5_sha8, "pulse_qp": pqp, **v5_meta, "edge_flags": ef,
             },
         )
@@ -389,11 +398,11 @@ def encode_video_keyframes_batch(
         out_bytes, recs = [], []
         for fr in frames_rgb:
             eh, ew = int(fr.shape[0]), int(fr.shape[1])
-            bs, _ = v5.compress_rgb_u8(fr, qp=pqp, use_roi=True)
+            bs, _ = v5.compress_rgb_u8(fr, qp=pqp, use_roi=False)
             recs.append(torch.from_numpy(v5.decompress_rgb_u8(bs).astype(np.float32) / 255.0).permute(2, 0, 1))
             hdr = OmniHeader(
                 route=OmniRoute.IMAGE_PHOTO, quality=q, width=ew, height=eh,
-                model_id="omni-image-v5-pulse-roi-rans",
+                model_id="omni-image-v5-pulse-refiner-rans",
                 extra={"engine": "omni-image-v5", "pure_neural_v4": True, "model_sha8": v5_sha8, "tiled": False},
             )
             c = OmniContainer(header=hdr)

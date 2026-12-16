@@ -122,9 +122,10 @@ def run_audio_ablation(device: torch.device, prior_ckpt: Path, flow_ckpt: Path) 
     return report
 
 
-def run_image_ablation(device: torch.device, base_bundle: Path, v5_bundle: Path, include_kodak: bool = False) -> dict[str, Any]:
+def run_image_ablation(device: torch.device, base_bundle: Path, refiner_ckpt: Path, include_kodak: bool = False) -> dict[str, Any]:
     from PIL import Image
     from omnicodec.neural.image_v5_pulse_roi import OmniImageV5PulseROI, ensure_pulse_importable
+    from omnicodec.neural.image_v5_refiner import OmniImageRefinerV5
 
     ensure_pulse_importable()
     from codec.checkpoint import load_model
@@ -132,10 +133,12 @@ def run_image_ablation(device: torch.device, base_bundle: Path, v5_bundle: Path,
     out_dir = OUT_ROOT / "images"
     out_dir.mkdir(parents=True, exist_ok=True)
     topiq = _init_unseen_image_judge(device)
-    m_base = OmniImageV5PulseROI(load_model(base_bundle, device=device, entropy=True)).to(device).eval()
-    m_v5 = OmniImageV5PulseROI(load_model(v5_bundle, device=device, entropy=True)).to(device).eval()
-    if (v5_bundle / "roi_net.pt").exists():
-        m_v5.roi_net.load_state_dict(torch.load(v5_bundle / "roi_net.pt", map_location="cpu", weights_only=False)["state_dict"])
+    refiner = None
+    if refiner_ckpt.exists():
+        ck = torch.load(refiner_ckpt, map_location="cpu", weights_only=False)
+        refiner = OmniImageRefinerV5(**ck.get("cfg", {"base_ch": 64})).to(device).eval()
+        refiner.load_state_dict(ck["state_dict"])
+    m_v5 = OmniImageV5PulseROI(load_model(base_bundle, device=device, entropy=True), refiner=refiner).to(device).eval()
 
     imgs = sorted(Path("/workspace/bench_inputs/images").glob("*"))[:6]
     if include_kodak:
@@ -143,7 +146,7 @@ def run_image_ablation(device: torch.device, base_bundle: Path, v5_bundle: Path,
         if kodak_dir.is_dir():
             imgs = imgs + sorted(kodak_dir.glob("kodim*.png"))
     report: dict[str, Any] = {}
-    agg: dict[str, list[tuple[float, float, float, float, float]]] = {}
+    agg: dict[str, list[tuple[float, float, float, float, float, float, float]]] = {}
     for p in imgs:
         if p.suffix.lower() not in {".jpg", ".jpeg", ".png"}:
             continue
@@ -152,19 +155,25 @@ def run_image_ablation(device: torch.device, base_bundle: Path, v5_bundle: Path,
         report[p.name] = {}
         is_main = p.parent.name == "images"
         print(f"\n=== IMAGE ABLATION: {p.name} ({orig.shape[1]}x{orig.shape[0]}) ===", flush=True)
-        for tag, model, qp, roi in [
-            ("I0_stock_pulse_qp0", m_base, 0, False),
-            ("I0_stock_pulse_qp1", m_base, 1, False),
-            ("I1_v5_roiOFF_qp0", m_v5, 0, False),
-            ("I2_v5_roiON_qp0", m_v5, 0, True),
-            ("I3_v5_roiON_qp1", m_v5, 1, True),
-            ("I4_v5_roiON_qp2", m_v5, 2, True),
-        ]:
+        # Bit-exact frozen Stock PULSE-L encoded once per QP, then decoded with/without band-separated OmniImageRefinerV5
+        blobs_by_qp: dict[int, tuple[bytes, dict[str, Any], float]] = {}
+        for qp in (0, 1):
             t0 = time.perf_counter()
-            blob, meta = model.compress_rgb_u8(orig, qp=qp, use_roi=roi)
-            enc_ms = (time.perf_counter() - t0) * 1000.0
+            blob, meta = m_v5.compress_rgb_u8(orig, qp=qp, use_roi=False)
+            blobs_by_qp[qp] = (blob, meta, (time.perf_counter() - t0) * 1000.0)
+        configs = [
+            ("I0_stock_pulse_qp0", 0, False, None),
+            ("I1_v5_chromaOnly_qp0", 0, True, 0.0),
+            ("I2_v5_smooth35_qp0", 0, True, 0.35),
+            ("I3_v5_fullRef_qp0", 0, True, 1.0),
+            ("I4_stock_pulse_qp1", 1, False, None),
+            ("I5_v5_chromaOnly_qp1", 1, True, 0.0),
+            ("I6_v5_smooth35_qp1", 1, True, 0.35),
+        ]
+        for tag, qp, use_ref, y_sc in configs:
+            blob, meta, enc_ms = blobs_by_qp[qp]
             t1 = time.perf_counter()
-            rec = model.decompress_rgb_u8(blob)
+            rec = m_v5.decompress_rgb_u8(blob, use_refiner=use_ref, y_scale=y_sc)
             dec_ms = (time.perf_counter() - t1) * 1000.0
             ev = score_image_100plus(orig, rec, compressed_bytes=len(blob), enc_ms=enc_ms, dec_ms=dec_ms)
             topiq_sc = 0.0
@@ -174,14 +183,14 @@ def run_image_ablation(device: torch.device, base_bundle: Path, v5_bundle: Path,
                     topiq_sc = float(topiq(r_t, o_t).item())
             report[p.name][tag] = {"meta": meta, "passed": ev["passed"], "fails": ev["fails"], "unseen_topiq_pipal": round(topiq_sc, 4), "metrics": ev["metrics"]}
             m = ev["metrics"]
-            agg.setdefault(tag, []).append((meta["bpp"], topiq_sc, m.get("de2000_mean", 0.0), abs(m.get("luma_bias_255", 0.0)), m.get("text_edge_ret_p98", 0.0), m.get("smooth_banding_p99", 0.0)))
+            agg.setdefault(tag, []).append((meta["bpp"], topiq_sc, m.get("psnr_rgb", 0.0), m.get("de2000_mean", 0.0), abs(m.get("luma_bias_255", 0.0)), m.get("text_edge_ret_p98", 0.0), m.get("smooth_banding_p99", 0.0)))
             print(
-                f"  {tag:20s} | bpp={meta['bpp']:.3f} | TOPIQ={topiq_sc:.3f} PSNR={m.get('psnr_rgb',0):5.2f} "
+                f"  {tag:22s} | bpp={meta['bpp']:.3f} | TOPIQ={topiq_sc:.4f} PSNR={m.get('psnr_rgb',0):5.2f} "
                 f"dE={m.get('de2000_mean',0):.2f} luma={m.get('luma_bias_255',0):+.2f} band={m.get('smooth_banding_p99',0):5.2f} "
                 f"txt={m.get('text_edge_ret_p98',0):.3f} dec={dec_ms:.1f}ms | fails={ev['fails']}",
                 flush=True,
             )
-            if is_main and tag in ("I0_stock_pulse_qp0", "I1_v5_roiOFF_qp0", "I2_v5_roiON_qp0", "I3_v5_roiON_qp1"):
+            if is_main and tag in ("I0_stock_pulse_qp0", "I1_v5_chromaOnly_qp0", "I2_v5_smooth35_qp0", "I3_v5_fullRef_qp0"):
                 Image.fromarray(rec).save(out_dir / f"{p.stem}_{tag}_full.png")
                 h, w = orig.shape[:2]
                 cy, cx = h // 2, w // 2
@@ -192,7 +201,7 @@ def run_image_ablation(device: torch.device, base_bundle: Path, v5_bundle: Path,
     print(f"\n=== IMAGE ABLATION SUMMARY ({len(report)} images) ===", flush=True)
     for tag, rows in agg.items():
         arr = np.asarray(rows, dtype=np.float64)
-        print(f"  {tag:20s} | mean_bpp={arr[:,0].mean():.3f} | mean_TOPIQ={arr[:,1].mean():.3f} | mean_dE={arr[:,2].mean():.2f} | mean_|luma|={arr[:,3].mean():.2f} | mean_txt={arr[:,4].mean():.3f} | mean_band={arr[:,5].mean():.2f}", flush=True)
+        print(f"  {tag:22s} | bpp={arr[:,0].mean():.3f} | TOPIQ={arr[:,1].mean():.4f} | PSNR={arr[:,2].mean():.2f} | dE={arr[:,3].mean():.2f} | |luma|={arr[:,4].mean():.2f} | txt={arr[:,5].mean():.3f} | band={arr[:,6].mean():.2f}", flush=True)
     (OUT_ROOT / "ablation_image_110.json").write_text(json.dumps(report, indent=2))
     return report
 
@@ -228,7 +237,7 @@ def run_video_ablation(device: torch.device, dcvc_ckpt: Path, refiner_ckpt: Path
         print(f"\n=== VIDEO ABLATION: {mp4.name} ({len(frs)} frames) ===", flush=True)
         for qp in (22, 32):
             dcvc.set_keyframe_rgb(torch.from_numpy(frs[0].astype(np.float32) / 255.0).permute(2, 0, 1).unsqueeze(0).to(device))
-            tot_bytes, raw_dec = 0, [frs[0]]
+            tot_bytes, blobs = 0, []
             t_enc = t_dec = 0.0
             for ci in range((len(frs) - 1) // HT_FRAME_DELAY):
                 c0 = 1 + ci * HT_FRAME_DELAY
@@ -237,12 +246,11 @@ def run_video_ablation(device: torch.device, dcvc_ckpt: Path, refiner_ckpt: Path
                 blob, _ = dcvc.compress_chunk(ch, qp=qp, reset_feature_memory=False)
                 t_enc += time.perf_counter() - t0
                 tot_bytes += len(blob)
+                blobs.append(blob)
+            # True 2-pass ctx separation: reset keyframe ctx before decoding all encoded blobs
             dcvc.set_keyframe_rgb(torch.from_numpy(frs[0].astype(np.float32) / 255.0).permute(2, 0, 1).unsqueeze(0).to(device))
             dec_tensors = []
-            for ci in range((len(frs) - 1) // HT_FRAME_DELAY):
-                c0 = 1 + ci * HT_FRAME_DELAY
-                ch = [torch.from_numpy(f.astype(np.float32) / 255.0).permute(2, 0, 1).unsqueeze(0).to(device) for f in frs[c0 : c0 + HT_FRAME_DELAY]]
-                blob, _ = dcvc.compress_chunk(ch, qp=qp, reset_feature_memory=False)
+            for blob in blobs:
                 t1 = time.perf_counter()
                 out_ch = dcvc.decompress_chunk(blob, reset_feature_memory=False)
                 t_dec += time.perf_counter() - t1
@@ -297,7 +305,7 @@ def main() -> None:
     if args.modality in ("audio", "all"):
         run_audio_ablation(dev, Path("/content/omnicodec/models/omni_audio_v7_prior.pt"), Path("/content/omnicodec/models/omni_audio_v7_flow.pt"))
     if args.modality in ("image", "all"):
-        run_image_ablation(dev, Path("/workspace/hf_models/pulse_repo/pulse-l-perceptual"), Path("/content/omnicodec/models/omni_image_v5_pulse"), include_kodak=args.include_kodak)
+        run_image_ablation(dev, Path("/workspace/hf_models/pulse_repo/pulse-l-perceptual"), Path("/content/omnicodec/models/omni_image_v5_refiner.pt"), include_kodak=args.include_kodak)
     if args.modality in ("video", "all"):
         run_video_ablation(dev, Path("/content/omnicodec/models/omni_video_dcvc_uf.pt"), Path("/content/omnicodec/models/omni_video_v5_refiner.pt"))
 

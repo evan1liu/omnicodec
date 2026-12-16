@@ -31,10 +31,10 @@ tags:
 
 Official MIT / Apache-2.0 open-source trained checkpoints for **OmniCodec `v1.0.0` (`.omni`)**:
 
-1. **Images (`OmniImage-V5` ROI-PULSE, `omni_image_v5_pulse/`)**:
-   - Fine-tuned MIT `PULSE-L Perceptual` + encoder-only 145K-param `SpatialROIGainNet` (0 ms decode overhead, 15–25 ms GPU decode).
-   - Trained on broad open-world real corpora (`DIV2K + Flickr2K + COCO + FineVision`) with `DeepGazeIII` human eye-tracking fixations + differentiable `ColorVideoVDP` human JND + CIELAB Delta-E + zero-luma-bias + anti-banding + UI edge preservation.
-   - Verified non-circularly on unseen `TOPIQ-FR-PIPAL` (1.13M human pairwise comparisons) + controlled ON-vs-OFF ROI bitrate-savings ablations + 110 forensic image criteria.
+1. **Images (`OmniImage-V5`, `omni_image_v5_refiner.pt` on frozen MIT `PULSE-L`)**:
+   - Bit-exact frozen MIT `PULSE-L Perceptual` + zero-bit `OmniImageRefinerV5` (~3.8M params, ~4 ms GPU decode) using structural band separation (full-bandwidth orthogonal chroma correction + ultra-smooth-only anti-banding so sharp high-frequency luma micro-textures remain 100% intact). Note: latent ROI gain scaling (`SpatialROIGainNet`) was honestly cut after Method 2 ablation proved it disrupted PULSE's 2-step autoregressive entropy context.
+   - Trained on broad open-world real corpora (`DIV2K + Flickr2K + COCO + FineVision`) with `DeepGazeIII` human eye-tracking fixations + differentiable `ColorVideoVDP` human JND + CIELAB Delta-E + zero-luma-bias + anti-banding.
+   - Verified non-circularly on unseen `TOPIQ-FR-PIPAL` (1.13M human pairwise comparisons) + controlled ON-vs-OFF ablations + 110 forensic image criteria.
 2. **Audio (`OmniAudio-V7`, `omni_audio_v7_prior.pt` + `omni_audio_v7_flow.pt`)**:
    - MIT `DAC-44k` + Adaptive Mid/Side Variable-Rate RVQ with `4–16 kHz` Bark psychoacoustic masking + 8-pass Bidirectional Hierarchical RVQ Transformer (`BiHierAudioPriorV7`) + vectorized Zero-Drift Rust `rANS` (`5.5–13.7 kbps`, `10×–15×` smaller than 128k AAC/MP3).
    - Paired with a 48 kHz Joint-Stereo 2-Step Rectified Conditional Flow Refiner (`OmniStereoFlowV7`) trained on 10,000 open-world + real human-rated (`SongEval`, `MusicEval`, `MUSDB18HQ`, `Jamendo`, `LibriSpeech`) stereo clips with phase-coherent `0–6 kHz` + phase-invariant anti-muffle `6–24 kHz` flow matching.
