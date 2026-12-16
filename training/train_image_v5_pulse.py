@@ -194,6 +194,10 @@ def main() -> None:
     ap.add_argument("--patch", type=int, default=384)
     ap.add_argument("--max-steps-per-epoch", type=int, default=1000)
     ap.add_argument("--max-hours", type=float, default=6.0)
+    ap.add_argument("--lr", type=float, default=3e-4)
+    ap.add_argument("--y-scale", type=float, default=0.15)
+    ap.add_argument("--init-ckpt", type=Path, default=None)
+    ap.add_argument("--out-ckpt", type=Path, default=OUT_CKPT)
     ap.add_argument("--fresh", action="store_true")
     args = ap.parse_args()
 
@@ -213,13 +217,18 @@ def main() -> None:
     for p in pulse.parameters():
         p.requires_grad_(False)
 
-    cfg = {"base_ch": 64, "y_scale": 0.35}
+    cfg = {"base_ch": 64, "y_scale": float(args.y_scale)}
     refiner = OmniImageRefinerV5(**cfg).to(device)
+    out_ckpt = args.out_ckpt
     start_ep, best_tq = 0, -1.0
-    if not args.fresh and OUT_CKPT.exists():
-        ck = torch.load(OUT_CKPT, map_location="cpu", weights_only=False)
+    if not args.fresh and out_ckpt.exists():
+        ck = torch.load(out_ckpt, map_location="cpu", weights_only=False)
         refiner.load_state_dict(ck["state_dict"])
         start_ep, best_tq = int(ck.get("epoch", 0)), float(ck.get("best_topiq", -1.0))
+    elif args.init_ckpt is not None and args.init_ckpt.exists():
+        ck = torch.load(args.init_ckpt, map_location="cpu", weights_only=False)
+        refiner.load_state_dict(ck["state_dict"])
+        print(f">>> Initialized Stage-2 Image Refiner from {args.init_ckpt} (ep={ck.get('epoch')})", flush=True)
 
     loss_fn = ForensicImageLoss(device)
     topiq = None
@@ -230,7 +239,7 @@ def main() -> None:
     except Exception:
         pass
 
-    opt = torch.optim.AdamW(refiner.parameters(), lr=3e-4, weight_decay=1e-4)
+    opt = torch.optim.AdamW(refiner.parameters(), lr=args.lr, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, args.epochs - start_ep), eta_min=1e-5)
     guard = BudgetGuard(max_hours=args.max_hours, name="image_v5_refiner")
 
@@ -286,11 +295,11 @@ def main() -> None:
             is_best = tq >= best_tq
             best_tq = max(best_tq, tq)
             payload = {"cfg": cfg, "state_dict": refiner.state_dict(), "epoch": ep, "best_topiq": best_tq}
-            torch.save(payload, OUT_CKPT)
+            torch.save(payload, out_ckpt)
             if is_best:
-                torch.save(payload, OUT_CKPT.with_suffix(".best.pt"))
+                torch.save(payload, out_ckpt.with_suffix(".best.pt"))
             if is_best or ep == args.epochs:
-                _sync_hf_checkpoint(OUT_CKPT)
+                _sync_hf_checkpoint(out_ckpt)
     print(">>> OmniImageRefinerV5 TRAINING COMPLETE!", flush=True)
 
 
