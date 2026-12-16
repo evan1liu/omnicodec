@@ -171,7 +171,7 @@ a{color:inherit}
       <div class="gpus" id="gList"></div>
     </div>
     <div class="card scard">
-      <div class="k">75% monthly budget<span id="bPct"></span></div>
+      <div class="k">Monthly compute budget<span id="bPct"></span></div>
       <div class="v" id="bV">—</div>
       <div class="bar" id="bBar"><div class="f" id="bFill" style="width:0"></div><div class="tick hidden" id="bTick"></div></div>
       <div class="row"><span id="bLeft">Awaiting usage</span><span id="bStop"></span></div>
@@ -202,7 +202,7 @@ a{color:inherit}
 
   <section class="models" id="models" aria-label="Models"></section>
   <footer class="foot">
-    <span id="mAgo"></span><span>Training auto-stops at 1,858 units, just inside the 75% monthly cap of 1,869</span>
+    <span id="mAgo"></span><span>100% monthly budget unlocked · auto-stops cleanly at 18 units safety floor</span>
   </footer>
 </main>
 
@@ -222,7 +222,7 @@ const ago = s => {
   if (s < 86400) return `${Math.floor(s / 3600)}h ago`;
   return `${Math.floor(s / 86400)}d ago`;
 };
-const BUDGET_CAP = 1869, AUTO_STOP = 1858;
+const BUDGET_CAP = 2492, AUTO_STOP = 2474;
 
 // Retired model generations: never shown, even if an old server still reports them
 const LEGACY = /omni_image_v3\w*|\w*dac_?44k\w*|\bms-?illm\w*|\bsiglip\w*|\bmimi\b|\boption b\b/i;
@@ -367,9 +367,10 @@ function renderSummary(ts) {
       <div class="bar"><div class="f" style="width:${Math.max(0, Math.min(100, g.util ?? 0))}%"></div></div></div>`;
   }).join('') || esc(H(note || 'No training GPU running'));
 
-  // Budget
+  // Budget (100% monthly unlocked, 18-unit safety floor)
   const spent = num(ts.compute_spent_units ?? ts.spent_units);
   const cap = num(ts.compute_budget_cap_units ?? ts.budget_cap_units) ?? BUDGET_CAP;
+  const stopAt = num(ts.compute_auto_stop_units) ?? Math.max(0, cap - 18);
   if (spent != null) {
     const pct = num(ts.compute_budget_used_pct) ?? (spent / cap * 100);
     const left = num(ts.compute_budget_remaining_units) ?? Math.max(0, cap - spent);
@@ -377,13 +378,13 @@ function renderSummary(ts) {
     $('bPct').textContent = `${nf(pct)}% used`;
     const f = $('bFill');
     f.style.width = `${Math.max(0, Math.min(100, pct))}%`;
-    f.className = 'f' + (spent >= AUTO_STOP * 0.95 ? ' err' : pct >= 80 ? ' warn' : '');
+    f.className = 'f' + (spent >= stopAt * 0.95 ? ' err' : pct >= 85 ? ' warn' : '');
     const tick = $('bTick');
-    tick.classList.toggle('hidden', !(cap > AUTO_STOP));
-    tick.style.left = `${AUTO_STOP / cap * 100}%`;
-    $('bBar').title = `Automatic stop at ${nf(AUTO_STOP, 0)} units`;
+    tick.classList.toggle('hidden', !(cap > stopAt));
+    tick.style.left = `${stopAt / cap * 100}%`;
+    $('bBar').title = `Automatic safety stop at ${nf(stopAt, 0)} units (18-unit floor)`;
     $('bLeft').textContent = `${nf(left)} units left`;
-    $('bStop').textContent = spent >= AUTO_STOP ? 'Auto-stop reached' : `Auto-stop at ${nf(AUTO_STOP, 0)}`;
+    $('bStop').textContent = spent >= stopAt ? 'Safety floor reached' : `Safety stop at ${nf(stopAt, 0)}`;
   } else {
     $('bV').textContent = '—'; $('bPct').textContent = ''; $('bStop').textContent = '';
     $('bLeft').textContent = 'Awaiting usage'; $('bFill').style.width = '0';
@@ -391,8 +392,8 @@ function renderSummary(ts) {
 
   const bal = num(ts.compute_balance_units ?? ts.balance_units);
   $('aV').innerHTML = bal == null ? '—' : `${nf(bal)}<small>units</small>`;
-  $('aS').textContent = rate == null || spent == null ? 'Awaiting usage' : rate <= 0 ? 'Nothing being spent right now'
-    : `About ${nf(Math.max(0, AUTO_STOP - spent) / rate, 0)} hr until auto-stop at the current rate`;
+  $('aS').textContent = rate == null || bal == null ? 'Awaiting usage' : rate <= 0 ? 'Nothing being spent right now'
+    : `About ${nf(Math.max(0, bal - 18) / rate, 0)} hr left before 18-unit floor`;
 
   // Pipeline
   const overall = Math.max(0, Math.min(100, num(ts.overall_pct) ?? 0));

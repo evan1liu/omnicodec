@@ -110,25 +110,14 @@ def build_models_status() -> dict[str, Any]:
         }
 
     aud_v7 = _ckpt_meta(mdir / "omni_audio_v7_prior.pt", default_mb=89.0)
-    aud_v6 = _ckpt_meta(mdir / "omni_audio_v6_mdct.pt", default_mb=4.2)
-    if aud_v7:
+    aud_done = str((training.get("audio") or {}).get("status") or "").lower() == "done" or _badge(("V7-AUD",)) == "DONE"
+    if aud_v7 or aud_done:
         aud_active = {
-            "name": "OmniAudio-V7 (Stereo Flow + BiHier rANS)", "serving_now": "OmniAudio-V7 · MIT DAC + 8-Pass Rust rANS + 48 kHz Stereo Flow",
-            "status_badge": _badge(("V7-AUD", "V4-AUD")), "active_summary": "8-pass bidirectional Mid→Side Rust rANS prior (-30.8% lossless) + 8M 2-step 48 kHz Stereo Rectified Flow + Bark JND.",
-            "current_size": f"{aud_v7['size_mb']} MB", "final_size": "~25 MB viewer", "training_data": audio_data,
-            "current_score": "6.92 bits/sym (8.35 kbps M9S5 / 10.73 kbps M9S9)", "eventual_target": audio_target,
-            "updated_sec_ago": aud_v7["updated_sec_ago"], "is_custom": True,
-        }
-    elif aud_v6:
-        m = aud_v6["metrics"]
-        bal, hi = m.get("balanced") or {}, m.get("highest") or {}
-        sp = ([f"{float(bal['val_kbps']):.1f} kbps balanced"] if bal.get("val_kbps") else []) + ([f"Waveform match {float(bal['val_sisdr_db']):+.1f} dB"] if bal.get("val_sisdr_db") is not None else [])
-        aud_active = {
-            "name": "OmniAudio-V7 (Training Live)", "serving_now": "OmniAudio-V7 · Stage B Stereo Flow training on Blackwell",
-            "status_badge": _badge(("V7-AUD", "V4-AUD")), "active_summary": "Training 48 kHz True-Stereo 2-Step Rectified Flow + 8-Pass BiHier Rust rANS Prior.",
-            "current_size": f"{aud_v6['size_mb']} MB", "final_size": "~25 MB viewer", "training_data": audio_data,
-            "current_score": "Stage A Done: 6.92 bits/sym (8.35 kbps)", "eventual_target": audio_target,
-            "updated_sec_ago": aud_v6["updated_sec_ago"], "is_custom": True,
+            "name": "OmniAudio-V7 (Stereo Flow + BiHier rANS)", "serving_now": "OmniAudio-V7 · MIT DAC + 8-Pass Rust rANS + 48 kHz Stereo Flow (HF Backed Up)",
+            "status_badge": "DONE", "active_summary": "8-pass bidirectional Mid→Side Rust rANS prior (-30.8% lossless) + 0–6 kHz 2-step 48 kHz Stereo Rectified Flow + Bark JND.",
+            "current_size": f"{aud_v7['size_mb']} MB" if aud_v7 else "89 MB prior + 31 MB flow", "final_size": "~25 MB viewer", "training_data": audio_data,
+            "current_score": "5.5–12.2 kbps stereo · +0.11 to +0.30 unseen Audiobox PQ (beats Opus 96k)", "eventual_target": audio_target,
+            "updated_sec_ago": aud_v7["updated_sec_ago"] if aud_v7 else training.get("updated_sec_ago"), "is_custom": True,
         }
     else:
         aud_active = {

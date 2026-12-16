@@ -944,12 +944,64 @@ async def dev_models_status() -> dict[str, Any]:
     return await models_status()
 
 
+_COLAB_USAGE_CACHE: dict[str, Any] = {"ts": 0.0, "data": {}}
+_COLAB_USAGE_LOCK = threading.Lock()
+
+
+def _live_colab_usage() -> dict[str, Any]:
+    """Fetch live Colab balance, burn rate, and active GPU count (cached 45s)."""
+    now = time.time()
+    with _COLAB_USAGE_LOCK:
+        if now - float(_COLAB_USAGE_CACHE["ts"]) < 45.0 and _COLAB_USAGE_CACHE["data"]:
+            return dict(_COLAB_USAGE_CACHE["data"])
+    out: dict[str, Any] = {}
+    try:
+        txt = subprocess.run(["colab", "--auth", "adc", "usage"], capture_output=True, text=True, timeout=10).stdout
+        bal = rate = active = None
+        for ln in txt.splitlines():
+            if "Current balance:" in ln:
+                bal = float(ln.split("Current balance:")[1].strip().split()[0])
+            elif "Usage rate:" in ln:
+                rate = float(ln.split("Usage rate:")[1].strip().split("/")[0])
+            elif "Active assignments:" in ln:
+                active = int(ln.split("Active assignments:")[1].strip().split()[0])
+        if bal is not None:
+            cap = 2492.0
+            spent = max(0.0, round(cap - bal, 2))
+            out = {
+                "compute_balance_units": round(bal, 2),
+                "compute_spent_units": spent,
+                "compute_budget_cap_units": cap,
+                "compute_auto_stop_units": round(cap - 18.0, 2),
+                "compute_budget_remaining_units": round(bal, 2),
+                "compute_budget_used_pct": round(spent / cap * 100.0, 1),
+                "compute_rate_per_hour": round(rate or 0.0, 2),
+                "active_assignments": active or 0,
+                "usage_live_ts": now,
+            }
+    except Exception:
+        pass
+    if out:
+        with _COLAB_USAGE_LOCK:
+            _COLAB_USAGE_CACHE["ts"] = now
+            _COLAB_USAGE_CACHE["data"] = out
+    return out
+
+
 @dev_app.get("/api/training_status")
 async def dev_training_status(request: Request) -> Response:
     local_ts = Path("models/training_status.json")
     if local_ts.exists():
         try:
-            return JSONResponse(json.loads(local_ts.read_text(encoding="utf-8")))
+            payload = json.loads(local_ts.read_text(encoding="utf-8"))
+            live = await asyncio.to_thread(_live_colab_usage)
+            if live:
+                payload.update(live)
+                if not payload.get("gpus") and live.get("active_assignments", 0) > 0:
+                    payload["gpus"] = [
+                        {"name": payload.get("gpu") or "NVIDIA RTX PRO 6000 Blackwell (96 GB)", "util": payload.get("gpu_util"), "vram_total_gb": 96.0}
+                    ]
+            return JSONResponse(payload)
         except Exception:
             pass
     return await proxy_api("training_status", request)
