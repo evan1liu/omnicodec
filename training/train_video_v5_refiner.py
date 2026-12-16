@@ -63,8 +63,10 @@ STATUS_JSON = Path("/workspace/train_video_v5_status.json")
 class ForensicVideoLoss(nn.Module):
     """Spatiotemporal ColorVideoVDP Human-JND + Anti-boil + Anti-ringing + Text-edge + Oklab + LPIPS."""
 
-    def __init__(self, device: torch.device) -> None:
+    def __init__(self, device: torch.device, lpips_w: float = 0.60, cvvdp_w: float = 0.45) -> None:
         super().__init__()
+        self.lpips_w = float(lpips_w)
+        self.cvvdp_w = float(cvvdp_w)
         self.lpips = lpips.LPIPS(net="vgg").to(device).eval()
         for p in self.lpips.parameters():
             p.requires_grad_(False)
@@ -111,7 +113,7 @@ class ForensicVideoLoss(nn.Module):
                 k_cv = min(4, kf.shape[0])
                 e_vid = torch.stack([kf[:k_cv]] + [x[:k_cv] for x in enh_seq], dim=2).clamp(0.0, 1.0)
                 o_vid = torch.stack([kf[:k_cv]] + [x[:k_cv] for x in orig_seq], dim=2).clamp(0.0, 1.0)
-                cv_l = self.cvvdp.loss(e_vid, o_vid, dim_order="BCFHW", frames_per_second=30.0).mean() * 0.45
+                cv_l = self.cvvdp.loss(e_vid, o_vid, dim_order="BCFHW", frames_per_second=30.0).mean() * self.cvvdp_w
             except Exception as exc:
                 if not self._cv_warned:
                     self._cv_warned = True
@@ -119,7 +121,7 @@ class ForensicVideoLoss(nn.Module):
         n = float(len(enh_seq))
         total = (
             12.0 * (tot_mse / n) + 2.5 * (tot_ok / n) + 18.0 * (tot_edge / n)
-            + 24.0 * (tot_halo / n) + 24.0 * (tot_boil / n) + 5.0 * (tot_temp / n) + 0.60 * (tot_lp / 3.0) + cv_l
+            + 24.0 * (tot_halo / n) + 24.0 * (tot_boil / n) + 5.0 * (tot_temp / n) + self.lpips_w * (tot_lp / 3.0) + cv_l
         )
         return {"total": total, "boil": tot_boil / n, "halo": tot_halo / n, "edge": tot_edge / n, "lp": tot_lp / 3.0, "cv": cv_l}
 
@@ -198,6 +200,11 @@ def main() -> None:
     ap.add_argument("--crop", type=int, default=256)
     ap.add_argument("--epoch-size", type=int, default=4800)
     ap.add_argument("--max-hours", type=float, default=14.0)
+    ap.add_argument("--lr", type=float, default=3e-4)
+    ap.add_argument("--lpips-weight", type=float, default=0.60)
+    ap.add_argument("--cvvdp-weight", type=float, default=0.45)
+    ap.add_argument("--init-ckpt", type=Path, default=None)
+    ap.add_argument("--out-ckpt", type=Path, default=OUT_CKPT)
     args = ap.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -219,13 +226,18 @@ def main() -> None:
     dcvc = _load_frozen_dcvc(device)
     cfg = {"base_ch": 96}
     refiner = TemporalStaticLockRefinerV5(**cfg).to(device)
+    out_ckpt = args.out_ckpt
     start_ep, best_l = 0, 1e9
-    if OUT_CKPT.exists():
-        ck = torch.load(OUT_CKPT, map_location="cpu", weights_only=False)
+    if out_ckpt.exists():
+        ck = torch.load(out_ckpt, map_location="cpu", weights_only=False)
         refiner.load_state_dict(ck["state_dict"])
         start_ep, best_l = int(ck.get("epoch", 0)), float(ck.get("best_loss", 1e9))
+    elif args.init_ckpt is not None and args.init_ckpt.exists():
+        ck = torch.load(args.init_ckpt, map_location="cpu", weights_only=False)
+        refiner.load_state_dict(ck["state_dict"])
+        print(f">>> Initialized Stage-2 Video Refiner weights from {args.init_ckpt} (ep={ck.get('epoch')})", flush=True)
 
-    loss_fn = ForensicVideoLoss(device)
+    loss_fn = ForensicVideoLoss(device, lpips_w=args.lpips_weight, cvvdp_w=args.cvvdp_weight)
     topiq = None
     try:
         import pyiqa
@@ -233,7 +245,7 @@ def main() -> None:
         topiq = pyiqa.create_metric("topiq_fr-pipal", device=device).eval()
     except Exception:
         pass
-    opt = torch.optim.AdamW(refiner.parameters(), lr=3e-4, weight_decay=1e-4)
+    opt = torch.optim.AdamW(refiner.parameters(), lr=args.lr, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, args.epochs - start_ep), eta_min=1e-5)
     guard = BudgetGuard(max_hours=args.max_hours, name="video_v5_refiner")
 
@@ -286,11 +298,11 @@ def main() -> None:
             is_best = al < best_l
             best_l = min(best_l, al)
             payload = {"cfg": cfg, "state_dict": refiner.state_dict(), "epoch": ep, "best_loss": best_l, "val": val_m}
-            torch.save(payload, OUT_CKPT)
+            torch.save(payload, out_ckpt)
             if is_best:
-                torch.save(payload, OUT_CKPT.with_suffix(".best.pt"))
+                torch.save(payload, out_ckpt.with_suffix(".best.pt"))
             if is_best or ep % 5 == 0 or ep == args.epochs:
-                _sync_hf_checkpoint(OUT_CKPT)
+                _sync_hf_checkpoint(out_ckpt)
     print(">>> OmniVideo-V5 REFINER TRAINING COMPLETE!", flush=True)
 
 

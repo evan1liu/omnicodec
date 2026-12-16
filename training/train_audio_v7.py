@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
+import os
 import time
 from pathlib import Path
+
+from omnicodec.neural.audio_v7_flow import N_BINS, SR_OUT
 
 import torch
 import torch.nn.functional as F
@@ -129,10 +133,33 @@ def _dac_decode_batch_48k(dac_m, up_48, codes: torch.Tensor, mask: torch.Tensor)
     return F.pad(lr48, (0, max(0, SEG_48K - lr48.shape[-1])), mode="replicate")[..., :SEG_48K]
 
 
-def train_stage_b_flow(ds: AudioV7Dataset, device: torch.device, epochs: int = 65, batch_size: int = 16, max_hours: float = 8.5) -> Path:
+def _sync_hf(path: Path, repo_id: str = "evan1liu/omnicodec-weights") -> None:
+    try:
+        tok = os.environ.get("HF_TOKEN") or (Path.home() / ".cache/huggingface/token").read_text().strip()
+        if not tok or not path.exists():
+            return
+        from huggingface_hub import HfApi
+
+        HfApi(token=tok).upload_file(path_or_fileobj=str(path), path_in_repo=path.name, repo_id=repo_id, repo_type="model", commit_message=f"Auto-backup {path.name}")
+        print(f"    >>> Backed up {path.name} ({path.stat().st_size/1e6:.1f} MB) -> HF {repo_id}", flush=True)
+    except Exception as exc:
+        print(f"    >>> HF backup skipped ({exc})", flush=True)
+
+
+def train_stage_b_flow(
+    ds: AudioV7Dataset,
+    device: torch.device,
+    epochs: int = 65,
+    batch_size: int = 16,
+    max_hours: float = 8.5,
+    lr: float = 2.5e-4,
+    init_ckpt: Path | None = None,
+    out_ckpt: Path | None = None,
+    rollout_w: float = 0.0,
+) -> Path:
     import dac
 
-    print(f"\n=== STAGE B: OmniStereoFlowV7 (N={len(ds)}, epochs={epochs}, bs={batch_size}) ===", flush=True)
+    print(f"\n=== STAGE B: OmniStereoFlowV7 (N={len(ds)}, epochs={epochs}, bs={batch_size}, lr={lr}, rollout_w={rollout_w}) ===", flush=True)
     dac_m = dac.DAC.load(dac.utils.download(model_type="44khz")).to(device).eval()
     for p in dac_m.parameters():
         p.requires_grad_(False)
@@ -140,16 +167,22 @@ def train_stage_b_flow(ds: AudioV7Dataset, device: torch.device, epochs: int = 6
 
     cfg = {"base_ch": 64, "sigma_max": 0.045}
     model = OmniStereoFlowV7(**cfg).to(device)
-    ckpt_p = OUT_DIR / "omni_audio_v7_flow.pt"
+    ckpt_p = out_ckpt or (OUT_DIR / "omni_audio_v7_flow.pt")
     start_ep, best_l = 0, 1e9
     if ckpt_p.exists():
         ck = torch.load(ckpt_p, map_location="cpu", weights_only=False)
         model.load_state_dict(ck["state_dict"])
-        start_ep = int(ck.get("epoch", 0))
+        start_ep, best_l = int(ck.get("epoch", 0)), float(ck.get("best_loss", 1e9))
         print(f">>> Resuming Stage B Flow cleanly from epoch {start_ep}", flush=True)
+    elif init_ckpt is not None and init_ckpt.exists():
+        ck = torch.load(init_ckpt, map_location="cpu", weights_only=False)
+        model.load_state_dict(ck["state_dict"])
+        print(f">>> Initialized Stage-2B Flow from {init_ckpt} (ep={ck.get('epoch')})", flush=True)
 
     ploss = _PerceptualAudioLoss(device)
-    opt = torch.optim.AdamW(model.parameters(), lr=2.5e-4, weight_decay=1e-4, betas=(0.9, 0.98))
+    freqs = torch.linspace(0.0, SR_OUT * 0.5, N_BINS, device=device)
+    taper = (0.5 * (1.0 + torch.cos(math.pi * ((freqs - 5500.0) / 1000.0).clamp(0.0, 1.0)))).view(1, 1, N_BINS, 1)
+    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4, betas=(0.9, 0.98))
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs - start_ep), eta_min=1e-5)
     dl = DataLoader(ds, batch_size=batch_size, shuffle=True, num_workers=4, pin_memory=True, drop_last=True)
     guard = BudgetGuard(max_hours=max_hours, name="audio_v7_flow")
@@ -186,6 +219,14 @@ def train_stage_b_flow(ds: AudioV7Dataset, device: torch.device, epochs: int = 6
                 pred_w = model.ms_spec_to_wav(x_hat, SEG_48K)
                 perc_l = ploss(pred_w, wav48.float(), hw.float())
                 loss = rf_lo * 3.0 + rf_hi * 2.5 + perc_l
+                if rollout_w > 0.0:
+                    # Exact inference-matched 2-step band-limited (0-6 kHz) rollout loss!
+                    xr = y_sp.float()
+                    for st in (0.0, 0.5):
+                        vr = model.predict_velocity(xr, y_sp, torch.full((bsz,), st, device=device))
+                        xr = xr + 0.175 * vr.float() * gate * taper
+                    roll_w = model.ms_spec_to_wav(xr, SEG_48K)
+                    loss = loss + rollout_w * ploss(roll_w, wav48.float(), hw.float())
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
@@ -204,6 +245,8 @@ def train_stage_b_flow(ds: AudioV7Dataset, device: torch.device, epochs: int = 6
             torch.save(payload, ckpt_p)
             if is_best:
                 torch.save(payload, ckpt_p.with_suffix(".best.pt"))
+            if is_best or ep % 5 == 0 or ep == epochs:
+                _sync_hf(ckpt_p)
     return ckpt_p
 
 
@@ -212,6 +255,11 @@ def main() -> None:
     ap.add_argument("--clips", type=int, default=10000)
     ap.add_argument("--prior-epochs", type=int, default=55)
     ap.add_argument("--flow-epochs", type=int, default=65)
+    ap.add_argument("--flow-lr", type=float, default=2.5e-4)
+    ap.add_argument("--flow-rollout-w", type=float, default=0.0)
+    ap.add_argument("--init-flow", type=Path, default=None)
+    ap.add_argument("--out-flow", type=Path, default=None)
+    ap.add_argument("--max-hours", type=float, default=8.5)
     ap.add_argument("--stage", choices=["all", "cache", "prior", "flow"], default="all")
     args = ap.parse_args()
     OUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -225,7 +273,10 @@ def main() -> None:
     if args.stage in ("all", "prior"):
         train_stage_a_prior(ds, device, epochs=args.prior_epochs)
     if args.stage in ("all", "flow"):
-        train_stage_b_flow(ds, device, epochs=args.flow_epochs)
+        train_stage_b_flow(
+            ds, device, epochs=args.flow_epochs, max_hours=args.max_hours,
+            lr=args.flow_lr, init_ckpt=args.init_flow, out_ckpt=args.out_flow, rollout_w=args.flow_rollout_w,
+        )
     print("\n>>> OmniAudio-V7 TRAINING COMPLETE!", flush=True)
 
 

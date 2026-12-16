@@ -143,10 +143,12 @@ class OmniStereoFlowV7(nn.Module):
         return torch.stack([left, right], dim=1)
 
     def silence_gate(self, y_spec: torch.Tensor) -> torch.Tensor:
-        """Per-frame energy gate in [0, 1] -> 0.0 on quiet gaps (<-42 dB), 1.0 on active music."""
-        e = y_spec.float().pow(2).mean(dim=(1, 2), keepdim=True)
-        db = 10.0 * torch.log10(e + 1e-10)
-        return torch.sigmoid((db + 30.0) / 3.0)
+        """Per-channel (Mid vs Side) energy gate in [0, 1] -> prevents noise in quiet gaps & phantom stereo on pure mono."""
+        e_m = y_spec[:, 0:2].float().pow(2).mean(dim=(1, 2), keepdim=True)
+        e_s = y_spec[:, 2:4].float().pow(2).mean(dim=(1, 2), keepdim=True)
+        g_m = torch.sigmoid((10.0 * torch.log10(e_m + 1e-10) + 30.0) / 3.0)
+        g_s = torch.sigmoid((10.0 * torch.log10(e_s + 1e-10) + 36.0) / 3.0)
+        return torch.cat([g_m, g_m, g_s, g_s], dim=1)
 
     def predict_velocity(self, x_t: torch.Tensor, y_dac: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
         """Predict rectified-flow velocity field v_theta(x_t, y_dac, t) in [B, 4, F, T]."""

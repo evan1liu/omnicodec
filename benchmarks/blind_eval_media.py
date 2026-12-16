@@ -68,7 +68,12 @@ def build_audio_suites(dev: torch.device, out_dir: Path) -> list[dict[str, Any]]
         w48 = torchaudio.functional.resample(torch.from_numpy(w.T), sr, 48000).numpy()[:, : 48000 * 8]
         clips.append((f"voice_{len(clips)+1:02d}", f"Clean Voice · #{len(clips)+1:02d}", w48))
 
-    ds_mu = load_dataset("amaai-lab/JamendoMaxCaps", split="train", streaming=True).skip(6000).cast_column("audio", Audio(decode=False))
+    ds_mu = load_dataset(
+        "amaai-lab/JamendoMaxCaps",
+        data_files=["data/train-02270-of-02272.parquet", "data/train-02271-of-02272.parquet"],
+        split="train",
+        streaming=True,
+    ).cast_column("audio", Audio(decode=False))
     m_idx = 0
     for row in ds_mu:
         if m_idx >= 12:
@@ -95,9 +100,8 @@ def build_audio_suites(dev: torch.device, out_dir: Path) -> list[dict[str, Any]]
         pk = float(np.max(np.abs(ref)))
         if pk > 0.95:
             ref = ref * (0.95 / pk)
-        is_voice = cid.startswith("voice_")
-        blob, meta = codec.encode(ref, sr=48000, quality=16, use_adaptive_ms=True, psycho_jnd=True, use_prior=True, use_flow=not is_voice)
-        rec, _ = codec.decode(blob, flow_steps=2, force_no_flow=is_voice)
+        blob, meta = codec.encode(ref, sr=48000, quality=16, use_adaptive_ms=True, psycho_jnd=True, use_prior=True, use_flow=True)
+        rec, _ = codec.decode(blob, flow_steps=2, force_no_flow=False)
         n = min(ref.shape[1], rec.shape[1])
         ref, rec = ref[:, :n], rec[:, :n]
         p_o, p_m, p_op = adir / f"{cid}_orig.wav", adir / f"{cid}_omni.wav", adir / f"{cid}_opus.wav"

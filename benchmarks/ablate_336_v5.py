@@ -159,11 +159,11 @@ def run_image_ablation(device: torch.device, base_bundle: Path, refiner_ckpt: Pa
         configs = [
             ("I0_stock_pulse_qp0", 0, False, None),
             ("I1_v5_chromaOnly_qp0", 0, True, 0.0),
-            ("I2_v5_smooth35_qp0", 0, True, 0.35),
+            ("I2_v5_locked15_qp0", 0, True, 0.15),
             ("I3_v5_fullRef_qp0", 0, True, 1.0),
             ("I4_stock_pulse_qp1", 1, False, None),
             ("I5_v5_chromaOnly_qp1", 1, True, 0.0),
-            ("I6_v5_smooth35_qp1", 1, True, 0.35),
+            ("I6_v5_locked15_qp1", 1, True, 0.15),
         ]
         for tag, qp, use_ref, y_sc in configs:
             blob, meta, enc_ms = blobs_by_qp[qp]
@@ -185,7 +185,7 @@ def run_image_ablation(device: torch.device, base_bundle: Path, refiner_ckpt: Pa
                 f"txt={m.get('text_edge_ret_p98',0):.3f} dec={dec_ms:.1f}ms | fails={ev['fails']}",
                 flush=True,
             )
-            if is_main and tag in ("I0_stock_pulse_qp0", "I1_v5_chromaOnly_qp0", "I2_v5_smooth35_qp0", "I3_v5_fullRef_qp0"):
+            if is_main and tag in ("I0_stock_pulse_qp0", "I1_v5_chromaOnly_qp0", "I2_v5_locked15_qp0", "I3_v5_fullRef_qp0"):
                 Image.fromarray(rec).save(out_dir / f"{p.stem}_{tag}_full.png")
                 h, w = orig.shape[:2]
                 cy, cx = h // 2, w // 2
@@ -294,15 +294,18 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--modality", choices=["audio", "image", "video", "all"], default="all")
     ap.add_argument("--include-kodak", action="store_true")
+    ap.add_argument("--audio-flow", type=Path, default=Path("/content/omnicodec/models/omni_audio_v7_flow.pt"))
+    ap.add_argument("--image-refiner", type=Path, default=Path("/content/omnicodec/models/omni_image_v5_refiner.pt"))
+    ap.add_argument("--video-refiner", type=Path, default=Path("/content/omnicodec/models/omni_video_v5_refiner.pt"))
     args = ap.parse_args()
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     OUT_ROOT.mkdir(parents=True, exist_ok=True)
     if args.modality in ("audio", "all"):
-        run_audio_ablation(dev, Path("/content/omnicodec/models/omni_audio_v7_prior.pt"), Path("/content/omnicodec/models/omni_audio_v7_flow.pt"))
+        run_audio_ablation(dev, Path("/content/omnicodec/models/omni_audio_v7_prior.pt"), args.audio_flow)
     if args.modality in ("image", "all"):
-        run_image_ablation(dev, Path("/workspace/hf_models/pulse_repo/pulse-l-perceptual"), Path("/content/omnicodec/models/omni_image_v5_refiner.pt"), include_kodak=args.include_kodak)
+        run_image_ablation(dev, Path("/workspace/hf_models/pulse_repo/pulse-l-perceptual"), args.image_refiner, include_kodak=args.include_kodak)
     if args.modality in ("video", "all"):
-        run_video_ablation(dev, Path("/content/omnicodec/models/omni_video_dcvc_uf.pt"), Path("/content/omnicodec/models/omni_video_v5_refiner.pt"))
+        run_video_ablation(dev, Path("/content/omnicodec/models/omni_video_dcvc_uf.pt"), args.video_refiner)
 
 
 if __name__ == "__main__":
