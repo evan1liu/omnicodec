@@ -213,7 +213,7 @@ def main() -> None:
     for p in pulse.parameters():
         p.requires_grad_(False)
 
-    cfg = {"base_ch": 64, "y_scale": 1.0}
+    cfg = {"base_ch": 64, "y_scale": 0.35}
     refiner = OmniImageRefinerV5(**cfg).to(device)
     start_ep, best_tq = 0, -1.0
     if not args.fresh and OUT_CKPT.exists():
