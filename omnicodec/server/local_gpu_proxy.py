@@ -52,6 +52,8 @@ app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], all
 _STATE_LOCK = threading.Lock()
 _USER_STOPPED = False
 _CONSEC_CONN_FAILS = 0
+_LAST_AUTO_REBIND = 0.0
+_REBIND_LOCK = threading.Lock()
 _GPU_STATE: dict[str, Any] = {
     "state": "stopped",  # online | starting | stopping | stopped
     "message": "Cloud GPU Stopped · 0 units/hr",
@@ -285,10 +287,82 @@ def _train_ctl_alive() -> bool:
         return False
 
 
-def _start_on_active_a100_host() -> bool:
-    """Attach Studio inference directly onto our active A100-80GB `omni-train` VM (~2.8 GB of 65 GB free VRAM, 0 extra CU/hr!)."""
+def _rebind_train_port_forward() -> bool:
+    """Attach/restore local :8001 -> omni-train:8000 port forward over active ControlMaster (<0.1s)."""
     if not _train_ctl_alive():
         return False
+    subprocess.run(
+        ["ssh", "-O", "cancel", "-L", f"127.0.0.1:{TUNNEL_PORT}:127.0.0.1:8000", "-S", TRAIN_CTL, f"root@{TRAIN_SESSION}"],
+        capture_output=True, timeout=5,
+    )
+    r = subprocess.run(
+        ["ssh", "-O", "forward", "-L", f"127.0.0.1:{TUNNEL_PORT}:127.0.0.1:8000", "-S", TRAIN_CTL, f"root@{TRAIN_SESSION}"],
+        capture_output=True, timeout=10,
+    )
+    return r.returncode == 0
+
+
+def _spawn_remote_studio_uvicorn() -> None:
+    """Spawn uvicorn cleanly detached on omni-train with ALL FDs closed so ssh never hangs/times out."""
+    py_launch = (
+        "python3 -c 'import os, subprocess; "
+        "env = dict(os.environ, PYTHONPATH=\"/content/omnicodec\"); "
+        "log = open(\"/tmp/omni_studio_server.log\", \"wb\"); "
+        "subprocess.Popen([\"uvicorn\", \"omnicodec.server.app:app\", \"--host\", \"127.0.0.1\", \"--port\", \"8000\"], "
+        "cwd=\"/content/omnicodec\", env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, "
+        "close_fds=True, start_new_session=True)'"
+    )
+    subprocess.run(
+        ["ssh", "-n", "-S", TRAIN_CTL, "-o", "ControlMaster=no", f"root@{TRAIN_SESSION}", py_launch],
+        check=True, timeout=15,
+    )
+
+
+def _ensure_train_online_sync() -> dict[str, Any] | None:
+    """Auto-heal local :8001 forward (and remote uvicorn if needed) whenever omni-train is alive."""
+    global _LAST_AUTO_REBIND, _CONSEC_CONN_FAILS
+    if _USER_STOPPED or not _train_ctl_alive():
+        return None
+    with _REBIND_LOCK:
+        now = time.time()
+        if now - _LAST_AUTO_REBIND < 8.0:
+            return _probe_upstream_sync(timeout=1.5)
+        _LAST_AUTO_REBIND = now
+        if _rebind_train_port_forward():
+            up = _probe_upstream_sync(timeout=2.0)
+            if up and up.get("status") == "ok":
+                _CONSEC_CONN_FAILS = 0
+                gname = up.get("gpu_name") or "Cloud GPU"
+                _set_state("online", f"{gname} Ready", gpu_name=gname)
+                return up
+        # Remote uvicorn may not be running yet — start cleanly detached and re-probe
+        try:
+            _spawn_remote_studio_uvicorn()
+            _rebind_train_port_forward()
+            for _ in range(12):
+                time.sleep(1.0)
+                up = _probe_upstream_sync(timeout=2.0)
+                if up and up.get("status") == "ok":
+                    _CONSEC_CONN_FAILS = 0
+                    gname = up.get("gpu_name") or "Cloud GPU"
+                    _set_state("online", f"{gname} Ready", gpu_name=gname)
+                    return up
+        except Exception:
+            pass
+    return None
+
+
+def _start_on_active_a100_host() -> bool:
+    """Attach Studio inference directly onto our active Blackwell/H100 `omni-train` VM (0 extra CU/hr!)."""
+    if not _train_ctl_alive():
+        return False
+    # Fast-path: if uvicorn is already alive on omni-train, just restore the SSH forward in <0.2s!
+    if _rebind_train_port_forward():
+        up = _probe_upstream_sync(timeout=2.0)
+        if up and up.get("status") == "ok":
+            gname = up.get("gpu_name") or "Cloud GPU"
+            _set_state("online", f"{gname} Ready", gpu_name=gname)
+            return True
     _set_state("starting", "Attaching Studio directly to active Cloud GPU (0 extra units/hr)…", gpu_name="NVIDIA Blackwell G4 / H100")
     tar_p = _make_code_tarball()
     subprocess.run(
@@ -300,23 +374,12 @@ def _start_on_active_a100_host() -> bool:
         "python3 -c 'import fastapi, uvicorn, pillow_heif, constriction, lpips, transformers, soundfile, av, zstandard, brotli' 2>/dev/null || "
         "pip install -q fastapi uvicorn python-multipart pillow-heif constriction lpips transformers soundfile av opencv-python-headless zstandard brotli"
     )
-    subprocess.run(["ssh", "-S", TRAIN_CTL, f"root@{TRAIN_SESSION}", setup_cmd], check=True, timeout=180)
-    subprocess.run(["ssh", "-S", TRAIN_CTL, f"root@{TRAIN_SESSION}", "pkill -9 -f '[u]vicorn omnicodec.server.app' || true"], capture_output=True, timeout=10)
+    subprocess.run(["ssh", "-n", "-S", TRAIN_CTL, "-o", "ControlMaster=no", f"root@{TRAIN_SESSION}", setup_cmd], check=True, timeout=180)
+    subprocess.run(["ssh", "-n", "-S", TRAIN_CTL, "-o", "ControlMaster=no", f"root@{TRAIN_SESSION}", "pkill -9 -f '[u]vicorn omnicodec.server.app' || true"], capture_output=True, timeout=10)
     time.sleep(0.5)
-    launch_cmd = (
-        "cd /content/omnicodec && PYTHONPATH=/content/omnicodec "
-        "setsid uvicorn omnicodec.server.app:app --host 127.0.0.1 --port 8000 > /tmp/omni_studio_server.log 2>&1 < /dev/null &"
-    )
-    subprocess.run(["ssh", "-S", TRAIN_CTL, f"root@{TRAIN_SESSION}", launch_cmd], check=True, timeout=20)
-    # Add dynamic local port forward :8001 -> omni-train:8000 over existing ControlMaster!
-    subprocess.run(
-        ["ssh", "-O", "cancel", "-L", f"127.0.0.1:{TUNNEL_PORT}:127.0.0.1:8000", "-S", TRAIN_CTL, f"root@{TRAIN_SESSION}"],
-        capture_output=True, timeout=5,
-    )
-    subprocess.run(
-        ["ssh", "-O", "forward", "-L", f"127.0.0.1:{TUNNEL_PORT}:127.0.0.1:8000", "-S", TRAIN_CTL, f"root@{TRAIN_SESSION}"],
-        check=True, timeout=10,
-    )
+    _spawn_remote_studio_uvicorn()
+    if not _rebind_train_port_forward():
+        return False
     t0 = time.time()
     while time.time() - t0 < 45.0:
         up = _probe_upstream_sync(timeout=2.0)
@@ -469,6 +532,8 @@ async def _startup() -> None:
         if up and up.get("status") == "ok":
             _set_state("online", "Graphics Card Ready", gpu_name=up.get("gpu_name", ""))
             _discover_cf_url_sync()
+        elif _train_ctl_alive() and _ensure_train_online_sync():
+            _discover_cf_url_sync()
         else:
             sess_out = subprocess.run(["colab", "--auth", "adc", "sessions"], capture_output=True, text=True, timeout=15).stdout
             if SESSION_NAME in sess_out:
@@ -555,6 +620,13 @@ async def health() -> JSONResponse:
                 "gpu_control_available": True,
             })
     except Exception:
+        # Auto-heal dropped SSH forward on active omni-train before ever declaring Studio paused!
+        if not user_stopped and _train_ctl_alive():
+            healed = await asyncio.to_thread(_ensure_train_online_sync)
+            if healed and healed.get("status") == "ok":
+                healed["gpu_state"] = "online"
+                healed["gpu_control_available"] = True
+                return JSONResponse(healed)
         _CONSEC_CONN_FAILS += 1
         if cur["state"] == "online" and _CONSEC_CONN_FAILS < 5:
             return JSONResponse({
@@ -597,7 +669,7 @@ async def models_status() -> dict[str, Any]:
                     data["training"] = local_meta["training"]
                 # An omni-train server not yet restarted on V4 still reports legacy checkpoints -> use local V4 metadata
                 remote_models = json.dumps(data.get("models") or {}).lower()
-                if any(tag in remote_models for tag in ("omni_image_v3", "dac44k", "msillm")):
+                if any(tag in remote_models for tag in ("omni_image_v3", "msillm")):
                     data["models"] = local_meta["models"]
                 return data
         except Exception:
@@ -799,6 +871,13 @@ async def proxy_compress_async_fast(
         r_fb = await http_client.post("/api/compress_async", files=files_arg, data=data_arg, timeout=None)
         return Response(content=r_fb.content, status_code=r_fb.status_code, media_type=r_fb.headers.get("content-type", "application/json"))
     except httpx.HTTPError:
+        if not user_stopped and _train_ctl_alive():
+            if await asyncio.to_thread(_ensure_train_online_sync):
+                try:
+                    r_fb = await http_client.post("/api/compress_async", files=files_arg, data=data_arg, timeout=None)
+                    return Response(content=r_fb.content, status_code=r_fb.status_code, media_type=r_fb.headers.get("content-type", "application/json"))
+                except httpx.HTTPError:
+                    pass
         return JSONResponse(
             status_code=503,
             content={"detail": "Cloud GPU backend is reconnecting or offline — please wait a moment and try again."},

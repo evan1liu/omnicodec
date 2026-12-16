@@ -1,0 +1,62 @@
+"""Regression tests for local_gpu_proxy auto-healing and detached remote uvicorn spawn."""
+
+from __future__ import annotations
+
+from unittest.mock import patch
+
+import httpx
+from fastapi.testclient import TestClient
+
+from omnicodec.server import local_gpu_proxy as lgp
+
+
+def test_spawn_remote_uvicorn_uses_closed_fds_and_no_setsid_hang() -> None:
+    calls: list[list[str]] = []
+
+    def _fake_run(cmd, **kwargs):
+        calls.append(list(cmd))
+
+        class _R:
+            returncode = 0
+
+        return _R()
+
+    with patch.object(lgp.subprocess, "run", side_effect=_fake_run):
+        lgp._spawn_remote_studio_uvicorn()
+    assert len(calls) == 1
+    cmd = calls[0]
+    assert "-n" in cmd
+    assert "ControlMaster=no" in cmd
+    assert "close_fds=True" in cmd[-1]
+    assert "start_new_session=True" in cmd[-1]
+
+
+def test_health_auto_heals_dropped_train_forward_instead_of_reporting_paused() -> None:
+    orig_stopped = lgp._USER_STOPPED
+    orig_state = dict(lgp._GPU_STATE)
+    try:
+        lgp._USER_STOPPED = False
+        lgp._GPU_STATE.update({"state": "stopped", "message": "old timeout", "gpu_name": "", "error": "timeout"})
+        lgp._LAST_AUTO_REBIND = 0.0
+
+        class _FailClient:
+            async def get(self, *args, **kwargs):
+                raise httpx.ConnectError("tunnel dropped")
+
+        healed = {"status": "ok", "version": "0.1.0", "device": "cuda", "gpu_name": "NVIDIA RTX PRO 6000 Blackwell"}
+        with (
+            patch.object(lgp, "_get_http_client", return_value=_FailClient()),
+            patch.object(lgp, "_train_ctl_alive", return_value=True),
+            patch.object(lgp, "_ensure_train_online_sync", return_value=dict(healed)) as m_heal,
+        ):
+            client = TestClient(lgp.app, raise_server_exceptions=False)
+            resp = client.get("/api/health")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["status"] == "ok"
+        assert body["gpu_state"] == "online"
+        assert "Blackwell" in body["gpu_name"]
+        assert m_heal.called
+    finally:
+        lgp._USER_STOPPED = orig_stopped
+        lgp._GPU_STATE.update(orig_state)
