@@ -1,0 +1,40 @@
+"""CLI builder for expanded unseen HD blind eval suites (:8080/eval)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import time
+from pathlib import Path
+
+import torch
+
+from benchmarks.blind_eval_media import build_audio_suites, build_image_suites
+from benchmarks.blind_eval_video import build_video_suites
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--out-dir", type=Path, default=Path("/workspace/eval_blind_suites_v2"))
+    args = ap.parse_args()
+    t0 = time.perf_counter()
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    suites = []
+    print("=== BUILDING EXPANDED UNSEEN AUDIO SUITES (16 tracks) ===", flush=True)
+    suites.extend(build_audio_suites(dev, args.out_dir))
+    print("\n=== BUILDING EXPANDED UNSEEN IMAGE SUITES (24 images: V5 + V4) ===", flush=True)
+    suites.extend(build_image_suites(dev, args.out_dir))
+    print("\n=== BUILDING EXPANDED UNSEEN CRISP HD VIDEO SUITES (>=720p) ===", flush=True)
+    suites.extend(build_video_suites(dev, args.out_dir))
+    manifest = {"version": 2, "generated_at": int(time.time()), "suites": suites}
+    (args.out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2))
+    print(f"\nDONE in {time.perf_counter() - t0:.1f}s -> {args.out_dir / 'manifest.json'}", flush=True)
+    for s in suites:
+        print(f"  suite {s['id']:16s} | {s['title']:28s} | {len(s['items']):2d} items", flush=True)
+    os._exit(0)
+
+
+if __name__ == "__main__":
+    main()
