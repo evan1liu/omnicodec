@@ -46,7 +46,7 @@ HF_WEIGHTS_REPO = os.environ.get("OMNI_HF_WEIGHTS_REPO", "evan1liu/omnicodec-wei
 def _ensure_weights() -> None:
     models_dir = Path("models")
     if (
-        (models_dir / "omni_image_v5_pulse" / "model.pt").exists()
+        (models_dir / "omni_image_v5_refiner.pt").exists()
         and (models_dir / "omni_audio_v7_prior.pt").exists()
         and (models_dir / "omni_audio_v7_flow.pt").exists()
         and (models_dir / "omni_video_dcvc_uf.pt").exists()
@@ -60,6 +60,7 @@ def _ensure_weights() -> None:
             repo_id=HF_WEIGHTS_REPO,
             local_dir=str(models_dir),
             allow_patterns=[
+                "omni_image_v5_refiner.pt",
                 "omni_image_v5_pulse/*",
                 "omni_audio_v7_prior.pt",
                 "omni_audio_v7_flow.pt",
