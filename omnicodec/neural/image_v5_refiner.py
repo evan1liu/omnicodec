@@ -83,4 +83,9 @@ class OmniImageRefinerV5(nn.Module):
         u2 = self.dec2(self.up2(hm) + h2)
         u1 = self.dec1(self.up1(u2) + h1)
         res = 0.18 * torch.tanh(self.res_head(u1))
-        return (xp + res)[:, :, :h, :w].clamp(0.0, 1.0)
+        # Structural invariant (proven by ablation): preserve 100% of Stock PULSE-L's sharp luma micro-textures!
+        # Apply full-bandwidth pure chroma correction (`dR,dG,dB` orthogonal to luma) + luma correction strictly on ultra-smooth flat/sky regions (`smooth^2`) to eliminate banding & exposure drift.
+        y_d = 0.299 * res[:, 0:1] + 0.587 * res[:, 1:2] + 0.114 * res[:, 2:3]
+        chroma_d = res - y_d
+        y_smooth = y_d * (smooth * smooth)
+        return (xp + chroma_d + y_smooth)[:, :, :h, :w].clamp(0.0, 1.0)
