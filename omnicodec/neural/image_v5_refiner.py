@@ -47,7 +47,7 @@ class _ConvNeXtBlock(nn.Module):
 class OmniImageRefinerV5(nn.Module):
     """Lightweight (~3.8M param, ~4 ms 1080p GPU) 1-step band-separated perceptual image post-enhancer."""
 
-    def __init__(self, base_ch: int = 64, y_scale: float = 0.35) -> None:
+    def __init__(self, base_ch: int = 64, y_scale: float = 0.15) -> None:
         super().__init__()
         self.y_scale = float(y_scale)
         # Input: [rgb01(3), edge_mag(1), smooth_mask(1), qp_norm(1)] = 6 ch
