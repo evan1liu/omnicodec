@@ -131,8 +131,26 @@ class ForensicImageLoss(nn.Module):
                     self._cv_warned = True
                     print(f">>> WARN ColorVideoVDP.loss failed: {exc}", flush=True)
 
-        total = 4.0 * mse + 0.15 * worst_l1 + 0.022 * de + 2.5 * luma + 3.0 * band + 6.0 * edge + 4.0 * hp_l1 + 1.10 * lp + 0.40 * cv_s
+        total = 0.8 * mse + 0.08 * worst_l1 + 0.025 * de + 2.5 * luma + 3.0 * band + 2.5 * edge + 0.5 * hp_l1 + 1.40 * lp + 0.55 * cv_s
         return {"total": total, "de": de, "luma": luma * 255.0, "lp": lp, "cv": cv_s}
+
+
+class _PatchDisc(nn.Module):
+    """Lightweight spectral-norm PatchGAN discriminator (training-only, 0 bytes at inference)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        sn = nn.utils.spectral_norm
+        self.net = nn.Sequential(
+            sn(nn.Conv2d(3, 64, 4, 2, 1)), nn.LeakyReLU(0.2, True),
+            sn(nn.Conv2d(64, 128, 4, 2, 1)), nn.LeakyReLU(0.2, True),
+            sn(nn.Conv2d(128, 256, 4, 2, 1)), nn.LeakyReLU(0.2, True),
+            sn(nn.Conv2d(256, 512, 4, 1, 1)), nn.LeakyReLU(0.2, True),
+            sn(nn.Conv2d(512, 1, 4, 1, 1)),
+        )
+
+    def forward(self, x01: torch.Tensor) -> torch.Tensor:
+        return self.net(x01 * 2.0 - 1.0)
 
 
 @torch.no_grad()
@@ -209,8 +227,10 @@ def main() -> None:
     except Exception:
         pass
 
-    opt = torch.optim.AdamW(refiner.parameters(), lr=3e-4, weight_decay=1e-4)
+    opt = torch.optim.AdamW(refiner.parameters(), lr=2.5e-4, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, args.epochs - start_ep), eta_min=1e-5)
+    disc = _PatchDisc().to(device)
+    opt_d = torch.optim.AdamW(disc.parameters(), lr=2e-4, betas=(0.5, 0.999), weight_decay=1e-4)
     guard = BudgetGuard(max_hours=args.max_hours, name="image_v5_refiner")
 
     for ep in range(start_ep + 1, args.epochs + 1):
@@ -219,6 +239,7 @@ def main() -> None:
             print(f">>> Stopping OmniImageRefinerV5 cleanly: {reason}", flush=True)
             break
         refiner.train()
+        disc.train()
         t0, acc = time.perf_counter(), {"tot": 0.0, "de": 0.0, "luma": 0.0, "lp": 0.0, "cv": 0.0, "n": 0}
         for step, batch in enumerate(dl):
             if step >= args.max_steps_per_epoch:
@@ -233,12 +254,23 @@ def main() -> None:
             with torch.amp.autocast("cuda", dtype=torch.bfloat16):
                 enh01 = refiner(dec01, qp_norm=qp_t.float() / 7.0)
                 d_out = loss_fn(enh01, img01)
-                loss = d_out["total"]
+                g_adv = -disc(enh01).mean()
+                loss = d_out["total"] + 0.025 * g_adv
             if not torch.isfinite(loss):
                 continue
             loss.backward()
             torch.nn.utils.clip_grad_norm_(refiner.parameters(), 1.0)
             opt.step()
+
+            if step % 2 == 0:
+                opt_d.zero_grad(set_to_none=True)
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                    d_real = F.relu(1.0 - disc(img01)).mean()
+                    d_fake = F.relu(1.0 + disc(enh01.detach())).mean()
+                    d_loss = 0.5 * (d_real + d_fake)
+                if torch.isfinite(d_loss):
+                    d_loss.backward()
+                    opt_d.step()
             acc["tot"] += float(loss.item())
             acc["de"] += float(d_out["de"].item())
             acc["luma"] += float(d_out["luma"].item())
