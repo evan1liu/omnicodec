@@ -107,18 +107,19 @@ class ForensicVideoLoss(nn.Module):
         cv_l = kf.new_tensor(0.0)
         if self.cvvdp is not None:
             try:
-                # BCFHW 30 fps differentiable spatiotemporal human JND loss (on [:2] sub-batch for speed)
-                e_vid = torch.stack([kf[:2]] + [x[:2] for x in enh_seq], dim=2).clamp(0.0, 1.0)
-                o_vid = torch.stack([kf[:2]] + [x[:2] for x in orig_seq], dim=2).clamp(0.0, 1.0)
-                cv_l = self.cvvdp.loss(e_vid, o_vid, dim_order="BCFHW", frames_per_second=30.0).mean() * 0.30
+                # BCFHW 30 fps differentiable spatiotemporal human JND loss (on [:4] sub-batch on 96GB Blackwell)
+                k_cv = min(4, kf.shape[0])
+                e_vid = torch.stack([kf[:k_cv]] + [x[:k_cv] for x in enh_seq], dim=2).clamp(0.0, 1.0)
+                o_vid = torch.stack([kf[:k_cv]] + [x[:k_cv] for x in orig_seq], dim=2).clamp(0.0, 1.0)
+                cv_l = self.cvvdp.loss(e_vid, o_vid, dim_order="BCFHW", frames_per_second=30.0).mean() * 0.45
             except Exception as exc:
                 if not self._cv_warned:
                     self._cv_warned = True
                     print(f">>> WARN Video ColorVideoVDP.loss failed: {exc}", flush=True)
         n = float(len(enh_seq))
         total = (
-            18.0 * (tot_mse / n) + 2.5 * (tot_ok / n) + 18.0 * (tot_edge / n)
-            + 24.0 * (tot_halo / n) + 22.0 * (tot_boil / n) + 5.0 * (tot_temp / n) + 0.35 * (tot_lp / 3.0) + cv_l
+            12.0 * (tot_mse / n) + 2.5 * (tot_ok / n) + 18.0 * (tot_edge / n)
+            + 24.0 * (tot_halo / n) + 24.0 * (tot_boil / n) + 5.0 * (tot_temp / n) + 0.60 * (tot_lp / 3.0) + cv_l
         )
         return {"total": total, "boil": tot_boil / n, "halo": tot_halo / n, "edge": tot_edge / n, "lp": tot_lp / 3.0, "cv": cv_l}
 
@@ -204,12 +205,12 @@ def main() -> None:
     torch.backends.cudnn.allow_tf32 = True
 
     clips_7f, clips_3f, _, _ = prepare_video_corpus(scaled_vid=True, crop=args.crop)
-    clips = list(clips_7f) + list(clips_3f)
-    if not clips:
+    c7, c3 = list(clips_7f), list(clips_3f)
+    if not (c7 or c3):
         raise RuntimeError("No cached open-world video clips returned by prepare_video_corpus()")
-    # Hold out deterministic 12-clip validation slice (never trained on) for unseen TOPIQ/boil check
-    val_clips = clips[-12:] if len(clips) > 64 else []
-    train_clips = clips[:-12] if val_clips else clips
+    # Hold out deterministic 12-clip validation slice (6 real 7-frame everyday/screen clips + 6 Vimeo triplets)
+    val_clips = (c7[-6:] if len(c7) > 32 else []) + (c3[-6:] if len(c3) > 32 else [])
+    train_clips = (c7[:-6] if len(c7) > 32 else c7) + (c3[:-6] if len(c3) > 32 else c3)
     ds = EverydayVideo9FrameDataset(train_clips, crop_size=args.crop, epoch_size=args.epoch_size)
     val_ds = EverydayVideo9FrameDataset(val_clips, crop_size=args.crop, epoch_size=len(val_clips)) if val_clips else None
     val_seqs = [val_ds[i] for i in range(min(8, len(val_ds)))] if val_ds is not None else []
