@@ -28,7 +28,11 @@
   .vscrub{flex:1;height:8px;background:#262b3b;border-radius:99px;position:relative;cursor:pointer;touch-action:none}
   .vfill{height:100%;width:0;background:var(--acc);border-radius:99px}
   .vthumb{position:absolute;top:50%;width:12px;height:12px;border-radius:999px;background:#fff;transform:translate(-50%,-50%)}
-  .vis{margin-bottom:16px;text-align:center;max-height:460px;overflow:auto;border-radius:10px} .vis img{max-width:100%;max-height:450px;border-radius:10px;image-rendering:pixelated;transform-origin:top center}
+  .vis{margin-bottom:16px;text-align:center;max-height:460px;overflow:auto;border-radius:10px} .vis img{max-width:100%;max-height:450px;border-radius:10px;transform-origin:top center}
+  .vis img.zoomed{image-rendering:pixelated}
+  .topr{display:flex;align-items:center;gap:10px}
+  .sbtn{background:#1b1f2b;color:var(--mut);border:1px solid var(--line);border-radius:8px;padding:5px 10px;font-size:12px;cursor:pointer}
+  .sbtn:hover{color:var(--txt);border-color:var(--acc)}
   .zrow{display:flex;justify-content:center;gap:6px;margin-bottom:16px}
   .zrow button{background:#1b1f2b;color:var(--mut);border:1px solid var(--line);border-radius:8px;padding:5px 11px;font-size:13px;cursor:pointer}
   .zrow button.on{color:#fff;border-color:var(--acc)}
@@ -45,7 +49,7 @@
 <div class="wrap">
   <div class="top">
     <div class="tabs" id="suiteBar"></div>
-    <span class="mut" id="progPill"></span>
+    <div class="topr"><span class="mut" id="progPill"></span><button type="button" class="sbtn" id="freshBtn">New batch</button></div>
   </div>
   <div class="card hidden" id="trialCard">
     <div class="hdr"><h1 id="trialTitle"></h1><span class="mut" id="statusLbl"></span><span id="vPill" class="hidden"></span></div>
@@ -85,7 +89,7 @@
     <h1 id="resHead" style="margin-bottom:6px"></h1>
     <p class="prompt" id="resSummary" style="margin-bottom:10px"></p>
     <table><thead><tr><th>#</th><th>Clip</th><th>Answer</th><th>Actual</th><th></th></tr></thead><tbody id="resRows"></tbody></table>
-    <button type="button" class="again" onclick="startSuite(curSuite)">Try Again</button>
+    <button type="button" class="again" onclick="startSuite(curSuite)">New Batch</button>
   </div>
 </div>
 <script src="/static/media_player.js"></script>
@@ -268,7 +272,7 @@
   }
   function renderImg(k) {
     imgKey = k; $('iSeg').querySelectorAll('button').forEach(b => b.classList.toggle('on', b.dataset.k === k));
-    $('visStage').innerHTML = `<img src="${trials[idx].urls[k]}" style="transform:scale(${zoom})">`;
+    $('visStage').innerHTML = `<img src="${trials[idx].urls[k]}" class="${zoom > 1 ? 'zoomed' : ''}" style="transform:scale(${zoom})">`;
   }
 
   function showTrial() {
@@ -351,9 +355,24 @@
     }
   });
 
+  const seenBySuite = {};
+  function pickFreshItems(suite) {
+    const all = suite.items || [];
+    const want = Math.min(all.length, Number(suite.batch_size || 5));
+    let seen = seenBySuite[suite.id] || [];
+    let unseen = all.filter(it => !seen.includes(it.label));
+    if (unseen.length < want) {
+      seen = [];
+      unseen = all.slice();
+    }
+    const picked = unseen.sort(() => Math.random() - 0.5).slice(0, want);
+    seenBySuite[suite.id] = seen.concat(picked.map(it => it.label));
+    return picked;
+  }
+
   window.startSuite = function(suite) {
     curSuite = suite; idx = 0; zoom = 1;
-    trials = suite.items.map(it => {
+    trials = pickFreshItems(suite).map(it => {
       const flip = Math.random() < 0.5;
       if (suite.mode === 'abx') {
         const urls = { A: flip ? it.orig : it.omni, B: flip ? it.omni : it.orig }, xIsA = Math.random() < 0.5;
@@ -364,6 +383,7 @@
     }).sort(() => Math.random() - 0.5);
     $('resCard').classList.add('hidden'); $('trialCard').classList.remove('hidden'); showTrial();
   };
+  $('freshBtn').onclick = () => { if (curSuite) startSuite(curSuite); };
 
   fetch('/api/eval/suites').then(r => r.json()).then(d => {
     suites = d.suites || [];
