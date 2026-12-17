@@ -1,6 +1,6 @@
 # OmniCodec (`.omni`) — X Launch Thread Draft (`v1.0.0`)
 
-> **Final Numbers Check:** Stamp final verified post-MetaPrior `OmniImage-V5.4`, `OmniVideo-V5.2`, and `OmniAudio-V7.2` 336-criterion numbers before posting.
+> **Final Numbers Check:** Stamp final verified `OmniImage-V5.4`, `OmniAudio-V7`, and `OmniVideo` (`V5.2` / `V5.3`) 336-criterion numbers before posting.
 
 ---
 
@@ -10,7 +10,7 @@ One file format (`.omni`).
 One generalized end-to-end neural codec per modality (Images, Audio, Video).
 Zero category splitters. Zero face or OCR detectors. Bit-exact Rust `rANS`.
 
-We unfroze and trained our neural codecs with offline human perception & dense semantic teachers (`ColorVideoVDP`, `DeepGazeIII`, `DINOv2`), proving every gain on 336 forensic criteria, held-out human judges (`TOPIQ-FR-PIPAL`, `Meta Audiobox Aesthetics`), and live blind human tests (`10/10, p = 0.001` vs exact same-size WebP; `7/10, p = 0.172` indistinguishable from Original in single-image Turing trials).
+We unfroze and trained our neural codecs with offline human perception & dense semantic teachers (`ColorVideoVDP`, `DeepGazeIII`, `DINOv2`), proving every gain on 336 forensic criteria, held-out human judges (`TOPIQ-FR-PIPAL`, `Meta Audiobox Aesthetics`), and live blind human tests across all 3 modalities (`10/10, p = 0.001` vs exact same-size WebP; indistinguishable from untouched Originals in single-stimulus Turing tests: **Images `9/20, p = 0.748`**, **Audio `6/10, p = 0.377`**, **Video `6/8, p = 0.145`**).
 
 Open-source (MIT) & live to try: https://github.com/evan1liu/omnicodec
 

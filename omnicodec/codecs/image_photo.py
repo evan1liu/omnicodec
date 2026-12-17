@@ -426,7 +426,10 @@ def encode_video_keyframes_batch(
     q = max(1, min(100, int(quality)))
     v5, v5_sha8 = _load_v5_image_codec()
     if v5 is not None:
-        pqp = _quality_to_pulse_qp(q, orig_w, orig_h)
+        fh, fw = int(frames_rgb[0].shape[0]), int(frames_rgb[0].shape[1])
+        pqp = _quality_to_pulse_qp(q, fw, fh)
+        is_e2e = bool(getattr(v5, "is_e2e_v53", False))
+        mid = "omni-image-v5.4-e2e-pulse-rans" if is_e2e else "omni-image-v5-pulse-refiner-rans"
         out_bytes, recs = [], []
         for fr in frames_rgb:
             eh, ew = int(fr.shape[0]), int(fr.shape[1])
@@ -434,8 +437,8 @@ def encode_video_keyframes_batch(
             recs.append(torch.from_numpy(v5.decompress_rgb_u8(bs).astype(np.float32) / 255.0).permute(2, 0, 1))
             hdr = OmniHeader(
                 route=OmniRoute.IMAGE_PHOTO, quality=q, width=ew, height=eh,
-                model_id="omni-image-v5-pulse-refiner-rans",
-                extra={"engine": "omni-image-v5", "pure_neural_v4": True, "model_sha8": v5_sha8, "tiled": False},
+                model_id=mid,
+                extra={"engine": "omni-image-v5", "pure_neural_v4": True, "model_sha8": v5_sha8, "tiled": False, "v5_e2e": is_e2e},
             )
             c = OmniContainer(header=hdr)
             c.add_chunk(ChunkType.BASE_SCAFFOLD, bs, compress=False)

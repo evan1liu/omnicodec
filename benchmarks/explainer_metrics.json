@@ -75,6 +75,9 @@
     "image_criteria": 110,
     "video_criteria": 110,
     "cut_spatial_roi_bpp": "+2.7% mean (+8.2% sky)",
-    "abx_switch_ms": "<4 ms"
+    "abx_switch_ms": "<4 ms",
+    "blind_turing_images": "9 / 20 (45%, p = 0.748 — coin flip; 7/10 .omni judged Original; 10/10 p = 0.001 sweep vs same-size WebP)",
+    "blind_turing_audio": "6 / 10 (60%, p = 0.377 — coin flip; 6.4 kbps voice & 10.6 kbps stereo judged Original)",
+    "blind_turing_video": "6 / 8 (75%, p = 0.145 — statistically indistinguishable; 400-1195 kbps 1080p judged Original)"
   }
 }

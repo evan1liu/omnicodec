@@ -48,3 +48,8 @@ omni = "omnicodec.cli:app"
 
 [tool.hatch.build.targets.wheel]
 packages = ["omnicodec"]
+
+[tool.uv]
+override-dependencies = [
+    "protobuf>=5.28.0",
+]
