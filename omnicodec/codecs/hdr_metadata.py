@@ -197,8 +197,39 @@ def apply_mp4_hdr_boxes(mp4_path: Path, hdr_payload: dict[str, Any] | None) -> N
         inject_mp4_hdr_boxes(mp4_path, hdr_payload.get("stsd_boxes") or {}, qt_meta=hdr_payload.get("qt_meta"))
 
 
+def _transpose_by_exif_orient(im: Any, orient: int) -> Any:
+    """Apply exact PIL ImageOps.exif_transpose transform for EXIF orientation tags 1..8."""
+    from PIL import Image
+
+    ops = {
+        2: (Image.Transpose.FLIP_LEFT_RIGHT,),
+        3: (Image.Transpose.ROTATE_180,),
+        4: (Image.Transpose.FLIP_TOP_BOTTOM,),
+        5: (Image.Transpose.TRANSPOSE,),
+        6: (Image.Transpose.ROTATE_270,),
+        7: (Image.Transpose.TRANSVERSE,),
+        8: (Image.Transpose.ROTATE_90,),
+    }
+    for op in ops.get(int(orient), ()):
+        im = im.transpose(op)
+    return im
+
+
+def _read_exif_orientation(exif_seg: bytes) -> int:
+    from PIL import Image
+
+    if not exif_seg:
+        return 1
+    try:
+        ex = Image.Exif()
+        ex.load(exif_seg)
+        return int(ex.get(274, 1) or 1)
+    except Exception:
+        return 1
+
+
 def extract_image_hdr_gainmap(path: str | Path) -> bytes | None:
-    """Extract Apple/Android/ISO-21496-1 JPEG HDR Gain Map into a compact ~20 KB msgpack payload."""
+    """Extract Apple/Android/ISO-21496-1 JPEG HDR Gain Map oriented upright to match exif_transpose()."""
     import io, struct
     from PIL import Image
     p = Path(path)
@@ -243,8 +274,13 @@ def extract_image_hdr_gainmap(path: str | Path) -> bytes | None:
         if m2 in (0xE1, 0xE2) and any(k in b2[:64] for k in (b"http://ns.adobe.com/xap", b"urn:iso:std:iso:ts:21496:-1")):
             gm_meta.append((m2, b2))
         p2 += 2 + s2
+    src_orient = _read_exif_orientation(exif_seg)
     try:
         gm_im = Image.open(io.BytesIO(tail)).convert("L")
+        # Critical: primary RGB pixels are rotated upright by ImageOps.exif_transpose(), so the
+        # auxiliary HDR Gain Map MUST undergo the exact same EXIF transform (tags 1..8) to stay aligned!
+        if src_orient != 1:
+            gm_im = _transpose_by_exif_orient(gm_im, src_orient)
         if max(gm_im.size) > 512:
             sc = 512.0 / float(max(gm_im.size))
             gm_im = gm_im.resize((max(16, int(round(gm_im.width * sc))), max(16, int(round(gm_im.height * sc)))), Image.Resampling.LANCZOS)
@@ -254,18 +290,50 @@ def extract_image_hdr_gainmap(path: str | Path) -> bytes | None:
         hdr_ins = b"".join(struct.pack(">BBH", 0xFF, m2, len(b2) + 2) + b2 for m2, b2 in gm_meta)
         gm_final = gm_small[:2] + hdr_ins + gm_small[2:]
     except Exception:
-        gm_final = tail
-    return msgpack.packb({"v": 1, "kind": "jpeg_hdr_gainmap", "exif": exif_seg, "xmp": xmp_seg, "iso": iso_seg, "gm_jpeg": gm_final}, use_bin_type=True)
+        return None
+    return msgpack.packb(
+        {"v": 2, "kind": "jpeg_hdr_gainmap", "exif": exif_seg, "xmp": xmp_seg, "iso": iso_seg, "gm_jpeg": gm_final, "gm_oriented": True, "src_orient": src_orient},
+        use_bin_type=True,
+    )
 
 
 def save_jpeg_with_hdr_gainmap(img: Any, gm_blob: bytes, out_path: Path, quality: int = 96) -> bool:
-    """Save RGB image as JPEG with re-attached Apple/ISO-21496-1 MPF HDR Gain Map + ICC profile."""
+    """Save RGB image as JPEG with orientation-verified Apple/ISO-21496-1 MPF HDR Gain Map + ICC profile."""
     import io, struct
     from PIL import Image
     try:
         rec = msgpack.unpackb(gm_blob, raw=False)
         if not isinstance(rec, dict) or rec.get("kind") != "jpeg_hdr_gainmap" or not rec.get("gm_jpeg"):
             return False
+        gm_jpeg = rec["gm_jpeg"]
+        # Backward-compat & hard orientation invariant: NEVER attach a sideways gainmap!
+        gm_check = Image.open(io.BytesIO(gm_jpeg)).convert("L")
+        if not rec.get("gm_oriented"):
+            src_o = _read_exif_orientation(rec.get("exif") or b"")
+            if src_o != 1:
+                gm_fixed = _transpose_by_exif_orient(gm_check, src_o)
+                # Preserve gainmap XMP/ISO APP headers from original gm_jpeg
+                gm_hdrs, p2 = bytearray(), 2
+                while p2 + 4 <= len(gm_jpeg) and gm_jpeg[p2] == 0xFF:
+                    m2 = gm_jpeg[p2 + 1]
+                    if m2 == 0xDA:
+                        break
+                    if m2 in (0xD8, 0xD9, 0x01) or (0xD0 <= m2 <= 0xD7):
+                        p2 += 2
+                        continue
+                    s2 = struct.unpack(">H", gm_jpeg[p2 + 2 : p2 + 4])[0]
+                    b2 = gm_jpeg[p2 + 4 : p2 + 2 + s2]
+                    if m2 in (0xE1, 0xE2) and any(k in b2[:64] for k in (b"http://ns.adobe.com/xap", b"urn:iso:std:iso:ts:21496:-1")):
+                        gm_hdrs += struct.pack(">BBH", 0xFF, m2, len(b2) + 2) + b2
+                    p2 += 2 + s2
+                b_fix = io.BytesIO()
+                gm_fixed.save(b_fix, format="JPEG", quality=78, optimize=True)
+                gf_raw = b_fix.getvalue()
+                gm_jpeg = gf_raw[:2] + bytes(gm_hdrs) + gf_raw[2:]
+                gm_check = gm_fixed
+        if img.width != img.height and gm_check.width != gm_check.height:
+            if (img.width > img.height) != (gm_check.width > gm_check.height):
+                return False
         buf = io.BytesIO()
         kw: dict[str, Any] = {"format": "JPEG", "quality": quality, "subsampling": 0}
         if img.info.get("icc_profile"):
@@ -290,7 +358,6 @@ def save_jpeg_with_hdr_gainmap(img: Any, gm_blob: bytes, out_path: Path, quality
             segs += struct.pack(">BBH", 0xFF, 0xE1, len(rec["xmp"]) + 2) + rec["xmp"]
         if rec.get("iso"):
             segs += struct.pack(">BBH", 0xFF, 0xE2, len(rec["iso"]) + 2) + rec["iso"]
-        gm_jpeg = rec["gm_jpeg"]
 
         def _mpf(p_sz: int, g_sz: int, g_off: int) -> bytes:
             t = bytearray(b"MM\x00\x2a\x00\x00\x00\x08") + struct.pack(">H", 3)

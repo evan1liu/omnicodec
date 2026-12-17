@@ -784,26 +784,34 @@ def _inspect_image_sync(
             bg.info["icc_profile"] = dec_raw.info["icc_profile"]
         dec_img = bg
 
-    # Always serve 100% BIT-EXACT LOSSLESS PNG previews (never pass Original or .omni through a lossy codec!).
+    # Always keep Original & .omni previews in identical color/HDR space (both upright HDR gainmap JPEG or both lossless PNG!)
     use_alpha_png = bool(has_alpha and orig_raw.mode in {"RGBA", "LA", "P"} and dec_raw.mode == "RGBA")
     gm_blob = OmniContainer.load(omni_path).get_chunk(ChunkType.EXTRA_BLOB) if payload.get("extra", {}).get("has_hdr_gainmap") else None
-    orig_preview_path = job_dir / "original_view.png"
-    dec_preview_path = job_dir / ("decoded_view.jpg" if (gm_blob and not use_alpha_png) else "decoded_view.png")
+    use_hdr_pair = bool(gm_blob and not use_alpha_png)
+    orig_preview_path = job_dir / ("original_view.jpg" if use_hdr_pair else "original_view.png")
+    dec_preview_path = job_dir / ("decoded_view.jpg" if use_hdr_pair else "decoded_view.png")
     orig_icc, dec_icc = orig_img.info.get("icc_profile") or orig_raw.info.get("icc_profile"), dec_raw.info.get("icc_profile")
 
     def _save_previews() -> None:
         o_kw: dict[str, Any] = {"compress_level": 1, **({"icc_profile": orig_icc} if orig_icc else {})}
         d_kw: dict[str, Any] = {"compress_level": 1, **({"icc_profile": dec_icc} if dec_icc else {})}
+        if orig_icc:
+            orig_img.info["icc_profile"] = orig_icc
         if dec_icc:
             dec_img.info["icc_profile"] = dec_icc
         if use_alpha_png:
             orig_raw.convert("RGBA").save(orig_preview_path, format="PNG", **o_kw)
             dec_raw.save(dec_preview_path, format="PNG", **d_kw)
+        elif use_hdr_pair and gm_blob:
+            from omnicodec.codecs.hdr_metadata import save_jpeg_with_hdr_gainmap
+            ok_o = save_jpeg_with_hdr_gainmap(orig_img, gm_blob, orig_preview_path, quality=98)
+            ok_d = save_jpeg_with_hdr_gainmap(dec_img, gm_blob, dec_preview_path, quality=98)
+            if not (ok_o and ok_d):
+                orig_img.save(orig_preview_path, format="PNG", **o_kw)
+                dec_img.save(dec_preview_path, format="PNG", **d_kw)
         else:
             orig_img.save(orig_preview_path, format="PNG", **o_kw)
-            from omnicodec.codecs.hdr_metadata import save_jpeg_with_hdr_gainmap
-            if not (gm_blob and save_jpeg_with_hdr_gainmap(dec_img, gm_blob, dec_preview_path)):
-                dec_img.save(dec_preview_path, format="PNG", **d_kw)
+            dec_img.save(dec_preview_path, format="PNG", **d_kw)
 
     def _make_jpeg():
         img_j, b_j, q_j = make_standard_default_baseline(orig_img, fmt="JPEG")

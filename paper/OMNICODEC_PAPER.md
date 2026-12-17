@@ -104,6 +104,22 @@ the post-refiner devotes 100% of its capacity to correcting systematic base-code
 
 ### 3.2 Modality I: `OmniAudio-V7` (Adaptive M/S Causal Prior + Band-Limited Rectified Flow)
 
+```mermaid
+flowchart TD
+    IN["48 kHz Stereo Input (L, R)"] --> MS["Mid / Side Transform\nM = (L+R)/2, S = (L-R)/2"]
+    MS --> DAC["Frozen 44.1 kHz DAC Encoder\n+ Adaptive Depth (n_M, n_S in 0..9)"]
+    DAC --> PRIOR["BiHierAudioPriorV7 (23.18M)\nCausal P(c_{t,q} | c_{<t}, c_{t,<q})"]
+    PRIOR --> RANS["Zero-Drift Rust rANS Bitstream\n(7.1 kbps Voice · 9.9-12.0 kbps Stereo)"]
+    RANS --> DEC["DAC Decoder -> 48 kHz Resample\n-> Complex M/S STFT y_dac"]
+    DEC --> FLOW["OmniStereoFlowV7 (8.00M)\n2-Step Rectified Flow Velocity v_theta"]
+    DEC --> GATE["Independent Per-Channel Energy Gate\ng_M (silence) & g_S (pure mono -> 0)"]
+    FLOW --> TAPER["0-6 kHz Cosine Crossover Taper w(f)\n(6.5-24 kHz DAC Air Untouched)"]
+    GATE --> MIX["x = y_dac + dt * v_theta * g * w(f)"]
+    TAPER --> MIX
+    DEC --> MIX
+    MIX --> OUT["iSTFT -> 48 kHz Studio Stereo Output"]
+```
+
 #### Adaptive Mid/Side Depth Allocation & `BiHierAudioPriorV7` (`23.18M` params)
 Raw 44.1 kHz stereo DAC encodes Left and Right channels independently at a fixed 9 RVQ codebooks per channel (`86.13 Hz × 18 × 10 bits ≈ 15.50 kbps`). We first transform stereo audio into Mid/Side components $M = \frac{1}{2}(L + R)$ and $S = \frac{1}{2}(L - R)$, and dynamically allocate frame-level RVQ depths $(n_M(t), n_S(t)) \in \{0,\dots,9\}^2$ according to per-frame Mid/Side energy and psychoacoustic Just-Noticeable-Difference (JND) masking. Pure mono speech or centered passages naturally assign $n_S(t) = 0$ (zero bits spent on an empty Side channel), while wide stereo choruses allocate high Side depth to preserve stereo imaging.
 
@@ -126,6 +142,23 @@ During 2-step deterministic Euler refinement ($s \in \{0, 1\}$, $\Delta t = \alp
 
 ### 3.3 Modality II: `OmniImage-V5` (Frozen `PULSE-L` + Band-Separated `OmniImageRefinerV5`) & `OmniImage-V4`
 
+```mermaid
+flowchart LR
+    RGB["Input Image\n(EXIF Upright + P3 ICC + Upright HDR GainMap)"] --> ENCV5["Frozen MIT PULSE-L\nEncoder + 2-Step AR Entropy\n(Bit-Exact, 0.194 bpp)"]
+    ENCV5 --> DECV5["PULSE-L Generative Decoder\n(Sharp Micro-Texture, Slight Color/Banding)"]
+    DECV5 --> YCC["BT.601 YCbCr Split\n(Y_0, Cb_0, Cr_0)"]
+    DECV5 --> UNET["OmniImageRefinerV5 (1.55M)\nTrained w/ DeepGazeIII + ColorVideoVDP"]
+    YCC --> MASK["Smoothness Mask\ns(Y) = exp(-|grad Y| / 0.035)"]
+    UNET -->|"Delta Y"| SCALE["Locked Band Gate\n0.15 * s(Y) * Delta Y"]
+    MASK --> SCALE
+    UNET -->|"Delta Cb, Delta Cr"| CADD["Full Chroma Correction\nCb_0 + Delta Cb, Cr_0 + Delta Cr"]
+    YCC --> YADD["Y_0 + Gated Delta Y"]
+    SCALE --> YADD
+    YCC --> CADD
+    YADD --> MERGE["YCbCr -> RGB Output\n(0 Extra Bits, +TOPIQ, -24% |Luma|, -0.19 dE)"]
+    CADD --> MERGE
+```
+
 #### Frozen Bit-Exact Entropy + `1.55M`-Param `OmniImageRefinerV5`
 Attempting to fine-tune the encoder or insert spatial adapters into frozen `PULSE-L` disrupts its pre-calibrated 2-step autoregressive entropy model (Section 6.1). Instead, `OmniImage-V5` freezes `PULSE-L` (`qp=0` at `~0.194 bpp`) bit-exactly and trains a lightweight `1.55M`-parameter ConvNeXt U-Net (`OmniImageRefinerV5`, `~4 ms` on 1080p GPU) strictly in decoded pixel space on **53,283 broad open-world real images** (`DIV2K`, `COCO`, `Flickr2K`, `FineVision`, web UI, charts, documents, WikiArt—strictly excluding held-out evaluation sets).
 
@@ -143,6 +176,28 @@ For users and archival workflows requiring zero generative micro-texture shift u
 Our video backbone builds on Microsoft CVPR 2026 `DCVC-UF HT-L` (`120.54M` parameters, 8-frame joint spatiotemporal chunks, zero-drift Rust `rANS`), fine-tuned to Pass 72 with our Equal Paused-Frame fix. On top of frozen `DCVC-UF`, we attach a `2.80M`-parameter `TemporalStaticLockRefinerV5` trained on **15,100 cached real everyday video clips** (`2,500` YouTube, `2,000` handheld, `800` real screen recordings, `2,800` Pexels, `7,000` Vimeo-90k) using **30 fps differentiable spatiotemporal `ColorVideoVDP.loss`**, anti-boil static temporal consistency, anti-mosquito-ringing halo loss, text-edge preservation, Oklab color alignment, and `LPIPS`.
 
 #### Long-Horizon Stability Analysis (`V5` → `V5.2`)
+
+```mermaid
+flowchart LR
+    subgraph Bad["Stage-1 (V5): Recursive IIR Loop (-1.57 dB Drift @ 48f)"]
+        D1["x_dec[t]"] --> U1["ConvNeXt U-Net"]
+        P1["x_prev_enh[t-1]"] -->|"Feedback into stem!"| U1
+        U1 --> S1["spatial_enh[t]"]
+        S1 --> G1["Step-Only Lock\n|x_dec[t] - x_dec[t-1]|"]
+        P1 --> G1
+        G1 -->|"Error compounds over 48f"| P1
+    end
+
+    subgraph Good["Stage-2A (V5.2): Drift-Free Non-Recursive + Bounded Lock"]
+        D2["x_dec[t]"] --> U2["Non-Recursive U-Net\n(Identical Dist @ f1..f1M)"]
+        DP2["x_dec[t-1]"] -->|"Raw decoded only"| U2
+        U2 --> S2["spatial_enh[t]"]
+        S2 --> G2["Cumulative-Bounded Lock\nmax(|x_dec_dt|, |enh_t - prev_out|)\ncap <= 0.65, tau = 0.010"]
+        PO2["prev_out[t-1]"] --> G2
+        G2 --> OUT2["Zero-Drift Stable Frame[t]"]
+    end
+```
+
 In Stage-1 (`V5`), feeding the previous *enhanced* frame $\hat{x}_{t-1}$ back into the ConvNeXt U-Net stem created a nonlinear infinite impulse response (IIR) loop:
 $$\hat{x}_t = \alpha_t \hat{x}_{t-1} + (1 - \alpha_t)\big(x_t^{\text{dec}} + R_\theta(x_t^{\text{dec}}, \hat{x}_{t-1}, x_t^{\text{dec}} - x_{t-1}^{\text{dec}})\big)$$
 Because Stage-1 trained over 8-frame chunks starting from an uncompressed keyframe $x_0$, $R_\theta$ learned to rely on $\hat{x}_{t-1}$ being cleaner than $x_t^{\text{dec}}$. Over 49-frame 720p HD videos with realistic compressed keyframes, this recursion drifted by `-0.19` to `-1.57 dB` by frames 41–48 (Section 5.4).
@@ -156,9 +211,20 @@ In **Stage-2A (`OmniVideo-V5.2`)**, we eliminate long-horizon drift mathematical
 
 ---
 
-## 4. Three-Method Non-Circular Verification Protocol
+## 4. Three-Method Non-Circular Verification Protocol & Mid-Training QC Gates
 
-To ensure every claimed gain is genuine and cannot be gamed by optimizing proxy metrics, every model component must pass all three independent verification gates:
+```mermaid
+flowchart TD
+    TR["Mid-Training Checkpoint (Every Few Epochs)\nTrained on DeepGazeIII + ColorVideoVDP + LPIPS + STFT"] --> M1["Method 1: Strict Held-Out Judge Split\n(Audio: Meta Audiobox PQ · Image/Video: TOPIQ-FR-PIPAL)"]
+    M1 --> M2["Method 2: Controlled ON-vs-OFF Ablations\n336 Forensic Criteria (116 Audio, 110 Image, 110 Video)\n+ Real Edge Checks (49f 720p HD, EXIF 1..8 HDR GainMaps)"]
+    M2 --> M3["Method 3: Live Human Blind ABX & Preference (:8080/eval)\nSample-Locked <4ms Switch · Exact Binomial p-Value"]
+    M3 --> DEC{"Strictly Beats Base\nWith Zero Defects?"}
+    DEC -->|"Yes (Keep)"| PROMO["Promote Checkpoint -> HF + Studio + Next Stage"]
+    DEC -->|"No (Cut / Redesign)"| CUT["Revert / Diagnose Root Cause Immediately\n(e.g., Cut SpatialROI, Fix V5.2 Drift, Fix EXIF HDR)"]
+    CUT --> TR
+```
+
+To ensure every claimed gain is genuine and cannot be gamed by optimizing proxy metrics—and to catch defects *between* training phases rather than only at the end—every model checkpoint must pass all three independent verification gates:
 
 | Gate | Name | Design & Anti-Circularity Invariant | Held-Out Judge / Criterion |
 | :--- | :--- | :--- | :--- |
@@ -223,7 +289,24 @@ Evaluated across **30 unseen high-resolution images** (`24 Kodak24 + 3 2K DIV2K_
 
 **Why Band-Separation Is Essential:** Look at `I3` ($\alpha_y = 1.00$): unrestricted luminance refinement *hurts* unseen `TOPIQ-FR-PIPAL` by `-0.0077` because pixel regression softens sharp generative textures. Conversely, locking smooth-masked luminance at $\alpha_y = 0.15$ (`I2a`) strictly beats Stock `PULSE-L` on **every single metric simultaneously**—and 1:1 visual inspection of `DIV2K_valid` confirms complete removal of Stock `PULSE-L`'s `2×2` foliage checkerboard defect.
 
+```mermaid
+xychart-beta
+    title "OmniImage-V5 Band-Separation Sweep on 30 Unseen Images (qp=0, 0.194 bpp)"
+    x-axis ["Stock PULSE-L", "y=0.00 Chroma", "y=0.15 Locked", "y=0.35 Smooth", "y=1.00 Full"]
+    y-axis "Unseen TOPIQ-FR-PIPAL (Higher is Better)" 0.695 --> 0.713
+    bar [0.7073, 0.7101, 0.7093, 0.7073, 0.6996]
+    line [0.7073, 0.7101, 0.7093, 0.7073, 0.6996]
+```
+
 ### 5.3 Images: Three-Way Rate–Distortion–Perception Benchmark (30 Unseen Images)
+
+```mermaid
+xychart-beta
+    title "30-Image Unseen Compression Size Comparison (Mean KB on Kodak24 — Lower is Better)"
+    x-axis ["OmniImage-V5 qp0", "OmniImage-V5 qp1", "OmniImage-V4 q16", "PULSE-MSE qp4", "MS DCVC Pass0", "AVIF q63", "WebP q80", "JPEG q85"]
+    y-axis "Mean File Size (KB)" 0 --> 105
+    bar [11.1, 13.7, 25.3, 25.3, 29.2, 50.2, 63.6, 98.1]
+```
 
 | Codec (Paradigm) | Mean Size (Kodak24) | `bpp` | Compression vs JPEG q85 / AVIF q63 | Unseen `TOPIQ-FR-PIPAL` ↑ | `PSNR` (`dB`) ↑ | Pixel-Overlay Shift |
 | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
@@ -293,7 +376,22 @@ Publishing only cherry-picked wins obscures what actually works in neural compre
 
 ---
 
+5. **Fixed: Sideways Apple HDR Gain Map Ghosting on Portrait iPhone Photos (EXIF Orientations 1–8).** During live user testing of a `3.08 MB` portrait iPhone HDR textbook photo (`4032×3024`, EXIF Orientation `6`, compressed `12.5×` to `241 KB` at `35.84 dB` PSNR), the neural decoder itself was razor-sharp, yet Safari rendered a sideways translucent ghost page superimposed over the upright page. Forensic inspection of the embedded MPF sub-JPEGs revealed that while primary pixels were transposed upright (`3024×4032`, EXIF `1`), the extracted Apple HDR Gain Map remained unrotated landscape (`512×384`), causing Apple XDR displays to project a 90°-rotated HDR luminance mask over the upright image. Transposing the auxiliary gain map identically across all 8 EXIF orientation tags (`1..8`), enforcing an aspect-ratio lock invariant, and serving both Original and `.omni` previews in matched upright HDR space resolved the bug completely.
+
 ## 7. Systems Architecture & Unified `.omni` Container
+
+### 7.1 Full 3-Modality Video Assembly (Image Keyframes + Video P-Frames + Audio Soundtrack)
+
+```mermaid
+flowchart LR
+    VIN["Input Video (.mp4 / .mov)\nFrames + Stereo Soundtrack + BT.2020/HDR"] --> SPLIT["Demuxer"]
+    SPLIT -->|"Keyframes (GOP I-Frames)"| IMG["OmniImage Codec\n(V4 / V5 Keyframe Bitstream)"]
+    SPLIT -->|"Inter-Frame 8-Frame Chunks"| VID["DCVC-UF HT-L + TemporalStaticLockRefinerV5.2\n(Zero-Drift P-Frame Bitstream)"]
+    SPLIT -->|"48 kHz Stereo Soundtrack"| AUD["OmniAudio-V7\n(Adaptive M/S + BiHierPrior + StereoFlow)"]
+    IMG --> MUX["Single Unified .omni Container\n(Metadata + Seek Index + Zero-Drift rANS)"]
+    VID --> MUX
+    AUD --> MUX
+```
 
 OmniCodec packages all three modalities into a single self-describing `.omni` binary container preserving true format metadata (Display P3 ICC profiles, straight RGBA alpha, EXIF orientation, BT.2020/HLG HDR) with zero hand-coded media-category routers:
 
