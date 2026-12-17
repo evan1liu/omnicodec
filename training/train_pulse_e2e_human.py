@@ -1,0 +1,231 @@
+"""End-to-End Unfrozen PULSE-L (18.55M: Encoder + Entropy Model + Decoder) Human + Dense-Semantic Ablation.
+
+Zero face/OCR detectors or bounding boxes (pure Bitter Lesson):
+  - Stock MIT PULSE-L (untouched baseline)
+  - Arm A (`A_cv_only`)  : Unfrozen PULSE-L end-to-end with standard CV loss ONLY (Rate + MSE + LPIPS)
+  - Arm B (`B_human_sem`): Unfrozen PULSE-L end-to-end with Rate + Zoomed 1:1 ColorVideoVDP
+                           + Floor-clamped DeepGazeIII + Dense Local DINOv2-S/14 Worst-Patch Semantics
+                           + Full-Res Opponent Chroma-Edge + Worst-5% 32x32 Patch Minimax
+"""
+
+from __future__ import annotations
+
+import argparse, json, math, random, time
+from pathlib import Path
+from typing import Any
+import lpips, numpy as np, timm, torch, torch.nn as nn, torch.nn.functional as F
+from PIL import Image
+from torch.utils.data import DataLoader
+
+from omnicodec.metrics import compute_lpips, compute_psnr, compute_ssim
+from omnicodec.neural.image_v5_pulse_roi import ensure_pulse_importable, pad_to_64
+from training.ablate_human_datasets_e2e import _bd_rate, _seed_all
+from training.cu_watchdog import BudgetGuard
+from training.datasets_open_world import RandomCropPhotoDataset, _edge_grad, ensure_open_world_datasets
+from training.train_image_v5_pulse import _sync_hf_checkpoint
+
+BASE_BUNDLE = Path("/workspace/hf_models/pulse_repo/pulse-l-perceptual")
+OUT_DIR, REPORT_JSON = Path("/content/omnicodec/models"), Path("/workspace/ablation_pulse_e2e_human.json")
+HYVEE_PATH = Path("/workspace/eval_blind_suites_v2/images/scene_03_orig.png")
+
+
+class DenseDinoSemanticLoss(nn.Module):
+    def __init__(self, device: torch.device, img_size: int = 336) -> None:
+        super().__init__()
+        self.img_size = img_size
+        self.backbone = timm.create_model("vit_small_patch14_reg4_dinov2", pretrained=True, dynamic_img_size=True).to(device).eval().requires_grad_(False)
+        self.n_prefix = getattr(self.backbone, "num_prefix_tokens", 5)
+        self.register_buffer("mean", torch.tensor((0.485, 0.456, 0.406), device=device).view(1, 3, 1, 1))
+        self.register_buffer("std", torch.tensor((0.229, 0.224, 0.225), device=device).view(1, 3, 1, 1))
+
+    def _toks(self, x01: torch.Tensor) -> torch.Tensor:
+        x = (F.interpolate(x01.float(), size=(self.img_size, self.img_size), mode="bilinear", align_corners=False) - self.mean) / self.std
+        return F.normalize(self.backbone.forward_features(x)[:, self.n_prefix :, :].float(), dim=-1)
+
+    def forward(self, rec01: torch.Tensor, tgt01: torch.Tensor) -> torch.Tensor:
+        with torch.no_grad():
+            tt = self._toks(tgt01)
+        pd = (1.0 - (self._toks(rec01) * tt).sum(dim=-1)).clamp(min=0.0)
+        return 0.45 * pd.mean(dim=1) + 0.55 * pd.topk(k=max(8, pd.shape[1] // 8), dim=1).values.mean(dim=1)
+
+
+def _chroma_edge(rec01: torch.Tensor, tgt01: torch.Tensor) -> torch.Tensor:
+    opp = lambda x: torch.cat([x[:, 0:1] - x[:, 1:2], x[:, 2:3] - 0.5 * (x[:, 0:1] + x[:, 1:2])], dim=1)
+    gxt, gyt = _edge_grad(opp(tgt01)); gxr, gyr = _edge_grad(opp(rec01))
+    return (gxt - gxr).abs().mean(dim=(1, 2, 3)) + (gyt - gyr).abs().mean(dim=(1, 2, 3))
+
+
+def _worst32(rec01: torch.Tensor, tgt01: torch.Tensor) -> torch.Tensor:
+    err = F.avg_pool2d((rec01 - tgt01).abs().mean(dim=1, keepdim=True), 32, stride=16).flatten(1)
+    return err.topk(k=max(1, math.ceil(err.shape[1] * 0.05)), dim=1).values.mean(dim=1)
+
+
+def _clear_entropy_caches(model: nn.Module) -> None:
+    em = model.entropy_model; em.meta_prior = None
+    for attr in ("_cached_z_cdfs", "_runtime_meta_prior_costs"):
+        if hasattr(em, attr): delattr(em, attr)
+
+
+def _load_pulse(device: torch.device, ckpt: Path | None = None) -> nn.Module:
+    ensure_pulse_importable()
+    from codec.checkpoint import load_model
+    from codec.models.activations import InputDomainHardSigmoid
+    m = load_model(BASE_BUNDLE, device=device, entropy=True)
+    if ckpt is not None and ckpt.exists():
+        m.load_state_dict(torch.load(ckpt, map_location="cpu", weights_only=False)["state_dict"], strict=False)
+        _clear_entropy_caches(m)
+    m.decoder.renderer.gate_activation = InputDomainHardSigmoid()
+    return m.to(device)
+
+
+@torch.no_grad()
+def evaluate_pulse_rd(
+    model: nn.Module, val_paths: list[Path], topiq_fn: Any, cv_std: Any, device: torch.device,
+    *, tag: str, qps: tuple[int, ...] = (0, 2, 4, 6, 7), max_images: int = 24, fresh_cdfs: bool = True,
+) -> list[dict[str, float]]:
+    model.eval()
+    if fresh_cdfs: _clear_entropy_caches(model)
+    from codec.runtime import compress_image, decompress_image
+    imgs = [(im := Image.open(p).convert("RGB"), torch.from_numpy(np.asarray(im, np.float32) / 255.0).permute(2, 0, 1).unsqueeze(0)) for p in val_paths[:max_images]]
+    curve: list[dict[str, float]] = []
+    for qp in qps:
+        bpps, kbs, tqs, jods, psnrs, ssims, lps = [], [], [], [], [], [], []
+        for im, x in imgs:
+            xp, h, w = pad_to_64(x.to(device))
+            st, _ = compress_image(model, xp, qp); dec, _ = decompress_image(model, st)
+            r01 = ((dec[:, :, :h, :w].float() + 1.0) * 0.5).clamp(0.0, 1.0)
+            rim = Image.fromarray((r01[0].cpu().permute(1, 2, 0).numpy() * 255.0).round().clip(0, 255).astype(np.uint8))
+            bpps.append(len(st) * 8.0 / float(h * w)); kbs.append(len(st) / 1024.0)
+            psnrs.append(float(compute_psnr(im, rim))); ssims.append(float(compute_ssim(im, rim, max_side=768)))
+            lps.append(float(compute_lpips(im, rim, max_side=512)))
+            tref = x.to(device); tqs.append(float(topiq_fn(r01, tref).mean().item()))
+            if cv_std is not None:
+                try: j, _ = cv_std.predict(r01, tref, dim_order="BCHW"); jods.append(float(j))
+                except Exception: pass
+        pt = {"qp": qp, "bpp": round(float(np.mean(bpps)), 5), "kb": round(float(np.mean(kbs)), 2), "topiq_unseen": round(float(np.mean(tqs)), 5), "cvvdp_jod": round(float(np.mean(jods)), 4) if jods else 0.0, "psnr_db": round(float(np.mean(psnrs)), 3), "ssim": round(float(np.mean(ssims)), 4), "lpips": round(float(np.mean(lps)), 4)}
+        curve.append(pt)
+        print(f"    [{tag} qp={qp}] bpp={pt['bpp']:.4f} ({pt['kb']:5.1f}KB) | UNSEEN TOPIQ={pt['topiq_unseen']:.4f} | JOD={pt['cvvdp_jod']:.3f} | PSNR={pt['psnr_db']:.2f}dB | LPIPS={pt['lpips']:.4f}", flush=True)
+
+    if HYVEE_PATH.exists():
+        vd = Path("/workspace/pulse_e2e_vis"); vd.mkdir(parents=True, exist_ok=True)
+        im_h = Image.open(HYVEE_PATH).convert("RGB")
+        xp, h, w = pad_to_64(torch.from_numpy(np.asarray(im_h, np.float32) / 255.0).permute(2, 0, 1).unsqueeze(0).to(device))
+        for qv in (0, 3):
+            st, _ = compress_image(model, xp, qv); dec, _ = decompress_image(model, st)
+            r01 = ((dec[:, :, :h, :w].float() + 1.0) * 0.5).clamp(0.0, 1.0)
+            Image.fromarray((r01[0].cpu().permute(1, 2, 0).numpy() * 255.0).round().clip(0, 255).astype(np.uint8)).save(vd / f"hyvee_{tag}_qp{qv}_{len(st)}B.png")
+    return curve
+
+
+def train_arm(
+    arm: str, use_human_sem: bool, full_train: list[Path], kodak_val: list[Path], topiq_fn: Any, cv_std: Any,
+    device: torch.device, *, steps: int, batch_size: int, crop_size: int, lr: float, seed: int, max_hours: float,
+) -> tuple[Path, list[dict[str, float]]]:
+    print(f"\n=== ARM {arm} (human+dense_sem={use_human_sem}, steps={steps}) ===", flush=True)
+    _seed_all(seed); model = _load_pulse(device); _clear_entropy_caches(model)
+    for p in model.parameters(): p.requires_grad_(True)
+    print(f"  ALL {sum(p.numel() for p in model.parameters())/1e6:.2f}M PULSE-L params UNFROZEN!", flush=True)
+    lp_vgg = lpips.LPIPS(net="vgg").to(device).eval().requires_grad_(False)
+    lp_alex = lpips.LPIPS(net="alex").to(device).eval().requires_grad_(False)
+    gaze_m = cv_zoom = dino_m = None
+    if use_human_sem:
+        import deepgaze_pytorch, pycvvdp
+        gaze_m = deepgaze_pytorch.DeepGazeIII(pretrained=True).to(device).eval().requires_grad_(False)
+        cv_zoom = pycvvdp.cvvdp(display_name="standard_4k", device=device, quiet=True)
+        try: cv_zoom.display_geometry.ppd = 24.0
+        except Exception: pass
+        dino_m = DenseDinoSemanticLoss(device, img_size=336)
+
+    lambdas = torch.exp(torch.linspace(math.log(3.0), math.log(25.0), model.qp_num, device=device))
+    loader = DataLoader(RandomCropPhotoDataset(full_train, crop_size=crop_size), batch_size=batch_size, shuffle=True, num_workers=6, pin_memory=True, drop_last=True, generator=torch.Generator().manual_seed(seed))
+    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4, betas=(0.9, 0.98))
+    guard = BudgetGuard(max_hours=max_hours, name=f"pulse_e2e_{arm}")
+    ckpt = OUT_DIR / f"omni_image_v5_pulse_e2e_{arm.lower()}.pt"
+    model.train(); step, t0, acc = 0, time.perf_counter(), [0.0, 0.0, 0.0, 0.0, 0]
+
+    while step < steps and not guard.should_stop()[0]:
+        for x01 in loader:
+            stop_now, reason = guard.should_stop()
+            if step >= steps or stop_now:
+                if stop_now: print(f"  [Arm {arm}] stopped cleanly: {reason}", flush=True)
+                break
+            step += 1
+            opt.param_groups[0]["lr"] = lr * (0.10 + 0.90 * 0.5 * (1.0 + math.cos(math.pi * min(1.0, (step - 1) / max(1.0, steps)))))
+            x01 = x01.to(device, non_blocking=True); b = x01.shape[0]
+            qp = torch.randint(0, model.qp_num, (b,), device=device); lam = lambdas[qp]
+
+            gaze_w = None
+            if gaze_m is not None:
+                with torch.no_grad():
+                    x255 = F.interpolate(x01 * 255.0, size=(256, 256), mode="bilinear", align_corners=False)
+                    pg = torch.exp(gaze_m(x255, torch.zeros((b, 256, 256), device=device), torch.full((b, 4), 128.0, device=device), torch.full((b, 4), 128.0, device=device)))
+                    pn = pg / pg.mean(dim=(2, 3), keepdim=True).clamp(min=1e-6)
+                    rw = (0.75 + 0.35 * pn).clamp(0.75, 1.80)
+                    gaze_w = F.interpolate(rw / rw.mean(dim=(2, 3), keepdim=True).clamp(min=1e-6), size=x01.shape[-2:], mode="bilinear", align_corners=False)
+
+            opt.zero_grad(set_to_none=True)
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                rec_m11, _, rates = model(x01, qp=qp, return_codec_res=True)
+                tgt_m11, rec01, bpp = x01 * 2.0 - 1.0, ((rec_m11.float() + 1.0) * 0.5).clamp(0.0, 1.0), rates["sq_loss"].float()
+                with torch.amp.autocast("cuda", enabled=False):
+                    lp_v = lp_vgg(rec_m11.float(), tgt_m11.float()).flatten(1).mean(dim=1)
+                    lp_a = lp_alex(rec_m11.float(), tgt_m11.float()).flatten(1).mean(dim=1)
+                    if not use_human_sem:
+                        dist = 5.0 * ((rec_m11.float() - tgt_m11.float()) ** 2).mean(dim=(1, 2, 3)) + 0.35 * lp_v + 0.175 * lp_a
+                        cv_v = dn_v = 0.0
+                    else:
+                        g_mse = (((rec_m11.float() - tgt_m11.float()) ** 2) * gaze_w).mean(dim=(1, 2, 3))
+                        dn = dino_m(rec01, x01.float()); cv_t = torch.zeros(b, device=device)
+                        if step % 2 == 0:
+                            c0, c1 = random.randint(0, max(0, x01.shape[-2] - 256)), random.randint(0, max(0, x01.shape[-1] - 256))
+                            cv_t = cv_zoom.loss(rec01[:, :, c0 : c0 + 256, c1 : c1 + 256], x01.float()[:, :, c0 : c0 + 256, c1 : c1 + 256], dim_order="BCHW").reshape(-1)
+                        dist = 3.8 * g_mse + 0.25 * lp_v + 0.125 * lp_a + 0.06 * cv_t + 0.38 * dn + 1.8 * _chroma_edge(rec01, x01.float()) + 1.2 * _worst32(rec01, x01.float())
+                        cv_v, dn_v = float(cv_t.mean().item()), float(dn.mean().item())
+                loss = (lam * dist).mean() + bpp.mean()
+
+            if not torch.isfinite(loss): opt.zero_grad(set_to_none=True); continue
+            loss.backward(); torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0); opt.step()
+            acc[0] += float(loss.item()); acc[1] += float(bpp.mean().item()); acc[2] += dn_v; acc[3] += cv_v; acc[4] += 1
+            if step % 250 == 0 or step == steps:
+                print(f"  [Arm {arm} {step:4d}/{steps}] loss={acc[0]/acc[4]:.3f} bpp={acc[1]/acc[4]:.4f} dino={acc[2]/acc[4]:.4f} cv={acc[3]/acc[4]:.3f} ({time.perf_counter()-t0:.0f}s)", flush=True)
+                acc = [0.0, 0.0, 0.0, 0.0, 0]
+            if step == 1500 and step < steps:
+                torch.save({"arm": arm, "step": step, "state_dict": model.state_dict()}, ckpt)
+                evaluate_pulse_rd(model, kodak_val, topiq_fn, cv_std, device, tag=f"{arm}_s{step}", qps=(0, 3, 6), max_images=12)
+                model.train()
+
+    torch.save({"arm": arm, "use_human_sem": use_human_sem, "steps": step, "state_dict": model.state_dict()}, ckpt)
+    _sync_hf_checkpoint(ckpt)
+    return ckpt, evaluate_pulse_rd(model, kodak_val, topiq_fn, cv_std, device, tag=arm)
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--steps", type=int, default=4000); ap.add_argument("--batch-size", type=int, default=8)
+    ap.add_argument("--crop-size", type=int, default=512); ap.add_argument("--lr", type=float, default=3.5e-5)
+    ap.add_argument("--max-hours-per-arm", type=float, default=2.2)
+    args = ap.parse_args()
+    import pycvvdp, pyiqa
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    torch.backends.cuda.matmul.allow_tf32 = True; torch.backends.cudnn.allow_tf32 = True
+    full_train, kodak_val, _, _ = ensure_open_world_datasets()
+    topiq_fn, cv_std = pyiqa.create_metric("topiq_fr-pipal", device=device), pycvvdp.cvvdp(display_name="standard_4k", device=device, quiet=True)
+    print("\n=== BASELINE 0: Stock Pretrained MIT PULSE-L ===", flush=True)
+    stock = _load_pulse(device); c_stock = evaluate_pulse_rd(stock, kodak_val, topiq_fn, cv_std, device, tag="stock_mit", fresh_cdfs=False)
+    del stock; torch.cuda.empty_cache()
+    ckpt_a, c_a = train_arm("A_cv_only", False, full_train, kodak_val, topiq_fn, cv_std, device, steps=args.steps, batch_size=args.batch_size, crop_size=args.crop_size, lr=args.lr, seed=2026, max_hours=args.max_hours_per_arm)
+    torch.cuda.empty_cache()
+    ckpt_b, c_b = train_arm("B_human_sem", True, full_train, kodak_val, topiq_fn, cv_std, device, steps=args.steps, batch_size=args.batch_size, crop_size=args.crop_size, lr=args.lr, seed=2026, max_hours=args.max_hours_per_arm)
+    bdr = {
+        "B_human_sem_vs_A_cv_only_UNSEEN_TOPIQ": _bd_rate([x["bpp"] for x in c_a], [x["topiq_unseen"] for x in c_a], [x["bpp"] for x in c_b], [x["topiq_unseen"] for x in c_b]),
+        "B_human_sem_vs_Stock_MIT_UNSEEN_TOPIQ": _bd_rate([x["bpp"] for x in c_stock], [x["topiq_unseen"] for x in c_stock], [x["bpp"] for x in c_b], [x["topiq_unseen"] for x in c_b]),
+        "A_cv_only_vs_Stock_MIT_UNSEEN_TOPIQ": _bd_rate([x["bpp"] for x in c_stock], [x["topiq_unseen"] for x in c_stock], [x["bpp"] for x in c_a], [x["topiq_unseen"] for x in c_a]),
+        "B_human_sem_vs_A_cv_only_LPIPS": _bd_rate([x["bpp"] for x in c_a], [-x["lpips"] for x in c_a], [x["bpp"] for x in c_b], [-x["lpips"] for x in c_b]),
+    }
+    rep = {"steps": args.steps, "ckpt_a": str(ckpt_a), "ckpt_b": str(ckpt_b), "curve_stock_mit": c_stock, "curve_arm_a": c_a, "curve_arm_b": c_b, "bd_rate_pct": {k: (None if v is None else round(v, 2)) for k, v in bdr.items()}}
+    REPORT_JSON.write_text(json.dumps(rep, indent=2), encoding="utf-8")
+    print("\n=== FINAL PULSE-L E2E HUMAN+SEMANTIC BD-RATE (%) ===\n" + json.dumps(rep["bd_rate_pct"], indent=2), flush=True)
+
+
+if __name__ == "__main__":
+    main()
