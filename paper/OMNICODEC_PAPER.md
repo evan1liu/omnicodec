@@ -20,6 +20,34 @@ To eliminate circular metric optimization ("teaching to the test"), we introduce
 
 ---
 
+## Plain-English Guide & Complete Glossary (Zero-Jargon Reader Companion)
+
+Every acronym and equation in this paper corresponds to a simple, intuitive idea:
+
+### The Core Idea in Two Sentences
+1. **Band-Separated Perceptual Post-Refinement (*"Fix only the broken layer; leave the good layer alone"*):** When a pretrained AI unpacks a compressed file, it gets one layer right (crisp high-frequency sparkles in audio, sharp micro-textures in photos, moving foregrounds in video) and messes up another layer (rough voices/bass in audio, color cast & sky stripes in photos, flickering still walls in video). Letting a cleanup AI edit *everything* ruins the good layer—so we lock our small cleanup AI strictly to the broken layer, adding **0 extra bytes** to the file.
+2. **Causal Zero-Drift Entropy Coding (*"Smart autocomplete zipping that never breaks across computers"*):** Instead of storing raw AI code numbers, our 23M-parameter autocomplete AI guesses the *next* code number from earlier ones so it takes 23%–37% fewer bits (100% losslessly), and packs them using exact integer math (`Rust rANS`) so a file zipped on a cloud Nvidia GPU unpacks identically on a Mac.
+
+### Acronym & Metric Cheat Sheet
+| Term / Symbol | Plain-English Meaning |
+| :--- | :--- |
+| **`bpp` / `kbps`** | **Bits per pixel** (image file size divided by pixels) / **Kilobits per second** (audio/video file size per second). Lower = smaller file. |
+| **`rANS`** | *Range Asymmetric Numeral Systems* — exact integer bit-packing math that turns predicted probabilities into a tiny binary file with zero rounding drift across GPUs/CPUs. |
+| **`RVQ`** | *Residual Vector Quantization* — layering coarse-to-fine audio codebooks (like sketching an outline first, then shading, then fine details). |
+| **`M/S` (Mid/Side)** | Splitting stereo `(Left, Right)` audio into `Mid = (L+R)/2` (centered voice/bass) and `Side = (L-R)/2` (stereo width). Pure mono has `Side = 0`, saving half the bitrate. |
+| **`STFT`** | *Short-Time Fourier Transform* — turns a sound wave into a 2D picture of frequencies (`0–24 kHz`) over time so a neural net can edit `0–6 kHz` without touching `6.5–24 kHz`. |
+| **`YCbCr`** | Splitting RGB pixels into **Brightness (`Y`)** and **Color (`Cb`, `Cr`)** so we can fix 100% of color cast without blurring sharp brightness edges. |
+| **`PSNR` (`dB`)** | Pixel-by-pixel accuracy score (higher = closer exact pixel match; `>35 dB` is very clean, but generative codecs look sharp even around `29–30 dB`). |
+| **`CIEDE2000` (`dE`)** | Human-eye color difference score (`<2.0` is barely noticeable; lower = truer colors). |
+| **`LPIPS` / `ColorVideoVDP`** | Perceptual similarity models used during *training* (`ColorVideoVDP` models human eye contrast sensitivity & motion perception). |
+| **`DeepGazeIII`** | Real human eye-tracking model trained on where humans actually look first (faces, text, subjects vs blank walls). |
+| **`TOPIQ-FR-PIPAL` & `Audiobox PQ`** | **Held-out eval judges (NEVER trained on!):** `TOPIQ` is trained on 1.13M human image comparisons; `Meta Audiobox PQ` scores studio audio production quality. |
+| **`RDP` Theorem** | *Rate–Distortion–Perception* law: at ultra-tiny sizes (`~11 KB`), generative AIs must *synthesize* fine micro-texture (sharp solo, slight pixel shift on 0ms overlay). |
+| **`IIR` Drift** | *Infinite Impulse Response* feedback loop: feeding a neural net's own output back into itself frame after frame makes tiny errors snowball over 48+ frames. |
+| **`EXIF` / `HDR Gain Map`** | Camera rotation tag (`1–8`) and Apple's embedded brightness map for MacBook/iPhone HDR displays. |
+
+---
+
 ## 1. Introduction
 
 Digital media compression sits at an inflection point. Classical transform codecs—JPEG, WebP, AVIF, MP3, Opus, H.264, HEVC, and AV1—rely on hand-crafted block transforms, linear prediction, and psychoacoustic/psychovisual heuristics that are approaching their theoretical rate-distortion ceilings. Over the past three years, open-source neural foundation codecs such as Descript Audio Codec (DAC) [Kumar et al., 2023], `PULSE` [Jia et al., 2025], and Microsoft's `DCVC-UF` [Li et al., CVPR 2026] have demonstrated that learned nonlinear transforms and autoregressive or generative decoders can achieve `3×` to `12×` higher compression ratios than classical standards.
@@ -33,6 +61,18 @@ Simply fine-tuning large pretrained codec backbones end-to-end often fails under
 3. **Video:** Neural inter-frame codecs achieve remarkable bitrates (`<100 kbps` at HD-grade perceptual quality), yet suffer from distracting static-background pixel shimmer ("boil"), exposure flicker, and mosquito ringing around text and UI edges—while naïve recurrent temporal post-filters destabilize over long sequences.
 
 In this paper, we show that a **single unifying principle—Band-Separated Perceptual Post-Refinement plus Causal Zero-Drift Entropy Coding—resolves all three failure modes** while remaining small (`1.55M–23.18M` parameters), fast on consumer GPUs, and strictly verifiable under non-circular evaluation.
+
+### Honest Attribution: Pretrained Backbones vs. Our Independent Contributions
+
+To maintain complete scientific transparency, Table 0 explicitly separates what hyperscale open-source pretrained models provide from what this project independently built, trained, and verified on a single-GPU budget:
+
+| Modality | Pretrained Foundation Backbone (Heavy Base Compression) | What **We** Independently Built & Trained | Honest Magnitude of Independent Gain |
+| :--- | :--- | :--- | :--- |
+| **Audio (`OmniAudio-V7`)** | Frozen MIT `DAC-44k` (`15.68 kbps` fixed stereo) | Adaptive Mid/Side depth allocator + **`23.18M` `BiHierAudioPriorV7`** trained from scratch + integer Rust `rANS` + **`8.00M` band-limited `OmniStereoFlowV7`** (`0–6 kHz` taper + independent M/S energy gate) | **Large:** **`-23%` to `-37%` smaller** stereo (`-55%` voice) **AND `+0.081` higher** unseen Meta Audiobox PQ on `4/4` unseen stereo songs (`36–38×` RT). |
+| **Images — Pixel-Faithful (`OmniImage-V4`)** | Microsoft CVPR 2026 `DCVC-UF-Intra` Pass 0 (`29.2 KB`, `TOPIQ 0.7551`) | 54 passes of multi-QP fine-tuning with DC/Oklab brightness+color lock & worst-64px minimax loss | **Solid:** **`-13.4%` smaller** (`25.3 KB`) at **higher unseen `TOPIQ`** (`0.7663`), zero generative pixel shift. |
+| **Video (`OmniVideo-V5.2`)** | Microsoft CVPR 2026 `DCVC-UF HT-L` (`120.54M`, 8-frame chunks) | Equal Paused-Frame fine-tuning (Pass 72) + Sparse 4×4 block-skip `rANS` + **`2.80M` non-recursive `TemporalStaticLockRefinerV5.2`** with cumulative-drift-bounded lock & 30 fps `ColorVideoVDP` | **Solid:** Eliminates paused even-frame dips, fixes 48-frame `-1.7 dB` IIR drift (`→ 0.0 dB`), cuts static shimmer **`-24%` to `-86%`** at `0` extra bits. |
+| **Images — Generative (`OmniImage-V5`)** | Frozen MIT/Microsoft `PULSE-L` (`11.1 KB`, `8.84×` vs JPEG — **~95% of file-size shrink comes from `PULSE-L`**) | **`1.55M` band-separated YCbCr `OmniImageRefinerV5`** (`α_y = 0.15` smooth-masked luma + 100% chroma, `DeepGazeIII` + `ColorVideoVDP`) | **Modest (Quality-Only, 0 Extra Bits):** Improves unseen `TOPIQ` (`+0.0020`), `PSNR` (`+0.15 dB`), `CIEDE2000` (`-0.19`), `|luma|` (`-24%`), removes foliage checkerboard; does **not** shrink bits below `PULSE-L`. |
+| **Cross-Modality Systems & Evaluation** | Open container/tooling ecosystem | Unified `.omni` format (Display P3 ICC, straight RGBA alpha, EXIF `1–8` upright HDR gain maps, Dolby Vision/HDR10), **336-criterion forensic audit**, Three-Method Non-Circular Protocol, & blank-delay blind ABX testbed | **High Engineering & Methodology Value:** Exposed and fixed >20 real-world failure modes missed by standard benchmarks. |
 
 ### Summary of Contributions
 
@@ -365,18 +405,36 @@ Following these initial trials, we built and deployed our expanded, verified uns
 
 ---
 
-## 6. Negative Results, Cut Hypotheses, and Engineering Lessons
+## 6. Complete Chronological Audit: Everything We Tried & Why It Failed
 
-Publishing only cherry-picked wins obscures what actually works in neural compression. Four major hypotheses failed our controlled ablations and were rigorously cut or redesigned:
+Publishing only cherry-picked wins obscures what actually works in neural compression. Across 8 days of controlled ablations and live real-world testing (verified verbatim against git history and raw logs), we systematically tested—and cut or redesigned—every hypothesis that failed our non-circular gates:
 
-1. **Cut: `SpatialROIAdapter` on Frozen `PULSE-L` (`+8.6%` Bitrate Regression).** Inserting a learnable spatial gain adapter before `PULSE-L`'s frozen 2-step autoregressive entropy model reduced training loss smoothly, yet inflated real zero-drift bitstream sizes by `+8.6%` on unseen Kodak24 because even tiny latent-distribution shifts mismatch frozen entropy contexts. **Lesson:** Never perturb latents feeding a frozen autoregressive entropy model without jointly retraining the entropy model itself; refine strictly post-decode or retrain end-to-end.
-2. **Cut: Full-Band Audio Rectified Flow (`+5` to `+12 dB` Inter-Transient Hiss).** Allowing `OmniStereoFlowV7` to edit frequencies above `6.5 kHz` without silence gating hallucinated broadband high-frequency noise in quiet gaps between drum hits. **Lesson:** Band-limiting flow to `0–6 kHz` with a smooth cosine crossover + per-channel Mid/Side silence gating completely eliminated hiss while unlocking `+0.081` unseen Audiobox PQ gains.
-3. **Cut: Unrestricted Luma Refinement on Generative Images (`-0.0077` `TOPIQ`).** Applying an unmasked luminance residual ($\alpha_y = 1.0$) on top of `PULSE-L` improved MSE slightly on smooth areas but blurred fine foliage and hair (`TOPIQ 0.7073 → 0.6996`). **Lesson:** Smooth-region masking $s(Y) = \exp(-|\nabla Y|/0.035)$ at $\alpha_y = 0.15$ preserves sharp generative micro-textures while fixing color, exposure, and banding.
-4. **Redesigned: 8-Frame Lossless-Keyframe Recursive Video Refiner (`-1.57 dB` 49-Frame Drift).** Short-clip (25-frame) testing with uncompressed frame 0 hid exponential IIR error accumulation that only emerged at 49-frame 720p HD with real compressed keyframes. **Lesson:** Always evaluate temporal video models on long multi-chunk (`>=48`-frame) HD sequences with real compressed I-frames, and eliminate neural IIR recursion by design.
+### 6.1 Image Compression Dead Ends (10 Iterations)
+1. **Cut: Category Auto-Router + Classical/Hybrid Pipelines (`OmniRouterNet`, `vtracer` SVG, `OmniMRC-JB2`, `SD-Turbo/Swin2SR` + hand-coded QR/illusion/starfield detectors).** Smooth bedroom walls misrouted portrait selfies into document mode (`233 KB`); `OmniMRC-JB2` swapped glyphs (`"o" → "c"`) and wasted `61 KB` on per-icon headers; `vtracer` erased frosted-glass clouds on Apple Weather (`-12 dB` vs WebP) and bloated dark-mode emails. *Lesson:* Hard category splitters break on hybrid real-world media—use **one generalized neural codec per modality** plus true format metadata only.
+2. **Cut: From-Scratch `SD-Turbo` VAE Codec (`OmniCodec-N1/N2`) & `~14 MB FastStudent`.** Reached `LPIPS 0.14–0.17` (`FastStudent 0.34–0.43`) — far too blurry/hallucinatory on a single-GPU budget.
+3. **Replaced: Meta FAIR `MS-ILLM` (`181M`) + Checkerboard Prior (`OmniImage-v2/V3`).** Frozen prior saved only `-4.1%`; uniform `16×` downsampling + global GAN loss turned dense tiny Traditional Chinese floorplan characters into illegible squiggles; heavy `~72 MB` 8-bit decoder.
+4. **Cut: Cherry-Picked CJK Patches & `Sparse8x` Rate-Cheating.** Temporarily adding `synthdog-zh/ja/ko` patched one script instead of generalizing (immediately reverted to pure open-world corpora); discounting auxiliary `8×` bits `4×–7×` let the network cheat (`74.8%` active patches) until replaced by 1:1 hard-STE pricing.
+5. **Cut: Frozen Dec-2026 `Qwen4` Vision (`447M`) on `OmniImage-V4` (`+35%` Bigger Files!).** Controlled ON-vs-OFF 110-criterion ablation proved enabling `Qwen4` inflated real bitrates **`+32.9%` to `+44.5%`** across every image (`0.408 → 0.551 bpp` on nature, `0.353 → 0.510 bpp` on spreadsheets) and slowed encode `10×` for `~1 dB` PSNR cheaper to buy via QP alone.
+6. **Cut: Microsoft `CoD-Lite` (1-Step Pixel Diffusion, `0.125 / 0.0312 bpp`).** Fixed non-adaptive bitrates, severely garbled code/UI text (`PSNR 21.0–22.8 dB`, `txt = 0.438–0.617`), and `10×–30×` slower decode (`200–856 ms` vs `PULSE-L` `14–29 ms`).
+7. **Fixed: `PULSE-L` `[-1, 1]` vs `[0, 1]` Input Bug ("Deep-Fried Checkerboard").** Feeding `[-1, 1]` into `PULSE-L`'s `[0, 1]` encoder collapsed portraits to `8.3–13.5 dB` (`luma -47 to -96 / 255`, `TOPIQ 0.18`). Fixing to `[0, 1]` jumped portraits immediately to `34.7–35.8 dB`.
+8. **Cut: `SpatialROIGainNet` Latent Multiplier (`y * g_map`) on Frozen `PULSE-L`.** Controlled 30-image ablation proved multiplying latents before `PULSE-L`'s frozen 2-step autoregressive entropy model **worsened bitrate by `+2.7%` mean vs `ROI OFF`** (`0.185 → 0.190 bpp`, inflating up to **`+8.2%` vs Stock `PULSE-L` on landscapes/sky**) while dropping unseen `TOPIQ` (`0.707 → 0.695`, **`-0.012`**). Cut cleanly in favor of zero-bit post-decode refinement.
+9. **Cut: Unrestricted Full-Luma `OmniImageRefinerV5` ($\alpha_y = 1.0$, Regression & Spectral-Norm PatchGAN).** Softened sharp generative micro-textures (`TOPIQ 0.7073 → 0.6996`, `-0.0077`) and worsened banding (`14.14 → 14.23`). Solved by YCbCr band-separation (`α_y = 0.15` smooth-masked luma + 100% chroma).
+10. **Fixed: Sideways Apple HDR Gain Map Ghosting on Portrait iPhone Photos (EXIF Orientations `1–8`).** On a `3.08 MB` portrait iPhone HDR textbook photo (`4032×3024`, EXIF `6`, compressed `12.5×` to `241 KB` at `35.84 dB` PSNR), the neural decoder itself was razor-sharp, yet Safari rendered a sideways translucent ghost page because primary pixels rotated upright (`3024×4032`, EXIF `1`) while the embedded Apple HDR Gain Map remained unrotated landscape (`512×384`), paired against an SDR PNG original. Rotating the gain map across all 8 EXIF tags (`1..8`), enforcing an aspect-ratio lock, and serving matched upright HDR previews fixed it permanently.
 
----
+### 6.2 Audio Compression Dead Ends (7 Iterations)
+1. **Cut: Category-Routed `Mimi` / `EnCodec-32k` / `DAC-24k` / `ambient_mode Q=9` + 6-Second Segmentation.** Misrouted quiet pauses & birdsong; `DAC-24k` killed `>12 kHz` air (`10×` worse spectral error); starving broadband ocean waves to `Q=9` turned surf into metallic swirl (`15×` worse); 6s splitting tanked `SI-SDR` to `-11.02 dB` (removing it jumped to `+13.60 dB`).
+2. **Fixed: Unfrozen `DAC-44k` Codebook Collapse (`SI-SDR = -55.6 dB`).** Unfreezing BF16 RVQ codebooks & GAN-trained decoder without discriminators collapsed `SI-SDR` from `+13.94` to `-55.60 dB`. Freezing decoder & codebooks recovered cleanly.
+3. **Cut: `MOSS-Audio-Tokenizer-v2` (`4.0 kbps`) & `OmniAudio-V5` (`OA5`, `0.57–0.91 kbps`) + `ACE-Step 1.5`.** Despite fooling no-reference `Meta Audiobox Aesthetics` into **`94–100/100`**, side-by-side A/B failed in 1 second: `MOSS-v2` wiped out `83%` of wide stereo synth chords and scored `10×–20×` higher spectral error than `Opus 64k` (`SI-SDR -0.8 dB` on speech vs Opus `+16.7 dB`). *Lesson:* No-reference aesthetic scores alone are a dangerous mirage.
+4. **Cut: Custom 48 kHz Stereo Neural MDCT (`OmniAudio-V6 → V6.3`).** Iterated through muffling (`V6`), `140–174 kbps` bloat larger than MP3 (`V6.1`), `Qwen3-Omni` step collapse + `+3.3 dB` white-noise hiss (`V6.2`), and clean hiss-free `V6.3` — which hit the classical transform ceiling (`51–67 kbps`, only `1.4×–1.9×` smaller than Opus 96k).
+5. **Cut: `EnCodec-48k` (`+16–34 dB` boundary hiss) & Meta `FlowDec-75m` (`2.8×` RT on Blackwell, `63×` slower than DAC, `+4.0 dB` inter-drum hiss, `CC-BY-NC`).** Led directly to MIT `DAC-44k` (`177×` RT) + our own `BiHierAudioPriorV7` + `OmniStereoFlowV7`.
+6. **Fixed: `OmniAudio-V7` Mid-Training Defects.** Fixed `DAC nq=0` `+46 dB` silence-bias static (zero-mute gate), full-band `+5–12 dB` flow hiss (`0–6 kHz` cosine crossover taper), and mono speech scalar-gate leak (`-0.072 PQ` → independent per-channel Mid/Side gate).
 
-5. **Fixed: Sideways Apple HDR Gain Map Ghosting on Portrait iPhone Photos (EXIF Orientations 1–8).** During live user testing of a `3.08 MB` portrait iPhone HDR textbook photo (`4032×3024`, EXIF Orientation `6`, compressed `12.5×` to `241 KB` at `35.84 dB` PSNR), the neural decoder itself was razor-sharp, yet Safari rendered a sideways translucent ghost page superimposed over the upright page. Forensic inspection of the embedded MPF sub-JPEGs revealed that while primary pixels were transposed upright (`3024×4032`, EXIF `1`), the extracted Apple HDR Gain Map remained unrotated landscape (`512×384`), causing Apple XDR displays to project a 90°-rotated HDR luminance mask over the upright image. Transposing the auxiliary gain map identically across all 8 EXIF orientation tags (`1..8`), enforcing an aspect-ratio lock invariant, and serving both Original and `.omni` previews in matched upright HDR space resolved the bug completely.
+### 6.3 Video Compression & Systems Dead Ends (5 Video + 4 Systems/Eval Traps)
+1. **Cut: Category-Routed Classical `libsvtav1` + From-Scratch `OmniVideo-N1/N2` (`5.66M–27.8M`, `30.3 dB` ceiling & BF16 warping explosion).** Switched to MIT CVPR 2026 `DCVC-UF`.
+2. **Fixed: `DCVC-UF HT-S` Paused Even-Frame Face Smearing (Microsoft Issue #167) & `BF16/TF32` Rainbow Static.** Uneven 8-frame loss weights starved paused frames (`-4 to -6 dB`); `BF16` had `2,678` entropy bin mismatches (`TF32` `117`, IEEE-754 `FP32` **`0`**). Upgraded to flagship `HT-L` (`120.54M`) with Equal Paused-Frame weighting (`-1.07 dB` worst-frame dip).
+3. **Fixed: Production Video Pipeline Bugs.** Raw BF16 weight darkening (`-2.6/255`), double `ffmpeg` TV/PC range shift (`+9.5 dB` PSNR once fixed), silent `1920px` 4K downscaling, and `99.04%`-zero entropy bloat (fixed via Sparse 4×4 block-skip `rANS`).
+4. **Redesigned: Stage-1 Recursive Video Refiner (`-1.7 dB` Drift @ Frame 48 on 720p HD).** Exposed by 49-frame 720p compressed-keyframe testing; solved by Stage-2A non-recursive `OmniVideo-V5.2` (Ep 12 mid-training check already cut drift `-1.6 → 0.0 dB` on `hd_cam_01` and `-1.7 → -0.1 dB` on `hd_cam_08`).
+5. **Fixed: Real-World Metadata & Eval Traps.** Display P3 ICC stripping, RGBA double-alpha washout (`33×` lower RGB bias after straight-alpha fix), `TPU v5e-1` 16 GB OOM / `A100-40GB` low efficiency, Safari `<audio>` element A/B drift (replaced by pure-JS PCM `AudioBufferSourceNode` with `0`-sample drift), and `0 ms` image overlay pixel-snap bias (solved with ISO/IEC 29170-2 `1s/2s` blank-delay retinal reset mask).
 
 ## 7. Systems Architecture & Unified `.omni` Container
 
@@ -407,8 +465,8 @@ Several limitations define our active Stage-2 frontier roadmap (currently execut
 
 1. **Stage-2A (`OmniVideo-V5.2`, live Ep 10/22):** Completing 22 epochs of non-recursive `384×384` compressed-keyframe training and verifying strict positive gains across all 14 unseen 49-frame 720p HD clips before promotion.
 2. **Stage-2B (`OmniAudio-V7.2`):** Fine-tuning `OmniStereoFlowV7` with our per-channel Mid/Side energy gate and an exact inference-matched 2-step band-limited rollout loss across balanced stereo music and clean 48 kHz voice.
-3. **Stage-2C (`OmniImage-V5.2` & `V4.2`):** Matching `OmniImageRefinerV5` training directly to locked $\alpha_y = 0.15$ at `512×512`, and pushing pixel-faithful `OmniImage-V4` lower in bitrate (`0.30–0.38 bpp`) with zero generative pixel-shift.
-4. **Expanded Human Blind Evaluation:** Completing blind ABX/preference evaluation across the newly deployed 54-item unseen HD testbed (`16` audio, `24` V5/V4 image, `14` `>=720p` video).
+3. **Stage-2C (`OmniImage-V5.2` & `V4.2` + Controlled WITH-vs-WITHOUT Human-Dataset Ablation):** Running a strict controlled training ablation comparing `OmniImageRefinerV5` trained **WITH** `DeepGazeIII + ColorVideoVDP` vs an identical run trained **WITHOUT** them (`MSE + Oklab` only) graded on unseen `TOPIQ-FR-PIPAL` to scientifically isolate how much quality/compression human-perception datasets genuinely contribute, plus pushing pixel-faithful `OmniImage-V4.2` lower in bitrate (`0.30–0.38 bpp`) with zero pixel-shift.
+4. **Mid-Stage Paused-Frame Face & Text Audit + Blank-Delay Human Blind Evaluation:** Inspecting 1:1 paused-frame human faces and crisp UI text on all 14 unseen 720p HD clips right after Stage-2A finishes, and running blind human ABX trials using our new `1s/2s` retinal-reset blank-delay mask (preventing artificial `0 ms` overlay pixel-snap detection).
 
 ---
 
