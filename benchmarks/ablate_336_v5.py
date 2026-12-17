@@ -39,8 +39,9 @@ def _resolve_stock_pulse_dir() -> Path | None:
     try:
         from huggingface_hub import snapshot_download
 
-        dst = (Path("/content/omnicodec/models/base_weights") if Path("/content/omnicodec").is_dir() else Path("models/base_weights")) / "pulse-l-perceptual"
-        snapshot_download("mit-han-lab/pulse-l-perceptual", local_dir=str(dst))
+        base = (Path("/content/omnicodec/models/base_weights") if Path("/content/omnicodec").is_dir() else Path("models/base_weights")) / "pulse_repo"
+        snapshot_download("zhaoyangjia/PULSE", local_dir=str(base), allow_patterns=["pulse-l-perceptual/*"])
+        dst = base / "pulse-l-perceptual"
         return dst if (dst / "model.pt").exists() else None
     except Exception:
         return None
