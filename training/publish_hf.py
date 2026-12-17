@@ -33,13 +33,14 @@ Official MIT / Apache-2.0 open-source trained checkpoints for **OmniCodec `v1.0.
 
 1. **Images (`OmniImage-V5.4`, `omni_image_v5_pulse/` — End-to-End Unfrozen `17.74M` `PULSE-L` + 64-Bank `MetaPrior`)**:
    - All `17.74M` parameters (encoder + entropy model + decoder) unfrozen end-to-end with MIT `SOAP` (`weight_decay=0.0`) on `9,966` native `>=768px` open-world images, guided offline by `ColorVideoVDP` (`ppd=24`), `DeepGazeIII` human eye-tracking, `518px` dense `DINOv2-S/14` worst-patch surprise + peak-sampled `128×128` local perceptual crops, unscaled `DinoDiscriminator`, and RGB cross-channel color/contrast lock (ZERO face/OCR detectors, ZERO runtime VLM overhead).
-   - Verified non-circularly on unseen `TOPIQ-FR-PIPAL` (1.13M human pairwise comparisons) + 110 forensic image criteria + blind human ABX trials.
+   - Verified non-circularly on unseen `TOPIQ-FR-PIPAL` (`-5.14%` BD-Rate vs Stock MIT) + 110 forensic image criteria + live blind human tests (`9/20 = 45%, p = 0.748` Turing pass; `10/10, p = 0.001` sweep vs exact same-size WebP).
 2. **Audio (`OmniAudio-V7`, `omni_audio_v7_prior.pt` + `omni_audio_v7_flow.pt`)**:
-   - MIT `DAC-44k` + Adaptive Mid/Side Variable-Rate RVQ with `4–16 kHz` Bark psychoacoustic masking + 8-pass Bidirectional Hierarchical RVQ Transformer (`BiHierAudioPriorV7`, `23.18M`) + vectorized Zero-Drift Rust `rANS` (`9.9–12.0 kbps` stereo music, `7.1 kbps` voice, tunable `3.5–15 kbps`).
-   - Paired with `8.00M` 48 kHz Joint-Stereo 2-Step Rectified Conditional Flow (`OmniStereoFlowV7`, `0–6 kHz` cosine crossover + per-channel Mid/Side energy gate), verified non-circularly on unseen `Meta Audiobox Aesthetics` + 116 forensic audio criteria.
+   - MIT `DAC-44k` + Adaptive Mid/Side Variable-Rate RVQ with `4–16 kHz` Bark psychoacoustic masking + 8-pass Bidirectional Hierarchical RVQ Transformer (`BiHierAudioPriorV7`, `23.18M`) + vectorized Zero-Drift Rust `rANS` (`9.9–12.0 kbps` stereo music, `7.1 kbps` voice, tunable `3.5–15 kbps`, overlap-chunked `1.87 GiB` peak VRAM).
+   - Paired with `8.00M` 48 kHz Joint-Stereo 2-Step Rectified Conditional Flow (`OmniStereoFlowV7`, `0–6 kHz` cosine crossover + per-channel Mid/Side energy gate), verified non-circularly on unseen `Meta Audiobox Aesthetics` (`+0.081` mean PQ on `4/4` songs) + 116 forensic audio criteria + live blind Turing pass (`6/10 = 60%, p = 0.377`).
 3. **Video (`OmniVideo-V5.2`, `omni_video_dcvc_uf.pt` + `omni_video_v5_refiner.pt`)**:
    - Microsoft CVPR 2026 `DCVC-UF HT-L` (`120.54M`, 8-frame joint spatiotemporal chunks, Zero-Drift Rust `rANS`, `OmniImage` keyframes, `OmniAudio-V7` 48 kHz stereo soundtracks) + drift-free non-recursive `TemporalStaticLockRefinerV5.2` (`2.80M`) trained with 30 fps spatiotemporal `ColorVideoVDP`.
-   - Verified non-circularly on unseen per-frame `TOPIQ-FR-PIPAL` + 110 forensic video criteria.
+   - Verified non-circularly on unseen 1080p per-frame `TOPIQ-FR-PIPAL` (`-5.36%` BD-Rate across all 4 QPs vs Stock MS `HT-L`) + 110 forensic video criteria + live blind Turing pass (`6/8 = 75%, p = 0.145`).
+4. **Cross-Device Runtimes (`exported_v5_runtime/`):** `48/48` verified ONNX (FP32/FP16/INT8-dynamic/INT8-static), WebGPU, and CoreML artifacts with SHA-256 parity manifest (`omni-runtime-v1.0.0`).
 
 - **Codebase & Interactive Studio:** https://github.com/evan1liu/omnicodec
 """
