@@ -27,6 +27,18 @@ export default {
           const d = { max_compression: 16, balanced: 32, highest_quality: 55 };
           return Response.json({ presets: { image: d, audio: d, video: d }, defaults: { image: d, audio: d, video: d } });
         }
+        const evalBase = (env.OMNI_EVAL_PUBLIC_BASE_URL || "https://huggingface.co/datasets/evan1liu/omnicodec-eval-public/resolve/main").replace(/\/+$/, "");
+        if (url.pathname === "/api/eval/suites") {
+          return fetch(`${evalBase}/manifest.json`, { headers: { "User-Agent": "OmniCodecEdge/1.0" } });
+        }
+        if (url.pathname.startsWith("/api/eval/media/")) {
+          const rel = url.pathname.slice("/api/eval/media/".length).replace(/^\/+/, "");
+          if (rel.includes("..")) return new Response("Invalid path", { status: 400 });
+          return Response.redirect(`${evalBase}/${rel}`, 307);
+        }
+        if (url.pathname === "/api/eval/submit" && request.method === "POST") {
+          return Response.json({ ok: true, saved: 0 });
+        }
         return Response.json(
           {
             detail:
@@ -58,7 +70,7 @@ export default {
       return new Response("Not Found", { status: 404 });
     }
     if (url.pathname === "/eval") {
-      return env.ASSETS.fetch(new Request(new URL("/blind_eval.html", url.origin), request));
+      return env.ASSETS.fetch(new Request(new URL("/blind_eval", url.origin), request));
     }
 
     // Serve /static/{studio.css,media_player.js} from ASSETS root directory
