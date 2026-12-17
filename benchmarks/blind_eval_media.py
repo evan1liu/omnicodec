@@ -128,10 +128,16 @@ def build_image_suites(dev: torch.device, out_dir: Path) -> list[dict[str, Any]]
 
     idir = out_dir / "images"
     idir.mkdir(parents=True, exist_ok=True)
-    ck = torch.load("/content/omnicodec/models/omni_image_v5_refiner.pt", map_location="cpu", weights_only=False)
-    refiner = OmniImageRefinerV5(**ck.get("cfg", {"base_ch": 64})).to(dev).eval()
-    refiner.load_state_dict(ck["state_dict"])
-    v5 = OmniImageV5PulseROI(load_model(Path("/workspace/hf_models/pulse_repo/pulse-l-perceptual"), device=dev, entropy=True), refiner=refiner).to(dev).eval()
+    e2e_bundle = Path("/content/omnicodec/models/omni_image_v5_pulse")
+    if (e2e_bundle / "model.pt").exists() and (e2e_bundle / "entropy_control_int.pt").exists():
+        v5 = OmniImageV5PulseROI(load_model(e2e_bundle, device=dev, entropy=True), refiner=None).to(dev).eval()
+        v5_name = "OmniImage-V5.2 E2E"
+    else:
+        ck = torch.load("/content/omnicodec/models/omni_image_v5_refiner.pt", map_location="cpu", weights_only=False)
+        refiner = OmniImageRefinerV5(**ck.get("cfg", {"base_ch": 64})).to(dev).eval()
+        refiner.load_state_dict(ck["state_dict"])
+        v5 = OmniImageV5PulseROI(load_model(Path("/workspace/hf_models/pulse_repo/pulse-l-perceptual"), device=dev, entropy=True), refiner=refiner).to(dev).eval()
+        v5_name = "OmniImage-V5"
     v4 = OmniImageV4Codec.from_checkpoint("/content/omnicodec/models/omni_image_v4_dcvc.pt", device=dev, load_encoder_vlm=False).eval()
 
     src_list: list[tuple[str, str, Path]] = []
@@ -151,7 +157,7 @@ def build_image_suites(dev: torch.device, out_dir: Path) -> list[dict[str, Any]]
         im = im.crop((0, 0, w2, h2))
         orig_u8 = np.asarray(im, dtype=np.uint8)
         b5, m5 = v5.compress_rgb_u8(orig_u8, qp=0, use_roi=False)
-        r5 = v5.decompress_rgb_u8(b5, use_refiner=True, y_scale=0.15)
+        r5 = v5.decompress_rgb_u8(b5, use_refiner=(v5.refiner is not None), y_scale=0.15)
         b4, m4 = v4.compress_pil(im, quality=32)
         r4 = np.asarray(v4.decompress_pil(b4), dtype=np.uint8)
         wp_im, wp_bytes = _match_webp(im, len(b5))
@@ -161,7 +167,7 @@ def build_image_suites(dev: torch.device, out_dir: Path) -> list[dict[str, Any]]
         Image.fromarray(r4).save(p_4)
         wp_im.save(p_w)
         ps5, ps4 = psnr_u8(orig_u8, r5), psnr_u8(orig_u8, r4)
-        lbl5 = f"OmniImage-V5 ({len(b5)/1024:.1f} KB · {m5['bpp']:.2f} bpp · {ps5:.1f} dB)"
+        lbl5 = f"{v5_name} ({len(b5)/1024:.1f} KB · {m5['bpp']:.2f} bpp · {ps5:.1f} dB)"
         lbl4 = f"OmniImage-V4 Pixel-Lock ({len(b4)/1024:.1f} KB · {m4['bpp']:.2f} bpp · {ps4:.1f} dB)"
         v5_abx.append({"label": label, "orig": f"/api/eval/media/images/{p_o.name}", "omni": f"/api/eval/media/images/{p_5.name}", "omni_label": lbl5})
         v4_abx.append({"label": label, "orig": f"/api/eval/media/images/{p_o.name}", "omni": f"/api/eval/media/images/{p_4.name}", "omni_label": lbl4})

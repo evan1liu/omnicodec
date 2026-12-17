@@ -70,7 +70,7 @@ def _load_v5_image_codec() -> tuple[OmniImageV5PulseROI | None, str]:
             dev = get_device()
             pulse = load_model(bdir, device=dev, entropy=True)
             refiner = None
-            if ref_p is not None:
+            if ref_p is not None and not (bdir / "e2e_human.flag").exists():
                 ck = torch.load(ref_p, map_location="cpu", weights_only=False)
                 refiner = OmniImageRefinerV5(**ck.get("cfg", {"base_ch": 64})).to(dev).eval()
                 refiner.load_state_dict(ck["state_dict"])
