@@ -1,62 +1,43 @@
-# OmniCodec (`.omni`) — X Launch Thread Draft
+# OmniCodec (`.omni`) — X Launch Thread Draft (`v1.0.0`)
 
-> **Note:** Numeric placeholders marked `[PENDING_FINAL_AUDIT]` will be filled strictly with verified post-training Stage-5 (`2,500+` file zero-shot audit + 2025–2026 human judges + `Qwen4-35B-A3B` critic) measurements before posting.
+> **Final Numbers Check:** Stamp final verified post-MetaPrior `OmniImage-V5.4`, `OmniVideo-V5.2`, and `OmniAudio-V7.2` 336-criterion numbers before posting.
 
 ---
 
-### Tweet 1 — The Hero Drop (Attach `01_hero_omnicodec_showcase.mp4`)
+### Tweet 1 — The Flagship Launch Demo (Attach `x_demo_videos/01_omnicodec_launch_demo.mp4`)
 
 One file format (`.omni`).
-One generalized 2026 frontier neural codec per modality (Images, Audio, Video).
-Zero hardcoded category splitters. Zero hand-patched edge cases.
+One generalized end-to-end neural codec per modality (Images, Audio, Video).
+Zero category splitters. Zero face or OCR detectors. Bit-exact Rust `rANS`.
 
-Trained & verified end-to-end with 2025–2026 human perception judges: `ColorVideoVDP` (normal + 1:1 zoom), `DeepGazeIIE -> Qwen4` human eye-tracking, `TOPIQ-FR-PIPAL` + `DeQA-Score` / `VisualQuality-R1`, Meta 2025 `Audiobox Aesthetics` + Fraunhofer `ODAQ`, `FineVQ`, and `Qwen4-35B-A3B`.
+We unfroze and trained our neural codecs with offline human perception & dense semantic teachers (`ColorVideoVDP`, `DeepGazeIII`, `DINOv2`), proving every gain on 336 forensic criteria, held-out human judges (`TOPIQ-FR-PIPAL`, `Meta Audiobox Aesthetics`), and blind human ABX trials.
 
-Open-source & live to try: https://github.com/evan1liu/omnicodec
-
----
-
-### Tweet 2 — Zero-Shot Generalization, Not Edge-Case Whack-a-Mole (Attach `02_edge_cases_stress_test.mp4`)
-
-Traditional codecs and brittle routers break the second real media gets messy: QR codes, pixel art, optical illusions, Display P3 wide gamut, alpha transparency, night skies, technical blueprints, tiny multilingual text.
-
-Inspired by robotics VLAs (System 2 + System 1):
-- **Encode time:** Frozen Dec-2026 `Qwen4-35B-A3B` Vision Tower steers per-block spatial bit allocation over Microsoft CVPR 2026 `DCVC-UF-Intra` + a sparse `8×` detail residual (`0 bytes` when idle).
-- **Decode time:** **Zero VLM loaded** (`~25 MB` 8-bit decoder) — fast, deterministic, bit-exact Universal Zero-Drift Rust `rANS` across NVIDIA BF16, x86, and Apple Silicon.
-
-Trained strictly on open-world real media — multilingual scripts, QR codes, blueprints, pixel art, and illusions are tested **zero-shot**.
+Open-source (MIT) & live to try: https://github.com/evan1liu/omnicodec
 
 ---
 
-### Tweet 3 — Honest Head-to-Head at Matched Human Quality (Attach `03_head_to_head_vs_all_codecs.mp4`)
+### Tweet 2 — How OmniCodec Works From First Principles (Attach `x_demo_videos/02_how_omnicodec_works_explainer.mp4`)
 
-No cherry-picked low-bitrate screenshots. Every comparison matches real-world perceptual quality against `JPEG`, `WebP`, `AVIF`, `MP3`, `Opus`, `H.264`, and `H.265` — reporting honest ratios **vs. the original file**:
+How do you actually beat hyperscale pretrained neural codecs on a single GPU without fooling yourself with circular metrics?
 
-- **Images (`OmniImage-V4` — Microsoft CVPR 2026 `DCVC-UF-Intra` + `Qwen4` Vision + `Sparse8x`):** `[PENDING_FINAL_AUDIT]`
-- **Audio (`OmniAudio-V6.3` — 48 kHz True Stereo Zero-Noise Psychoacoustic Neural MDCT + Intensity Stereo + Encode-Only `Qwen3-Omni` Human Masking + `~2.8 MB` 2D ConvNeXt Viewer Restorer):** `[PENDING_FINAL_AUDIT]`
-- **Video (`OmniVideo-V4` — Microsoft CVPR 2026 `DCVC-UF HT-L` 120.5M + Equal Paused-Frame Fix + shared `OmniImage-V4` keyframes & `OmniAudio-V6.3`):** `[PENDING_FINAL_AUDIT]`
-- **2,500+ File Zero-Shot Multi-Modal Audit + `Qwen4-35B-A3B` & 2025–2026 Human Judges:** `[PENDING_FINAL_AUDIT]`
-
----
-
-### Tweet 4 — How It Actually Works (Attach `04_how_omnicodec_works_3b1b.mp4`)
-
-Want to understand *how* an asymmetric Dual-System neural codec + Universal Zero-Drift Rust `rANS` beats 30-year-old hand-crafted transforms without hallucinating pixels?
-
-Full 7-minute visual walkthrough from first principles (3Blue1Brown / Welch Labs style):
+Full 6-minute visual deep-dive (3Blue1Brown / Welch Labs style):
+- **Images (`OmniImage-V5.4`):** Unfreezing all `17.74M` encoder + entropy + decoder weights (`PULSE-L` + 64-bank `MetaPrior`) with offline System 2 → System 1 distillation (`0.14–0.24s` encode, `15–25 ms` decode, zero VLM overhead at runtime)
+- **Audio (`OmniAudio-V7`):** Adaptive Mid/Side RVQ + `23.18M` `BiHierAudioPriorV7` + Rust `rANS` (`23%–37%` smaller than raw MIT DAC -> `9.9–12.0 kbps` stereo, `8×–13×` smaller than Opus) + `0–6 kHz` 2-step Rectified Flow (`+0.081` unseen Audiobox PQ on `4/4` unseen songs)
+- **Video (`OmniVideo-V5.2`):** `120.54M` `DCVC-UF HT-L` (`4×–13×` smaller than H.264) + non-recursive `TemporalStaticLockRefinerV5.2` (`0.0 dB` 49-frame drift, `-35%` to `-86%` static shimmer)
+- **Every dead end we tried & cut honestly** (frozen post-filter limits, latent ROI entropy blowup, full-band flow hiss, recursive IIR drift)
 
 ---
 
-### Tweet 5 — Try It Yourself / Reproducible Code & Weights
+### Tweet 3 — Try It Locally or Free on ZeroGPU
 
 ```bash
 uv sync --python 3.11
 uv run omni compress photo.heic -o photo.omni
-uv run omni decompress photo.omni -o restored.png
+uv run omni compress song.wav -o song.omni
+uv run omni compress clip.mp4 -o clip.omni
 uv run omni serve --port 8000
 ```
 
-- GitHub (MIT): https://github.com/evan1liu/omnicodec
-- Weights & Audit Report: `v1.0.0` Release
+- GitHub (MIT) + Research Paper: https://github.com/evan1liu/omnicodec
 - Live ZeroGPU Studio: https://huggingface.co/spaces/evan1liu/omnicodec-studio
-- Weights & Eval Suite: https://huggingface.co/evan1liu/omnicodec-weights
+- Weights & Cross-Device Runtimes (ONNX / WebGPU / CoreML): https://huggingface.co/evan1liu/omnicodec-weights

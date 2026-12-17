@@ -31,16 +31,14 @@ tags:
 
 Official MIT / Apache-2.0 open-source trained checkpoints for **OmniCodec `v1.0.0` (`.omni`)**:
 
-1. **Images (`OmniImage-V5`, `omni_image_v5_refiner.pt` on frozen MIT `PULSE-L`)**:
-   - Bit-exact frozen MIT `PULSE-L Perceptual` + zero-bit `OmniImageRefinerV5` (~3.8M params, ~4 ms GPU decode) using structural band separation (full-bandwidth orthogonal chroma correction + ultra-smooth-only anti-banding so sharp high-frequency luma micro-textures remain 100% intact). Note: latent ROI gain scaling (`SpatialROIGainNet`) was honestly cut after Method 2 ablation proved it disrupted PULSE's 2-step autoregressive entropy context.
-   - Trained on broad open-world real corpora (`DIV2K + Flickr2K + COCO + FineVision`) with `DeepGazeIII` human eye-tracking fixations + differentiable `ColorVideoVDP` human JND + CIELAB Delta-E + zero-luma-bias + anti-banding.
-   - Verified non-circularly on unseen `TOPIQ-FR-PIPAL` (1.13M human pairwise comparisons) + controlled ON-vs-OFF ablations + 110 forensic image criteria.
+1. **Images (`OmniImage-V5.4`, `omni_image_v5_pulse/` — End-to-End Unfrozen `17.74M` `PULSE-L` + 64-Bank `MetaPrior`)**:
+   - All `17.74M` parameters (encoder + entropy model + decoder) unfrozen end-to-end with MIT `SOAP` (`weight_decay=0.0`) on `9,966` native `>=768px` open-world images, guided offline by `ColorVideoVDP` (`ppd=24`), `DeepGazeIII` human eye-tracking, `518px` dense `DINOv2-S/14` worst-patch surprise + peak-sampled `128×128` local perceptual crops, unscaled `DinoDiscriminator`, and RGB cross-channel color/contrast lock (ZERO face/OCR detectors, ZERO runtime VLM overhead).
+   - Verified non-circularly on unseen `TOPIQ-FR-PIPAL` (1.13M human pairwise comparisons) + 110 forensic image criteria + blind human ABX trials.
 2. **Audio (`OmniAudio-V7`, `omni_audio_v7_prior.pt` + `omni_audio_v7_flow.pt`)**:
-   - MIT `DAC-44k` + Adaptive Mid/Side Variable-Rate RVQ with `4–16 kHz` Bark psychoacoustic masking + 8-pass Bidirectional Hierarchical RVQ Transformer (`BiHierAudioPriorV7`) + vectorized Zero-Drift Rust `rANS` (`5.5–13.7 kbps`, `10×–15×` smaller than 128k AAC/MP3).
-   - Paired with a 48 kHz Joint-Stereo 2-Step Rectified Conditional Flow Refiner (`OmniStereoFlowV7`) trained on 10,000 open-world + real human-rated (`SongEval`, `MusicEval`, `MUSDB18HQ`, `Jamendo`, `LibriSpeech`) stereo clips with phase-coherent `0–6 kHz` + phase-invariant anti-muffle `6–24 kHz` flow matching.
-   - Verified non-circularly on unseen `Meta Audiobox Aesthetics` + 116 forensic audio criteria.
-3. **Video (`OmniVideo-V5`, `omni_video_dcvc_uf.pt` + `omni_video_v5_refiner.pt`)**:
-   - Microsoft CVPR 2026 `DCVC-UF HT-L` (`120.54M`, 8-frame joint spatiotemporal chunks, Zero-Drift Rust `rANS`, `OmniImage-V5` keyframes, `OmniAudio-V7` 48 kHz stereo soundtracks) + fast >150 FPS `TemporalStaticLockRefinerV5` trained with 30 fps spatiotemporal `ColorVideoVDP` human JND + anti-boil + anti-mosquito-ringing + UI text-edge preservation.
+   - MIT `DAC-44k` + Adaptive Mid/Side Variable-Rate RVQ with `4–16 kHz` Bark psychoacoustic masking + 8-pass Bidirectional Hierarchical RVQ Transformer (`BiHierAudioPriorV7`, `23.18M`) + vectorized Zero-Drift Rust `rANS` (`9.9–12.0 kbps` stereo music, `7.1 kbps` voice, tunable `3.5–15 kbps`).
+   - Paired with `8.00M` 48 kHz Joint-Stereo 2-Step Rectified Conditional Flow (`OmniStereoFlowV7`, `0–6 kHz` cosine crossover + per-channel Mid/Side energy gate), verified non-circularly on unseen `Meta Audiobox Aesthetics` + 116 forensic audio criteria.
+3. **Video (`OmniVideo-V5.2`, `omni_video_dcvc_uf.pt` + `omni_video_v5_refiner.pt`)**:
+   - Microsoft CVPR 2026 `DCVC-UF HT-L` (`120.54M`, 8-frame joint spatiotemporal chunks, Zero-Drift Rust `rANS`, `OmniImage` keyframes, `OmniAudio-V7` 48 kHz stereo soundtracks) + drift-free non-recursive `TemporalStaticLockRefinerV5.2` (`2.80M`) trained with 30 fps spatiotemporal `ColorVideoVDP`.
    - Verified non-circularly on unseen per-frame `TOPIQ-FR-PIPAL` + 110 forensic video criteria.
 
 - **Codebase & Interactive Studio:** https://github.com/evan1liu/omnicodec

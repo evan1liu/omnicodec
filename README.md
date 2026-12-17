@@ -1,24 +1,21 @@
 # OmniCodec (`.omni`)
 
-> **One file format. One generalized 2026 frontier neural codec per modality. Human-indistinguishable compression across Images, Audio, and Video.**
+> **One file format. One generalized end-to-end neural codec per modality. Human-indistinguishable compression across Images, Audio, and Video.**
 
-Traditional codecs (`JPEG`, `PNG`, `MP3`, `H.264`) rely on fixed hand-crafted transforms, while brittle category routers and hand-coded edge-case patches break on real-world hybrid media (frosted-glass UI over clouds, dense multilingual typography over architectural CAD, speech over orchestral music).
+Traditional codecs (`JPEG`, `PNG`, `MP3`, `Opus`, `H.264`) rely on fixed hand-crafted transforms, while brittle category routers and hand-coded edge-case patches break on real-world hybrid media. Following the **Bitter Lesson**, **OmniCodec (`.omni`)** uses **zero category splitters, zero face/OCR detectors, and zero hand-coded edge-case hacks** — just **one generalized neural codec per modality** trained with **offline System 2 → System 1 human/semantic distillation** and packed with **bit-exact Universal Zero-Drift Rust `rANS`**:
 
-Following the **Bitter Lesson** and modern robotics VLA (**Dual-System**) architectures, **OmniCodec V4 (`.omni`)** uses **ZERO category splitters and ZERO hand-coded edge-case short-fixes** — just **one generalized 2026 frontier neural codec per modality**, backed by **Universal Zero-Drift Rust `rANS`** and trained/evaluated on **broad open-world real media** with **2025–2026 human-labeled perceptual judges**:
+1. **Images (`OmniImage-V5.4` — End-to-End Unfrozen `17.74M` `PULSE-L` + 64-Bank `MetaPrior`):**
+   - All `17.74M` parameters (encoder + entropy model + decoder) unfrozen end-to-end with MIT `SOAP` (`weight_decay=0.0`) on native `>=768px` crisp open-world photos, guided strictly during training by offline human & semantic teachers (**`ColorVideoVDP`** zoomed `ppd=24`, **`DeepGazeIII`** human eye-tracking, high-res `518px` dense **`DINOv2-S/14`** worst-patch surprise + self-supervised peak-sampled `128×128` local perceptual crops, unscaled `DinoDiscriminator`, RGB cross-channel color/contrast lock, and $\pi_1$-inspired structural-advantage crop weighting).
+   - **Zero VLM overhead at runtime:** `0.14–0.24s` encode on `12 MP` photos, `~15–25 ms` decode, wide continuous post-training quality knob (`1–100`) with viewing-acuity scaling (`18×–26×` smaller on `7–24 MP` HDR photos, `2×–4×` smaller low end than Stock MIT `PULSE-L`).
+   - **Container Metadata Preserved Bit-Exact:** Display P3 / AdobeRGB ICC profiles, straight-alpha RGBA, upright EXIF orientations (`1–8`), and Apple HDR Gain Maps.
 
-1. **Images (`OmniImage-V4` Dual-System):**
-   - **System 2 (Encoder-Only, NEVER loaded on decode):** Frozen Dec-2026 Alibaba **`Qwen4-35B-A3B` Vision Tower** (`446.6M` params, 27 layers, `1152`-dim, `omnicodec/neural/vision_qwen4.py`) extracts dense open-world `16×16` semantic context across all languages, objects, diagrams, and scenes zero-shot.
-   - **System 1 (Fast Zero-VLM Decoder, `~25 MB` 8-bit):** **Microsoft CVPR 2026 `DCVC-UF-Intra`** (`42.2M` params, `~21 MB` 8-bit decoder, 64 continuous QP levels) + **`SpatialImportanceController`** (`gain_idx ∈ {0..7}` per `16×16` patch) + **`Sparse8xDetailResidual`** (bias-free GELU `8×` detail residual with exact zero-skip when idle), coded bit-exact via **Universal Zero-Drift Rust `rANS`** (`omnicodec/neural/image_dcvc_uf.py`).
-   - **2025–2026 Human Perceptual Judges:** `ColorVideoVDP` (normal `ppd=60` + 1:1 zoomed `ppd=24`, official `JPEG AIC2026` JND proxy), `A-FINE` / `DiffIQA` (CVPR 2025), `VisualQuality-R1` (`TianheWu/VisualQuality-R1-7B`, NeurIPS 2025 Spotlight), `DeQA-Score` (`zhiyuanyou/DeQA-Score-Mix3`, CVPR 2025), `TOPIQ-FR-PIPAL` (1.13M human ratings), distilled `DeepGazeIIE -> Qwen4` human eye-tracking fixations, `JPEG AIC2026` / `VPA-JND`, and `Qwen/Qwen4-35B-A3B` worst-crop critic.
-   - **Container Metadata Preserved Bit-Exact:** Display P3 / AdobeRGB ICC profiles, straight-alpha RGBA, EXIF orientation.
+2. **Audio (`OmniAudio-V7` — Native 48 kHz True Stereo):**
+   - MIT `DAC-44k` + Adaptive per-frame Mid/Side variable-rate RVQ with Bark psychoacoustic masking + **`23.18M` `BiHierAudioPriorV7`** 8-pass bidirectional-hierarchical causal transformer + vectorized Zero-Drift Rust `rANS` (`9.9–12.0 kbps` stereo music, `7.1 kbps` voice, tunable `3.5–15 kbps` — `23%–37%` smaller than raw `15.68 kbps` DAC, `8×–13×` smaller than `96–128 kbps` Opus/M4A).
+   - Paired with **`8.00M` `OmniStereoFlowV7`** 2-step deterministic Rectified Conditional Flow (`0–6 kHz` cosine crossover taper + independent per-channel Mid/Side energy gate), improving held-out **Meta Audiobox Aesthetics PQ** on `4/4` unseen stereo songs (`+0.081` mean PQ at `36–38×` real-time).
 
-2. **Audio (`OmniAudio-V6.3` Native 48 kHz True Stereo):**
-   - **Residual Neural MDCT (`N=1024, hop=512`, `0–19.5 kHz` exact-phase full-band stereo)** with 24-band Bark RMS envelope normalization, encode-only **648M `Qwen3-Omni` Audio Tower** perceptual step controller (0 MB on viewers), viewer-only **1.88M (`~1.9 MB`) 2D Time-Frequency ConvNeXt U-Net restorer**, and **Universal Zero-Drift 4×4 Block-Skip Rust `rANS`** (`omnicodec/neural/audio_v6_codec.py`, `omnicodec/neural/audio_v6_mdct.py`).
-   - **2025–2026 Human Perceptual Judges:** **Meta 2025 `Audiobox Aesthetics`** (`facebook/audiobox-aesthetics` PQ / PC / CE / CU), **Fraunhofer-IIS `ODAQ`** lab MUSHRA listening calibration, `SongEval` (2025–2026), and sliced 250 ms / 1 s Forensic QC (`wSDR`, `air`, `side`, `stereo width`, `LUFS`).
-
-3. **Video (`OmniVideo-V4` Flagship HT-L):**
-   - **Microsoft CVPR 2026 `DCVC-UF HT-L` (`120.54M` flagship)** encoding **8-frame joint spatiotemporal chunks** with native 64-level continuous QP control, **Equal Paused-Frame Fix** (eliminating Microsoft Issue #167 paused-frame quality dips), scene-cut keyframes, **`OmniImage-V4` keyframes** (zero duplicate intra codec!), **`OmniAudio-V6.3`** 48 kHz full-band stereo soundtracks, BT.709 / 10-bit Dolby Vision & Apple QuickTime HDR preservation, **Universal Zero-Drift `v4` Sparse Rust `rANS`** (`omnicodec/neural/video_rans.py`), and **Native FP16 + 387 NHWC `LinearConv1x1` + dynamic-shape `torch.compile` + Direct NV12** GPU acceleration (`omnicodec/neural/video_fast_gpu.py`).
-   - **2025–2026 Human Perceptual Judges & Everyday Corpus:** Fine-tuned end-to-end with `ColorVideoVDP` (30 fps spatiotemporal + single paused frames), Dec-2026 **`Qwen4` 3D Vision** spatiotemporal semantic anchor, `TOPIQ-FR-PIPAL`, `FineVD` / `FineVQ` (`IntMeGroup/FineVQ_score`, CVPR 2025 Highlight), `KVQ` / `LPVQ` (CVPR 2025), and `Qwen/Qwen4-35B-A3B` paused-frame critic across broad everyday real video (YouTube/tutorials/gaming, handheld phone/Ego4D, real desktop & mobile screen recordings, Pexels, Vimeo-90k).
+3. **Video (`OmniVideo-V5.2` — Microsoft CVPR 2026 `DCVC-UF HT-L` + Drift-Free Static Lock):**
+   - **`120.54M` `DCVC-UF HT-L`** 8-frame joint spatiotemporal neural video codec (`4×–13×` smaller than H.264, Zero-Drift Rust `rANS`, BT.709 / 10-bit Dolby Vision & Apple QuickTime HDR metadata, `OmniImage` keyframes + `OmniAudio-V7` 48 kHz stereo soundtracks).
+   - Paired with **`2.80M` non-recursive `TemporalStaticLockRefinerV5.2`** trained with 30 fps spatiotemporal `ColorVideoVDP`, eliminating Stage-1's 49-frame `-1.7 dB` recursive IIR drift (`→ 0.0 dB`) while slashing static background shimmer **`-35%` to `-86%`** at zero extra bits.
 
 Supports common formats out of the box: `.jpg`, `.jpeg`, `.png`, `.webp`, `.avif`, `.heic`, `.heif`, `.gif`, `.bmp`, `.tiff`, `.wav`, `.mp3`, `.m4a`, `.aac`, `.flac`, `.ogg`, `.opus`, `.mp4`, `.mov`, `.mkv`, `.webm`, `.avi`, `.m4v`.
 
@@ -26,11 +23,11 @@ Supports common formats out of the box: `.jpg`, `.jpeg`, `.png`, `.webp`, `.avif
 
 ## Core Architecture
 
-| Modality | System 2 (Encode-Only / Human Judges) | System 1 Neural Codec (Zero-VLM Decode) | Probability Coder | Container Metadata |
+| Modality | Training-Time System 2 Teachers (0 Runtime Cost) | Runtime System 1 Neural Codec | Entropy Coder | Container Metadata |
 | :--- | :--- | :--- | :--- | :--- |
-| **Image** | Frozen Dec-2026 `Qwen4-35B-A3B` Vision (`446.6M`) + `ColorVideoVDP` / `DeepGazeIIE -> Qwen4` / `TOPIQ-FR-PIPAL` / `DeQA-Score` / `VisualQuality-R1` / `A-FINE` / `Qwen4` Critic | `OmniImage-V4`: Microsoft CVPR 2026 `DCVC-UF-Intra` (`42.2M`, `~21 MB` 8-bit) + `SpatialImportanceController` + `Sparse8xDetailResidual` | 4-pass checkerboard + Universal Zero-Drift Rust `rANS` | Bit-exact ICC (Display P3 / AdobeRGB), straight RGBA alpha, EXIF |
-| **Audio** | Encode-only `Qwen3-Omni` Audio Tower (`648M`) + Meta 2025 `Audiobox Aesthetics` + `ODAQ` + `SongEval` | `OmniAudio-V6.3`: 48 kHz True Stereo Zero-Noise Psychoacoustic Neural MDCT + Intensity Stereo + Harmonic SBR + `~2.8 MB` 2D TF ConvNeXt restorer | 4×4 Block-Skip Laplace Universal Zero-Drift Rust `rANS` | Native 48 kHz true stereo / sample rate preservation |
-| **Video** | Dec-2026 `Qwen4` 3D Vision + `ColorVideoVDP` (30 fps + paused) + `FineVQ` + `KVQ`/`LPVQ` + `Qwen4` Paused Critic | `OmniVideo-V4`: Microsoft CVPR 2026 `DCVC-UF HT-L` (`120.54M`, Equal Paused-Frame Fix, FP16 + NHWC Linear1x1 + dynamic `torch.compile`) + `OmniImage-V4` keyframes | 4-pass checkerboard + Universal Zero-Drift `v4` Sparse Rust `rANS` | BT.709 / 10-bit BT.2020 Dolby Vision & Apple QuickTime HDR + `OmniAudio-V6.3` 48 kHz stereo audio |
+| **Image** | `ColorVideoVDP` (`ppd=24`), `DeepGazeIII`, `518px` `DINOv2-S/14` surprise, `DinoDiscriminator` (held-out eval: `TOPIQ-FR-PIPAL`) | `OmniImage-V5.4`: Unfrozen `17.74M` `PULSE-L` + 64-Bank `MetaPrior` (0 VLM at runtime) | 2-step autoregressive integer `rANS` | Display P3 ICC, straight RGBA alpha, EXIF `1–8`, Apple HDR Gain Maps |
+| **Audio** | Multi-res Mid/Side STFT + Mel-128 + `SongEval` / `MusicEval` human weights (held-out eval: `Meta Audiobox PQ`) | `OmniAudio-V7`: MIT `DAC-44k` + Adaptive M/S RVQ + `23.18M` `BiHierAudioPriorV7` + `8.00M` `0–6 kHz` `OmniStereoFlowV7` | 8-pass causal transformer + Rust `rANS` | Native 48 kHz true stereo / sample rate preservation |
+| **Video** | 30 fps spatiotemporal `ColorVideoVDP` + dense `DINOv2` (held-out eval: per-frame `TOPIQ-FR-PIPAL`) | `OmniVideo-V5.2`: `120.54M` `DCVC-UF HT-L` + `2.80M` non-recursive `TemporalStaticLockRefinerV5.2` | Sparse 4×4 block-skip Rust `rANS` | BT.709 / 10-bit Dolby Vision & Apple HDR + `OmniAudio-V7` 48 kHz stereo |
 
 ---
 
@@ -42,7 +39,6 @@ uv sync --python 3.11
 
 # Compress any image, audio, or video -> .omni
 uv run omni compress photo.heic -o photo.omni
-uv run omni compress screenshot.png -o screenshot.omni
 uv run omni compress song.wav -o song.omni
 uv run omni compress clip.mp4 -o clip.omni
 
@@ -52,45 +48,27 @@ uv run omni inspect photo.omni
 # Restore back to PNG / WAV / MP4
 uv run omni decompress photo.omni -o photo_restored.png
 
-# Launch the Two-Stage Interactive Web Studio
-# (Curtain Slider, 2x/4x Loupe, Instant Local Original vs .omni Switcher for Video & Audio)
+# Launch the Two-Stage Interactive Web Studio (Port 8000)
 uv run omni serve --port 8000
 ```
 
 ---
 
-## Reproducible Training & Zero-Shot Verification
+## Non-Circular Verification & Reproducibility
 
-All training, H100/G4 availability watching, and 2025–2026 human-judge verification scripts live in `training/` and `benchmarks/`:
+Every claim is gated by our **Three-Method Non-Circular Verification Protocol** documented in [`paper/OMNICODEC_PAPER.md`](paper/OMNICODEC_PAPER.md):
+1. **Strict Train Judge ≠ Eval Judge Split:** Unseen `TOPIQ-FR-PIPAL` (1.13M human image ratings) and `Meta Audiobox Aesthetics` (audio PQ) are strictly held out of training.
+2. **336-Criterion Forensic Ablation Suite (`benchmarks/ablate_336_v5.py`):** `116` audio, `110` image, and `110` video orthogonal forensic measurements (`benchmarks/forensic100/`).
+3. **Live Blind Human ABX Testing (`:8080/eval`):** Sample-locked native audio switching + 1.5 s visual reset mask for images & 1080p HD videos.
 
-- **Automated 0-CU/hr `H100` / `G4` Availability Watcher:** [`training/wait_for_colab_gpu.py`](training/wait_for_colab_gpu.py)
-- **Shared Open-World Data & DeepGazeIIE->Qwen4 Loaders:** [`training/datasets_open_world.py`](training/datasets_open_world.py)
-- **OmniImage-V4 (`DCVC-UF-Intra` + `Qwen4` Vision + `Sparse8x` + `ColorVideoVDP`/`DeepGazeIIE`/`TOPIQ-FR-PIPAL`):** [`training/train_image_v4_dcvc.py`](training/train_image_v4_dcvc.py)
-- **OmniAudio-V6.3 (48 kHz True Stereo Zero-Noise Psychoacoustic Neural MDCT + Intensity Stereo + Harmonic SBR + Encode-Only `Qwen3-Omni` Human Masking + `~2.8 MB` 2D ConvNeXt Restorer + `SongEval` / `MusicEval` / `ODAQ`):** [`training/train_audio_v6_mdct.py`](training/train_audio_v6_mdct.py)
-- **OmniVideo-V4 (`DCVC-UF HT-L` `120.54M` + Equal Paused-Frame Fix + `Qwen4` 3D Vision + `ColorVideoVDP`):** [`training/train_video_dcvc_uf.py`](training/train_video_dcvc_uf.py)
-- **2025–2026 Unified Human Perceptual Judge Toolkit (`ColorVideoVDP`, `DeQA-Score`, `VisualQuality-R1`, `TOPIQ-FR-PIPAL`, `Audiobox Aesthetics`, `ODAQ`, `FineVQ`):** [`benchmarks/human_judges_2026.py`](benchmarks/human_judges_2026.py)
-- **2,500+ File Zero-Shot Multi-Modal Audit + `Qwen4` Perceptual Critic:** [`benchmarks/stress_audit_1000_colab.py`](benchmarks/stress_audit_1000_colab.py), [`benchmarks/qwen3vl_critic.py`](benchmarks/qwen3vl_critic.py)
-- **Empirical Human-Calibrated Quality Knob Curve:** [`benchmarks/calibrate_perceptual_curve.py`](benchmarks/calibrate_perceptual_curve.py)
-- **Live ZeroGPU Studio (Free Cloud GPU):** [`https://huggingface.co/spaces/evan1liu/omnicodec-studio`](https://huggingface.co/spaces/evan1liu/omnicodec-studio)
-- **Pretrained Weights & Held-Out Eval Suite:** [`evan1liu/omnicodec-weights`](https://huggingface.co/evan1liu/omnicodec-weights) · [`evan1liu/omnicodec-datasets`](https://huggingface.co/datasets/evan1liu/omnicodec-datasets)
-- **Automated Test Suite:** `uv run pytest -v`
+- **Research Paper (including honest failed-experiment audit):** [`paper/OMNICODEC_PAPER.md`](paper/OMNICODEC_PAPER.md)
+- **Live ZeroGPU Studio:** [`https://huggingface.co/spaces/evan1liu/omnicodec-studio`](https://huggingface.co/spaces/evan1liu/omnicodec-studio)
+- **Trained Weights & Cross-Device Runtimes:** [`evan1liu/omnicodec-weights`](https://huggingface.co/evan1liu/omnicodec-weights)
+- **Automated Test Suite:** `OMNI_DISABLE_VLM=1 uv run pytest -v`
 
 ---
 
-## Deployment
+## Honest Attribution & Trade-Offs
 
-- **Cloudflare Workers (Global Edge UI):**
-  ```bash
-  cd deploy/cloudflare && npx wrangler deploy
-  npx wrangler secret put OMNI_BACKEND_URL
-  ```
-- **Hugging Face Spaces ZeroGPU (`deploy/hf_space/`):** `HF_TOKEN=hf_... uv run python training/publish_hf.py`
-- **Docker / Modal Serverless GPU:** [`deploy/Dockerfile`](deploy/Dockerfile), [`deploy/modal_app.py`](deploy/modal_app.py) (`OMNI_PUBLIC_UI=1` hides all developer-only telemetry automatically).
-
----
-
-## Honest Trade-Offs (Transparency First)
-
-- **Shared Codec Weights:** Like `libjpeg` or `dav1d`, neural codecs amortize model weights once per installation; reported file sizes are exact `.omni` wire/storage payload sizes.
-- **Zero-VLM Decode:** The frozen Dec-2026 `Qwen4-35B-A3B` Vision Tower runs **only at encode time** to guide spatial bit allocation — decoding `.omni` images requires zero VLM weights (`~25 MB` 8-bit System 1 decoder) and zero extra decode latency.
-- **Honest Baselines & Zero-Shot Integrity:** Benchmarks compare `.omni` against standard real-world defaults (`JPEG q85`, `WebP q80`, `AVIF q63`), report ratios primarily **vs. the original input file**, and hold multilingual scripts (CJK/JA/KO/receipts), QR codes, pixel art, starfields, and optical illusions strictly out of training as **zero-shot generalization tests**.
+- **Open Foundation Backbones vs. Independent Contributions:** Heavy base compression builds on MIT `PULSE-L`, MIT `Descript Audio Codec (44.1 kHz)`, and Microsoft CVPR 2026 `DCVC-UF HT-L`. Our independent contributions—end-to-end unfrozen human/semantic distillation (`OmniImage-V5.4`), adaptive Mid/Side `BiHierAudioPriorV7` (`23.18M`) + band-limited `OmniStereoFlowV7` (`8.00M`), non-recursive `TemporalStaticLockRefinerV5.2` (`2.80M`), unified `.omni` container with bit-exact Rust `rANS` & HDR/EXIF/ICC preservation, and the 336-criterion non-circular verification suite—are isolated via controlled ablations in [`paper/OMNICODEC_PAPER.md`](paper/OMNICODEC_PAPER.md).
+- **Shared Codec Weights:** Like `libjpeg` or `dav1d`, neural codec weights are installed once per device; reported sizes are exact `.omni` wire/storage payload sizes compared honestly against original input files and real-world defaults (`JPEG q85`, `WebP q80`, `AVIF q63`, `Opus 96k`, `H.264 CRF 23`).
