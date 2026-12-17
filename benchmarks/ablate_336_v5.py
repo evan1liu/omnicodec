@@ -20,7 +20,6 @@ import cv2
 import numpy as np
 import soundfile as sf
 import torch
-import torchaudio
 
 from benchmarks.forensic100.audio_116 import score_audio_100plus
 from benchmarks.forensic100.image_110 import score_image_100plus
@@ -60,7 +59,7 @@ def _init_unseen_image_judge(device: torch.device):
 
 
 def run_audio_ablation(device: torch.device, prior_ckpt: Path, flow_ckpt: Path) -> dict[str, Any]:
-    from omnicodec.neural.audio_v7_codec import OmniAudioV7Codec
+    from omnicodec.neural.audio_v7_codec import OmniAudioV7Codec, _resample_audio
 
     out_dir = OUT_ROOT / "audio"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -70,7 +69,10 @@ def run_audio_ablation(device: torch.device, prior_ckpt: Path, flow_ckpt: Path) 
         prior_ckpt=prior_ckpt if prior_ckpt.exists() else None,
         flow_ckpt=flow_ckpt if flow_ckpt.exists() else None,
     )
-    audio_dir = Path("/workspace/sci_bench_336/artifacts/audio")
+    audio_dir = next(
+        (d for d in (Path("/workspace/sci_bench_336/artifacts/audio"), Path("/workspace/eval_blind_suites_v2/audio"), Path("eval_blind_suites/audio")) if d.is_dir() and list(d.glob("*_orig.wav"))),
+        Path("/workspace/sci_bench_336/artifacts/audio"),
+    )
     clips = [(p.stem.replace("_orig", ""), p) for p in sorted(audio_dir.glob("*_orig.wav"))][:8]
     # Controlled ON/OFF ablation ladder (Method 1 unseen judge + Method 2 bitrate savings!)
     configs = [
@@ -89,7 +91,7 @@ def run_audio_ablation(device: torch.device, prior_ckpt: Path, flow_ckpt: Path) 
         wav = wav.astype(np.float32)
         if wav.shape[1] == 1:
             wav = np.repeat(wav, 2, axis=1)
-        ref = torchaudio.functional.resample(torch.from_numpy(wav.T), sr, 48000).numpy() if sr != 48000 else wav.T
+        ref = _resample_audio(torch.from_numpy(wav.T), sr, 48000).numpy() if sr != 48000 else wav.T
         ref_abx = _score_unseen_audio(abx_judge, ref, 48000)
         report[name] = {"orig_unseen_abx": ref_abx}
         print(f"\n=== AUDIO ABLATION: {name} ({ref.shape[1]/48000:.1f}s) | orig_PQ={ref_abx.get('unseen_abx_PQ',0):.3f} ===", flush=True)
@@ -139,10 +141,19 @@ def run_image_ablation(device: torch.device, base_bundle: Path, refiner_ckpt: Pa
     m_stock = OmniImageV5PulseROI(load_model(stock_dir, device=device, entropy=True), refiner=None).to(device).eval() if (is_e2e and stock_dir.is_dir()) else None
 
     imgs = sorted(Path("/workspace/bench_inputs/images").glob("*"))[:6]
+    if not imgs:
+        for d in (Path("/workspace/eval_blind_suites_v2/images"), Path("eval_blind_suites/images")):
+            if d.is_dir():
+                imgs = sorted(d.glob("*_orig.png"))[:6]
+                if imgs:
+                    break
     if include_kodak:
-        kodak_dir = Path("/content/omnicodec/train_cache_photo/kodak24")
-        if kodak_dir.is_dir():
-            imgs = imgs + sorted(kodak_dir.glob("kodim*.png"))
+        for kd in (Path("/content/omnicodec/train_cache_photo/kodak24"), Path("/workspace/eval_blind_suites_v2/images"), Path("eval_blind_suites/images")):
+            if kd.is_dir():
+                kfiles = sorted(kd.glob("kodim*.png")) or sorted(kd.glob("kodak_*_orig.png"))
+                if kfiles:
+                    imgs = imgs + [p for p in kfiles if p not in imgs]
+                    break
     report: dict[str, Any] = {}
     agg: dict[str, list[tuple[float, float, float, float, float, float, float]]] = {}
     for p in imgs:
@@ -254,6 +265,12 @@ def run_video_ablation(device: torch.device, dcvc_ckpt: Path, refiner_ckpt: Path
     refiner.load_state_dict(ck["state_dict"])
 
     mp4s = sorted(Path("/workspace/bench_inputs/video").glob("*.mp4"))[:4]
+    if not mp4s:
+        for vd, pat in ((Path("/workspace/eval_blind_suites_v2/video"), "*_orig.mp4"), (Path("eval_blind_suites/video"), "*_orig.mp4"), (Path("demo_stocks/video"), "*.mp4")):
+            if vd.is_dir():
+                mp4s = sorted(vd.glob(pat))[:4]
+                if mp4s:
+                    break
     report: dict[str, Any] = {}
     for mp4 in mp4s:
         cap = cv2.VideoCapture(str(mp4))
