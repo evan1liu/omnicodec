@@ -372,14 +372,15 @@ def main() -> None:
         if args.eval_only_save_pass0:
             return
 
-    # 4. Initialize Dec-2026 Qwen4 3D Vision Tower as System 2 Spatiotemporal Semantic Anchor!
+    # 4. Initialize Dec-2026 Qwen4 3D Vision Tower ONLY when not using DINOv2-S/14 semantic supervision
     qwen4_s2 = None
-    try:
-        qwen4_s2 = System2Qwen4Vision(max_patches=1024).to(device)
-        qwen4_s2._ensure_loaded(device)
-        print(">>> Enabled Dec-2026 Qwen4 3D Vision Tower (446.6M) as System 2 Video Semantic Anchor!", flush=True)
-    except Exception as exc:
-        print(f"    [Qwen4 3D Vision note] {exc}", flush=True)
+    if not args.dino_sem:
+        try:
+            qwen4_s2 = System2Qwen4Vision(max_patches=1024).to(device)
+            qwen4_s2._ensure_loaded(device)
+            print(">>> Enabled Dec-2026 Qwen4 3D Vision Tower (446.6M) as System 2 Video Semantic Anchor!", flush=True)
+        except Exception as exc:
+            print(f"    [Qwen4 3D Vision note] {exc}", flush=True)
 
     # 5. Load Rule R195 everyday developed-country video corpus
     clip_paths = sorted(VIDEO_CACHE_DIR.rglob("*.npz")) if VIDEO_CACHE_DIR.exists() else []
