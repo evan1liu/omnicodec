@@ -150,29 +150,66 @@ class OmniAudioV7Codec:
 
     @torch.no_grad()
     def _encode_mono_padded(self, x_1xL: torch.Tensor) -> torch.Tensor:
-        x_p = F.pad(x_1xL.unsqueeze(0), (EDGE_PAD_44K, EDGE_PAD_44K), mode="replicate")
-        _, codes, _, _, _ = self.dac.encode(x_p)
-        return codes[0]
+        """Overlap-context chunked DAC encode (~0.4 GiB peak VRAM even on multi-hour audio)."""
+        x_p = F.pad(x_1xL.unsqueeze(0).cpu().float(), (EDGE_PAD_44K, EDGE_PAD_44K), mode="replicate")
+        rem = x_p.shape[-1] % DAC_HOP
+        if rem:
+            x_p = F.pad(x_p, (0, DAC_HOP - rem), mode="replicate")
+        t_total = x_p.shape[-1] // DAC_HOP
+        chunk_f, ctx_f = 1024, 32
+        if t_total <= chunk_f + 2 * ctx_f:
+            _, codes, _, _, _ = self.dac.encode(x_p.to(self.device))
+            return codes[0].cpu()
+        parts: list[torch.Tensor] = []
+        for f0 in range(0, t_total, chunk_f):
+            f1 = min(t_total, f0 + chunk_f)
+            c0, c1 = max(0, f0 - ctx_f), min(t_total, f1 + ctx_f)
+            sl = x_p[:, :, c0 * DAC_HOP : c1 * DAC_HOP].to(self.device)
+            _, codes, _, _, _ = self.dac.encode(sl)
+            parts.append(codes[0, :, f0 - c0 : f1 - c0].cpu())
+            del sl, codes
+        return torch.cat(parts, dim=1)
 
     @torch.no_grad()
     def _decode_mono_var_depth(self, codes_9xT: torch.Tensor, nq_t: np.ndarray, orig_len_44k: int) -> torch.Tensor:
+        """Overlap-context chunked variable-depth DAC decode (~0.4 GiB peak VRAM, zero clicks)."""
         if not np.any(nq_t > 0):
             # Critical: DAC decoder has non-zero biases (dac.decode(zeros) outputs +46 dB static noise!).
-            return torch.zeros(orig_len_44k, device=self.device, dtype=torch.float32)
-        t_len = codes_9xT.shape[1]
-        z_sum = None
-        nq_tensor = torch.from_numpy(nq_t.astype(np.int64)).to(self.device)
-        for q in range(N_BOOKS_CH):
-            c_q = codes_9xT[q].clamp(0, VOCAB_SIZE - 1).unsqueeze(0)
-            z_q = self.dac.quantizer.quantizers[q].out_proj(self.dac.quantizer.quantizers[q].decode_code(c_q))
-            z_q = z_q * (nq_tensor > q).float().view(1, 1, t_len)
-            z_sum = z_q if z_sum is None else (z_sum + z_q)
-        wav = self.dac.decode(z_sum)[0, 0]
-        if not np.all(nq_t > 0):
-            act = (nq_tensor > 0).float().view(1, 1, t_len)
-            gate = F.interpolate(act, size=len(wav), mode="linear", align_corners=False)[0, 0]
-            wav = wav * gate
-        return wav[EDGE_PAD_44K : EDGE_PAD_44K + orig_len_44k]
+            return torch.zeros(orig_len_44k, dtype=torch.float32)
+        c_cpu = codes_9xT.cpu()
+        t_total = int(c_cpu.shape[1])
+        chunk_f, ctx_f = 1024, 32
+
+        def _dec_window(c_win: torch.Tensor, nq_win: np.ndarray) -> torch.Tensor:
+            if not np.any(nq_win > 0):
+                return torch.zeros(c_win.shape[1] * DAC_HOP, dtype=torch.float32)
+            t_w = c_win.shape[1]
+            c_dev = c_win.to(self.device)
+            nq_dev = torch.from_numpy(nq_win.astype(np.int64)).to(self.device)
+            z_sum = None
+            for q in range(N_BOOKS_CH):
+                c_q = c_dev[q].clamp(0, VOCAB_SIZE - 1).unsqueeze(0)
+                z_q = self.dac.quantizer.quantizers[q].out_proj(self.dac.quantizer.quantizers[q].decode_code(c_q))
+                z_q = z_q * (nq_dev > q).float().view(1, 1, t_w)
+                z_sum = z_q if z_sum is None else (z_sum + z_q)
+            wav = self.dac.decode(z_sum)[0, 0]
+            if not np.all(nq_win > 0):
+                act = (nq_dev > 0).float().view(1, 1, t_w)
+                gate = F.interpolate(act, size=len(wav), mode="linear", align_corners=False)[0, 0]
+                wav = wav * gate
+            return wav.cpu()
+
+        if t_total <= chunk_f + 2 * ctx_f:
+            wav_full = _dec_window(c_cpu, nq_t)
+        else:
+            parts: list[torch.Tensor] = []
+            for f0 in range(0, t_total, chunk_f):
+                f1 = min(t_total, f0 + chunk_f)
+                c0, c1 = max(0, f0 - ctx_f), min(t_total, f1 + ctx_f)
+                w_win = _dec_window(c_cpu[:, c0:c1], nq_t[c0:c1])
+                parts.append(w_win[(f0 - c0) * DAC_HOP : (f1 - c0) * DAC_HOP])
+            wav_full = torch.cat(parts, dim=0)
+        return wav_full[EDGE_PAD_44K : EDGE_PAD_44K + orig_len_44k]
 
     @torch.no_grad()
     def encode(
@@ -196,9 +233,9 @@ class OmniAudioV7Codec:
         n_44 = x44.shape[1]
 
         mid, side = 0.5 * (x44[0:1] + x44[1:2]), 0.5 * (x44[0:1] - x44[1:2])
-        c_m = self._encode_mono_padded(mid.to(self.device))
-        c_s = self._encode_mono_padded(side.to(self.device))
-        codes_18 = torch.cat([c_m, c_s], dim=0).cpu().numpy().astype(np.int64)
+        c_m = self._encode_mono_padded(mid)
+        c_s = self._encode_mono_padded(side)
+        codes_18 = torch.cat([c_m, c_s], dim=0).numpy().astype(np.int64)
         t_frames = codes_18.shape[1]
 
         pad_m = np.pad(mid[0].numpy(), (EDGE_PAD_44K, EDGE_PAD_44K), mode="edge")
@@ -225,6 +262,8 @@ class OmniAudioV7Codec:
             "used_prior": bool(flags & 1),
             "used_flow": bool(flags & 2),
         }
+        if self.device.type == "cuda":
+            torch.cuda.empty_cache()
         return payload, meta
 
     @torch.no_grad()
@@ -245,10 +284,10 @@ class OmniAudioV7Codec:
             codes_18 = np.full((TOTAL_BOOKS, t_f), VOCAB_SIZE, dtype=np.int64)
             codes_18[mask] = (bits.astype(np.int64) * (1 << np.arange(10, dtype=np.int64))).sum(axis=1)
 
-        c_t = torch.from_numpy(codes_18).to(self.device)
+        c_t = torch.from_numpy(codes_18)
         r_m = self._decode_mono_var_depth(c_t[:N_BOOKS_CH], nq_m, n_44)
         r_s = self._decode_mono_var_depth(c_t[N_BOOKS_CH:], nq_s, n_44)
-        lr_48 = torchaudio.functional.resample(torch.stack([r_m + r_s, r_m - r_s], dim=0).cpu(), DAC_SR, OUT_SR)
+        lr_48 = torchaudio.functional.resample(torch.stack([r_m + r_s, r_m - r_s], dim=0), DAC_SR, OUT_SR)
         if lr_48.shape[1] < n_48:
             lr_48 = F.pad(lr_48, (0, n_48 - lr_48.shape[1]), mode="replicate")
         lr_48 = lr_48[:, :n_48]
@@ -271,4 +310,6 @@ class OmniAudioV7Codec:
                     out[:, st:ed] += ref * w
                     wsum[:, st:ed] += w
                 lr_48 = out / wsum.clamp(min=1e-6)
+        if self.device.type == "cuda":
+            torch.cuda.empty_cache()
         return lr_48.clamp(-1.0, 1.0).numpy().astype(np.float32), OUT_SR

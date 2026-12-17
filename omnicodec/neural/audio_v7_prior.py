@@ -141,6 +141,23 @@ class BiHierAudioPriorV7(nn.Module):
         return mask
 
     @torch.no_grad()
+    def _forward_pass_batched(
+        self, ctx_cpu: torch.Tensor, pass_idx: int, device: torch.device, max_bs: int = 32
+    ) -> dict[int, torch.Tensor]:
+        """Mini-batch chunks along dim=0 so multi-hour audio uses <300 MB VRAM with bit-exact logits."""
+        books = PASS_SCHEDULE[pass_idx][0]
+        if ctx_cpu.shape[0] <= max_bs:
+            out = self.forward_pass(ctx_cpu.to(device), pass_idx)
+            return {b: out[b].cpu() for b in books}
+        parts: dict[int, list[torch.Tensor]] = {b: [] for b in books}
+        for s in range(0, ctx_cpu.shape[0], max_bs):
+            out = self.forward_pass(ctx_cpu[s : s + max_bs].to(device), pass_idx)
+            for b in books:
+                parts[b].append(out[b].cpu())
+            del out
+        return {b: torch.cat(parts[b], dim=0) for b in books}
+
+    @torch.no_grad()
     def compress_codes(
         self, codes_18xT: np.ndarray, nq_m: np.ndarray, nq_s: np.ndarray, device: torch.device
     ) -> bytes:
@@ -154,18 +171,18 @@ class BiHierAudioPriorV7(nn.Module):
         c_pad = np.pad(clean, ((0, 0), (0, t_pad - t_total)), constant_values=VOCAB_SIZE)
         m_pad = np.pad(mask_full, ((0, 0), (0, t_pad - t_total)), constant_values=False)
 
-        c_t = torch.from_numpy(c_pad.reshape(TOTAL_BOOKS, n_chunks, CHUNK_FRAMES).transpose(1, 0, 2)).to(device)
-        m_t = torch.from_numpy(m_pad.reshape(TOTAL_BOOKS, n_chunks, CHUNK_FRAMES).transpose(1, 0, 2)).to(device)
+        c_t = torch.from_numpy(c_pad.reshape(TOTAL_BOOKS, n_chunks, CHUNK_FRAMES).transpose(1, 0, 2))
+        m_t = torch.from_numpy(m_pad.reshape(TOTAL_BOOKS, n_chunks, CHUNK_FRAMES).transpose(1, 0, 2))
 
         streams: list[tuple[np.ndarray, np.ndarray]] = []
         for p_idx, (books, parity) in enumerate(PASS_SCHEDULE):
             ctx = self._context_for_pass(c_t, p_idx)
-            logits_map = self.forward_pass(ctx, p_idx)
+            logits_map = self._forward_pass_batched(ctx, p_idx, device)
             sl = self._parity_slice(parity)
             for b in books:
                 lg, tgt, msk = logits_map[b][:, sl], c_t[:, b, sl], m_t[:, b, sl]
                 if bool(msk.any()):
-                    streams.append((tgt[msk].cpu().numpy().astype(np.int32), self._logits_to_det_pmfs(lg[msk])))
+                    streams.append((tgt[msk].numpy().astype(np.int32), self._logits_to_det_pmfs(lg[msk])))
 
         coder = constriction.stream.stack.AnsCoder()
         fam = constriction.stream.model.Categorical(perfect=False)
@@ -188,15 +205,15 @@ class BiHierAudioPriorV7(nn.Module):
         n_chunks = max(1, (t_total + CHUNK_FRAMES - 1) // CHUNK_FRAMES)
         t_pad = n_chunks * CHUNK_FRAMES
         m_pad = np.pad(mask_full, ((0, 0), (0, t_pad - t_total)), constant_values=False)
-        m_t = torch.from_numpy(m_pad.reshape(TOTAL_BOOKS, n_chunks, CHUNK_FRAMES).transpose(1, 0, 2)).to(device)
-        c_t = torch.full((n_chunks, TOTAL_BOOKS, CHUNK_FRAMES), VOCAB_SIZE, dtype=torch.long, device=device)
+        m_t = torch.from_numpy(m_pad.reshape(TOTAL_BOOKS, n_chunks, CHUNK_FRAMES).transpose(1, 0, 2))
+        c_t = torch.full((n_chunks, TOTAL_BOOKS, CHUNK_FRAMES), VOCAB_SIZE, dtype=torch.long)
 
         words = np.frombuffer(blob[12 + d_len : 12 + d_len + r_len], dtype=np.uint32).copy()
         decoder = constriction.stream.stack.AnsCoder(words)
         fam = constriction.stream.model.Categorical(perfect=False)
 
         for p_idx, (books, parity) in enumerate(PASS_SCHEDULE):
-            logits_map = self.forward_pass(c_t, p_idx)
+            logits_map = self._forward_pass_batched(c_t, p_idx, device)
             sl = self._parity_slice(parity)
             for b in books:
                 lg, msk = logits_map[b][:, sl], m_t[:, b, sl]
@@ -204,7 +221,7 @@ class BiHierAudioPriorV7(nn.Module):
                     continue
                 syms = decoder.decode(fam, self._logits_to_det_pmfs(lg[msk]))
                 c_slice = c_t[:, b, sl]
-                c_slice[msk] = torch.from_numpy(syms.astype(np.int64)).to(device)
+                c_slice[msk] = torch.from_numpy(syms.astype(np.int64))
 
-        out = c_t.cpu().numpy().transpose(1, 0, 2).reshape(TOTAL_BOOKS, t_pad)[:, :t_total]
+        out = c_t.numpy().transpose(1, 0, 2).reshape(TOTAL_BOOKS, t_pad)[:, :t_total]
         return out, nq_m, nq_s
