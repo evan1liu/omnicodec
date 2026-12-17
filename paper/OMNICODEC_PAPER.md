@@ -1,22 +1,22 @@
-# OmniCodec: Universal Band-Separated Perceptual Post-Refinement and Causal Entropy Coding Across Images, Audio, and Video
+# OmniCodec: End-to-End Human-Perceptual Neural Compression, Band-Separated Refinement, and Zero-Drift Causal Entropy Coding Across Images, Audio, and Video
 
 **Evan Liu**  
 *Independent Researcher — University of Wisconsin–Madison*  
-*December 2026 · Open-Source Release (`github.com/evan1liu/omnicodec`)*
+*December 2026 · Open-Source Release*
 
 ---
 
 ## Abstract
 
-Frontier neural compression backbones trained by hyperscale research labs achieve dramatic bitrate reductions over classical codecs (JPEG, WebP, AVIF, MP3, Opus, H.264/HEVC), yet still exhibit systematic human-visible and human-audible failure modes at ultra-low bitrates: chroma/exposure drift and sky banding in generative image codecs, stereo-imaging collapse and high-frequency muffling or hiss in neural audio tokenizers, and static-background shimmer ("boil") or long-horizon error accumulation in neural video codecs. Retraining 100M+ parameter foundation codecs end-to-end is compute-prohibitive for individual researchers—and modifying frozen autoregressive entropy latents frequently degrades compression efficiency.
+Frontier neural compression backbones trained by hyperscale research labs achieve dramatic bitrate reductions over classical codecs (JPEG, WebP, AVIF, MP3, Opus, H.264/HEVC), yet still exhibit systematic human-visible and human-audible failure modes at ultra-low bitrates—and are typically left frozen by independent researchers who cannot afford multi-node pretraining.
 
-We present **OmniCodec (`.omni`)**, a unified, open-source three-modality neural compression framework built around a single general scientific principle: **Universal Band-Separated Perceptual Post-Refinement** coupled with **exact zero-drift causal entropy coding** (Rust `rANS`) on top of frozen 2026 open frontier backbones. Across all three modalities, lightweight post-refiners (`1.55M–8.00M` parameters) operate strictly inside the spectral or spatial subspace where the frozen base codec exhibits systematic error while leaving high-frequency generative detail or clean air untouched—requiring **zero additional bitstream bits**:
+We present **OmniCodec (`.omni`)**, a unified, open-source three-modality neural compression framework that systematically compares **frozen band-separated post-refinement** against **end-to-end unfrozen training-time System 2 → System 1 distillation** on a single-GPU compute budget, coupled with exact zero-drift integer entropy coding (Rust `rANS`):
 
-- **Audio (`OmniAudio-V7`):** A `23.18M`-parameter bidirectional-hierarchical causal prior (`BiHierAudioPriorV7`) with adaptive Mid/Side residual vector quantization (RVQ) depth allocation and zero-drift Rust `rANS` cuts 48 kHz stereo music bitrates by **23%–37%** below raw `15.68 kbps` Descript Audio Codec (`9.91–12.01 kbps`, `8×–13×` smaller than 96–128 kbps Opus/M4A), while an `8.00M`-parameter 2-step deterministic Rectified Flow refiner (`OmniStereoFlowV7`) band-limited to `0–6 kHz` with per-channel Mid/Side energy gating improves held-out **Meta Audiobox Aesthetics Production Quality (PQ)** on **4/4 unseen stereo music tracks** (`+0.081` mean unseen PQ gain at `36–38×` real-time decode).
-- **Images (`OmniImage-V5` & Dual-Mode `OmniImage-V4`):** On top of bit-exact frozen `PULSE-L`, a `1.55M`-parameter band-separated YCbCr refiner (`OmniImageRefinerV5`) trained with `DeepGazeIII` human eye-tracking fixations and differentiable `ColorVideoVDP` human JND psychophysics—with smooth-masked luminance scaling locked at $\alpha_y = 0.15$—simultaneously improves unseen `TOPIQ-FR-PIPAL` (`0.7073 → 0.7093`), `PSNR` (`29.16 → 29.31 dB`), `CIEDE2000` (`3.08 → 2.89`), luminance bias (`-24%`), and smooth banding across 30 unseen high-resolution images (`0.194 bpp`, `11.1 KB` on Kodak24: `8.84×` smaller than JPEG q85, `4.52×` smaller than AVIF q63) at zero extra bits. We pair this with our fine-tuned pixel-faithful non-generative codec `OmniImage-V4` (`DCVC-UF-Intra` Pass 54, `25.3 KB`, `-13.4%` smaller than Microsoft pretrained Pass 0 at higher `TOPIQ`) and empirically quantify the Rate–Distortion–Perception boundary via blind human ABX testing.
-- **Video (`OmniVideo-V5` / `V5.2`):** On top of Microsoft CVPR 2026 `DCVC-UF HT-L` (`45.9–191.4 kbps`, `3.9×–12.9×` smaller than H.264), a `2.80M`-parameter `TemporalStaticLockRefinerV5` trained with 30 fps spatiotemporal `ColorVideoVDP.loss` reduces static background shimmer by **35%–86.3%** and lifts PSNR by **`+0.65` to `+2.50 dB`** on 25-frame clips. Crucially, extending testing to 14 unseen 49-frame 720p HD videos with realistic compressed keyframes exposed a subtle long-horizon recursive IIR drift (`-0.19` to `-1.57 dB` on frames 41–48), leading directly to our mathematically drift-free non-recursive `OmniVideo-V5.2` formulation.
+- **Images (`OmniImage-V5.3` — End-to-End Unfrozen Results & Honest Small-Subject Acuity Finding):** Moving beyond frozen `1.55M` post-refiners, we unfreeze all `17.74M` parameters of MIT `PULSE-L` (encoder + entropy model + decoder) and re-calibrate its 64-bank integer `MetaPrior` using offline **System 2 human & semantic teachers** (`ColorVideoVDP` psychophysics + `DeepGazeIII` human eye-tracking + dense `DINOv2-S/14` semantic surprise + `DinoDiscriminator`, with **zero face or OCR detectors** and **zero runtime VLM overhead**), trained with MIT's native `SOAP` optimizer on `9,966` native `>=768px` crisp open-world images. On all 24 unseen Kodak24 photos, controlled ablations (`Arm A → B → C → D`) isolate **`-4.13%` to `-4.95%`** unseen `TOPIQ-FR-PIPAL` bitrate savings from the human/semantic teachers alone, and our full post-`MetaPrior` `OmniImage-V5.3` bundle beats Stock MIT `PULSE-L` simultaneously on **all four global metrics** (`-12.88%` `ColorVideoVDP JOD`, `-2.04%` UNSEEN `TOPIQ-FR-PIPAL`, `-2.15%` `LPIPS`, `-1.93%` `PSNR`) while extending the continuous quality knob `2×–4×` smaller (`2.41–5.14 KB` on Kodak24; `18.4×–25.7×` smaller on real `12–24 MP` HDR smartphone photos at `0.07–0.09 bpp`, `32.1–35.6 dB` PSNR, `0.14–0.24s` encode). Crucially, blind human ABX testing exposes a **fundamental resolution-acuity gap**: at fixed `qp = 2`, oversampled `7–24 MP` photos appear visually clean (`32.1–35.6 dB`), whereas `<1 MP` photos (`2.0–15.2 KB`, `22.8–29.2 dB`) are detected `6/6` (`100%`) and tiny `22×30 px` faces soften even at matched `9.1 KB` vs Stock MIT (`6.7 KB`) due to far-field `ppd = 60` training and short 5k-step fresh GAN warmup—pinpointing zoomed `ppd = 24` + `518px` dense `DINOv2` + resolution-adaptive viewing acuity as our exact next fix (`V5.4`).
+- **Audio (`OmniAudio-V7`):** A `23.18M`-parameter bidirectional-hierarchical causal prior (`BiHierAudioPriorV7`) with adaptive Mid/Side residual vector quantization (RVQ) depth allocation and zero-drift Rust `rANS` cuts 48 kHz stereo music bitrates by **23%–37%** below raw `15.68 kbps` Descript Audio Codec (`9.91–12.01 kbps`, `8×–13×` smaller than 96–128 kbps Opus/M4A, tunable `3.5–15 kbps`), while an `8.00M`-parameter 2-step deterministic Rectified Flow refiner (`OmniStereoFlowV7`) band-limited to `0–6 kHz` with per-channel Mid/Side energy gating improves held-out **Meta Audiobox Aesthetics Production Quality (PQ)** on **4/4 unseen stereo music tracks** (`+0.081` mean unseen PQ gain at `36–38×` real-time decode).
+- **Video (`OmniVideo-V5` / `V5.3`):** On top of Microsoft CVPR 2026 `DCVC-UF HT-L` (`120.54M`, `4×–13×` smaller than H.264), we combine Equal Paused-Frame & wide-QP (`qp = 0..60`) unfrozen fine-tuning (`9.26/10` 1080p `ColorVideoVDP JOD` at `0.030 bpp`, bit-exact Rust `rANS`) with a `2.80M`-parameter non-recursive `TemporalStaticLockRefinerV5.2` that eliminates Stage-1's 49-frame `-1.7 dB` recursive IIR drift (`→ 0.0 dB`) while cutting static background shimmer by **35%–86.3%** at zero extra bits.
 
-To eliminate circular metric optimization ("teaching to the test"), we introduce a **Three-Method Non-Circular Verification Protocol** combining (1) a strict train-vs-eval perceptual judge split, (2) controlled ON-vs-OFF ablation ladders across **336 programmatic forensic criteria** (`116` audio, `110` image, `110` video), and (3) live blind human ABX and same-bitrate preference trials. We report both verified breakthroughs and every failed hypothesis we cut.
+To eliminate circular metric optimization ("teaching to the test"), we enforce a **Three-Method Non-Circular Verification Protocol** combining (1) a strict train-vs-eval perceptual judge split, (2) controlled ON-vs-OFF ablations across **336 programmatic forensic criteria** (`116` audio, `110` image, `110` video), and (3) live blind human ABX trials (`0 ms` pixel-overlay vs `1.5 s` retinal-reset mask). We report both verified wins and every failure or open gap we uncovered.
 
 ---
 
@@ -71,7 +71,7 @@ To maintain complete scientific transparency, Table 0 explicitly separates what 
 | **Audio (`OmniAudio-V7`)** | Frozen MIT `DAC-44k` (`15.68 kbps` fixed stereo) | Adaptive Mid/Side depth allocator + **`23.18M` `BiHierAudioPriorV7`** trained from scratch + integer Rust `rANS` + **`8.00M` band-limited `OmniStereoFlowV7`** (`0–6 kHz` taper + independent M/S energy gate) | **Large:** **`-23%` to `-37%` smaller** stereo (`-55%` voice) **AND `+0.081` higher** unseen Meta Audiobox PQ on `4/4` unseen stereo songs (`36–38×` RT). |
 | **Images — Pixel-Faithful (`OmniImage-V4`)** | Microsoft CVPR 2026 `DCVC-UF-Intra` Pass 0 (`29.2 KB`, `TOPIQ 0.7551`) | 54 passes of multi-QP fine-tuning with DC/Oklab brightness+color lock & worst-64px minimax loss | **Solid:** **`-13.4%` smaller** (`25.3 KB`) at **higher unseen `TOPIQ`** (`0.7663`), zero generative pixel shift. |
 | **Video (`OmniVideo-V5.2`)** | Microsoft CVPR 2026 `DCVC-UF HT-L` (`120.54M`, 8-frame chunks) | Equal Paused-Frame fine-tuning (Pass 72) + Sparse 4×4 block-skip `rANS` + **`2.80M` non-recursive `TemporalStaticLockRefinerV5.2`** with cumulative-drift-bounded lock & 30 fps `ColorVideoVDP` | **Solid:** Eliminates paused even-frame dips, fixes 48-frame `-1.7 dB` IIR drift (`→ 0.0 dB`), cuts static shimmer **`-24%` to `-86%`** at `0` extra bits. |
-| **Images — Generative (`OmniImage-V5`)** | Frozen MIT/Microsoft `PULSE-L` (`11.1 KB`, `8.84×` vs JPEG — **~95% of file-size shrink comes from `PULSE-L`**) | **`1.55M` band-separated YCbCr `OmniImageRefinerV5`** (`α_y = 0.15` smooth-masked luma + 100% chroma, `DeepGazeIII` + `ColorVideoVDP`) | **Modest (Quality-Only, 0 Extra Bits):** Improves unseen `TOPIQ` (`+0.0020`), `PSNR` (`+0.15 dB`), `CIEDE2000` (`-0.19`), `|luma|` (`-24%`), removes foliage checkerboard; does **not** shrink bits below `PULSE-L`. |
+| **Images — End-to-End Unfrozen (`OmniImage-V5.3`)** | MIT `PULSE-L` (`17.74M`, `9.65 KB` lowest stock tier, trained w/ face+OCR detectors) | Unfroze ALL `17.74M` encoder + entropy + decoder weights (`SOAP`, `9,966` native `>=768px` photos, `ColorVideoVDP` + `DeepGazeIII` + dense `DINOv2` + `DinoDiscriminator`, ZERO face/OCR detectors) + re-calibrated 64-bank `MetaPrior` across `qp = 0..7` | **Substantial (with honest small-face caveat):** Beats Stock MIT globally on all 4 metrics (`-12.88%` JOD, `-2.04%` UNSEEN `TOPIQ`, `-2.15%` LPIPS, `-1.93%` PSNR), unlocks `2×–4×` smaller (`2.4–5.1 KB` Kodak; `18–25.7×` smaller on `12–24 MP` HDR at `32–35.6 dB`). **Open gap:** tiny `~22×30 px` faces on `<1 MP` photos soften vs Stock MIT (`ppd=60` far-field training + 5k fresh GAN). |
 | **Cross-Modality Systems & Evaluation** | Open container/tooling ecosystem | Unified `.omni` format (Display P3 ICC, straight RGBA alpha, EXIF `1–8` upright HDR gain maps, Dolby Vision/HDR10), **336-criterion forensic audit**, Three-Method Non-Circular Protocol, & blank-delay blind ABX testbed | **High Engineering & Methodology Value:** Exposed and fixed >20 real-world failure modes missed by standard benchmarks. |
 
 ### Summary of Contributions
@@ -338,6 +338,45 @@ xychart-beta
     line [0.7073, 0.7101, 0.7093, 0.7073, 0.6996]
 ```
 
+### 5.2B Images: End-to-End Unfrozen System 2 → System 1 Distillation (`OmniImage-V5.3`, Controlled Arms A/B/C/D)
+
+To test whether an individual researcher can genuinely outperform a hyperscale pretrained neural image codec (`Stock MIT PULSE-L`, which relied on hard-coded InsightFace and DBNet/PARSeq text detectors) **without** any hand-coded detectors, we ran a strictly controlled 4-arm ablation on all **24 unseen Kodak24 photos**, keeping `TOPIQ-FR-PIPAL` 100% held out of training:
+
+| Training Arm (All `17.74M` Encoder + Entropy + Decoder Unfrozen) | Optimizer & Data | BD-Rate vs Arm A (Unseen `TOPIQ` ↓) | BD-Rate vs Stock MIT (`ColorVideoVDP JOD` ↓) | BD-Rate vs Stock MIT (Unseen `TOPIQ` ↓) | BD-Rate vs Stock MIT (`LPIPS` / `PSNR` ↓) | Key Scientific Finding |
+| :--- | :--- | :---: | :---: | :---: | :---: | :--- |
+| **`Arm A`: CV-Only Baseline** (`MSE + LPIPS`, 8k steps) | AdamW, mixed 512px (99% upscaled 336–480p) | `0.00%` | `+0.37%` | `+9.26%` | `+9.34%` / `+5.1%` | Upscaled low-res JPEGs + AdamW degrade `PULSE-L`. |
+| **`Arm B`: + Human Teachers** (`ColorVideoVDP + DeepGazeIII`, no GAN) | Same AdamW, same 512px | **`-4.13%`** | **`-7.24%`** | `+4.8%` | `+10.84%` / — | **Controlled proof:** Human teachers alone cut `-4.13%` unseen `TOPIQ` rate vs Arm A; missing GAN hurts `LPIPS`. |
+| **`Arm C`: + Dense `DINOv2` Surprise + `DinoDiscriminator`** | Same AdamW, same 512px | **`-4.95%`** | **`-6.53%`** | `+3.9%` | `+2.96%` / — | Adding `DINOv2` + GAN cuts `LPIPS` regression `3.7×` and pushes unseen `TOPIQ` to `-4.95%` vs Arm A. |
+| **`Arm D` (`OmniImage-V5.3` Pre-MP):** Full Teachers + `SOAP` + Native HR | **`SOAP`**, `9,966` native `>=768px` HR (0 upscaling) | **`-9.54%`** | **`-12.10%`** | **`-1.51%`** | **`-1.52%` / `-1.68%`** | Native crisp HR + `SOAP` + teachers beat Stock MIT on all 4 metrics before MetaPrior! |
+| **`OmniImage-V5.3` Production (Post 64-Bank `MetaPrior`)** | 1,000 HR calib, `integer_linear_cdf`, `qp = 0..7` | — | **`-12.88%`** | **`-2.04%`** | **`-2.15%` / `-1.93%`** | **Beats Stock MIT `PULSE-L` on ALL 4 global metrics with ZERO face/OCR detectors!** |
+
+#### Post-`MetaPrior` Wide 8-QP Tunable Kodak24 Ladder (`Stock MIT qp=0` = `9.65 KB`, `JPEG q85` = `98.1 KB`)
+
+| Quality Knob (`1–100`) | `PULSE` `qp` | Kodak24 Mean Size | `bpp` | Size vs Stock MIT `qp=0` | Size vs `JPEG q85` | Unseen `TOPIQ` ↑ | `ColorVideoVDP JOD` ↑ | `PSNR` (`dB`) ↑ |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `q = 1..6` (Bottom Extreme) | `0` | **`2.41 KB`** | `0.0503` | **`-75%` (`4.0×` smaller)** | **`40.7×` smaller** | `0.562` | `7.12` | `25.1` |
+| `q = 7..12` (Ultra-Low) | `1` | **`3.41 KB`** | `0.0710` | **`-65%` (`2.8×` smaller)** | **`28.8×` smaller** | `0.618` | `7.75` | `26.2` |
+| **`q = 16` (Default MaxComp)** | **`2`** | **`5.14 KB`** | `0.1070` | **`-47%` (`~1.9×` smaller)** | **`19.1×` smaller** | `0.663` | `8.30` | `27.3` |
+| **`q = 32` (Default Balanced)** | **`3`** | **`8.05 KB`** | `0.1677` | **`-17%` (`1.2×` smaller)** | **`12.2×` smaller** | `0.701` | `8.74` | `28.5` |
+| **`q = 55` (Default HighQual)** | **`4`** | **`12.22 KB`** | `0.2545` | `+27%` (higher fidelity) | `8.0×` smaller | `0.731` | `9.14` | `29.6` |
+| `q = 89..100` (Master) | `7` | `37.55 KB` | `0.7823` | `3.9×` (near-lossless) | `2.6×` smaller | `0.795` | `9.81` | `34.3` |
+
+#### Forensic Real-World High-Res (`7–24 MP` HDR) vs Low-Res (`<1 MP`) Resolution-Acuity Discovery
+
+Independent on-disk `.omni` re-decoding on real `7–24 MP` smartphone photos vs `<1 MP` eval benchmarks at the **exact same `OmniImage-V5.3` weights (`qp = 2`)** revealed a dramatic resolution-acuity split:
+
+| Photo Type & Resolution | Original Size | On-Disk `.omni` (`qp=2`) | Ratio | `bpp` | `PSNR` (`dB`) | Perceptual Outcome |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| `IMG_5883` (`2316×3088`, `7.2 MP`, HDR Portrait) | `1.25 MB` | **`61.3 KB`** | **`20.93×`** | `0.0703` | **`35.55 dB`** | Visually clean (`~4,200` latent vectors on face; `0.14s` encode) |
+| `IMG_5922` (`3024×4032`, `12.2 MP`, HDR Textbook) | `3.43 MB` | **`136.7 KB`** | **`25.73×`** | `0.0918` | **`32.12 dB`** | Crystal-clear equations/subscripts, zero hallucinations (`0.24s` encode) |
+| `IMG_5881` (`5712×4284`, `24.5 MP`, HDR) | `4.24 MB` | **`236.3 KB`** | **`18.36×`** | `0.0791` | **`34.38 dB`** | Visually clean across 24.5M pixels |
+| `kodak_08` (`768×512`, `0.39 MP`, Beach Couple) | `~100 KB` JPEG | **`3.8 KB`** | `~26×` | `0.080` | `29.2 dB` | **FAILURE:** `22×30 px` faces (~3 latent cells) visibly blurred! |
+| `div2k_03` / `kodak_04` (`0.39–1.0 MP`, Eval) | — | `8.1–15.2 KB` | — | `0.12–0.17` | `22.8–24.7 dB` | **FAILURE (`6/6` spotted even with 1.5s mask!):** Over-crushed at `qp=2` |
+
+**Honest Small-Face Diagnosis:** Comparing `kodak_08` at matched/higher size (`V5.3 qp=4` = `9.1 KB`, `32.2 dB`) against Stock MIT `PULSE-L` (`qp=0` = `6.7 KB`, `31.0 dB`; `qp=1` = `8.3 KB`, `31.8 dB`) shows that **even at `9.1 KB`, `V5.3`'s tiny `22×30 px` faces remain noticeably softer than Stock MIT at `6.7 KB`**. Root causes: (1) Arm D ran `ColorVideoVDP` only at far-field `ppd = 60` (where 22px faces barely register) rather than dual-scale `ppd = 60 + ppd = 24` (zoomed viewing); (2) Arm D trained a fresh random `DinoDiscriminator` for only 5k steps (`gan = 0.005`) vs MIT's 100k+ steps; and (3) fixed `qp = 2` ignores display viewing acuity between `0.39 MP` and `12 MP` photos.
+
+---
+
 ### 5.3 Images: Three-Way Rate–Distortion–Perception Benchmark (30 Unseen Images)
 
 ```mermaid
@@ -396,10 +435,12 @@ When we scaled testing to **14 unseen 49-frame crisp HD (`1280×720`) clips** wi
 
 ### 5.5 Method 3: Real Human Blind ABX Trials (`:8080/eval`)
 
-| Blind Suite (`:8080/eval`) | Modality & Model Tested | Human Matches | Exact Binomial $p$-value | Scientific Interpretation |
+| Blind Suite (`:8080/eval`) | Modality, Model & Switch Protocol | Human Matches | Exact Binomial $p$-value | Scientific Interpretation |
 | :--- | :--- | :---: | :---: | :--- |
-| **`Images · Spot`** (Initial) | Pre-refiner Stock `PULSE-L` (`qp=0`, `25–32 dB`, `~11 KB`) | `5 / 5` (`100%`) | `p = 0.031` | **Confirms RDP Theorem:** Viewed solo, outputs look natural; toggled directly over original, synthesized micro-textures shift pixels. |
-| **`Video · Spot`** (Initial) | `OmniVideo` (`86–1145 kbps`, `28.7–40.0 dB`) | `2 / 4` (`50%`) | `p = 0.688` | **Statistically indistinguishable from coin flip.** Motivated expanding to 14 crisp `>=720p` HD camera & UI screen clips to ensure non-trivial source resolution. |
+| **`Images` (0 ms overlay)** | Pre-refiner Stock `PULSE-L` (`qp=0`, `~11 KB`, instant pixel snap) | `5 / 5` (`100%`) | `p = 0.031` | **Confirms RDP Theorem:** Instant 0 ms overlay reveals micro-texture pixel shifts immediately. |
+| **`Images` (1.5 s reset mask)** | `OmniImage-V5` (`~0.14–0.26 bpp`, `6.7–40.4 KB`, `26.1–32.6 dB`) | **`3 / 6` (`50%`)** | **`p = 0.656`** | **Statistically indistinguishable from coin flip** once retinal pixel-snap flicker is removed! |
+| **`Images` (1.5 s reset mask, Ultra-Low `qp=2`)** | `OmniImage-V5.3` at fixed `qp=2` on `<1 MP` evals (`2.0–19.6 KB`, `0.08–0.17 bpp`, `22.8–30.6 dB`) | **`6 / 6` (`100%`)** | **`p = 0.016`** | **Crucial Honest Negative Result:** Fixed `qp=2` crosses below the human-indistinguishable cliff on `<1 MP` images (crushing `0.39 MP` faces to `3.8 KB` and busy `1 MP` scenes to `24.7 dB`), even though the exact same weights look clean on `7–24 MP` HDR photos (`32–35.6 dB`)! |
+| **`Video · Spot`** (Initial) | `OmniVideo` (`86–1145 kbps`, `28.7–40.0 dB`) | `2 / 4` (`50%`) | `p = 0.688` | **Statistically indistinguishable from coin flip.** Motivated upgrading to 10 crisp 1080p DSLR & Desktop UI clips with 1.5 s switch mask. |
 
 Following these initial trials, we built and deployed our expanded, verified unseen blind evaluation pool (`16` unseen audio tracks @ `7.1–13.4 kbps`, `24` unseen images across **both** `OmniImage-V5` `y_scale=0.15` and pixel-faithful `OmniImage-V4`, and `14` crisp `>=720p` HD videos).
 
@@ -459,14 +500,14 @@ OmniCodec packages all three modalities into a single self-describing `.omni` bi
 
 ---
 
-## 8. Limitations and Ongoing Stage-2 Work
+## 8. Limitations, Immediate Fixes, and `OmniCodec-V6` Future Work
 
-Several limitations define our active Stage-2 frontier roadmap (currently executing within our remaining `~371` Colab compute units, with an automated `18`-unit safety floor):
-
-1. **Stage-2A (`OmniVideo-V5.2`, live Ep 10/22):** Completing 22 epochs of non-recursive `384×384` compressed-keyframe training and verifying strict positive gains across all 14 unseen 49-frame 720p HD clips before promotion.
-2. **Stage-2B (`OmniAudio-V7.2`):** Fine-tuning `OmniStereoFlowV7` with our per-channel Mid/Side energy gate and an exact inference-matched 2-step band-limited rollout loss across balanced stereo music and clean 48 kHz voice.
-3. **Stage-2C (`OmniImage-V5.2` & `V4.2` + Controlled WITH-vs-WITHOUT Human-Dataset Ablation):** Running a strict controlled training ablation comparing `OmniImageRefinerV5` trained **WITH** `DeepGazeIII + ColorVideoVDP` vs an identical run trained **WITHOUT** them (`MSE + Oklab` only) graded on unseen `TOPIQ-FR-PIPAL` to scientifically isolate how much quality/compression human-perception datasets genuinely contribute, plus pushing pixel-faithful `OmniImage-V4.2` lower in bitrate (`0.30–0.38 bpp`) with zero pixel-shift.
-4. **Mid-Stage Paused-Frame Face & Text Audit + Blank-Delay Human Blind Evaluation:** Inspecting 1:1 paused-frame human faces and crisp UI text on all 14 unseen 720p HD clips right after Stage-2A finishes, and running blind human ABX trials using our new `1s/2s` retinal-reset blank-delay mask (preventing artificial `0 ms` overlay pixel-snap detection).
+1. **Small-Subject Acuity Regression on `<1 MP` Photos (`OmniImage-V5.3 → V5.4`):** As documented honestly in Section 5.2B and 5.5, `OmniImage-V5.3` beats Stock MIT globally (`-12.88%` JOD, `-2.04%` UNSEEN `TOPIQ`) and excels on `7–24 MP` photos (`18–25.7×`, `32–35.6 dB`), yet blurs tiny `22×30 px` faces on `<1 MP` photos even at matched `9.1 KB` and fails blind ABX `6/6` at fixed `qp=2` (`2.0–15.2 KB`). Immediate Bitter-Lesson fixes (zero face/OCR detectors): (a) dual-distance `ColorVideoVDP` (`ppd = 60` + zoomed `ppd = 24`) + `518px` dense `DINOv2` worst-patch loss + stronger `10k`-step `DinoDiscriminator` (`gan = 0.015`); and (b) a general resolution-adaptive viewing-acuity QP curve so `<1 MP` images maintain equal physical pixels-per-degree fidelity rather than starving down to `2–3.8 KB`.
+2. **Active Priority 2 Video (`DCVC-UF HT-L` Wide-QP `0..60`) & Priority 3 Audio (`V7.2`):** Completing wide-QP unfrozen Video (`Ep 73→80`, `1080p` val `9.26/10` JOD at `0.030 bpp`, bit-exact Rust `rANS`), followed by a 30-minute unfrozen DAC encoder+decoder probe and Stage-2B balanced stereo/voice flow polish (`3.5–15 kbps`).
+3. **`OmniCodec-V6` Roadmap (Inspired by Physical Intelligence's Dec 2026 $\pi_1$ Architecture):**
+   - **Human-Judge Advantage Conditioning (Value-Expert Style):** Rather than averaging noisy/blurry training crops with crisp ones, score every crop/clip with a learned perceptual advantage (`ColorVideoVDP`/`TOPIQ`/`Audiobox`) and condition the decoder on top-advantage quality metadata.
+   - **Latent-Space Future-Frame Flow World Model (Video):** Condition a lightweight flow-matching generation expert on a semantic KV cache to predict future VAE video latents, transmitting only compact *semantic surprise residuals* when real video deviates from world-model prediction.
+   - **Mixture-of-Transformers Unified Multimodal Codec:** Replace three separate model families with one shared lightweight semantic backbone feeding compact Image, Audio, and Video experts inside a single `.omni` foundation architecture.
 
 ---
 

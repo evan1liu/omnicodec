@@ -27,10 +27,19 @@ def _load_clip(mp4: Path, max_frames: int = 49) -> tuple[list[np.ndarray], float
 
 
 @torch.no_grad()
-def eval_model(name: str, ckpt: Path, clips: list, img_kf: OmniImageV4Codec, topiq: Any, cv_vid: Any, dev: torch.device, crop_out: Path | None = None) -> list[dict[str, Any]]:
+def eval_model(name: str, ckpt: Path, clips: list, img_kf: OmniImageV4Codec, topiq: Any, cv_vid: Any, dev: torch.device, crop_out: Path | None = None, refiner_ckpt: Path | None = None) -> list[dict[str, Any]]:
     m = OmniVideoDCVCUF(model_structure="htl").to(dev).eval()
     ck = torch.load(ckpt, map_location="cpu", weights_only=False)
     m.load_state_dict(ck.get("state_dict", ck) if isinstance(ck, dict) else ck, strict=False)
+    v5_ref = None
+    if refiner_ckpt is not None and refiner_ckpt.exists():
+        from omnicodec.neural.video_v5_refiner import TemporalStaticLockRefinerV5
+        rck = torch.load(refiner_ckpt, map_location="cpu", weights_only=False)
+        rcfg = dict(rck.get("cfg", {"base_ch": 96}))
+        if "non_recursive" not in rcfg and "non_recursive" in rck:
+            rcfg["non_recursive"] = bool(rck["non_recursive"])
+        v5_ref = TemporalStaticLockRefinerV5(**rcfg).to(dev).eval()
+        v5_ref.load_state_dict(rck["state_dict"])
     curve, crops = [], []
     for qp in (14, 26, 37, 48):
         kb, tq, jd, ps, mp, bl = [], [], [], [], [], []
@@ -46,7 +55,15 @@ def eval_model(name: str, ckpt: Path, clips: list, img_kf: OmniImageV4Codec, top
                 b, _ = m.compress_chunk(ch, qp=qp, reset_feature_memory=False)
                 tot_b += len(b); blobs.append(b)
             m.set_keyframe_rgb(kft)
-            dt = [x.clamp(0, 1) for b in blobs for x in m.decompress_chunk(b, reset_feature_memory=False)]
+            raw_dt = [x.clamp(0, 1) for b in blobs for x in m.decompress_chunk(b, reset_feature_memory=False)]
+            if v5_ref is not None:
+                dt, prev_dec_t, prev_enh_t = [], kft, kft
+                for fr_t in raw_dt:
+                    enh_t = v5_ref.forward_frame(fr_t, prev_dec_t, prev_enh_t, float(qp) / 63.0, use_static_lock=True)
+                    prev_dec_t, prev_enh_t = fr_t, enh_t
+                    dt.append(enh_t.clamp(0, 1))
+            else:
+                dt = raw_dt
             du = [(x[0].permute(1, 2, 0).cpu().numpy() * 255.0).round().clip(0, 255).astype(np.uint8) for x in dt]
             kb.append((tot_b * 8.0) / (len(frs) / fps) / 1000.0)
             fpsnrs = [psnr_u8(a, b) for a, b in zip(frs[1:], du)]
@@ -82,6 +99,7 @@ def main() -> None:
     ap.add_argument("--stock-ckpt", type=Path, default=Path("/content/omnicodec/models/base_weights/cvpr2026_video_htl.pth.tar"))
     ap.add_argument("--prev-ckpt", type=Path, default=Path("/content/omnicodec/models/omni_video_dcvc_uf.pt"))
     ap.add_argument("--cand-ckpt", type=Path, required=True)
+    ap.add_argument("--cand-refiner", type=Path, default=None)
     ap.add_argument("--max-clips", type=int, default=8)
     ap.add_argument("--out-json", type=Path, default=Path("/workspace/eval_video_e2e_1080p.json"))
     args = ap.parse_args()
@@ -92,7 +110,7 @@ def main() -> None:
     clips = [(p.stem.replace("_orig", ""), *_load_clip(p)) for p in sorted(args.eval_dir.glob("hq_*_orig.mp4"))[: args.max_clips]]
     cs = eval_model("stock_ms_p0", args.stock_ckpt, clips, img_kf, topiq, cv_vid, dev, Path("/workspace/vid_e2e_crops_stock.png"))
     cp = eval_model("prev_dcvc", args.prev_ckpt, clips, img_kf, topiq, cv_vid, dev) if args.prev_ckpt.exists() else []
-    cc = eval_model("e2e_cand", args.cand_ckpt, clips, img_kf, topiq, cv_vid, dev, Path("/workspace/vid_e2e_crops_cand.png"))
+    cc = eval_model("e2e_cand", args.cand_ckpt, clips, img_kf, topiq, cv_vid, dev, Path("/workspace/vid_e2e_crops_cand.png"), refiner_ckpt=args.cand_refiner)
     bdr = {k: (None if not ref else round(_bd_rate([x["kbps"] for x in ref], [x[mk] for x in ref], [x["kbps"] for x in cc], [x[mk] for x in cc]) or 0.0, 2)) for k, ref, mk in [("vs_Stock_TOPIQ", cs, "topiq_unseen"), ("vs_Stock_JOD", cs, "cvvdp_jod"), ("vs_Stock_PSNR", cs, "psnr_db"), ("vs_Stock_MinPSNR", cs, "min_paused_psnr_db"), ("vs_Prev_TOPIQ", cp, "topiq_unseen"), ("vs_Prev_JOD", cp, "cvvdp_jod")]}
     args.out_json.write_text(json.dumps({"clips": [c[0] for c in clips], "stock": cs, "prev": cp, "cand": cc, "bd_rate_pct": bdr}, indent=2))
     print("\n=== 1080P VIDEO E2E BD-RATE (%) ===\n" + json.dumps(bdr, indent=2), flush=True)
