@@ -65,7 +65,13 @@ def publish_weights(
         folder_path=str(weights_dir),
         repo_id=repo_id,
         repo_type="model",
-        ignore_patterns=["*.tar.gz", "*.tmp", "*.best.pt", "*backup*.pt", "training_status.json", "*.stage_done", "*.marker"],
+        ignore_patterns=[
+            "*.tar.gz", "*.pth.tar", "*.tmp", "*.best.pt", "*backup*.pt", "*_bak.pt",
+            "base_weights/**", "omni_image_v5_pulse_e2e_*.pt", "omni_image_v5_pulse_v*/**",
+            "omni_image_v5_pulse_new/**", "omni_video_dcvc_uf_e2e*", "omni_video_v5_refiner_s2*",
+            "omni_audio_v4_predictor*", "omni_audio_v5_hyper*", "omni_audio_v6_mdct*",
+            "omni_audio_v7_flow_s2*", "training_status.json", "*.stage_done", "*.marker",
+        ],
         commit_message="Upload trained unified OmniCodec Image, Audio, and Video weights",
     )
     urls = {"model_url": f"https://huggingface.co/{repo_id}"}

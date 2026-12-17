@@ -2,6 +2,8 @@ gradio>=5.0.0
 spaces
 torch>=2.3.0
 torchvision
+torchaudio
+descript-audio-codec>=1.0.0
 pillow>=10.4.0
 pillow-avif-plugin>=1.4.5
 pillow-heif>=1.0.0
