@@ -63,12 +63,11 @@ def _forward_dac_var_depth(dac_m: dac.DAC, mono_44k: torch.Tensor, mask_9xT: tor
     z_e, rem, z_sum, mask_9xT = z_e[..., :t_len], rem[..., :t_len], z_sum[..., :t_len], mask_9xT[..., :t_len]
     for q in range(N_BOOKS_CH):
         qv = dac_m.quantizer.quantizers[q]
+        # VectorQuantize.forward already applies straight-through through in_proj -> codebook -> out_proj!
         z_q, commit_q, _, _, _ = qv(rem)
-        # Straight-through keeps locked codebook exact while sending gradient to encoder!
-        z_q_ste = rem + (z_q - rem).detach()
         m_q = mask_9xT[:, q : q + 1, :].float()
-        z_sum = z_sum + z_q_ste * m_q
-        rem = rem - z_q.detach()
+        z_sum = z_sum + z_q * m_q
+        rem = rem - z_q
         commit = commit + commit_q.mean()
     wav_rec = dac_m.decoder(z_sum)[..., : mono_44k.shape[-1]]
     return wav_rec, commit / float(N_BOOKS_CH)

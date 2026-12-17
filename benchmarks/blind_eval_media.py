@@ -131,7 +131,7 @@ def build_image_suites(dev: torch.device, out_dir: Path) -> list[dict[str, Any]]
     e2e_bundle = Path("/content/omnicodec/models/omni_image_v5_pulse")
     if (e2e_bundle / "model.pt").exists() and (e2e_bundle / "entropy_control_int.pt").exists():
         v5 = OmniImageV5PulseROI(load_model(e2e_bundle, device=dev, entropy=True), refiner=None).to(dev).eval()
-        v5_name = "OmniImage-V5.2 E2E"
+        v5_name = "OmniImage-V5.3 E2E"
     else:
         ck = torch.load("/content/omnicodec/models/omni_image_v5_refiner.pt", map_location="cpu", weights_only=False)
         refiner = OmniImageRefinerV5(**ck.get("cfg", {"base_ch": 64})).to(dev).eval()
