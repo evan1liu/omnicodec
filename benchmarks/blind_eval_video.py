@@ -163,8 +163,7 @@ def build_video_suites(dev: torch.device, out_dir: Path) -> list[dict[str, Any]]
     ref_cfg = dict(ck.get("cfg", {"base_ch": 96}))
     refiner = TemporalStaticLockRefinerV5(**ref_cfg).to(dev).eval()
     refiner.load_state_dict(ck["state_dict"], strict=True)
-    res_scale = float(os.environ.get("OMNI_EVAL_VIDEO_RES_SCALE", "1.0"))
-    print(f"  [video] Loaded refiner {ref_path.name} (non_recursive={refiner.non_recursive}, res_scale={res_scale})", flush=True)
+    print(f"  [video] Loaded refiner {ref_path.name} (non_recursive={refiner.non_recursive})", flush=True)
 
     img_kf = OmniImageV4Codec.from_checkpoint("/content/omnicodec/models/omni_image_v4_dcvc.pt", device=dev, load_encoder_vlm=False).eval()
 
@@ -210,9 +209,8 @@ def build_video_suites(dev: torch.device, out_dir: Path) -> list[dict[str, Any]]
                 blobs.append(b)
             dcvc.set_keyframe_rgb(kf_t)
             dec_t = [x.clamp(0, 1) for b in blobs for x in dcvc.decompress_chunk(b, reset_feature_memory=False)]
-            ref_t = refiner.refine_sequence(
-                dec_t, kf_t, qp_norm=26.0 / 63.0, use_static_lock=True, residual_scale=res_scale,
-            )
+            ref_t = refiner.refine_sequence(dec_t, kf_t, qp_norm=26.0 / 63.0, use_static_lock=True)
+        torch.cuda.empty_cache()
 
         v0 = [kf_u8] + [(x[0].permute(1, 2, 0).cpu().numpy() * 255.0).round().clip(0, 255).astype(np.uint8) for x in dec_t]
         v5 = [kf_u8] + [(x[0].permute(1, 2, 0).cpu().numpy() * 255.0).round().clip(0, 255).astype(np.uint8) for x in ref_t]
