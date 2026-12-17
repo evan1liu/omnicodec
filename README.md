@@ -62,8 +62,8 @@ Every claim is gated by our **Three-Method Non-Circular Verification Protocol** 
 3. **Live Blind Human Evaluation (`/eval`):** Two clean blind protocols strictly against untouched Originals across unseen public stock photos, unique audio tracks, and crisp 1080p HD videos — **Real or Compressed?** (single-stimulus Turing test, no reference; all 3 modalities statistically indistinguishable from untouched Original: **Images `13/30` (`43.3%`, `p = 0.819`)**, **Audio `12/20` (`60%`, `p = 0.252`)**, **Video `6/8` (`75%`, `p = 0.145`)**) and **Which Is Better?** (strict forced-choice `Original` vs `.omni` 2AFC with synchronized **`5.0 s` reset pause** across all three modalities: **Audio `6/10` `.omni` vs `4/10` Original (`p = 0.828` at `6.0–10.8 kbps`, winning `2/2` voice tracks via cleaner background noise floor)**, **Images `8/10` Original vs `2/10` `.omni` (`p = 0.055`, no statistically significant preference)**, plus a `10/10` (`p = 0.001`) blind sweep vs exact same-size WebP).
 
 - **Research Paper (including honest failed-experiment audit):** [`paper/OMNICODEC_PAPER.md`](paper/OMNICODEC_PAPER.md)
-- **Live ZeroGPU Studio:** [`https://huggingface.co/spaces/evan1liu/omnicodec-studio`](https://huggingface.co/spaces/evan1liu/omnicodec-studio)
-- **Trained Weights & Cross-Device Runtimes:** [`evan1liu/omnicodec-weights`](https://huggingface.co/evan1liu/omnicodec-weights)
+- **Live ZeroGPU Studio & Public Blind Self-Test:** [`evan1liu/omnicodec-studio`](https://huggingface.co/spaces/evan1liu/omnicodec-studio) · [Blind Test (`/eval`)](https://evan1liu-omnicodec-studio.hf.space/eval) · [Cloudflare Edge Preview](https://omnicodec-studio.evan20050827.workers.dev/eval)
+- **Trained Weights & Public Eval Datasets:** [`evan1liu/omnicodec-weights`](https://huggingface.co/evan1liu/omnicodec-weights) · [`evan1liu/omnicodec-eval-public`](https://huggingface.co/datasets/evan1liu/omnicodec-eval-public)
 - **Automated Test Suite:** `OMNI_DISABLE_VLM=1 uv run pytest -v`
 
 ---
