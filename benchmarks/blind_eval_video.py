@@ -215,7 +215,7 @@ def _split_scene_gops(frs: list[np.ndarray]) -> list[list[np.ndarray]]:
             b_s = cur[-1][::8, ::8].astype(np.float32)
             diff = np.abs(a_s - b_s)
             mad = float(diff.mean())
-            if mad > 35.0 or (mad > 12.0 and float(np.percentile(diff, 98)) > 85.0):
+            if mad > 32.0 or (mad > 22.0 and float(np.percentile(diff, 98)) > 110.0):
                 gops.append(cur)
                 cur = []
         cur.append(fr)
