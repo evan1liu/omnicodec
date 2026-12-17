@@ -82,7 +82,23 @@ def _load_v5_image_codec() -> tuple[OmniImageV5PulseROI | None, str]:
 
 
 def _quality_to_pulse_qp(q: int) -> int:
-    return 0 if q <= 20 else (1 if q <= 38 else (3 if q <= 60 else min(7, 3 + (q - 60) // 10)))
+    """Smoothly map continuous quality knob (1..100) across all 8 trained PULSE-L QPs (0..7) so users can push extreme compression or dial back without retraining."""
+    q_c = max(1, min(100, int(q)))
+    if q_c <= 14:
+        return 0
+    if q_c <= 24:
+        return 1
+    if q_c <= 36:
+        return 2
+    if q_c <= 48:
+        return 3
+    if q_c <= 62:
+        return 4
+    if q_c <= 76:
+        return 5
+    if q_c <= 88:
+        return 6
+    return 7
 
 
 def _file_sha8(path: Path) -> str:

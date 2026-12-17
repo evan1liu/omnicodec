@@ -367,8 +367,10 @@ def test_private_dev_blind_eval_isolated_from_public_studio(tmp_path, monkeypatc
     c = TestClient(lgp.dev_app)
     r = c.get("/eval")
     assert r.status_code == 200 and "Can You Tell the Difference?" in r.text
-    assert "decodeAudioData" not in r.text and "parseWavToBuffer" in r.text and "createBufferSource" in r.text
-    assert "linearRampToValueAtTime" in r.text and "pointerdown" in r.text and "/static/media_player.js" in r.text
+    assert "decodeAudioData" not in r.text and "AudioContext" not in r.text and "createBufferSource" not in r.text
+    assert "createOmniMediaPlayers" in r.text and "apLoad(" in r.text and "/static/media_player.js" in r.text
+    assert "Images (V4)" not in r.text and "s.id !== 'image_v4_abx'" in r.text
+    assert "Brief pause to reset your eyes" in r.text
     assert c.get("/static/media_player.js").status_code == 200
     r2 = c.get("/api/eval/suites")
     assert r2.status_code == 200 and "suites" in r2.json()

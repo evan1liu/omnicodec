@@ -431,8 +431,8 @@ def main() -> None:
             kf = seq[:, 0]
             chunk_frames = [seq[:, fi] for fi in range(1, 9)]
 
-            # Sample continuous QPs across ALL 3 Studio presets: MaxComp(28), Balanced(37), HighQual(48)..60!
-            qp = torch.randint(24, 61, (bsz,), device=device, dtype=torch.long)
+            # Sample continuous QPs across full tunable range: Extreme Squeeze (10..24) -> MaxComp (28) -> Balanced (37) -> HighQual (48..60)!
+            qp = torch.randint(10, 61, (bsz,), device=device, dtype=torch.long)
             lam = all_lambdas[qp]
 
             optimizer.zero_grad(set_to_none=True)

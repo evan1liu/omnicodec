@@ -133,215 +133,47 @@
       if (resume) vpPlay();
     }, VID_MASK_MS);
   }
-  const _dummy = {};
-  const $vid = id => (id[0] === 'v' ? $(id) : (_dummy[id] || (_dummy[id] = document.createElement(id === 'wave' ? 'canvas' : 'div'))));
-  const { VP, vpLoad, vpUnload, vpPlay, vpPause, vpSetActive } =
-    window.createOmniMediaPlayers({ $: $vid, esc, fmtB: () => '', fmtT, segPick, ICON_PLAY: '&#9654;', ICON_PAUSE: '&#10074;&#10074;', eagerCount: 3, loopOnEnd: true, onVidSwitch: switchVid });
+  const { AP, VP, apLoad, apUnload, apPlay, apPause, apDraw, apSetActive, vpLoad, vpUnload, vpPlay, vpPause, vpSetActive } =
+    window.createOmniMediaPlayers({ $, esc, fmtB: () => '', fmtT, segPick, ICON_PLAY: '&#9654;', ICON_PAUSE: '&#10074;&#10074;', eagerCount: 3, loopOnEnd: true, onVidSwitch: switchVid });
 
-  /* ===== 0-Sample-Drift Single-Clock Web Audio Engine (Pure-JS PCM WAV -> GainNode DSP) =====
-     One single AudioContext drives A, B, and Mystery on the exact same CoreAudio sample clock:
-     0.000 ms drift, zero pauses, zero backwards jumps, zero Bluetooth A2DP stream flushes!
-     Safari-safe HAL recovery: always bind/unlock inside a trusted click gesture, close stale
-     AudioContexts across tab/video/device transitions, and kickstart the CoreAudio DAC cleanly. */
-  let ctx = null, ctxStale = true, rawCache = {}, bufCache = {}, peaksCache = {}, trialUrls = {}, trialBufs = {};
-  let nodes = {}, gains = {}, playing = false, activeKey = 'A', offset = 0, startCtxTime = 0, loopDur = 0;
-  let rafId = 0, trialSeq = 0, playGen = 0, rawReady = false, loadP = null, scrubT = null, peaks = null;
-  const wave = $('wave');
-  try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch {}
-  if (navigator.mediaDevices && navigator.mediaDevices.addEventListener) {
-    navigator.mediaDevices.addEventListener('devicechange', () => { ctxStale = true; });
-  }
-  document.addEventListener('visibilitychange', () => { if (!document.hidden && !playing) ctxStale = true; });
-  function resetAudioCtx() {
-    stopAudNodes();
-    if (ctx) { try { ctx.close(); } catch {} ctx = null; }
-    bufCache = {}; trialBufs = {}; ctxStale = true;
-  }
-  function ensureLiveCtx() {
-    if (ctx && (ctxStale || ctx.state === 'closed' || ctx.state === 'interrupted')) {
-      try { ctx.close(); } catch {}
-      ctx = null; bufCache = {}; trialBufs = {};
-    }
-    if (!ctx) {
-      const AC = window.AudioContext || window.webkitAudioContext;
-      ctx = new AC();
-      ctx.onstatechange = () => { if (ctx && (ctx.state === 'interrupted' || ctx.state === 'closed')) ctxStale = true; };
-      bufCache = {}; trialBufs = {};
-    }
-    ctxStale = false;
-    if (ctx.state !== 'running') { try { ctx.resume().catch(() => {}); } catch {} }
-    // Safari WebKit CoreAudio DAC kickstart: 1-frame silent buffer synchronously inside user gesture
-    try {
-      const kbuf = ctx.createBuffer(1, 1, ctx.sampleRate || 48000);
-      const ksrc = ctx.createBufferSource();
-      ksrc.buffer = kbuf; ksrc.connect(ctx.destination); ksrc.start(0);
-    } catch {}
-    return ctx;
-  }
-
-  function parseWavHeader(ab) {
+  /* Pure-JS PCM WAV peak extractor (strictly for waveform visualization; playback uses Safari-native <audio> in media_player.js!) */
+  const peaksCache = {};
+  let audLoadSeq = 0;
+  function computeWavPeaks(ab, bars = 120) {
     const dv = new DataView(ab);
     if (ab.byteLength < 44 || dv.getUint32(0, false) !== 0x52494646 || dv.getUint32(8, false) !== 0x57415645) return null;
-    let off = 12, ch = 2, sr = 48000, bits = 16, fmt = 1, dataOff = 0, dataLen = 0;
+    let off = 12, ch = 2, bits = 16, fmt = 1, dataOff = 0, dataLen = 0;
     while (off + 8 <= ab.byteLength) {
       const id = dv.getUint32(off, false), sz = dv.getUint32(off + 4, true); off += 8;
-      if (id === 0x666d7420) { fmt = dv.getUint16(off, true); ch = dv.getUint16(off + 2, true); sr = dv.getUint32(off + 4, true); bits = dv.getUint16(off + 14, true); }
+      if (id === 0x666d7420) { fmt = dv.getUint16(off, true); ch = dv.getUint16(off + 2, true); bits = dv.getUint16(off + 14, true); }
       else if (id === 0x64617461) { dataOff = off; dataLen = Math.min(sz, ab.byteLength - off); break; }
       off += sz + (sz & 1);
     }
-    const bps = bits >> 3, frames = (dataOff && dataLen && (fmt === 1 || fmt === 3)) ? Math.floor(dataLen / (ch * bps)) : 0;
-    return frames > 0 ? { dv, ch, sr, bits, fmt, dataOff, frames } : null;
-  }
-  function parseWavToBuffer(c, ab) {
-    const h = parseWavHeader(ab); if (!h) return null;
-    const buf = c.createBuffer(h.ch, h.frames, h.sr);
-    for (let chIdx = 0; chIdx < h.ch; chIdx++) {
-      const out = buf.getChannelData(chIdx);
-      if (h.fmt === 1 && h.bits === 16) for (let i = 0; i < h.frames; i++) out[i] = h.dv.getInt16(h.dataOff + (i * h.ch + chIdx) * 2, true) / 32768;
-      else if (h.fmt === 3 && h.bits === 32) for (let i = 0; i < h.frames; i++) out[i] = h.dv.getFloat32(h.dataOff + (i * h.ch + chIdx) * 4, true);
-      else if (h.fmt === 1 && h.bits === 24) for (let i = 0; i < h.frames; i++) { const p = h.dataOff + (i * h.ch + chIdx) * 3; out[i] = (h.dv.getUint8(p) | (h.dv.getUint8(p + 1) << 8) | (h.dv.getInt8(p + 2) << 16)) / 8388608; }
-    }
-    return buf;
-  }
-  function computeWavPeaks(ab, bars = 120) {
-    const h = parseWavHeader(ab); if (!h || h.fmt !== 1 || h.bits !== 16) return null;
-    const out = new Array(bars).fill(0.1), step = Math.max(1, Math.floor(h.frames / bars)), stride = Math.max(1, Math.floor(step / 64));
+    if (fmt !== 1 || bits !== 16 || !dataOff || !dataLen) return null;
+    const frames = Math.floor(dataLen / (ch * 2));
+    if (!frames) return null;
+    const out = new Array(bars).fill(0.1), step = Math.max(1, Math.floor(frames / bars)), stride = Math.max(1, Math.floor(step / 64));
     let mx = 1e-4;
     for (let b = 0; b < bars; b++) {
-      let pk = 0, st = b * step, ed = Math.min(h.frames, st + step);
-      for (let i = st; i < ed; i += stride) pk = Math.max(pk, Math.abs(h.dv.getInt16(h.dataOff + i * h.ch * 2, true) / 32768));
+      let pk = 0, st = b * step, ed = Math.min(frames, st + step);
+      for (let i = st; i < ed; i += stride) pk = Math.max(pk, Math.abs(dv.getInt16(dataOff + i * ch * 2, true) / 32768));
       out[b] = pk; if (pk > mx) mx = pk;
     }
     return out.map(v => Math.max(0.08, v / mx));
   }
-  function audPos() {
-    if (scrubT != null) return scrubT;
-    if (!loopDur) return 0;
-    if (!playing || !ctx) return offset;
-    const raw = ctx.currentTime - startCtxTime;
-    return raw <= 0 ? offset : ((raw % loopDur) + loopDur) % loopDur;
-  }
-  function drawWave() {
-    cancelAnimationFrame(rafId);
-    const cur = audPos(), dur = loopDur, p = dur > 0 ? Math.min(1, cur / dur) : 0;
-    $('aTime').innerHTML = `<b>${fmtT(cur)}</b> / ${fmtT(dur)}`;
-    if (!$('audView').classList.contains('hidden')) {
-      const r = wave.getBoundingClientRect(), dpr = window.devicePixelRatio || 1;
-      if (r.width > 0) {
-        if (wave.width !== Math.round(r.width * dpr) || wave.height !== Math.round(r.height * dpr)) { wave.width = Math.round(r.width * dpr); wave.height = Math.round(r.height * dpr); }
-        const g = wave.getContext('2d'); g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, r.width, r.height);
-        const W = r.width, H = r.height, n = peaks ? peaks.length : 120, bw = W / n;
-        for (let i = 0; i < n; i++) {
-          const amp = peaks ? peaks[i] : 0.25, h = Math.max(3, amp * (H - 8)), x = i * bw + bw * .18, w = Math.max(1, bw * .64);
-          g.fillStyle = (i + .5) / n <= p ? '#6d8dff' : 'rgba(255,255,255,.14)'; g.beginPath();
-          if (g.roundRect) g.roundRect(x, (H - h) / 2, w, h, Math.min(w / 2, 2)); else g.rect(x, (H - h) / 2, w, h); g.fill();
-        }
-        g.fillStyle = '#fff'; g.fillRect(Math.round(p * W) - 1, 0, 2, H);
-      }
-    }
-    if (playing) rafId = requestAnimationFrame(drawWave);
-  }
-  function stopAudNodes() {
-    Object.values(nodes).forEach(s => { try { s.stop(); s.disconnect(); } catch {} });
-    Object.values(gains).forEach(g => { try { g.disconnect(); } catch {} });
-    nodes = {}; gains = {};
-  }
-  function stopAud(reset = false) {
-    playGen++;
-    if (playing) offset = audPos();
-    if (reset) offset = 0;
-    cancelAnimationFrame(rafId); stopAudNodes(); playing = false;
-    $('aPlay').innerHTML = '&#9654;'; drawWave();
-  }
-  function ensureBuffers(c) {
-    const out = {}; let minD = Infinity;
-    for (const [k, u] of Object.entries(trialUrls)) {
-      let b = bufCache[u];
-      if (!b && rawCache[u]) { b = parseWavToBuffer(c, rawCache[u]); if (b) bufCache[u] = b; }
-      if (b) { out[k] = b; minD = Math.min(minD, b.duration); }
-    }
-    trialBufs = out; if (isFinite(minD)) loopDur = minD;
-  }
-  function loadAudTrial(urls) {
-    trialSeq++; const mySeq = trialSeq;
-    stopAud(true); trialUrls = urls; trialBufs = {}; loopDur = 0; rawReady = false; peaks = null;
-    const uniq = [...new Set(Object.values(urls))];
-    if (uniq.every(u => rawCache[u])) {
-      rawReady = true; const h = parseWavHeader(rawCache[uniq[0]]);
-      if (h) loopDur = h.frames / h.sr;
-      peaks = peaksCache[uniq[0]] || (peaksCache[uniq[0]] = computeWavPeaks(rawCache[uniq[0]]));
-      if (ctx) ensureBuffers(ctx);
-      $('statusLbl').textContent = ''; drawWave(); loadP = Promise.resolve(); return;
-    }
-    $('statusLbl').textContent = 'Loading…';
-    loadP = Promise.all(uniq.map(async u => {
-      if (rawCache[u]) return;
-      const r = await fetch(u); if (!r.ok) throw new Error(`HTTP ${r.status}`);
-      rawCache[u] = await r.arrayBuffer();
-    })).then(() => {
-      if (mySeq !== trialSeq) return;
-      rawReady = true; $('statusLbl').textContent = '';
-      const h = parseWavHeader(rawCache[uniq[0]]); if (h) loopDur = h.frames / h.sr;
-      peaks = peaksCache[uniq[0]] || (peaksCache[uniq[0]] = computeWavPeaks(rawCache[uniq[0]]));
-      if (ctx) ensureBuffers(ctx);
-      drawWave();
-    }).catch(e => { if (mySeq === trialSeq) $('statusLbl').textContent = `Error: ${e.message}`; });
-  }
-  function startAud(atSec) {
-    const mySeq = trialSeq, myGen = ++playGen;
-    const c = ensureLiveCtx();
-    const go = () => {
-      if (mySeq !== trialSeq || myGen !== playGen || !ctx) return;
-      if (ctx.state !== 'running') { try { ctx.resume().catch(() => {}); } catch {} }
-      ensureBuffers(ctx);
-      if (!Object.keys(trialBufs).length || !loopDur) return;
-      stopAudNodes();
-      const t0 = ctx.currentTime + 0.008, off = ((atSec % loopDur) + loopDur) % loopDur;
-      Object.entries(trialBufs).forEach(([k, buf]) => {
-        const src = ctx.createBufferSource();
-        src.buffer = buf; src.loop = true; src.loopStart = 0; src.loopEnd = loopDur;
-        const g = ctx.createGain();
-        const v = k === activeKey ? 1 : 0;
-        g.gain.value = v;
-        g.gain.setValueAtTime(v, t0);
-        src.connect(g); g.connect(ctx.destination); src.start(t0, off);
-        nodes[k] = src; gains[k] = g;
-      });
-      offset = off; startCtxTime = t0 - off; playing = true;
-      $('aPlay').innerHTML = '&#10074;&#10074;'; drawWave();
-    };
-    if (rawReady) {
-      // Start synchronously inside the trusted click gesture so macOS Safari binds hardware audio!
-      go();
-    } else {
-      Promise.resolve(loadP).then(() => {
-        if (mySeq !== trialSeq || myGen !== playGen) return;
-        const r = c.state !== 'running' ? c.resume().catch(() => {}) : Promise.resolve();
-        r.then(go);
-      });
+  function loadAudTrial(keys, labels, urls) {
+    const mySeq = ++audLoadSeq;
+    const firstUrl = urls[keys[0]];
+    $('statusLbl').textContent = '';
+    apLoad(keys.map(k => ({ label: labels[k], url: withSlot(urls[k], k), omni: true })), peaksCache[firstUrl] || null);
+    if (!peaksCache[firstUrl]) {
+      fetch(firstUrl).then(r => (r.ok ? r.arrayBuffer() : null)).then(ab => {
+        if (!ab) return;
+        const p = computeWavPeaks(ab);
+        if (p) { peaksCache[firstUrl] = p; if (mySeq === audLoadSeq) { AP.peaks = p; apDraw(); } }
+      }).catch(() => {});
     }
   }
-  function switchAud(k) {
-    activeKey = k;
-    $('aSeg').querySelectorAll('button').forEach(b => b.classList.toggle('on', b.dataset.k === k));
-    if (playing && ctx && gains[k]) {
-      if (ctx.state !== 'running') ctx.resume().catch(() => {});
-      const t = ctx.currentTime;
-      Object.entries(gains).forEach(([key, g]) => {
-        const v = key === k ? 1 : 0;
-        if (g.gain.cancelAndHoldAtTime) g.gain.cancelAndHoldAtTime(t);
-        else { g.gain.cancelScheduledValues(t); g.gain.setValueAtTime(g.gain.value, t); }
-        g.gain.linearRampToValueAtTime(v, t + 0.003);
-      });
-    }
-  }
-
-  $('aPlay').addEventListener('click', () => { playing ? stopAud() : startAud(offset); });
-  const wPos = e => { const r = wave.getBoundingClientRect(); return Math.max(0, Math.min(loopDur, (e.clientX - r.left) / Math.max(1, r.width) * loopDur)); };
-  wave.addEventListener('pointerdown', e => { if (!loopDur) return; wave.setPointerCapture(e.pointerId); scrubT = wPos(e); drawWave(); });
-  wave.addEventListener('pointermove', e => { if (scrubT == null) return; scrubT = wPos(e); drawWave(); });
-  wave.addEventListener('pointerup', e => { if (scrubT == null) return; const t = wPos(e); scrubT = null; try { wave.releasePointerCapture(e.pointerId); } catch {} offset = t; if (playing) startAud(t); else drawWave(); });
-  new ResizeObserver(() => drawWave()).observe(wave);
 
   let suites = [], curSuite = null, trials = [], idx = 0, zoom = 1, panX = 0, panY = 0, imgKey = 'A', maskTimer = null, imgDrag = null;
   function binomP(k, n) {
@@ -412,9 +244,8 @@
   }
 
   function showTrial() {
-    stopAud(true); clearVidMask(); vpUnload();
+    apUnload(); clearVidMask(); vpUnload();
     const t = trials[idx];
-    if (t.modality !== 'audio') resetAudioCtx();
     $('progPill').textContent = `${idx + 1} / ${trials.length}`;
     $('trialTitle').textContent = t.label;
     $('trialPrompt').textContent = t.mode === 'abx' ? 'Mystery matches either A or B. Which one?' : 'Which option is closer to Original?';
@@ -431,13 +262,7 @@
     $('imgView').classList.toggle('hidden', t.modality !== 'image');
 
     if (t.modality === 'audio') {
-      activeKey = keys[0];
-      $('aSeg').innerHTML = keys.map((k, i) => `<button type="button" data-k="${k}" class="${i===0?'on':''}">${labels[k]}</button>`).join('');
-      $('aSeg').querySelectorAll('button').forEach(b => {
-        b.addEventListener('pointerdown', e => { if (!e.button) { e.preventDefault(); switchAud(b.dataset.k); } });
-        b.addEventListener('click', e => { if (!e.detail) switchAud(b.dataset.k); });
-      });
-      loadAudTrial(t.urls);
+      loadAudTrial(keys, labels, t.urls);
     } else if (t.modality === 'video') {
       vidTargetIdx = 0;
       vpLoad(keys.map(k => ({ label: labels[k], url: withSlot(t.urls[k], k) })));
@@ -453,7 +278,7 @@
   }
 
   async function recordVote(choice) {
-    stopAud(true); clearVidMask(); vpUnload(); trials[idx].choice = choice; idx++;
+    apUnload(); clearVidMask(); vpUnload(); trials[idx].choice = choice; idx++;
     if (idx < trials.length) return showTrial();
     $('trialCard').classList.add('hidden'); $('resCard').classList.remove('hidden');
     let wins = 0, dec = 0;
@@ -483,11 +308,11 @@
     const t = trials[idx], keys = t.mode === 'abx' ? ['A', 'B', 'X'] : ['Ref', 'S1', 'S2'];
     if (e.key === '1' || e.key === '2' || e.key === '3') {
       const i = Number(e.key) - 1;
-      if (t.modality === 'audio') switchAud(keys[i]);
+      if (t.modality === 'audio') apSetActive(i);
       else if (t.modality === 'video') switchVid(i);
       else renderImg(keys[i]);
     } else if (e.key === ' ') {
-      if (t.modality === 'audio') { e.preventDefault(); playing ? stopAud() : startAud(offset); }
+      if (t.modality === 'audio') { e.preventDefault(); AP.playing ? apPause() : apPlay(); }
       else if (t.modality === 'video') { e.preventDefault(); if (vidMaskTimer) return; VP.playing ? vpPause() : vpPlay(); }
     }
   });
@@ -524,9 +349,9 @@
 
   fetch('/api/eval/suites').then(r => r.json()).then(d => {
     const raw = d.suites || [];
-    // Unified clean tabs: one combined blind test per category (no redundant Spot vs Better split)
-    const rename = { audio_abx: 'Audio', image_v5_abx: 'Images (V5)', image_v4_abx: 'Images (V4)', video_abx: 'Video (HD)' };
-    suites = raw.filter(s => s.mode === 'abx').map(s => ({ ...s, title: rename[s.id] || s.title }));
+    // Unified clean tabs: one combined blind test per modality (V4 removed per owner)
+    const rename = { audio_abx: 'Audio', image_v5_abx: 'Images', video_abx: 'Video (HD)' };
+    suites = raw.filter(s => s.mode === 'abx' && s.id !== 'image_v4_abx').map(s => ({ ...s, title: rename[s.id] || s.title }));
     if (!suites.length) suites = raw;
     if (!suites.length) return;
     $('suiteBar').innerHTML = suites.map((s, i) => `<button type="button" data-i="${i}" class="${i===0?'on':''}">${s.title}</button>`).join('');

@@ -119,7 +119,6 @@ def build_audio_suites(dev: torch.device, out_dir: Path) -> list[dict[str, Any]]
 
 
 def build_image_suites(dev: torch.device, out_dir: Path) -> list[dict[str, Any]]:
-    from omnicodec.neural.image_dcvc_uf import OmniImageV4Codec
     from omnicodec.neural.image_v5_pulse_roi import OmniImageV5PulseROI, ensure_pulse_importable
     from omnicodec.neural.image_v5_refiner import OmniImageRefinerV5
 
@@ -138,7 +137,6 @@ def build_image_suites(dev: torch.device, out_dir: Path) -> list[dict[str, Any]]
         refiner.load_state_dict(ck["state_dict"])
         v5 = OmniImageV5PulseROI(load_model(Path("/workspace/hf_models/pulse_repo/pulse-l-perceptual"), device=dev, entropy=True), refiner=refiner).to(dev).eval()
         v5_name = "OmniImage-V5"
-    v4 = OmniImageV4Codec.from_checkpoint("/content/omnicodec/models/omni_image_v4_dcvc.pt", device=dev, load_encoder_vlm=False).eval()
 
     src_list: list[tuple[str, str, Path]] = []
     for i, p in enumerate(sorted(Path("/content/omnicodec/train_cache_photo/DIV2K_valid_HR").glob("*.png"))[20:28], 1):
@@ -148,7 +146,7 @@ def build_image_suites(dev: torch.device, out_dir: Path) -> list[dict[str, Any]]
     for i, p in enumerate(sorted(Path("/content/omnicodec/train_cache_photo/val2017").glob("*.jpg"))[100:108], 1):
         src_list.append((f"scene_{i:02d}", f"Real Scene · #{i:02d}", p))
 
-    v5_abx, v4_abx, pref_items = [], [], []
+    v5_abx, pref_items = [], []
     for cid, label, path in src_list:
         im = Image.open(path).convert("RGB")
         if max(im.size) > 1280:
@@ -158,23 +156,17 @@ def build_image_suites(dev: torch.device, out_dir: Path) -> list[dict[str, Any]]
         orig_u8 = np.asarray(im, dtype=np.uint8)
         b5, m5 = v5.compress_rgb_u8(orig_u8, qp=0, use_roi=False)
         r5 = v5.decompress_rgb_u8(b5, use_refiner=(v5.refiner is not None), y_scale=0.15)
-        b4, m4 = v4.compress_pil(im, quality=32)
-        r4 = np.asarray(v4.decompress_pil(b4), dtype=np.uint8)
         wp_im, wp_bytes = _match_webp(im, len(b5))
-        p_o, p_5, p_4, p_w = idir / f"{cid}_orig.png", idir / f"{cid}_v5.png", idir / f"{cid}_v4.png", idir / f"{cid}_webp.png"
+        p_o, p_5, p_w = idir / f"{cid}_orig.png", idir / f"{cid}_v5.png", idir / f"{cid}_webp.png"
         im.save(p_o)
         Image.fromarray(r5).save(p_5)
-        Image.fromarray(r4).save(p_4)
         wp_im.save(p_w)
-        ps5, ps4 = psnr_u8(orig_u8, r5), psnr_u8(orig_u8, r4)
+        ps5 = psnr_u8(orig_u8, r5)
         lbl5 = f"{v5_name} ({len(b5)/1024:.1f} KB · {m5['bpp']:.2f} bpp · {ps5:.1f} dB)"
-        lbl4 = f"OmniImage-V4 Pixel-Lock ({len(b4)/1024:.1f} KB · {m4['bpp']:.2f} bpp · {ps4:.1f} dB)"
         v5_abx.append({"label": label, "orig": f"/api/eval/media/images/{p_o.name}", "omni": f"/api/eval/media/images/{p_5.name}", "omni_label": lbl5})
-        v4_abx.append({"label": label, "orig": f"/api/eval/media/images/{p_o.name}", "omni": f"/api/eval/media/images/{p_4.name}", "omni_label": lbl4})
         pref_items.append({"label": label, "orig": f"/api/eval/media/images/{p_o.name}", "treatment": f"/api/eval/media/images/{p_5.name}", "control": f"/api/eval/media/images/{p_w.name}", "treatment_label": lbl5, "control_label": f"WebP ({wp_bytes/1024:.1f} KB)"})
-        print(f"  [image] {label:18s} {im.width}x{im.height} | V5={len(b5)/1024:5.1f}KB {ps5:4.1f}dB | V4={len(b4)/1024:5.1f}KB {ps4:4.1f}dB", flush=True)
+        print(f"  [image] {label:18s} {im.width}x{im.height} | V5={len(b5)/1024:5.1f}KB {ps5:4.1f}dB", flush=True)
     return [
-        {"id": "image_v5_abx", "title": "Images · Spot (V5)", "modality": "image", "mode": "abx", "batch_size": 6, "items": v5_abx},
-        {"id": "image_v4_abx", "title": "Images · Spot (V4)", "modality": "image", "mode": "abx", "batch_size": 6, "items": v4_abx},
+        {"id": "image_v5_abx", "title": "Images", "modality": "image", "mode": "abx", "batch_size": 6, "items": v5_abx},
         {"id": "image_pref", "title": "Images · Better", "modality": "image", "mode": "pref", "batch_size": 6, "items": pref_items},
     ]

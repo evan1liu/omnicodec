@@ -135,9 +135,10 @@ def train_arm(
     arm: str, use_human_sem: bool, full_train: list[Path], kodak_val: list[Path], topiq_fn: Any, cv_std: Any,
     device: torch.device, *, steps: int, batch_size: int, crop_size: int, lr: float, seed: int, max_hours: float,
     use_gan: bool = False, bg_squeeze: bool = False, rate_mult: float = 1.0,
+    min_lambda: float = 3.0, init_ckpt: Path | None = None,
 ) -> tuple[Path, list[dict[str, float]]]:
-    print(f"\n=== ARM {arm} (human+sem={use_human_sem}, gan={use_gan}, bg_squeeze={bg_squeeze}, rate_mult={rate_mult}, steps={steps}) ===", flush=True)
-    _seed_all(seed); model = _load_pulse(device); _clear_entropy_caches(model)
+    print(f"\n=== ARM {arm} (human+sem={use_human_sem}, gan={use_gan}, bg_squeeze={bg_squeeze}, rate_mult={rate_mult}, min_lam={min_lambda}, steps={steps}) ===", flush=True)
+    _seed_all(seed); model = _load_pulse(device, ckpt=init_ckpt); _clear_entropy_caches(model)
     for p in model.parameters(): p.requires_grad_(True)
     print(f"  ALL {sum(p.numel() for p in model.parameters())/1e6:.2f}M PULSE-L params UNFROZEN!", flush=True)
     lp_vgg = lpips.LPIPS(net="vgg").to(device).eval().requires_grad_(False)
@@ -156,7 +157,7 @@ def train_arm(
         disc_opt = torch.optim.Adam([p for p in disc.parameters() if p.requires_grad], lr=1e-4, betas=(0.5, 0.9))
         print("  ENABLED: MIT DinoDiscriminator (gan=0.005, disc_step=2) to preserve 100% generative realism!", flush=True)
 
-    lambdas = torch.exp(torch.linspace(math.log(3.0), math.log(25.0), model.qp_num, device=device))
+    lambdas = torch.exp(torch.linspace(math.log(float(min_lambda)), math.log(25.0), model.qp_num, device=device))
     loader = DataLoader(RandomCropPhotoDataset(full_train, crop_size=crop_size), batch_size=batch_size, shuffle=True, num_workers=6, pin_memory=True, drop_last=True, generator=torch.Generator().manual_seed(seed))
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4, betas=(0.9, 0.98))
     guard = BudgetGuard(max_hours=max_hours, name=f"pulse_e2e_{arm}")
@@ -249,6 +250,9 @@ def main() -> None:
     ap.add_argument("--max-hours-per-arm", type=float, default=2.2)
     ap.add_argument("--run-c-gan-squeeze", action="store_true", help="Run Arm C (GAN + DINOv2 Semantic Surprise Background-Squeeze) and compare against cached Stock/Arm A/Arm B")
     ap.add_argument("--rate-mult", type=float, default=1.35)
+    ap.add_argument("--min-lambda", type=float, default=3.0, help="Lowest QP lambda (e.g. 0.45 for extreme ultra-squeeze qp=0 while keeping qp=1..7 tunable up to 25.0)")
+    ap.add_argument("--arm-name", type=str, default="C_gan_human_squeeze")
+    ap.add_argument("--init-ckpt", type=Path, default=None)
     args = ap.parse_args()
     import pycvvdp, pyiqa
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -258,7 +262,8 @@ def main() -> None:
     if args.run_c_gan_squeeze and REPORT_JSON.exists():
         rep = json.loads(REPORT_JSON.read_text(encoding="utf-8"))
         c_stock_mp, c_stock, c_a = rep["curve_stock_mp"], rep["curve_stock_gauss"], rep["curve_arm_a"]
-        ckpt_c, c_c = train_arm("C_gan_human_squeeze", True, full_train, kodak_val, topiq_fn, cv_std, device, steps=args.steps, batch_size=args.batch_size, crop_size=args.crop_size, lr=args.lr, seed=2026, max_hours=args.max_hours_per_arm, use_gan=True, bg_squeeze=True, rate_mult=args.rate_mult)
+        ckpt_c, c_c = train_arm(args.arm_name, True, full_train, kodak_val, topiq_fn, cv_std, device, steps=args.steps, batch_size=args.batch_size, crop_size=args.crop_size, lr=args.lr, seed=2026, max_hours=args.max_hours_per_arm, use_gan=True, bg_squeeze=True, rate_mult=args.rate_mult, min_lambda=args.min_lambda, init_ckpt=args.init_ckpt)
+        rep[f"ckpt_{args.arm_name}"] = str(ckpt_c); rep[f"curve_{args.arm_name}"] = c_c
         rep["ckpt_c"] = str(ckpt_c); rep["curve_arm_c"] = c_c
         rep["bd_rate_c_pct"] = {
             "C_vs_A_UNSEEN_TOPIQ": round(_bd_rate([x["bpp"] for x in c_a], [x["topiq_unseen"] for x in c_a], [x["bpp"] for x in c_c], [x["topiq_unseen"] for x in c_c]) or 0.0, 2),
