@@ -257,7 +257,7 @@ In **Stage-2A (`OmniVideo-V5.2`)**, we eliminate long-horizon drift mathematical
 flowchart TD
     TR["Mid-Training Checkpoint (Every Few Epochs)\nTrained on DeepGazeIII + ColorVideoVDP + LPIPS + STFT"] --> M1["Method 1: Strict Held-Out Judge Split\n(Audio: Meta Audiobox PQ · Image/Video: TOPIQ-FR-PIPAL)"]
     M1 --> M2["Method 2: Controlled ON-vs-OFF Ablations\n336 Forensic Criteria (116 Audio, 110 Image, 110 Video)\n+ Real Edge Checks (49f 720p HD, EXIF 1..8 HDR GainMaps)"]
-    M2 --> M3["Method 3: Live Human Blind ABX & Preference (:8080/eval)\nSample-Locked <4ms Switch · Exact Binomial p-Value"]
+    M2 --> M3["Method 3: Live Human Blind Evaluation (/eval)\n5.0s Reset Pause · Exact Binomial p-Value"]
     M3 --> DEC{"Strictly Beats Base\nWith Zero Defects?"}
     DEC -->|"Yes (Keep)"| PROMO["Promote Checkpoint -> HF + Studio + Next Stage"]
     DEC -->|"No (Cut / Redesign)"| CUT["Revert / Diagnose Root Cause Immediately\n(e.g., Cut SpatialROI, Fix V5.2 Drift, Fix EXIF HDR)"]
@@ -270,7 +270,7 @@ To ensure every claimed gain is genuine and cannot be gamed by optimizing proxy 
 | :--- | :--- | :--- | :--- |
 | **Method 1** | **Strict Held-Out Judge Split** | $\text{Train Judge} \cap \text{Eval Judge} = \emptyset$. Never backpropagate through or select hyperparameters on the eval judge's training loss. | **Audio:** `Meta Audiobox Aesthetics` (PQ/PC/CE/CU)<br>**Images & Video:** `TOPIQ-FR-PIPAL` (1.13M human pairwise comparisons) |
 | **Method 2** | **Controlled ON-vs-OFF Ablation** | Toggle each individual architectural contribution ON vs OFF on identical unseen inputs across **336 forensic metrics** (`116` audio, `110` image, `110` video). Cut any component that fails. | Bitrate (`kbps`/`bpp`), `CIEDE2000`, `|luma|`, `band_p99`, `txt_edge`, `pan_err_max_db`, `static_bg_boil`, `exposure_flicker`, `mosquito_ringing`, decode speed |
-| **Method 3** | **Human Blind ABX & Preference** | Standalone private test harness (`:8080/eval`) with zero labels until completion, instant `<4 ms` sample-locked A/B/Mystery switching, and exact two-sided binomial $p$-values. | `p > 0.05` indistinguishable coin flip (`Spot`) and blind preference win-rate (`Better` vs same-size WebP / Opus 96k / base codec) |
+| **Method 3** | **Human Blind Turing & 2AFC** | Public self-test harness (`/eval`, hosted alongside `.omni Studio` on `:8000/eval`, Hugging Face Space, and Cloudflare Edge) with zero labels until completion, `5.0 s` retinal/auditory reset pauses, reload persistence, and exact binomial $p$-values. | `p > 0.05` indistinguishable coin flip (`Real or Compressed?`) and blind preference win-rate (`Which Is Better?` strictly vs untouched Originals) |
 
 ---
 
@@ -470,9 +470,9 @@ Gating our earlier unfrozen video fine-tunes (`Pass 72` and `Pass 80` wide-QP `0
 
 ---
 
-### 5.5 Method 3: Real Human Blind ABX Trials (`:8080/eval`)
+### 5.5 Method 3: Real Human Blind Evaluation Trials (`/eval`)
 
-| Blind Suite (`:8080/eval`) | Modality, Model & Switch Protocol | Human Matches | Exact Binomial $p$-value | Scientific Interpretation |
+| Blind Suite (`/eval`) | Modality, Model & Switch Protocol | Human Matches | Exact Binomial $p$-value | Scientific Interpretation |
 | :--- | :--- | :---: | :---: | :--- |
 | **`Images` (0 ms overlay)** | Pre-refiner Stock `PULSE-L` (`qp=0`, `~11 KB`, instant pixel snap) | `5 / 5` (`100%`) | `p = 0.031` | **Confirms RDP Theorem:** Instant 0 ms overlay reveals micro-texture pixel shifts immediately. |
 | **`Images` (1.5 s reset mask)** | `OmniImage-V5` (`~0.14–0.26 bpp`, `6.7–40.4 KB`, `26.1–32.6 dB`) | **`3 / 6` (`50%`)** | **`p = 0.656`** | **Statistically indistinguishable from coin flip** once retinal pixel-snap flicker is removed! |
@@ -487,7 +487,7 @@ Gating our earlier unfrozen video fine-tunes (`Pass 72` and `Pass 80` wide-QP `0
 | **`Video` (Single-Stimulus Turing: `Real or Compressed?`, 1080p HD)** | `OmniVideo-V5.2` (`383–1,556 kbps` 1080p Cinema & Desktop HD, 1 clip at a time, NO reference) | **`6 / 8` (`75%`)** | **`p = 0.145`** | **Statistically indistinguishable from guessing (`p > 0.05`)!** Both `1,195 kbps` 1080p Cinema HD (`#11`) and `400 kbps` 1080p Desktop HD (`#01`) passed directly as untouched Original. |
 | **`Video · Spot`** (Initial) | `OmniVideo` (`86–1145 kbps`, `28.7–40.0 dB`) | `2 / 4` (`50%`) | `p = 0.688` | **Statistically indistinguishable from coin flip.** Motivated upgrading to crisp 1080p DSLR & Desktop UI `OmniVideo-V5.2` clips (`204–1,677 kbps`) with `5.0 s` reset masks. |
 
-Following these trials, we redesigned `:8080/eval` around two clean, general-public protocols strictly against untouched Originals—**`Real or Compressed?`** (single-stimulus Turing test, `Fit / 2× / 4×` zoom) and **`Which Is Better?`** (blind `Original` vs `.omni` 2AFC with a synchronized **`5.0 s` retinal/auditory reset pause** across all three modalities)—and deduplicated & expanded our unseen evaluation pool to **`150` unique `OmniImage-V5.4` photos**, **`100` unique speaker/track `OmniAudio-V7` clips** (`30` distinct LibriSpeech speakers @ `4.74–6.60 kbps` + `70` distinct JamendoMaxCaps stereo songs @ `5.97–11.08 kbps`), and crisp 1080p HD `OmniVideo` clips (`204–1,677 kbps`).
+Following these trials, we moved `/eval` onto `.omni Studio` (`:8000/eval`, plus live public self-tests on Hugging Face ZeroGPU Space and Cloudflare Edge backed by `evan1liu/omnicodec-eval-public`) around two clean protocols strictly against untouched Originals—**`Real or Compressed?`** (single-stimulus Turing test, `Fit / 2× / 4×` zoom) and **`Which Is Better?`** (forced-choice `Original` vs `.omni` 2AFC with a synchronized **`5.0 s` retinal/auditory reset pause** across all three modalities, zero `Tie` button, and browser `localStorage` reload persistence)—and expanded our deduplicated public stock pool to **`250` unique `OmniImage-V5.4` photos**, **`180` unique speaker/track `OmniAudio-V7` clips** (`70` distinct LibriSpeech speakers @ `4.7–6.7 kbps` + `110` distinct JamendoMaxCaps stereo songs @ `6.0–11.1 kbps`), and scene-cut HD `OmniVideo-V5.2` + `OmniAudio-V7` (`48 kHz` stereo soundtrack) audiovisual clips (expanding to `60` native 1080p audiovisual clips on GPU).
 
 ---
 
