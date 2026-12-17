@@ -60,7 +60,11 @@ def _get_video_v5_refiner() -> Any | None:
         from omnicodec.neural.video_v5_refiner import TemporalStaticLockRefinerV5
 
         ck = torch.load(p, map_location="cpu", weights_only=False)
-        m = TemporalStaticLockRefinerV5(**ck.get("cfg", {"base_ch": 96})).to(get_device()).eval()
+        cfg = ck.get("cfg", {"base_ch": 96})
+        if not cfg.get("non_recursive"):
+            _VIDEO_V5_REF_CACHE.update({"path": str(p), "mtime": mt, "model": None})
+            return None
+        m = TemporalStaticLockRefinerV5(**cfg).to(get_device()).eval()
         m.load_state_dict(ck["state_dict"])
         _VIDEO_V5_REF_CACHE.update({"path": str(p), "mtime": mt, "model": m})
     return _VIDEO_V5_REF_CACHE["model"]
@@ -844,7 +848,7 @@ def decode_video_container(
 
                     prev_dec_b = kf_t_batch.float()
                     prev_enh_b = kf_t_batch.float()
-                    qp_norm_v5 = float(meta.get("dcvc_qp", 32)) / 63.0
+                    qp_norm_v5 = float(extra.get("dcvc_qp", 32)) / 63.0
 
                     if direct_pix:
                         per_gop_frames: list[list[bytes]] = [[_gpu_rgb_to_yuv_frames(kf_t_batch[bi : bi + 1], cm, direct_pix)] for bi in range(b_sz)]
@@ -1204,7 +1208,7 @@ def decode_video_gop_segment(
         model.set_keyframe_rgb(kf_t)
         v5_ref = _get_video_v5_refiner()
         prev_dec_t, prev_enh_t = kf_t, kf_t
-        qp_norm = float(meta.get("dcvc_qp", 32)) / 63.0
+        qp_norm = float(extra.get("dcvc_qp", 32)) / 63.0
         for ci, blob_c in enumerate(chunks):
             out_frames = model.decompress_chunk(blob_c, reset_feature_memory=bool(resets[ci]))
             valid = int(valids[ci])
