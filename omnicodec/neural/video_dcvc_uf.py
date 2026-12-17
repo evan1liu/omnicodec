@@ -907,6 +907,7 @@ class OmniVideoDCVCUF(nn.Module):
             "mse_8": mse_8,
             "mse_per_frame": mse_stack,
             "mse_worst_frame": mse_worst_frame,
+            "y_hat": y_hat.detach(),
         }
 
     # -----------------------------------------------------------------------
