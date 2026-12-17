@@ -157,13 +157,21 @@ def _iter_hd_av_candidates(tmp_src: Path, want_cinema: int, want_real: int):
 
     if want_real > 0:
         try:
-            all_mp4 = [f for f in HfApi().list_repo_files("chikuwa-AI/AudioSet_balanced_video", repo_type="dataset") if f.endswith(".mp4")]
-            step = max(1, len(all_mp4) // max(360, want_real * 8))
-            for rel in all_mp4[::step]:
+            api = HfApi()
+            big_mp4: list[str] = []
+            for sh in range(8):
+                tree = api.list_repo_tree(
+                    "chikuwa-AI/AudioSet_balanced_video",
+                    path_in_repo=f"balanced_train_segments/{sh:05d}",
+                    repo_type="dataset",
+                )
+                big_mp4.extend(f.path for f in tree if f.path.endswith(".mp4") and getattr(f, "size", 0) >= 3_500_000)
+                if len(big_mp4) >= max(160, want_real * 4):
+                    break
+            step = max(1, len(big_mp4) // max(140, want_real * 3))
+            for rel in big_mp4[::step]:
                 try:
-                    lp = Path(hf_hub_download("chikuwa-AI/AudioSet_balanced_video", rel, repo_type="dataset"))
-                    if lp.stat().st_size >= 1_800_000:
-                        yield "Real HD", lp, None
+                    yield "Real HD", Path(hf_hub_download("chikuwa-AI/AudioSet_balanced_video", rel, repo_type="dataset")), None
                 except Exception:
                     continue
         except Exception as e:
