@@ -110,7 +110,7 @@ def _collect_hd_sources(tmp_src: Path) -> list[tuple[str, Path]]:
     cands: list[tuple[str, Path]] = []
     # 1. Native 1080p/4K DSLR Pexels cinema footage (held-out; never used in OmniVideo training)
     seen_names: set[str] = set()
-    for shard_idx in range(10):
+    for shard_idx in range(16):
         try:
             tar_p = hf_hub_download(
                 "zengxianyu/open-sora-pexels-subset",
@@ -122,7 +122,7 @@ def _collect_hd_sources(tmp_src: Path) -> list[tuple[str, Path]]:
             continue
         with tarfile.open(tar_p, "r") as tf:
             for m in tf.getmembers():
-                if len(cands) >= 280:
+                if len(cands) >= 420:
                     break
                 bname = Path(m.name).name
                 if m.isfile() and m.name.endswith(".mp4") and bname not in seen_names and 2_000_000 < m.size < 45_000_000:
@@ -133,7 +133,7 @@ def _collect_hd_sources(tmp_src: Path) -> list[tuple[str, Path]]:
                         if sf_in is not None:
                             dst.write_bytes(sf_in.read())
                     cands.append(("Cinema 1080p", dst))
-        if len(cands) >= 240:
+        if len(cands) >= 380:
             break
 
     # 2. Sharp 1080p desktop screen recordings (strictly filtered for >=350 Laplacian sharpness)
@@ -158,15 +158,19 @@ def build_video_suites(dev: torch.device, out_dir: Path) -> list[dict[str, Any]]
         torch.load("/content/omnicodec/models/omni_video_dcvc_uf.pt", map_location="cpu", weights_only=False).get("state_dict", {}),
         strict=False,
     )
-    # Prefer drift-free Stage-2A refiner checkpoint when available
-    ref_path = Path(os.environ.get("OMNI_EVAL_VIDEO_REFINER", "/content/omnicodec/models/omni_video_v5_refiner_s2.pt"))
-    if not ref_path.exists():
-        ref_path = Path("/content/omnicodec/models/omni_video_v5_refiner.pt")
-    ck = torch.load(ref_path, map_location="cpu", weights_only=False)
-    ref_cfg = dict(ck.get("cfg", {"base_ch": 96}))
-    refiner = TemporalStaticLockRefinerV5(**ref_cfg).to(dev).eval()
-    refiner.load_state_dict(ck["state_dict"], strict=True)
-    print(f"  [video] Loaded refiner {ref_path.name} (non_recursive={refiner.non_recursive})", flush=True)
+    # Prefer drift-free Stage-2A refiner checkpoint unless disabled (e.g., native V5.3 recon_head)
+    refiner = None
+    if os.environ.get("OMNI_EVAL_VIDEO_NO_REFINER", "0") != "1":
+        ref_path = Path(os.environ.get("OMNI_EVAL_VIDEO_REFINER", "/content/omnicodec/models/omni_video_v5_refiner_s2.pt"))
+        if not ref_path.exists():
+            ref_path = Path("/content/omnicodec/models/omni_video_v5_refiner.pt")
+        ck = torch.load(ref_path, map_location="cpu", weights_only=False)
+        ref_cfg = dict(ck.get("cfg", {"base_ch": 96}))
+        refiner = TemporalStaticLockRefinerV5(**ref_cfg).to(dev).eval()
+        refiner.load_state_dict(ck["state_dict"], strict=True)
+        print(f"  [video] Loaded refiner {ref_path.name} (non_recursive={refiner.non_recursive})", flush=True)
+    else:
+        print("  [video] Refiner disabled (OMNI_EVAL_VIDEO_NO_REFINER=1, native DCVC-UF output)", flush=True)
 
     img_kf = OmniImageV4Codec.from_checkpoint("/content/omnicodec/models/omni_image_v4_dcvc.pt", device=dev, load_encoder_vlm=False).eval()
 
@@ -201,18 +205,19 @@ def build_video_suites(dev: torch.device, out_dir: Path) -> list[dict[str, Any]]
         kf_t = torch.from_numpy(kf_u8.astype(np.float32) / 255.0).permute(2, 0, 1).unsqueeze(0).to(dev)
         dcvc.set_keyframe_rgb(kf_t)
         tot_b, blobs = len(kf_blob), []
+        vid_qp = int(os.environ.get("OMNI_EVAL_VIDEO_QP", "26"))
         with torch.no_grad():
             for ci in range(n_chunks):
                 ch = [
                     torch.from_numpy(f.astype(np.float32) / 255.0).permute(2, 0, 1).unsqueeze(0).to(dev)
                     for f in frs[1 + ci * HT_FRAME_DELAY : 1 + (ci + 1) * HT_FRAME_DELAY]
                 ]
-                b, _ = dcvc.compress_chunk(ch, qp=26, reset_feature_memory=False)
+                b, _ = dcvc.compress_chunk(ch, qp=vid_qp, reset_feature_memory=False)
                 tot_b += len(b)
                 blobs.append(b)
             dcvc.set_keyframe_rgb(kf_t)
             dec_t = [x.clamp(0, 1) for b in blobs for x in dcvc.decompress_chunk(b, reset_feature_memory=False)]
-            ref_t = refiner.refine_sequence(dec_t, kf_t, qp_norm=26.0 / 63.0, use_static_lock=True)
+            ref_t = refiner.refine_sequence(dec_t, kf_t, qp_norm=float(vid_qp) / 63.0, use_static_lock=True) if refiner is not None else dec_t
         torch.cuda.empty_cache()
 
         v0 = [kf_u8] + [(x[0].permute(1, 2, 0).cpu().numpy() * 255.0).round().clip(0, 255).astype(np.uint8) for x in dec_t]
@@ -225,7 +230,8 @@ def build_video_suites(dev: torch.device, out_dir: Path) -> list[dict[str, Any]]
         kbps = (tot_b * 8.0) / dur / 1000.0
         ps0 = float(np.mean([psnr_u8(a, b) for a, b in zip(frs[1:], v0[1:])]))
         ps5 = float(np.mean([psnr_u8(a, b) for a, b in zip(frs[1:], v5[1:])]))
-        l5 = f"OmniVideo-V5.2 ({kbps:.0f} kbps · {ps5:.1f} dB)"
+        ver_tag = os.environ.get("OMNI_EVAL_VIDEO_TAG", "OmniVideo-V5.2")
+        l5 = f"{ver_tag} ({kbps:.0f} kbps · {ps5:.1f} dB)"
         l0 = f"Base DCVC-UF ({kbps:.0f} kbps · {ps0:.1f} dB)"
         abx.append({"label": label, "orig": f"/api/eval/media/video/{p_o.name}", "omni": f"/api/eval/media/video/{p_v5.name}", "omni_label": l5})
         pref.append({
