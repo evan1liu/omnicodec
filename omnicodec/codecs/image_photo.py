@@ -42,7 +42,7 @@ from omnicodec.neural.image_v5_refiner import OmniImageRefinerV5, find_image_v5_
 
 _V4_CACHE: dict[str, Any] = {"path": None, "mtime": 0.0, "sha8": "", "enc": None, "dec": None}
 _V4_ARCHIVE: dict[str, OmniImageV4Codec] = {}
-_V5_IMG_CACHE: dict[str, Any] = {"path": None, "mtime": 0.0, "sha8": "", "model": None}
+_V5_IMG_CACHE: dict[str, Any] = {"path": None, "mtime": 0.0, "sha8": "", "model": None, "is_e2e": False}
 
 
 def _find_image_v5_bundle() -> Path | None:
@@ -69,13 +69,16 @@ def _load_v5_image_codec() -> tuple[OmniImageV5PulseROI | None, str]:
 
             dev = get_device()
             pulse = load_model(bdir, device=dev, entropy=True)
+            is_e2e = (bdir / "e2e_human.flag").exists()
             refiner = None
-            if ref_p is not None and not (bdir / "e2e_human.flag").exists():
+            if ref_p is not None and not is_e2e:
                 ck = torch.load(ref_p, map_location="cpu", weights_only=False)
                 refiner = OmniImageRefinerV5(**ck.get("cfg", {"base_ch": 64})).to(dev).eval()
                 refiner.load_state_dict(ck["state_dict"])
             m = OmniImageV5PulseROI(pulse, refiner=refiner).to(dev).eval()
-            _V5_IMG_CACHE.update({"path": str(bdir), "mtime": mt, "sha8": _file_sha8(bdir / "model.pt"), "model": m})
+            _V5_IMG_CACHE.update(
+                {"path": str(bdir), "mtime": mt, "sha8": _file_sha8(bdir / "model.pt"), "model": m, "is_e2e": is_e2e}
+            )
         except Exception:
             return None, ""
     return _V5_IMG_CACHE["model"], str(_V5_IMG_CACHE["sha8"])
@@ -322,13 +325,18 @@ def encode_photo_image(
         pqp = _quality_to_pulse_qp(q)
         bitstream, v5_meta = v5.compress_rgb_u8(np.asarray(rgb, dtype=np.uint8), qp=pqp, use_roi=False)
         rec = Image.fromarray(v5.decompress_rgb_u8(bitstream), mode="RGB") if return_recon else None
+        is_e2e = bool(_V5_IMG_CACHE.get("is_e2e"))
         header = OmniHeader(
             route=OmniRoute.IMAGE_PHOTO, quality=q, width=orig_w, height=orig_h,
             original_size_bytes=original_size_bytes, original_format=original_format,
-            model_id="omni-image-v5-pulse-refiner-rans",
+            model_id="omni-image-v5.3-e2e-pulse-rans" if is_e2e else "omni-image-v5-pulse-refiner-rans",
             extra={
                 "engine": "omni-image-v5",
-                "actual_engine": "OmniImage-V5 (Frozen MIT PULSE-L + Band-Separated Human-JND Post-Enhancer)",
+                "actual_engine": (
+                    "OmniImage-V5.3 (End-to-End Unfrozen PULSE-L + Human JND & DINOv2 Surprise)"
+                    if is_e2e
+                    else "OmniImage-V5 (Frozen MIT PULSE-L + Band-Separated Human-JND Post-Enhancer)"
+                ),
                 "pure_neural_v4": True, "model_sha8": v5_sha8, "pulse_qp": pqp, **v5_meta, "edge_flags": ef,
             },
         )

@@ -180,7 +180,7 @@ def train_arm(
         print(f"  ENABLED: MIT DinoDiscriminator (gan=0.005, disc_step=2, warmup={disc_warmup})!", flush=True)
 
     lambdas = torch.exp(torch.linspace(math.log(float(min_lambda)), math.log(float(max_lambda)), model.qp_num, device=device))
-    train_paths = _filter_native_hr(full_train, crop_size) if hr_only else full_train
+    train_paths = full_train if (not hr_only or Path("/workspace/hr_native_768_list.txt").exists()) else _filter_native_hr(full_train, crop_size)
     loader = DataLoader(RandomCropPhotoDataset(train_paths, crop_size=crop_size), batch_size=batch_size, shuffle=True, num_workers=6, pin_memory=True, drop_last=True, generator=torch.Generator().manual_seed(seed))
     if use_soap:
         from codec.optim.soap import SOAP
@@ -291,7 +291,12 @@ def main() -> None:
     import pycvvdp, pyiqa
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     torch.backends.cuda.matmul.allow_tf32 = True; torch.backends.cudnn.allow_tf32 = True
-    full_train, kodak_val, _, _ = ensure_open_world_datasets()
+    if args.hr_only and Path("/workspace/hr_native_768_list.txt").exists():
+        full_train = [Path(l) for l in Path("/workspace/hr_native_768_list.txt").read_text().splitlines() if l.strip()]
+        kodak_val = sorted(Path("/content/omnicodec/train_cache_photo/kodak24").glob("kodim*.png"))
+        print(f"  [Fast HR Cache] {len(full_train)} native >=768px images + {len(kodak_val)} Kodak24 val!", flush=True)
+    else:
+        full_train, kodak_val, _, _ = ensure_open_world_datasets()
     topiq_fn, cv_std = pyiqa.create_metric("topiq_fr-pipal", device=device), pycvvdp.cvvdp(display_name="standard_4k", device=device, quiet=True)
     if args.run_c_gan_squeeze and REPORT_JSON.exists():
         rep = json.loads(REPORT_JSON.read_text(encoding="utf-8"))

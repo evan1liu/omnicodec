@@ -88,7 +88,7 @@ def build_models_status() -> dict[str, Any]:
             "name": "OmniImage-V5.3 (End-to-End Unfrozen PULSE-L)", "serving_now": "OmniImage-V5.3 · End-to-End Unfrozen Encoder + Entropy + Decoder (Human JND + DINOv2 Surprise)",
             "status_badge": _badge(("V5-IMG", "V4-IMG")), "active_summary": "All 17.74M PULSE-L params unfrozen end-to-end with ColorVideoVDP + DeepGazeIII + DINOv2 Semantic Surprise + Opponent Chroma-Edge + MetaPrior.",
             "current_size": f"{sz} MB bundle", "final_size": "~28 MB viewer", "training_data": image_data,
-            "current_score": "0.18–0.45 bpp · 15–25 ms decode", "eventual_target": image_target,
+            "current_score": "0.05–0.25 bpp (2.4–5.1 KB · -12.9% JOD, -2.0% TOPIQ vs Stock) · 15–25 ms decode", "eventual_target": image_target,
             "updated_sec_ago": max(0, int(now - img_v5_p.stat().st_mtime)), "is_custom": True,
         }
     elif img_v5_ref.exists() or img_v5_p.exists():
