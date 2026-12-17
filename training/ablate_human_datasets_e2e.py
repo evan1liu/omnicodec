@@ -138,13 +138,16 @@ def run_arm(
     ds = RandomCropPhotoDataset(full_train, crop_size=crop_size)
     loader = DataLoader(ds, batch_size=batch_size, shuffle=True, num_workers=6, pin_memory=True, drop_last=True, generator=torch.Generator().manual_seed(seed))
     opt = torch.optim.AdamW(dmci_params, lr=lr, weight_decay=1e-5)
-    guard = BudgetGuard(max_hours=max_hours)
+    guard = BudgetGuard(max_hours=max_hours, name=f"human_ablation_{arm}")
     codec.train()
     step, t0, acc = 0, time.perf_counter(), [0.0, 0.0, 0.0, 0]
 
-    while step < steps and not guard.should_stop():
+    while step < steps and not guard.should_stop()[0]:
         for x in loader:
-            if step >= steps or guard.should_stop():
+            stop_now, stop_reason = guard.should_stop()
+            if step >= steps or stop_now:
+                if stop_now:
+                    print(f"  [Arm {arm}] stopped cleanly: {stop_reason}", flush=True)
                 break
             step += 1
             opt.param_groups[0]["lr"] = lr * (0.12 + 0.88 * 0.5 * (1.0 + math.cos(math.pi * min(1.0, (step - 1) / max(1.0, steps)))))
