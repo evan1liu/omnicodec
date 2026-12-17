@@ -32,9 +32,9 @@ def eval_model(name: str, ckpt: Path, clips: list, img_kf: OmniImageV4Codec, top
     ck = torch.load(ckpt, map_location="cpu", weights_only=False)
     m.load_state_dict(ck.get("state_dict", ck) if isinstance(ck, dict) else ck, strict=False)
     curve, crops = [], []
-    for qp in (26, 37, 48):
+    for qp in (14, 26, 37, 48):
         kb, tq, jd, ps, mp, bl = [], [], [], [], [], []
-        kf_q = 48 if qp <= 30 else (62 if qp <= 42 else 74)
+        kf_q = 28 if qp <= 18 else (48 if qp <= 30 else (62 if qp <= 42 else 74))
         for cid, frs, fps in clips:
             kfb, _ = img_kf.compress_pil(Image.fromarray(frs[0]), quality=kf_q)
             kfu = np.asarray(img_kf.decompress_pil(kfb), dtype=np.uint8)

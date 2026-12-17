@@ -189,7 +189,14 @@ def evaluate_dcvc_uf_on_stocks(
     stock_dir = Path("demo_stocks/video")
     mp4s = sorted(p for p in stock_dir.glob("*.mp4") if not p.name.startswith("._"))[:max_clips]
     if not mp4s:
-        return {"val_bpp": 0.0, "val_psnr_db": 0.0, "val_cvvdp_jod": 0.0, "bit_exact": True}
+        return {
+            "val_bpp": 0.0,
+            "val_psnr_db": 0.0,
+            "val_min_frame_psnr_db": 0.0,
+            "val_issue167_dip_db": 0.0,
+            "val_cvvdp_jod": 0.0,
+            "bit_exact": True,
+        }
 
     qp = quality_to_dcvc_qp(quality)
     bpps, psnrs, min_psnrs, dips, jods = [], [], [], [], []
