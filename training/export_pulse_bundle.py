@@ -37,7 +37,10 @@ def main() -> None:
     raw_dir.mkdir(parents=True, exist_ok=True)
 
     dev = torch.device(args.device)
-    model = _load_pulse(dev, ckpt=args.ckpt)
+    model = load_model(BASE_BUNDLE, device=dev, entropy=False)
+    sd = torch.load(args.ckpt, map_location="cpu", weights_only=False)["state_dict"]
+    sd = {k: v for k, v in sd.items() if not k.startswith("entropy_model.scale_dec.")}
+    model.load_state_dict(sd, strict=False)
     _clear_entropy_caches(model)
     cfg = deepcopy(model.release_config)
     cfg["meta_prior_fitted"] = False
