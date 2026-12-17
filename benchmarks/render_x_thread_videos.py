@@ -1,16 +1,14 @@
 #!/usr/bin/env python3
-"""OmniCodec X-thread launch videos (1920x1080 @ 30 fps, H.264 + AAC 192k stereo 44.1 kHz).
+"""OmniCodec X flagship launch video (1920x1080 @ 30 fps, H.264 + AAC 192k stereo 48 kHz).
 
-  01_hero_omnicodec_showcase.mp4     ~90 s  photos -> music -> video -> live gallery finale
-  02_edge_cases_stress_test.mp4      ~62 s  "Every Kind of Media. Zero Blind Spots."
-  03_head_to_head_vs_all_codecs.mp4  ~55 s  quality-matched JPEG/WebP/AVIF, MP3/Opus, H.264/H.265
+  01_omnicodec_launch_demo.mp4  ~90 s  opener -> 6 photos (incl. UI + QR) -> 3 audio -> 3 videos -> live gallery finale
 
-Honesty law: every size and every decoded image / audio / video on screen comes from actually running omnicodec
-(newest V4 frontier weights, frozen in demo_stocks/viral_media/work/model_snapshot) and real Pillow / ffmpeg
-(libmp3lame, libopus, libx264, libx265) on the free stock media listed in SOURCES.
+Honesty law: every file size and every decoded image / audio / video on screen comes from actually encoding & decoding
+the public stock media in SOURCES through OmniCodec (V5/V7 via the live Blackwell Studio API, cached in work_v5/).
 
   .venv/bin/python benchmarks/render_x_thread_videos.py --stage all
-  .venv/bin/python benchmarks/render_x_thread_videos.py --stage render --only 2
+  .venv/bin/python benchmarks/render_x_thread_videos.py --stage encode --reencode
+  .venv/bin/python benchmarks/render_x_thread_videos.py --stage encode --reencode-modalities video,audio
 """
 from __future__ import annotations
 
@@ -18,14 +16,14 @@ import argparse
 import io
 import json
 import math
-import os
+import mimetypes
 import shutil
 import subprocess
-import sys
 import tempfile
 import time
 import urllib.parse
 import urllib.request
+import uuid
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable
@@ -38,17 +36,17 @@ from scipy.ndimage import minimum_filter1d, uniform_filter1d
 
 REPO = Path(__file__).resolve().parents[1]
 MEDIA = REPO / "demo_stocks" / "viral_media"
-RAW, IMG, AUD, VID, WORK = (MEDIA / d for d in ("raw", "images", "audio", "video", "work"))
-SNAPSHOT = WORK / "model_snapshot"  # clone of models/ holding the newest trained V4 checkpoints
-CALIB = WORK / "calib"
+RAW, IMG, AUD, VID, WORK = (MEDIA / d for d in ("raw", "images", "audio", "video", "work_v5"))
 OUT_DIR = REPO / "x_demo_videos"
 VERIFY_DIR = Path("/tmp/verify_x_demos")
 RESULTS_JSON = WORK / "results.json"
-W, H, FPS, SR = 1920, 1080, 30, 44100
+W, H, FPS, SR = 1920, 1080, 30, 48000
 SAFE = 100  # every text element sits >= 100 px from the frame edges
-UA = "OmniCodecDemoBot/1.0 (https://github.com/evan1liu/omnicodec)"
+UA = "OmniCodecDemoBot/1.0 (public stock media fetcher)"
 CHROME = "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
-VIDEOS = ("01_hero_omnicodec_showcase.mp4", "02_edge_cases_stress_test.mp4", "03_head_to_head_vs_all_codecs.mp4")
+API_URL = "http://127.0.0.1:8000"
+VIDEO_OUT = "01_omnicodec_launch_demo.mp4"
+VIDEOS = (VIDEO_OUT,)
 FREE = ("CC0", "Public domain", "Mixkit Free License")  # licences that need no on-screen credit
 
 # Palette: obsidian, radiant white, warm champagne-gold and electric cobalt-cyan light.
@@ -68,7 +66,7 @@ SOURCES: list[dict[str, Any]] = [
     dict(raw="neon_portrait_boston_cc0_3840.jpg", title="File:Glass Fractals (Unsplash).jpg", by="Alex Iby", lic="CC0", width=3840),
     dict(raw="kingfisher_full.jpg", title="File:Common kingfisher on a branch opening its wings.jpg", by="Alexis Lours", lic="CC BY 2.0"),
     dict(raw="kde_neon6.png", title="File:KDE neon 6 Breeze Desktop English.png", by="KDE", lic="GPL"),
-    dict(raw="julia_set.jpg", title="File:Julia set (highres 01).jpg", by="Solkoll", lic="Public domain"),
+    dict(raw="qr_db_reiseplan_pd.jpg", title="File:SB Ihr Reiseplan EC 86 und EC 87 (2017).jpg", by="Mattes", lic="Public domain"),
     dict(raw="hk_night_street_cc0.jpg", title="File:Hong Kong night street.jpg", by="Wilfredo Rodríguez", lic="CC0"),
     dict(raw="siberian_cat_cc0_3840.jpg", title="File:Siberian portrait (Unsplash).jpg", by="Mona Magnussen", lic="CC0"),
     dict(raw="gal_burano_cc0.jpg", title="File:Burano, Venice, Italy (Unsplash).jpg", by="matthaeus", lic="CC0", width=2560),
@@ -78,47 +76,27 @@ SOURCES: list[dict[str, Any]] = [
          lic="CC0", width=2560),
     dict(raw="gal_beach_sunset_cc0.jpg", title="File:Sunset over beach (Unsplash).jpg", by="Charlie Hang", lic="CC0", width=2560),
     dict(raw="gal_desert_skies_cc0.jpg", title="File:Desert Skies (Unsplash).jpg", by="Jared Evans", lic="CC0", width=2560),
-    dict(raw="qr_db_reiseplan_pd.jpg", title="File:SB Ihr Reiseplan EC 86 und EC 87 (2017).jpg", by="Mattes", lic="Public domain"),
-    dict(raw="ui_libreoffice_suite_mpl2.png", title="File:LibreOffice 7.2.4.1 Writer Calc Impress and Draw screenshot.png",
-         by="The Document Foundation", lic="MPL 2.0"),
-    dict(raw="alpha_lens_sony_fe20_ccby4.png", title="File:Sony FE 20mm F1.8 G 20230506 HOF01543 RAW-Export.png", by="PantheraLeo1359531",
-         lic="CC BY 4.0"),
-    dict(raw="pixel_snowy_sunset_ccbysa4.png", title="File:SnowySunsetPixel9.png", by="MakerMan1", lic="CC BY-SA 4.0"),
-    dict(raw="milky_way_eso_brunier_panorama_ccby4.jpg", title="File:ESO - Milky Way.jpg", by="ESO/S. Brunier", lic="CC BY 4.0"),
-    dict(raw="blueprint_jf17_ccbysa4.png", title="File:JF-17 Thunder Blueprint (Updated).png", by="StickJockey786", lic="CC BY-SA 4.0"),
-    dict(raw="bearded_man_cc0_2560.jpg", title="File:Bearded man smoking pipe-3013924.jpg", by="ThuyHaBich", lic="CC0", width=3840),
-    dict(raw="neon_streets_aerial_cc0_3840.jpg", title="File:Neon streets (Unsplash).jpg", by="JINDONG H", lic="CC0", width=3840),
     dict(raw="sintel_trailer_1080p_ccby3.mp4", url="https://download.blender.org/durian/trailer/sintel_trailer-1080p.mp4",
          by="Blender Foundation", lic="CC BY 3.0"),
     dict(raw="falcon9_bluebird_pd.webm", title="File:Falcon 9 - BlueBird 8-10 Launch (1011935).webm", by="U.S. Space Force", lic="Public domain"),
     dict(raw="skate_hippy_flip_ccby3.webm", title="File:Hippy Flip on arms.webm", by="BoarderleinTV", lic="CC BY 3.0"),
-    dict(raw="zhongshan_fireworks_ccby4_1080.webm", title="File:Close-up fireworks during Lunar New Year celebration in Zhongshan, China, 2026.webm",
-         by="JaydenChao", lic="CC BY 4.0", deriv="1080p.vp9.webm"),
-    dict(raw="screencast_categories_ccby4.webm", title="File:Add categories to your video.webm", by="Islahaddow", lic="CC BY 4.0"),
     *[dict(raw=f"mixkit_{i}.mp4", url=f"https://assets.mixkit.co/videos/{i}/{i}-1080.mp4", by="Mixkit", name=n, lic="Mixkit Free License")
       for i, n in ((44385, "Sunny beach in a dynamic drone shot"), (1076, "Surfer riding the waves"), (44373, "Sunset in an aerial shot over the sea"),
-                   (4455, "Atop the city of Tokyo at night"), (4157, "Fireworks illuminating the beach sky"))],
+                   (4455, "Atop the city of Tokyo at night"))],
     *[dict(raw=f"music/mixkit_{i}.mp3", url=f"https://assets.mixkit.co/music/{i}/{i}.mp3", by="Mixkit", name=n, lic="Mixkit Free License")
-      for i, n in ((369, "Need for Speed"), (721, "New Bass 02"), (726, "Uplifting Bass"), (464, "Sci-Fi Score"), (318, "Thunder"))],
-    dict(raw="music/mixkit_trap_electro_vibes_126.mp3", url="https://assets.mixkit.co/music/126/126.mp3", by="Mixkit", name="Trap Electro Vibes",
-         lic="Mixkit Free License"),
+      for i, n in ((369, "Need for Speed"), (721, "New Bass 02"))],
     dict(raw="music/buckley_legionnaire_ccby4.mp3", url="https://archive.org/download/sb_legionnaire2022/sb_legionnaire2022.mp3",
          by="Scott Buckley", name="Legionnaire", lic="CC BY 4.0"),
     dict(raw="music/ccm_hansatom_paint_the_sky_ccby3.mp3", url="https://ccmixter.org/content/hansatom/hansatom_-_Paint_the_Sky.mp3",
          by="hansatom", name="Paint the Sky", lic="CC BY 3.0"),
-    dict(raw="music/schlimbach_pride_and_glory_ccby4.wav", url="https://archive.org/download/pride-and-glory/Pride%20And%20Glory.wav",
-         by="Frank Schlimbach", name="Pride and Glory", lic="CC BY 4.0"),
 ]
 
 # key -> (codec input file, raw source, prep). The codec input IS the "Original" whose size is shown on screen.
-#   image prep: None = exact stock file, int = max-side JPEG q95, "png1080" = 1920x1080 lossless PNG crop
-#   audio prep: (start_s, dur_s | None) -> 44.1 kHz stereo PCM16 WAV, or "silence_floor"
-#   video prep: (start_s, dur_s) -> 1920-wide H.264 CRF 16 master (<= 30 fps, + AAC 256k when the source has sound)
 ASSETS: dict[str, tuple[Path, str | Path, Any]] = {
     "portrait": (IMG / "01_portrait_neon_boston.jpg", "neon_portrait_boston_cc0_3840.jpg", None),
     "wildlife": (IMG / "02_wildlife_kingfisher.jpg", "kingfisher_full.jpg", None),
     "ui": (IMG / "03_interface_kde_neon.png", "kde_neon6.png", None),
-    "art": (IMG / "04_artwork_julia_set.jpg", "julia_set.jpg", None),
+    "qr": (IMG / "e_qr_reiseplan.jpg", "qr_db_reiseplan_pd.jpg", None),
     "street": (IMG / "06_street_neon_hong_kong.jpg", "hk_night_street_cc0.jpg", None),
     "pet": (IMG / "08_cat_siberian.jpg", "siberian_cat_cc0_3840.jpg", 2560),
     "g_burano": (IMG / "g_burano.jpg", "gal_burano_cc0.jpg", None),
@@ -127,22 +105,10 @@ ASSETS: dict[str, tuple[Path, str | Path, Any]] = {
     "g_jellyfish": (IMG / "g_jellyfish.jpg", "gal_jellyfish_cc0.jpg", None),
     "g_beach": (IMG / "g_beach_sunset.jpg", "gal_beach_sunset_cc0.jpg", None),
     "g_desert": (IMG / "g_desert_skies.jpg", "gal_desert_skies_cc0.jpg", None),
-    "qr": (IMG / "e_qr_reiseplan.jpg", "qr_db_reiseplan_pd.jpg", None),
-    "tinytext": (IMG / "e_ui_libreoffice.png", "ui_libreoffice_suite_mpl2.png", None),
-    "alpha": (IMG / "e_alpha_lens.png", "alpha_lens_sony_fe20_ccby4.png", None),
-    "pixel": (IMG / "e_pixel_snowy_sunset.png", "pixel_snowy_sunset_ccbysa4.png", None),
-    "illusion": (IMG / "e_illusion_moire.png", REPO / "demo_stocks" / "adversarial" / "images" / "adv_05_optical_illusion_moire.png", None),
-    "stars": (IMG / "e_milky_way.jpg", "milky_way_eso_brunier_panorama_ccby4.jpg", None),
-    "blueprint": (IMG / "e_blueprint_jf17.png", "blueprint_jf17_ccbysa4.png", None),
-    "h2h_portrait": (IMG / "h_portrait_1080.png", "bearded_man_cc0_2560.jpg", "png1080"),
-    "h2h_city": (IMG / "h_city_1080.png", "neon_streets_aerial_cc0_3840.jpg", "png1080"),
     "bed1": (AUD / "v1_bed_need_for_speed.wav", "music/mixkit_369.mp3", (8.0, None)),
     "bass": (AUD / "new_bass_02.wav", "music/mixkit_721.mp3", (0.0, None)),
     "orchestra": (AUD / "legionnaire.wav", "music/buckley_legionnaire_ccby4.mp3", (0.0, None)),
     "vocals": (AUD / "paint_the_sky.wav", "music/ccm_hansatom_paint_the_sky_ccby3.mp3", (0.0, None)),
-    "stereo": (AUD / "sci_fi_score.wav", "music/mixkit_464.mp3", (0.0, None)),
-    "silence": (AUD / "silence_floor_hits.wav", "music/mixkit_318.mp3", "silence_floor"),
-    "h2h_music": (AUD / "pride_and_glory.wav", "music/schlimbach_pride_and_glory_ccby4.wav", (0.0, None)),
     "sintel": (VID / "01_sintel_dragon_6s.mp4", "sintel_trailer_1080p_ccby3.mp4", (26.0, 6.0)),
     "falcon": (VID / "02_falcon9_liftoff_6s.mp4", "falcon9_bluebird_pd.webm", (9.5, 6.0)),
     "skate": (VID / "04_skate_flip_6s.mp4", "skate_hippy_flip_ccby3.webm", (0.0, 5.9)),
@@ -150,9 +116,6 @@ ASSETS: dict[str, tuple[Path, str | Path, Any]] = {
     "g_surf": (VID / "g_surfer.mp4", "mixkit_1076.mp4", (2.0, 13.6)),
     "g_coral": (VID / "g_coral.mp4", "mixkit_44373.mp4", (0.0, 13.6)),
     "g_tokyo": (VID / "g_tokyo_night.mp4", "mixkit_4455.mp4", (0.0, 13.6)),
-    "particles": (VID / "e_fireworks_beach.mp4", "mixkit_4157.mp4", (6.0, 4.6)),
-    "screencast": (VID / "e_screencast.mp4", "screencast_categories_ccby4.webm", (20.0, 4.6)),
-    "h2h_video": (VID / "h_fireworks_zhongshan.mp4", "zhongshan_fireworks_ccby4_1080.webm", (36.0, 12.0)),
 }
 VIDEO_KEYS = {k for k, v in ASSETS.items() if v[0].parent == VID}
 
@@ -273,7 +236,7 @@ def prepare() -> None:
 
 
 # --------------------------------------------------------------------------------------------
-# 3. Real .omni encodes (frozen newest weights) + deterministic guard checks
+# 3. Real V5/V7 .omni encodes via live Blackwell Studio API (resumable cache + --reencode)
 # --------------------------------------------------------------------------------------------
 def _qr_decode(img: np.ndarray) -> str:
     det = cv2.QRCodeDetector()
@@ -284,53 +247,92 @@ def _qr_decode(img: np.ndarray) -> str:
     return ""
 
 
-def _pixels(path: str | Path) -> np.ndarray:
-    return np.asarray(Image.open(path).convert("RGBA"))
+def _api_multipart(url: str, fields: dict[str, str], fname: str, fbytes: bytes, timeout: int = 300) -> dict[str, Any]:
+    b = uuid.uuid4().hex
+    parts = [f'--{b}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode() for k, v in fields.items()]
+    mt = mimetypes.guess_type(fname)[0] or "application/octet-stream"
+    parts += [f'--{b}\r\nContent-Disposition: form-data; name="file"; filename="{fname}"\r\nContent-Type: {mt}\r\n\r\n'.encode(),
+              fbytes, f"\r\n--{b}--\r\n".encode()]
+    req = urllib.request.Request(url, data=b"".join(parts), headers={"Content-Type": f"multipart/form-data; boundary={b}"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode())
 
 
-def encode(force: bool = False) -> dict[str, Any]:
+def _api_poll(api_url: str, job_id: str, timeout: int = 900) -> dict[str, Any]:
+    t0 = time.time()
+    while True:
+        with urllib.request.urlopen(f"{api_url}/api/job/{job_id}", timeout=30) as r:
+            st = json.loads(r.read().decode())
+        if st.get("status") in ("done", "error"):
+            return st
+        if time.time() - t0 > timeout:
+            raise TimeoutError(f"Studio API job {job_id} timed out after {timeout}s")
+        time.sleep(0.5)
+
+
+def _api_download(url: str, dest: Path, timeout: int = 300) -> None:
+    tmp = dest.with_name(dest.name + ".part")
+    with urllib.request.urlopen(url, timeout=timeout) as r:
+        tmp.write_bytes(r.read())
+    tmp.replace(dest)
+
+
+def encode(force: bool = False, api_url: str = API_URL, quality: int = 32,
+           modalities: set[str] | None = None, allow_partial_decode: bool = False) -> dict[str, Any]:
+    WORK.mkdir(parents=True, exist_ok=True)
     res = _load_results()
-    cwd = os.getcwd()
-    sys.path.insert(0, str(REPO))
-    if force:
-        snap_m = SNAPSHOT / "models"
-        snap_m.parent.mkdir(parents=True, exist_ok=True)
-        if snap_m.is_symlink() or snap_m.exists():
-            if snap_m.is_symlink():
-                snap_m.unlink()
-            else:
-                shutil.rmtree(snap_m)
-        snap_m.symlink_to(REPO / "models")
-    os.chdir(SNAPSHOT)  # omnicodec resolves models/ relative to CWD -> the frozen newest checkpoints
-    try:
-        from omnicodec.engine import compress_file, decompress_file
-        for key, (src, _, _) in ASSETS.items():
-            ext = {IMG: "png", AUD: "wav", VID: "mp4"}[src.parent]
-            omni, dec = WORK / f"{key}.omni", WORK / f"{key}_omni.{ext}"
-            rec = res.get(key)
-            if rec and not force and omni.exists() and dec.exists() and rec["orig_bytes"] == src.stat().st_size:
-                continue
+    api_url = api_url.rstrip("/")
+    with urllib.request.urlopen(f"{api_url}/api/health", timeout=10) as r:
+        health = json.loads(r.read().decode())
+    _log(f"Studio API online: {health.get('gpu_name', health.get('device'))}")
+    mod_map = {IMG: ("image", "png"), AUD: ("audio", "wav"), VID: ("video", "mp4")}
+    decode_errors: list[str] = []
+    for key, (src, _, _) in ASSETS.items():
+        mod, ext = mod_map[src.parent]
+        omni, dec = WORK / f"{key}.omni", WORK / f"{key}_omni.{ext}"
+        rec = res.get(key)
+        need_re = force or (modalities is not None and mod in modalities)
+        have_omni = bool(rec and not need_re and omni.exists() and rec.get("orig_bytes") == src.stat().st_size
+                         and rec.get("omni_bytes") == omni.stat().st_size)
+        if have_omni and dec.exists() and dec.stat().st_size > 0:
+            continue
+        if not have_omni:
             t0 = time.time()
-            cr = compress_file(src, omni)
-            t1 = time.time()
-            decompress_file(omni, dec)
-            res[key] = dict(orig=str(src), orig_bytes=src.stat().st_size, omni=str(omni), omni_bytes=omni.stat().st_size, decoded=str(dec),
-                            route=str(cr.route), reason=str(cr.router_reason), enc_s=round(t1 - t0, 1), dec_s=round(time.time() - t1, 1))
-            _log(f"{key}: {res[key]['orig_bytes']:,} B -> {res[key]['omni_bytes']:,} B  route={cr.route}  ({res[key]['enc_s']}s/{res[key]['dec_s']}s)")
+            cr = _api_multipart(f"{api_url}/api/compress_async", {"quality": str(quality), "preset_tier": "balanced"}, src.name, src.read_bytes())
+            cs = _api_poll(api_url, cr["job_id"])
+            if cs["status"] != "done":
+                raise RuntimeError(f"compress {key} failed: {cs.get('error')}")
+            cres = cs["result"]
+            _api_download(f"{api_url}{cres['download_url']}", omni)
+            enc_s = round(time.time() - t0, 1)
+            rec = dict(orig=str(src), orig_bytes=src.stat().st_size, omni=str(omni), omni_bytes=omni.stat().st_size, decoded=str(dec),
+                       route=str(cres.get("route", "")), reason=str(cres.get("router_reason", "")), quality=int(cres.get("quality", quality)),
+                       enc_s=enc_s, dec_s=None, job_id=cres["job_id"], api_url=api_url)
+            res[key] = rec
             _save_results(res)
-    finally:
-        os.chdir(cwd)
-    res["qr"]["qr_text"] = [_qr_decode(cv2.imread(res["qr"][k])) for k in ("orig", "decoded")]
-    for k in ("pixel", "illusion"):
-        res[k]["bit_exact"] = bool(np.array_equal(_pixels(res[k]["orig"]), _pixels(res[k]["decoded"])))
-    _log(f"QR original/.omni: {res['qr']['qr_text']}  bit-exact pixel={res['pixel']['bit_exact']} illusion={res['illusion']['bit_exact']}")
-    _save_results(res)
+            _log(f"encoded {key}: {rec['orig_bytes']:,} B -> {rec['omni_bytes']:,} B ({rec['orig_bytes']/max(1,rec['omni_bytes']):.1f}x) route={rec['route']} ({enc_s}s)")
+        t1 = time.time()
+        dr = _api_multipart(f"{api_url}/api/decompress_async", {"scale": "1.0"}, omni.name, omni.read_bytes())
+        ds = _api_poll(api_url, dr["job_id"])
+        if ds["status"] != "done":
+            err = f"{key} decode failed: {ds.get('error')}"
+            if allow_partial_decode:
+                _log(f"WARN {err}")
+                decode_errors.append(err)
+                continue
+            raise RuntimeError(err)
+        _api_download(f"{api_url}{ds['result']['media_url']}", dec)
+        rec["dec_s"] = round(time.time() - t1, 1)
+        res[key] = rec
+        _save_results(res)
+        _log(f"decoded {key} -> {dec.name} ({dec.stat().st_size:,} B, {rec['dec_s']}s)")
+    if "qr" in res and Path(res["qr"]["decoded"]).exists():
+        res["qr"]["qr_text"] = [_qr_decode(cv2.imread(res["qr"][k])) for k in ("orig", "decoded")]
+        _log(f"QR original/.omni: {res['qr']['qr_text']}")
+        _save_results(res)
+    if decode_errors:
+        _log(f"encode finished with {len(decode_errors)} pending decode(s): {decode_errors}")
     return res
-
-
-# --------------------------------------------------------------------------------------------
-# 4. Video 3 calibration: each competitor matched to .omni's measured quality, smallest passing file
-# --------------------------------------------------------------------------------------------
 def _align(ref: np.ndarray, x: np.ndarray, max_lag: int = 4096) -> np.ndarray:
     """Shift `x` onto `ref` (codec delay) by cross-correlation; returns len(ref) samples."""
     n = min(len(ref), len(x), 20 * SR)
@@ -341,127 +343,6 @@ def _align(ref: np.ndarray, x: np.ndarray, max_lag: int = 4096) -> np.ndarray:
     out = np.zeros_like(ref)
     out[:min(len(ref), len(seg))] = seg[:len(ref)]
     return out
-
-
-def _mspec_l1(a: np.ndarray, b: np.ndarray) -> float:
-    """Multi-scale log-magnitude STFT L1 distance (stereo); lower = closer to the original."""
-    n, tot = min(len(a), len(b)), 0.0
-    for N in (256, 512, 1024, 2048):
-        idx = np.arange(0, n - N, N // 2)[:, None] + np.arange(N)[None]
-        win = np.hanning(N).astype(np.float32)
-        for c in range(2):
-            A, B = (np.abs(np.fft.rfft(s[:n, c][idx] * win, axis=1)) for s in (a, b))
-            tot += float(np.mean(np.abs(np.log10(A + 1e-4) - np.log10(B + 1e-4))))
-    return tot / 8
-
-
-def _ssim(test: Path | str, ref: Path | str) -> float:
-    err = _run(["ffmpeg", "-v", "info", "-i", test, "-i", ref, "-lavfi", "[0:v]scale=1920:1080:flags=bicubic[a];[a][1:v]ssim", "-f", "null", "-"]).stderr
-    return float(err.decode().rsplit("All:", 1)[1].split()[0])
-
-
-def _search(n: int, ok: Callable[[int], bool], want_max: bool) -> int | None:
-    """Binary search over a monotone knob 0..n-1: the smallest (or largest) index that still passes `ok`."""
-    lo, hi, best = 0, n - 1, None
-    while lo <= hi:
-        mid = (lo + hi) // 2
-        if ok(mid):
-            best = mid
-            lo, hi = (mid + 1, hi) if want_max else (lo, mid - 1)
-        else:
-            lo, hi = (lo, mid - 1) if want_max else (mid + 1, hi)
-    return best
-
-
-def calibrate(force: bool = False) -> dict[str, Any]:
-    sys.path.insert(0, str(REPO))
-    from omnicodec.metrics import compute_lpips
-    res = _load_results()
-    cal = res.setdefault("calib", {})
-    CALIB.mkdir(parents=True, exist_ok=True)
-    for key in ("h2h_portrait", "h2h_city"):
-        if key in cal and not force:
-            continue
-        rec, ref = res[key], Image.open(res[key]["orig"]).convert("RGB")
-        target = compute_lpips(ref, Image.open(rec["decoded"]).convert("RGB"), max_side=2048)
-        out = {"omni": dict(bytes=rec["omni_bytes"], lpips=target, path=rec["decoded"])}
-        for fmt, ext, kw in (("JPEG", "jpg", dict(optimize=True)), ("WEBP", "webp", dict(method=6)), ("AVIF", "avif", dict(speed=4))):
-            memo: dict[int, tuple[bytes, float]] = {}
-
-            def enc(q: int) -> tuple[bytes, float]:
-                if q not in memo:
-                    buf = io.BytesIO()
-                    ref.save(buf, fmt, quality=q, **kw)
-                    memo[q] = (buf.getvalue(), compute_lpips(ref, Image.open(io.BytesIO(buf.getvalue())).convert("RGB"), max_side=2048))
-                return memo[q]
-            i = _search(100, lambda i: enc(i + 1)[1] <= target, want_max=False)
-            q = 100 if i is None else i + 1
-            data, lp = enc(q)
-            path = CALIB / f"{key}.{ext}"
-            path.write_bytes(data)
-            Image.open(io.BytesIO(data)).convert("RGB").save(path.with_suffix(f".{ext}.png"))
-            out[fmt] = dict(q=q, bytes=len(data), lpips=lp, matched=lp <= target, path=str(path.with_suffix(f".{ext}.png")))
-            _log(f"{key} {fmt}: q={q} {len(data):,} B lpips={lp:.4f} (.omni {rec['omni_bytes']:,} B lpips={target:.4f})")
-        cal[key] = out
-        _save_results(res)
-    if "h2h_music" not in cal or force:
-        rec = res["h2h_music"]
-        ref = _decode_audio(rec["orig"])
-        target = _mspec_l1(ref, _align(ref, _decode_audio(rec["decoded"])))
-        out = {"omni": dict(bytes=rec["omni_bytes"], mspec=target, path=rec["decoded"])}
-        for name, lib, ext, rates in (("MP3", "libmp3lame", "mp3", [32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320]),
-                                      ("Opus", "libopus", "opus", list(range(6, 257)))):
-            memo_a: dict[int, float] = {}
-
-            def score(i: int) -> float:
-                if i not in memo_a:
-                    p = CALIB / f"h2h_music_{rates[i]}k.{ext}"
-                    _run(["ffmpeg", "-y", "-v", "error", "-i", rec["orig"], "-c:a", lib, "-b:a", f"{rates[i]}k", p])
-                    memo_a[i] = _mspec_l1(ref, _align(ref, _decode_audio(p)))
-                return memo_a[i]
-            i = _search(len(rates), lambda i: score(i) <= target, want_max=False)
-            i = len(rates) - 1 if i is None else i
-            p = CALIB / f"h2h_music_{rates[i]}k.{ext}"
-            sf.write(p.with_suffix(".wav"), _align(ref, _decode_audio(p)), SR, subtype="FLOAT")
-            out[name] = dict(kbps=rates[i], bytes=p.stat().st_size, mspec=score(i), matched=score(i) <= target, path=str(p.with_suffix(".wav")))
-            _log(f"music {name}: {rates[i]} kbps {p.stat().st_size:,} B mspec={score(i):.4f} (.omni {rec['omni_bytes']:,} B mspec={target:.4f})")
-        cal["h2h_music"] = out
-        _save_results(res)
-    if "h2h_video" not in cal or force:
-        rec = res["h2h_video"]
-        ssim_t = _ssim(rec["decoded"], rec["orig"])
-        a_ref = _decode_audio(rec["orig"])
-        a_t = _mspec_l1(a_ref, _align(a_ref, _decode_audio(rec["decoded"])))
-        rates = [16, 24, 32, 48, 64, 80, 96, 128, 160, 192, 256]
-
-        def aac(i: int) -> Path:
-            p = CALIB / f"h2h_video_aac_{rates[i]}k.m4a"
-            if not p.exists():
-                _run(["ffmpeg", "-y", "-v", "error", "-i", rec["orig"], "-vn", "-c:a", "aac", "-b:a", f"{rates[i]}k", p])
-            return p
-        ai = _search(len(rates), lambda i: _mspec_l1(a_ref, _align(a_ref, _decode_audio(aac(i)))) <= a_t, want_max=False)
-        audio = aac(len(rates) - 1 if ai is None else ai)
-        out = {"omni": dict(bytes=rec["omni_bytes"], ssim=ssim_t, audio_mspec=a_t, path=rec["decoded"]), "audio": str(audio)}
-        for name, lib, extra in (("H.264", "libx264", []), ("H.265", "libx265", ["-tag:v", "hvc1", "-x265-params", "log-level=error"])):
-            memo_v: dict[int, tuple[Path, float]] = {}
-
-            def enc_v(crf: int) -> tuple[Path, float]:
-                if crf not in memo_v:
-                    p = CALIB / f"h2h_video_{lib}_crf{crf}.mp4"
-                    _run(["ffmpeg", "-y", "-v", "error", "-i", rec["orig"], "-i", audio, "-map", "0:v", "-map", "1:a", "-c:v", lib, "-preset", "medium",
-                          "-crf", crf, "-pix_fmt", "yuv420p", *extra, "-c:a", "copy", "-movflags", "+faststart", p])
-                    memo_v[crf] = (p, _ssim(p, rec["orig"]))
-                return memo_v[crf]
-            crf = _search(52, lambda c: enc_v(c)[1] >= ssim_t, want_max=True) or 0
-            p, s = enc_v(crf)
-            out[name] = dict(crf=crf, bytes=p.stat().st_size, ssim=s, matched=s >= ssim_t, path=str(p))
-            _log(f"video {name}: crf={crf} {p.stat().st_size:,} B ssim={s:.4f} (.omni {rec['omni_bytes']:,} B ssim={ssim_t:.4f})")
-            for c, (q, _) in memo_v.items():
-                if c != crf:
-                    q.unlink(missing_ok=True)
-        cal["h2h_video"] = out
-        _save_results(res)
-    return res
 
 
 # --------------------------------------------------------------------------------------------
@@ -851,7 +732,7 @@ class Mix:
 
     def master(self, path: Path, mean_db: float = -15.5, ceil_db: float = -1.8) -> None:
         """Loudness to `mean_db` (volumedetect mean) through a smooth 30 ms look-ahead peak limiter at `ceil_db`."""
-        x, ceil, L = self.x[:self.n].copy(), 10 ** (ceil_db / 20), 1323
+        x, ceil, L = self.x[:self.n].copy(), 10 ** (ceil_db / 20), int(round(0.03 * SR))
         for _ in range(6):
             x *= 10 ** ((mean_db - _rms_db(x)) / 20)
             g = np.minimum(1.0, ceil / np.maximum(np.abs(x).max(1), 1e-9))
@@ -1013,8 +894,9 @@ def draw_timebar(fr: np.ndarray, x0: int, x1: int, y: int, frac: float, elapsed:
         band[:] = 1 - (1 - band) * (1 - np.clip((np.exp(-(yy / 2.6) ** 2) + 0.35 * np.exp(-(yy / 7) ** 2)) * (CYAN * (1 - g) + WHITE * g) * alpha, 0, 1))
     dot = np.exp(-(np.hypot(_XX[:48, :48] - 24, _YY[:48, :48] - 24) / 6.5) ** 2)[..., None] * 1.2
     _blend(fr, np.clip(dot * alpha, 0, 1), WHITE, xf - 24, y - 24)
-    put_text(fr, _mmss(elapsed), x0, y + 42, fs, 520, DIM, alpha, mono=True)
-    put_text(fr, _mmss(total), x1, y + 42, fs, 520, DIM, 0.7 * alpha, anchor="r", mono=True)
+    ty = y + int(round(fs * 1.75))
+    put_text(fr, _mmss(elapsed), x0, ty, fs, 520, DIM, alpha, mono=True)
+    put_text(fr, _mmss(total), x1, ty, fs, 520, DIM, 0.7 * alpha, anchor="r", mono=True)
 
 
 def draw_chips(fr: np.ndarray, labels: list[str], pos: float, x_right: int, y: int, alpha: float = 1.0, fs: int = 24) -> None:
@@ -1115,25 +997,46 @@ def audio_scene(dur: float, live: np.ndarray, steps: list[tuple[float, str, int]
     return fn
 
 
+def _gallery_tag(fr: np.ndarray, label: str, nbytes: int, cx: float, y_mid: float, is_omni: bool, alpha: float,
+                 flash: float = 0.0) -> None:
+    """Compact gallery size readout: clean Original above tile, luminous cyan-glass .omni capsule below tile."""
+    if alpha <= 0.003:
+        return
+    fl, fs, gap = 20, 23, 8
+    ml, al, _ = _text(label, fl, 640 if is_omni else 560)
+    ms, as_, _ = _text(_fmt_size(nbytes), fs, 800 if is_omni else 760)
+    cw = ml.shape[1] + ms.shape[1] - 16 + gap
+    if is_omni:
+        pw, ph = int(round(cw + 30)), 32
+        x0, y0 = cx - pw / 2, y_mid - ph / 2
+        glass(fr, x0, y0, pw, ph, ph / 2, alpha, blur=10, dark=0.56, rim=0.42, shadow=0.35, glow=0.14 + 0.58 * flash)
+    base = y_mid + 0.35 * fs
+    xl = cx - cw / 2
+    put_text(fr, label, xl, base, fl, 640 if is_omni else 560, OMNI_C if is_omni else ORIG_C, alpha)
+    put_text(fr, _fmt_size(nbytes), xl + ml.shape[1] - 8 + gap, base, fs, 800 if is_omni else 760, WHITE, alpha)
+
+
 def gallery_scene(res: dict[str, Any], t0: float, t1: float, t_switch: float, bed_live: np.ndarray, bed_total: float,
                   mix: Mix) -> Callable[[float], np.ndarray]:
-    """Live gallery: 6 new photos + 4 live videos + the soundtrack player; one massive prism shockwave turns everything into .omni."""
-    X0, Y0, TW, TH, G, D = 100, 112, 418, 270, 16, 1.3
+    """Live gallery: 6 new photos + 4 live videos + soundtrack player; Original size above each tile, .omni size below."""
+    X0, Y0, TW, TH, GX, ABOVE_H, ROW_STEP, D = 101, 110, 416, 208, 18, 30, 292, 1.3
     cells = [("g_burano", 0, 0), ("g_drone", 0, 1), ("g_macarons", 0, 2), ("g_skydiving", 0, 3), ("g_surf", 1, 0), ("g_jellyfish", 1, 3),
              ("g_desert", 2, 0), ("g_beach", 2, 1), ("g_coral", 2, 2), ("g_tokyo", 2, 3)]
-    ts0, dur = t_switch - t0 - D / 2, t1 - t0
+    ts0, dur, t_bed_sw = t_switch - t0 - D / 2, t1 - t0, t_switch - t0
     tiles = []
     for j, (key, r, c) in enumerate(cells):
-        x, y, rec = X0 + c * (TW + G), Y0 + r * (TH + G), res[key]
+        x, slot_y, rec = X0 + c * (TW + GX), Y0 + r * ROW_STEP, res[key]
+        y = slot_y + ABOVE_H
         cx, cy = x + TW / 2, y + TH / 2
         t_cross = ts0 + D * (cx + 0.35 * W - (cy - H / 2) * 0.23) / (1.7 * W)  # when the wave front reaches the tile centre
-        tiles.append(dict(x=x, y=y, cx=cx, cy=cy, delay=0.06 * (r + c),
-                          src=[Clip(p, TW, TH) if key in VIDEO_KEYS else _tile_plate(p, TW, TH) for p in (rec["orig"], rec["decoded"])],
-                          pill=[(-9.0, "Original", rec["orig_bytes"]), (t_cross, ".omni", rec["omni_bytes"])]))
+        tiles.append(dict(x=x, y=y, slot_y=slot_y, cx=cx, cy=cy, delay=0.06 * (r + c), t_cross=t_cross,
+                          orig_bytes=rec["orig_bytes"], omni_bytes=rec["omni_bytes"],
+                          src=[Clip(p, TW, TH) if key in VIDEO_KEYS else _tile_plate(p, TW, TH) for p in (rec["orig"], rec["decoded"])]))
         mix.add(sfx_chime(2093.0 * (1.0, 1.189, 1.335, 1.498, 1.782)[j % 5], 0.9), t0 + t_cross, 0.11)
-    ax, ay, AW = X0 + TW + G, Y0 + TH + G, 2 * TW + G
+    ax, a_slot_y, AW = X0 + TW + GX, Y0 + ROW_STEP, 2 * TW + GX
+    ay = a_slot_y + ABOVE_H
     lv = _levels(bed_live[int(t0 * SR):], int(dur * FPS) + 2, nb=44)
-    bed_pill = [(-9.0, "Original WAV", res["bed1"]["orig_bytes"]), (t_switch - t0, ".omni", res["bed1"]["omni_bytes"])]
+    bed_o_b, bed_x_b = res["bed1"]["orig_bytes"], res["bed1"]["omni_bytes"]
     motes, mask = Motes(ts0, D, 77, n=260, seed_front=3.0), _rrect(TW, TH, 18)
 
     def canvas(tl: float, i: int, after: bool) -> np.ndarray:
@@ -1143,17 +1046,17 @@ def gallery_scene(res: dict[str, Any], t0: float, t1: float, t_switch: float, be
             if a <= 0:
                 continue
             s = T["src"][1 if after else 0]
-            yy = T["y"] + int(28 * (1 - a))
+            yy = T["y"] + int(20 * (1 - a))
             glass(fr, T["x"], yy, TW, TH, 18, a, blur=0, dark=0.0, rim=0.0, shadow=0.5)
             sub = fr[yy:yy + TH, T["x"]:T["x"] + TW]
             sub += ((s.get(i) if isinstance(s, Clip) else s) - sub) * (mask * a)[..., None]
         a = _eo((tl - 0.15) / 0.45)
         glass(fr, ax, ay, AW, TH, 20, a, blur=18, dark=0.6, rim=0.3, shadow=0.4)
-        put_text(fr, "Soundtrack of this video", ax + 30, ay + 46, 24, 660, WHITE, a)
-        put_text(fr, "Need for Speed · Mixkit", ax + 30, ay + 75, 19, 520, DIM, 0.75 * a)
-        draw_chips(fr, ["Original WAV", ".omni"], 1.0 if after else 0.0, ax + AW - 28, ay + 48, a, fs=19)
-        draw_bars(fr, lv[min(i, len(lv) - 1)], ax + 40, ax + AW - 40, ay + 141, 54, a, gap=5)
-        draw_timebar(fr, ax + 40, ax + AW - 40, ay + TH - 50, (t0 + tl) / bed_total, t0 + tl, bed_total, a, fs=18)
+        put_text(fr, "Soundtrack of this video", ax + 28, ay + 36, 22, 660, WHITE, a)
+        put_text(fr, "Need for Speed · Mixkit", ax + 28, ay + 60, 17, 520, DIM, 0.75 * a)
+        draw_chips(fr, ["Original WAV", ".omni"], 1.0 if after else 0.0, ax + AW - 26, ay + 40, a, fs=18)
+        draw_bars(fr, lv[min(i, len(lv) - 1)], ax + 34, ax + AW - 34, ay + 116, 38, a, gap=4)
+        draw_timebar(fr, ax + 34, ax + AW - 34, ay + 168, (t0 + tl) / bed_total, t0 + tl, bed_total, a, fs=16)
         return fr
 
     def fn(tl: float) -> np.ndarray:
@@ -1166,12 +1069,26 @@ def gallery_scene(res: dict[str, Any], t0: float, t1: float, t_switch: float, be
         fr = canvas(tl, i, p >= 1) if p <= 0 or p >= 1 else prism_wipe(canvas(tl, i, False), canvas(tl, i, True), p, 3.0)
         motes.draw(fr, tl)
         for T in tiles:
-            a = _eo((tl - T["delay"] - 0.25) / 0.4)
-            size_pill(fr, tl, T["pill"], T["cx"], T["cy"] + int(28 * (1 - a)), scale=0.5, alpha=a, flare=False)
-        size_pill(fr, tl, bed_pill, ax + AW / 2, ay + 141, scale=0.62, alpha=_eo((tl - 0.4) / 0.4))
+            a = _eo((tl - T["delay"]) / 0.4)
+            dy_in = int(20 * (1 - a))
+            m = _clip01((tl - T["t_cross"]) / 0.42)
+            e = _eo(m)
+            _gallery_tag(fr, "Original", T["orig_bytes"], T["cx"], T["slot_y"] + 15 + dy_in, False, a * (0.96 - 0.18 * e))
+            if tl >= T["t_cross"] - 0.02:
+                _gallery_tag(fr, ".omni", T["omni_bytes"], T["cx"], T["y"] + TH + 21 + int(6 * (1 - e)), True, a * e, flash=1 - e)
+        ab = _eo((tl - 0.15) / 0.45)
+        mb = _clip01((tl - t_bed_sw) / 0.45)
+        eb = _eo(mb)
+        _gallery_tag(fr, "Original WAV", bed_o_b, ax + AW / 2, a_slot_y + 15, False, ab * (0.96 - 0.18 * eb))
+        if tl >= t_bed_sw - 0.02:
+            _gallery_tag(fr, ".omni", bed_x_b, ax + AW / 2, ay + TH + 21 + int(6 * (1 - eb)), True, ab * eb, flash=1 - eb)
+            if mb < 1.0:
+                rr = 64 + 440 * eb
+                fr += (np.exp(-((_R - rr) / 10) ** 2) * (0.5 * (1 - eb) ** 2))[..., None] * (CYAN * 0.6 + WHITE * 0.4)
+                fr += _flare() * (0.95 * math.exp(-mb * 5.0))
         q = _clip01((tl - (dur - 0.6)) / 0.6)
         z = 1 + 0.025 * tl / dur + 2.4 * q ** 2.2  # slow push, then surge into the final card through the soundtrack tile
-        cx, cy = ax + AW / 2, ay + 141
+        cx, cy = ax + AW / 2, ay + TH / 2
         fr = cv2.warpAffine(np.clip(fr, 0, 1), np.float32([[z, 0, cx - z * cx], [0, z, cy - z * cy]]), (W, H), flags=cv2.INTER_LINEAR,
                             borderMode=cv2.BORDER_REPLICATE)
         return fr + _FLASH * (1.2 * q ** 3)
@@ -1233,12 +1150,13 @@ def render_video_1(res: dict[str, Any]) -> None:
     mix.add(sfx_thump(110, 30, 1.2), 0.55, 0.9)
     keys += [(0.9, "V1 opener sweep"), (2.6, "V1 opener tagline")]
 
-    photos = [("portrait", "Portraits"), ("wildlife", "Wildlife"), ("ui", "Interfaces"), ("art", "Digital Art"), ("street", "Night Streets"), ("pet", "Pets")]
+    photos = [("portrait", "Portraits", None), ("wildlife", "Wildlife", None), ("ui", "Interfaces", None),
+              ("qr", "Real-World QR", (1.0, 1.0)), ("street", "Night Streets", None), ("pet", "Pets", None)]
     bounds = [4.0] + [_snap(4.0 + (k + 1) * 26.0 / 6, ons, 0.16) for k in range(5)] + [30.0]
-    for k, (key, title) in enumerate(photos):
+    for k, (key, title, zm) in enumerate(photos):
         t0, t1 = bounds[k], bounds[k + 1]
         t_sw = _snap(t0 + 2.05, ons, 0.16) - t0
-        scenes.append((t0, t1, _image_case(res, key, title, t1 - t0, t_sw, seed=k)))
+        scenes.append((t0, t1, _image_case(res, key, title, t1 - t0, t_sw, zoom=zm, seed=k)))
         cut_sfx(mix, t0, seed=k)
         sweep_sfx(mix, t0 + t_sw, seed=k)
         impacts += [(t0, 0.7), (t0 + t_sw, 1.0)]
@@ -1278,122 +1196,10 @@ def render_video_1(res: dict[str, Any]) -> None:
 
     credits = ("Music: Need for Speed · New Bass 02 (Mixkit) · Legionnaire — Scott Buckley (CC BY 4.0) · Paint the Sky — hansatom (CC BY 3.0)",
                "Video: Sintel — Blender Foundation (CC BY 3.0) · Hippy Flip — BoarderleinTV (CC BY 3.0) · Falcon 9 — U.S. Space Force · Mixkit",
-               "Photos: Unsplash via Wikimedia Commons (CC0) · Kingfisher — Alexis Lours (CC BY 2.0) · KDE neon (GPL) · Julia set — Solkoll")
+               "Photos: Unsplash via Wikimedia Commons (CC0) · Kingfisher — Alexis Lours (CC BY 2.0) · KDE neon (GPL) · DB Reiseplan — Mattes (PD)")
     scenes.append((t_card, dur, title_card(dur - t_card, word_size=200, lines=(CLOSER,), credits=credits, flash_out=False, fade_out=0.9, seed=4.0)))
-    keys += [(t_card + 2.5, "final card")]
-    _render(VIDEOS[0], dur, scenes, mix, impacts, keys)
-
-
-def render_video_2(res: dict[str, Any]) -> None:
-    cases: list[tuple[str, str, str, float, Any]] = [
-        ("qr", "Real-World QR Codes", "image", 4.6, ("cover", (1.0, 1.0))), ("tinytext", "Crisp UI & Tiny Text", "image", 4.6, ("x1", None)),
-        ("alpha", "Alpha Transparency", "image", 4.6, ("alpha", None)), ("stereo", "True Wide Stereo", "audio", 5.5, (40.9, 1.98)),
-        ("pixel", "Exact Pixel Art", "image", 4.6, ("x1", None)), ("illusion", "Optical Illusions", "image", 4.6, ("x2", None)),
-        ("silence", "Dynamic Silence Floor", "audio", 7.0, (0.0, 0.98)), ("stars", "Night Sky & Starfields", "image", 4.6, ("cover", None)),
-        ("blueprint", "Technical Blueprints", "image", 4.6, ("contain", None)), ("particles", "High-Motion Particle Chaos", "video", 4.6, 2.1),
-        ("screencast", "Static-Camera Presentation", "video", 4.6, 2.1)]
-    t, plan = 4.0, []
-    for c in cases:
-        plan.append((t, *c))
-        t += c[3]
-    dur = t + 4.2
-    bed_path = RAW / "music" / "mixkit_726.mp3"  # Uplifting Bass from 10 s: its drop lands on the opener cut
-    mutes = [(t0, t0 + d) for t0, key, _, kind, d, _ in plan if kind == "audio" or (kind == "video" and _probe(res[key]["orig"], "a", "index"))]
-    mix, scenes, impacts, keys = Mix(dur), [], [], []
-    mix.add(_mute(_decode_audio(bed_path, 10.0, dur), mutes), 0.0, _gain(_decode_audio(bed_path, 14.0, 40.0), -18.0))
-    scenes.append((0.0, 4.0, title_card(4.0, word_size=120, lines=(("Every Kind of Media.", 82, 700, WHITE, 1.0), ("Zero Blind Spots.", 82, 700, GOLD, 1.7)),
-                                        seed=2.0)))
-    mix.add(sfx_whoosh(0.9, 120, 4000, seed=19), 0.05, 0.5)
-    mix.add(sfx_thump(110, 30, 1.2), 0.55, 0.9)
-    keys += [(2.8, "V2 opener")]
-    for k, (t0, key, title, kind, d, arg) in enumerate(plan):
-        if kind == "image":
-            t_sw = 2.0
-            scenes.append((t0, t0 + d, _image_case(res, key, title, d, t_sw, arg[0], arg[1], seed=k + 40)))
-        elif kind == "video":
-            t_sw = arg
-            scenes.append((t0, t0 + d, _video_case(res, key, title, d, t_sw, mix, t0, seed=k + 40)))
-        else:
-            scene, t_sw = _music_case(res, key, title, d, arg[0], arg[1], mix, t0)
-            scenes.append((t0, t0 + d, scene))
-        cut_sfx(mix, t0, seed=k + 60)
-        sweep_sfx(mix, t0 + t_sw, 0.8 if kind == "audio" else 1.0, seed=k)
-        impacts += [(t0, 0.7), (t0 + t_sw, 1.0)]
-        keys += [(t0 + 0.6, f"{title} original"), (t0 + t_sw - 0.1, f"{title} mid-wipe"), (t0 + t_sw + 0.25, f"{title} morph"),
-                 (t0 + d - 0.3, f"{title} .omni")]
-    credits = ("QR — Mattes (PD) · LibreOffice — The Document Foundation (MPL 2.0) · Lens — PantheraLeo1359531 (CC BY 4.0)",
-               "Pixel art — MakerMan1 (CC BY-SA 4.0) · Milky Way — ESO/S. Brunier (CC BY 4.0) · JF-17 — StickJockey786 (CC BY-SA 4.0)",
-               "Screencast — Islahaddow (CC BY 4.0) · Music: Uplifting Bass · Sci-Fi Score · Thunder (Mixkit) · Fireworks: Mixkit")
-    scenes.append((t, dur, title_card(dur - t, word_size=200, lines=(CLOSER,), credits=credits, flash_out=False, fade_out=0.8, seed=6.0)))
-    cut_sfx(mix, t, seed=99)
-    impacts.append((t, 1.0))
-    keys += [(t + 2.2, "V2 closer")]
-    _render(VIDEOS[1], dur, scenes, mix, impacts, keys, mean_db=-15.3)
-
-
-def render_video_3(res: dict[str, Any]) -> None:
-    cal, dur = res["calib"], 55.0
-    bed_path = RAW / "music" / "mixkit_trap_electro_vibes_126.mp3"
-    mix, scenes, impacts, keys = Mix(dur), [], [], []
-    mix.add(_mute(_decode_audio(bed_path, 8.0, dur), [(26.0, 50.0)]), 0.0, _gain(_decode_audio(bed_path, 12.0, 40.0), -18.0))
-    scenes.append((0.0, 4.0, title_card(4.0, word_size=120, lines=(("Same Indistinguishable Quality.", 76, 700, WHITE, 1.0),
-                                                                   ("Fraction of the Size.", 76, 700, GOLD, 1.75)), seed=8.0)))
-    mix.add(sfx_whoosh(0.9, 120, 4000, seed=29), 0.05, 0.5)
-    mix.add(sfx_thump(110, 30, 1.2), 0.55, 0.9)
-    keys += [(2.8, "V3 opener")]
-
-    def sequence(t0: float, n_steps: list[float], final_big: float = 1.0) -> None:
-        for j, st in enumerate(n_steps[1:]):
-            last = j == len(n_steps) - 2
-            sweep_sfx(mix, t0 + st, final_big if last else 0.6, chime=last, seed=j)
-            impacts.append((t0 + st, 1.0 if last else 0.55))
-        cut_sfx(mix, t0, seed=int(t0))
-        impacts.append((t0, 0.7))
-
-    steps = [0.0, 2.2, 4.4, 6.6, 8.8]
-    for k, (key, title) in enumerate((("h2h_portrait", "Photo · Portrait"), ("h2h_city", "Photo · City Lights"))):
-        t0, c = 4.0 + 11.0 * k, cal[key]
-        fmts = [("Original PNG", res[key]["orig"], res[key]["orig_bytes"]), ("JPEG", c["JPEG"]["path"], c["JPEG"]["bytes"]),
-                ("WebP", c["WEBP"]["path"], c["WEBP"]["bytes"]), ("AVIF", c["AVIF"]["path"], c["AVIF"]["bytes"]), (".omni", c["omni"]["path"], c["omni"]["bytes"])]
-        scenes.append((t0, t0 + 11.0, visual_scene(11.0, [(st, _plate(p, "x1")) for st, (_, p, _) in zip(steps, fmts)],
-                                                    [(st, lab, nb) for st, (lab, _, nb) in zip(steps, fmts)], title, "", (1.0, 1.0), wipe=0.7,
-                                                    seed=k + 70, pill_scale=1.45)))
-        sequence(t0, steps)
-        keys += [(t0 + 1.0, f"{title} PNG"), (t0 + 3.2, f"{title} JPEG"), (t0 + 5.4, f"{title} WebP"), (t0 + 7.6, f"{title} AVIF"),
-                 (t0 + 8.7, f"{title} mid-wipe .omni"), (t0 + 10.3, f"{title} .omni")]
-
-    t0, cm, s0 = 26.0, cal["h2h_music"], 138.45  # Pride and Glory: climax entry at 138.55 s, phrase hit at 145.47 s
-    ref, dec = _audio_pair(res, "h2h_music")
-    ons = _onsets(ref[int(s0 * SR):int((s0 + 12) * SR)])
-    a_steps = [0.0] + [_snap(t, ons) for t in (2.3, 4.65, 7.02)]
-    sigs = list(zip(a_steps, [ref, _decode_audio(cm["MP3"]["path"]), _decode_audio(cm["Opus"]["path"]), dec]))
-    live = _splice(sigs, s0, 12.0)
-    mix.add(live, t0, _gain(ref[int(s0 * SR):int((s0 + 12) * SR)], -16.0))
-    sizes = [("Original WAV", res["h2h_music"]["orig_bytes"]), ("MP3", cm["MP3"]["bytes"]), ("Opus", cm["Opus"]["bytes"]), (".omni", cm["omni"]["bytes"])]
-    scenes.append((t0, t0 + 12.0, audio_scene(12.0, live, [(st, lab, nb) for st, (lab, nb) in zip(a_steps, sizes)], ["Original WAV", "MP3", "Opus", ".omni"],
-                                              "Music", "Pride and Glory", "Frank Schlimbach · CC BY 4.0", s0, len(ref) / SR, pill_scale=1.45)))
-    sequence(t0, a_steps)
-    keys += [(t0 + 1.5, "Music WAV"), (t0 + 3.6, "Music MP3"), (t0 + 6.0, "Music Opus"), (t0 + a_steps[3] + 0.2, "Music .omni morph"), (t0 + 11.0, "Music .omni")]
-
-    t0, cv, rec = 38.0, cal["h2h_video"], res["h2h_video"]
-    srcs = [("Original", rec["orig"], rec["orig_bytes"]), ("H.264", cv["H.264"]["path"], cv["H.264"]["bytes"]),
-            ("H.265", cv["H.265"]["path"], cv["H.265"]["bytes"]), (".omni", rec["decoded"], rec["omni_bytes"])]
-    a_ref = _decode_audio(rec["orig"])
-    mix.add(_splice([(3.0 * j, a_ref if j == 0 else _align(a_ref, _decode_audio(p))) for j, (_, p, _) in enumerate(srcs)], 0.0, 12.0), t0,
-            _gain(a_ref[:12 * SR], -16.5))
-    scenes.append((t0, t0 + 12.0, visual_scene(12.0, [(3.0 * j, Clip(p)) for j, (_, p, _) in enumerate(srcs)],
-                                               [(3.0 * j, lab, nb) for j, (lab, _, nb) in enumerate(srcs)], "Video · Fireworks", _credit("h2h_video"),
-                                               (1.0, 1.0), wipe=0.7, seed=88, pill_scale=1.45)))
-    sequence(t0, [0.0, 3.0, 6.0, 9.0])
-    keys += [(t0 + 1.5, "Video original"), (t0 + 4.5, "Video H.264"), (t0 + 7.5, "Video H.265"), (t0 + 9.2, "Video .omni morph"), (t0 + 11.0, "Video .omni")]
-
-    credits = ("Photos: Unsplash via Wikimedia Commons (CC0) · Fireworks — JaydenChao (CC BY 4.0)",
-               "Music: Pride and Glory — Frank Schlimbach (CC BY 4.0) · Trap Electro Vibes (Mixkit)")
-    scenes.append((50.0, dur, title_card(dur - 50.0, word_size=200, lines=(CLOSER,), credits=credits, flash_out=False, fade_out=0.8, seed=9.0)))
-    cut_sfx(mix, 50.0, seed=92)
-    impacts.append((50.0, 1.0))
-    keys += [(52.2, "V3 closer")]
-    _render(VIDEOS[2], dur, scenes, mix, impacts, keys)
+    keys += [(t_card + 2.5, "final card"), (dur - 0.4, "final fade")]
+    _render(VIDEO_OUT, dur, scenes, mix, impacts, keys, mean_db=-15.5)
 
 
 def _render(name: str, dur: float, scenes: list[Scene], mix: Mix, impacts: list[tuple[float, float]], keys: list[tuple[float, str]],
@@ -1465,7 +1271,7 @@ def verify() -> None:
                  quiet_half_seconds=[round(i * 0.5, 1) for i, d in enumerate(half) if d < -45], safe_area_violations=meta["safe_violations"])
         r["ok"] = (v["codec_name"] == "h264" and (v["width"], v["height"]) == (W, H) and v["r_frame_rate"] == "30/1" and v["pix_fmt"] == "yuv420p"
                    and a["codec_name"] == "aac" and a["sample_rate"] == str(SR) and a["channels"] == 2 and r["faststart"]
-                   and -17.0 <= mean <= -15.0 and peak <= -0.8 and not meta["safe_violations"])
+                   and -17.0 <= mean <= -15.0 and peak <= -1.0 and not meta["safe_violations"])
         report[name] = r
         _log(f"{name}: {json.dumps(r)}")
         keyed = [(f"{t:5.2f}s {lab}", _frame_at(p, t)) for t, lab in meta["keys"]]
@@ -1474,35 +1280,36 @@ def verify() -> None:
         dense = [(f"{t:5.1f}s", _frame_at(p, t)) for t in np.arange(0.5, dur - 0.1, 1.5)]
         for s in range(0, len(dense), 20):
             _sheet(dense[s:s + 20], 5, 384, 216, VERIFY_DIR / f"{name[:2]}_dense_{s // 20 + 1}.jpg")
-        for lab, im in keyed:  # 1:1 centre crops of every settled morph (pill readability, decoded detail)
-            if any(k in lab for k in ("morph", "switch", "flip", ".omni")) and "mid" not in lab:
-                im.crop((480, 300, 1440, 780)).save(VERIFY_DIR / f"{name[:2]}_crop_{lab.split('s')[0].strip()}.png")
-        if name == VIDEOS[1]:
-            r["qr_in_rendered_frames"] = {lab: _qr_decode(cv2.cvtColor(np.asarray(im), cv2.COLOR_RGB2BGR)) for lab, im in keyed if "QR" in lab}
+        for lab, im in keyed:
+            if any(k in lab for k in ("gallery originals", "gallery all .omni", "final card", "Real-World QR .omni")):
+                slug = lab.split("s ", 1)[1].replace(" ", "_").replace(".", "")
+                im.save(VERIFY_DIR / f"{name[:2]}_full_{slug}.png")
+        r["qr_in_rendered_frames"] = {lab: _qr_decode(cv2.cvtColor(np.asarray(im), cv2.COLOR_RGB2BGR)) for lab, im in keyed if "QR" in lab}
     (VERIFY_DIR / "report.json").write_text(json.dumps(report, indent=1))
     _log(f"verification report -> {VERIFY_DIR / 'report.json'}")
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--stage", default="all", choices=["download", "prepare", "encode", "calibrate", "render", "verify", "all"])
-    ap.add_argument("--only", default="", help="render only these videos, e.g. 13")
-    ap.add_argument("--force", action="store_true", help="re-run cached encodes / calibrations")
+    ap.add_argument("--stage", default="all", choices=["download", "prepare", "encode", "render", "verify", "all"])
+    ap.add_argument("--only", default="hero", help="kept for CLI compatibility (renders single flagship launch video)")
+    ap.add_argument("--reencode", "--force", dest="reencode", action="store_true", help="re-encode all cached assets via Studio API")
+    ap.add_argument("--reencode-modalities", default="", help="comma-separated modalities to re-encode (e.g. video,audio)")
+    ap.add_argument("--api-url", default=API_URL, help="live Blackwell Studio API base URL")
+    ap.add_argument("--quality", type=int, default=32, help="OmniCodec quality preset (default 32 = Balanced)")
+    ap.add_argument("--allow-partial-decode", action="store_true", help="continue encoding remaining assets if a decode fails")
     args = ap.parse_args()
     st = args.stage
+    mods = {m.strip().lower() for m in args.reencode_modalities.split(",") if m.strip()} or None
     if st in ("download", "all"):
         download()
     if st in ("prepare", "all"):
         prepare()
     if st in ("encode", "all"):
-        encode(args.force)
-    if st in ("calibrate", "all"):
-        calibrate(args.force)
+        encode(force=args.reencode, api_url=args.api_url, quality=args.quality, modalities=mods,
+               allow_partial_decode=args.allow_partial_decode)
     if st in ("render", "all"):
-        res = _load_results()
-        for k, fn in (("1", render_video_1), ("2", render_video_2), ("3", render_video_3)):
-            if not args.only or k in args.only:
-                fn(res)
+        render_video_1(_load_results())
     if st in ("verify", "all"):
         verify()
 
