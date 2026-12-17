@@ -271,8 +271,8 @@ def run_all_qc(quality: int = 32, out_json: Path | None = None, modality: str = 
                 sf.write(str(ip), w2.T, sr, subtype="PCM_16"); compress_file(ip, op, quality=quality); decompress_file(op, dp)
                 da, dsr = sf.read(str(dp), dtype="float32"); dw2 = da.T[:2] if da.ndim == 2 else np.stack([da, da], 0)
                 if sr != dsr:
-                    import torchaudio
-                    w2 = torchaudio.functional.resample(torch.from_numpy(w2), sr, dsr).numpy(); sr = dsr
+                    from omnicodec.neural.audio_v7_codec import _resample_audio
+                    w2 = _resample_audio(w2, sr, dsr); sr = dsr
                 sc = score_audio_forensic(w2, dw2, sr=sr)
                 sc.update({"name": nm, "kbps": round((op.stat().st_size * 8 / max(0.1, w2.shape[1] / sr)) / 1000, 1), "ratio_wav": round(ip.stat().st_size / max(1, op.stat().st_size), 1)}); rep["audio"].append(sc)
                 print(f"[{'PASS' if sc['passed'] else 'FAIL'}] {nm:<26} {sc['kbps']:5.1f}k ({sc['ratio_wav']:4.1f}x) | w1s={sc['w1s_sc']:.3f} w250={sc['w250_sc']:.3f} wSDR={sc['w1s_sisdr_db']:+5.1f} side={sc['w1s_side_sc']:.3f} tr={sc['trans_ret']:.2f} | {sc['fails']}", flush=True)
