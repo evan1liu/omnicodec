@@ -628,6 +628,24 @@ def test_local_gpu_proxy_returns_clean_503_when_cloud_offline(monkeypatch) -> No
     assert "reconnecting or offline" in r.json()["detail"].lower()
 
 
+def test_wide_range_tunable_quality_dials_across_all_three_modalities() -> None:
+    """All three modalities span extreme 2x squeeze down to q=1 and smoothly dial back up to q=100 without retraining."""
+    from omnicodec.codecs.image_photo import _quality_to_pulse_qp
+    from omnicodec.neural.audio_v7_codec import PRESET_SPECS, quality_to_tier
+    from omnicodec.neural.video_dcvc_uf import quality_to_dcvc_qp
+
+    img_qps = [_quality_to_pulse_qp(q) for q in (1, 14, 16, 32, 45, 55, 70, 82, 95)]
+    assert img_qps == sorted(img_qps) and img_qps[0] == 0 and img_qps[-1] == 7 and len(set(img_qps)) == 8
+
+    vid_qps = [quality_to_dcvc_qp(q) for q in (0, 8, 16, 32, 55, 80, 100)]
+    assert vid_qps == sorted(vid_qps) and vid_qps[0] == 0 and vid_qps[2] == 14 and vid_qps[3] == 28 and vid_qps[-1] == 62
+
+    aud_tiers = [quality_to_tier(q) for q in (4, 12, 16, 32, 55)]
+    assert aud_tiers == ["ultra_squeeze", "extreme_compression", "max_compression", "balanced", "highest_quality"]
+    assert PRESET_SPECS["ultra_squeeze"][1] < PRESET_SPECS["extreme_compression"][1] < PRESET_SPECS["max_compression"][1]
+
+
+
 
 
 
