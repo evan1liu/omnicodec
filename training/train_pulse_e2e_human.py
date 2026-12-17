@@ -85,14 +85,17 @@ def evaluate_pulse_rd(
 ) -> list[dict[str, float]]:
     model.eval()
     if fresh_cdfs: _clear_entropy_caches(model)
-    from codec.runtime import compress_image, decompress_image
+    y_mode = "gaussian" if fresh_cdfs else "part_specific"
     imgs = [(im := Image.open(p).convert("RGB"), torch.from_numpy(np.asarray(im, np.float32) / 255.0).permute(2, 0, 1).unsqueeze(0)) for p in val_paths[:max_images]]
     curve: list[dict[str, float]] = []
     for qp in qps:
         bpps, kbs, tqs, jods, psnrs, ssims, lps = [], [], [], [], [], [], []
         for im, x in imgs:
             xp, h, w = pad_to_64(x.to(device))
-            st, _ = compress_image(model, xp, qp); dec, _ = decompress_image(model, st)
+            res = model.compress(xp, qp=qp, skip_index_cutoff=2, y_cdf_mode=y_mode)
+            st = bytes(res["stream"])
+            yh = model.decompress(st, res["z_shape"], res["y_shape"], qp=qp, skip_index_cutoff=2, y_cdf_mode=y_mode)
+            dec = model.decode(yh, qp=qp)
             r01 = ((dec[:, :, :h, :w].float() + 1.0) * 0.5).clamp(0.0, 1.0)
             rim = Image.fromarray((r01[0].cpu().permute(1, 2, 0).numpy() * 255.0).round().clip(0, 255).astype(np.uint8))
             bpps.append(len(st) * 8.0 / float(h * w)); kbs.append(len(st) / 1024.0)
@@ -111,7 +114,8 @@ def evaluate_pulse_rd(
         im_h = Image.open(HYVEE_PATH).convert("RGB")
         xp, h, w = pad_to_64(torch.from_numpy(np.asarray(im_h, np.float32) / 255.0).permute(2, 0, 1).unsqueeze(0).to(device))
         for qv in (0, 3):
-            st, _ = compress_image(model, xp, qv); dec, _ = decompress_image(model, st)
+            res = model.compress(xp, qp=qv, skip_index_cutoff=2, y_cdf_mode=y_mode); st = bytes(res["stream"])
+            dec = model.decode(model.decompress(st, res["z_shape"], res["y_shape"], qp=qv, skip_index_cutoff=2, y_cdf_mode=y_mode), qp=qv)
             r01 = ((dec[:, :, :h, :w].float() + 1.0) * 0.5).clamp(0.0, 1.0)
             Image.fromarray((r01[0].cpu().permute(1, 2, 0).numpy() * 255.0).round().clip(0, 255).astype(np.uint8)).save(vd / f"hyvee_{tag}_qp{qv}_{len(st)}B.png")
     return curve
@@ -189,19 +193,20 @@ def train_arm(
             if step % 250 == 0 or step == steps:
                 print(f"  [Arm {arm} {step:4d}/{steps}] loss={acc[0]/acc[4]:.3f} bpp={acc[1]/acc[4]:.4f} dino={acc[2]/acc[4]:.4f} cv={acc[3]/acc[4]:.3f} ({time.perf_counter()-t0:.0f}s)", flush=True)
                 acc = [0.0, 0.0, 0.0, 0.0, 0]
-            if step == 1500 and step < steps:
+            if step == 2500 and step < steps:
                 torch.save({"arm": arm, "step": step, "state_dict": model.state_dict()}, ckpt)
                 evaluate_pulse_rd(model, kodak_val, topiq_fn, cv_std, device, tag=f"{arm}_s{step}", qps=(0, 3, 6), max_images=12)
                 model.train()
 
     torch.save({"arm": arm, "use_human_sem": use_human_sem, "steps": step, "state_dict": model.state_dict()}, ckpt)
-    _sync_hf_checkpoint(ckpt)
+    if not arm.startswith("smoke"):
+        _sync_hf_checkpoint(ckpt)
     return ckpt, evaluate_pulse_rd(model, kodak_val, topiq_fn, cv_std, device, tag=arm)
 
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--steps", type=int, default=4000); ap.add_argument("--batch-size", type=int, default=8)
+    ap.add_argument("--steps", type=int, default=8000); ap.add_argument("--batch-size", type=int, default=8)
     ap.add_argument("--crop-size", type=int, default=512); ap.add_argument("--lr", type=float, default=3.5e-5)
     ap.add_argument("--max-hours-per-arm", type=float, default=2.2)
     args = ap.parse_args()
@@ -210,19 +215,22 @@ def main() -> None:
     torch.backends.cuda.matmul.allow_tf32 = True; torch.backends.cudnn.allow_tf32 = True
     full_train, kodak_val, _, _ = ensure_open_world_datasets()
     topiq_fn, cv_std = pyiqa.create_metric("topiq_fr-pipal", device=device), pycvvdp.cvvdp(display_name="standard_4k", device=device, quiet=True)
-    print("\n=== BASELINE 0: Stock Pretrained MIT PULSE-L ===", flush=True)
-    stock = _load_pulse(device); c_stock = evaluate_pulse_rd(stock, kodak_val, topiq_fn, cv_std, device, tag="stock_mit", fresh_cdfs=False)
+    print("\n=== BASELINE 0a: Stock MIT PULSE-L (full MetaPrior + part_specific CDF) ===", flush=True)
+    stock = _load_pulse(device); c_stock_mp = evaluate_pulse_rd(stock, kodak_val, topiq_fn, cv_std, device, tag="stock_mit_mp", fresh_cdfs=False)
+    print("\n=== BASELINE 0b: Stock MIT PULSE-L (matched Gaussian CDF, apples-to-apples pre-postprocess) ===", flush=True)
+    c_stock = evaluate_pulse_rd(stock, kodak_val, topiq_fn, cv_std, device, tag="stock_mit_gauss", fresh_cdfs=True)
     del stock; torch.cuda.empty_cache()
     ckpt_a, c_a = train_arm("A_cv_only", False, full_train, kodak_val, topiq_fn, cv_std, device, steps=args.steps, batch_size=args.batch_size, crop_size=args.crop_size, lr=args.lr, seed=2026, max_hours=args.max_hours_per_arm)
     torch.cuda.empty_cache()
     ckpt_b, c_b = train_arm("B_human_sem", True, full_train, kodak_val, topiq_fn, cv_std, device, steps=args.steps, batch_size=args.batch_size, crop_size=args.crop_size, lr=args.lr, seed=2026, max_hours=args.max_hours_per_arm)
     bdr = {
         "B_human_sem_vs_A_cv_only_UNSEEN_TOPIQ": _bd_rate([x["bpp"] for x in c_a], [x["topiq_unseen"] for x in c_a], [x["bpp"] for x in c_b], [x["topiq_unseen"] for x in c_b]),
-        "B_human_sem_vs_Stock_MIT_UNSEEN_TOPIQ": _bd_rate([x["bpp"] for x in c_stock], [x["topiq_unseen"] for x in c_stock], [x["bpp"] for x in c_b], [x["topiq_unseen"] for x in c_b]),
-        "A_cv_only_vs_Stock_MIT_UNSEEN_TOPIQ": _bd_rate([x["bpp"] for x in c_stock], [x["topiq_unseen"] for x in c_stock], [x["bpp"] for x in c_a], [x["topiq_unseen"] for x in c_a]),
+        "B_human_sem_vs_Stock_Gauss_UNSEEN_TOPIQ": _bd_rate([x["bpp"] for x in c_stock], [x["topiq_unseen"] for x in c_stock], [x["bpp"] for x in c_b], [x["topiq_unseen"] for x in c_b]),
+        "B_human_sem_vs_Stock_MetaPrior_UNSEEN_TOPIQ": _bd_rate([x["bpp"] for x in c_stock_mp], [x["topiq_unseen"] for x in c_stock_mp], [x["bpp"] for x in c_b], [x["topiq_unseen"] for x in c_b]),
+        "A_cv_only_vs_Stock_Gauss_UNSEEN_TOPIQ": _bd_rate([x["bpp"] for x in c_stock], [x["topiq_unseen"] for x in c_stock], [x["bpp"] for x in c_a], [x["topiq_unseen"] for x in c_a]),
         "B_human_sem_vs_A_cv_only_LPIPS": _bd_rate([x["bpp"] for x in c_a], [-x["lpips"] for x in c_a], [x["bpp"] for x in c_b], [-x["lpips"] for x in c_b]),
     }
-    rep = {"steps": args.steps, "ckpt_a": str(ckpt_a), "ckpt_b": str(ckpt_b), "curve_stock_mit": c_stock, "curve_arm_a": c_a, "curve_arm_b": c_b, "bd_rate_pct": {k: (None if v is None else round(v, 2)) for k, v in bdr.items()}}
+    rep = {"steps": args.steps, "ckpt_a": str(ckpt_a), "ckpt_b": str(ckpt_b), "curve_stock_mp": c_stock_mp, "curve_stock_gauss": c_stock, "curve_arm_a": c_a, "curve_arm_b": c_b, "bd_rate_pct": {k: (None if v is None else round(v, 2)) for k, v in bdr.items()}}
     REPORT_JSON.write_text(json.dumps(rep, indent=2), encoding="utf-8")
     print("\n=== FINAL PULSE-L E2E HUMAN+SEMANTIC BD-RATE (%) ===\n" + json.dumps(rep["bd_rate_pct"], indent=2), flush=True)
 
