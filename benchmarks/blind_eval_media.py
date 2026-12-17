@@ -130,7 +130,8 @@ def build_image_suites(dev: torch.device, out_dir: Path) -> list[dict[str, Any]]
     e2e_bundle = Path("/content/omnicodec/models/omni_image_v5_pulse")
     if (e2e_bundle / "model.pt").exists() and (e2e_bundle / "entropy_control_int.pt").exists():
         v5 = OmniImageV5PulseROI(load_model(e2e_bundle, device=dev, entropy=True), refiner=None).to(dev).eval()
-        v5_name = "OmniImage-V5.3 E2E"
+        flag_txt = (e2e_bundle / "e2e_human.flag").read_text() if (e2e_bundle / "e2e_human.flag").exists() else ""
+        v5_name = "OmniImage-V5.4 E2E" if "v54" in flag_txt.lower() else "OmniImage-V5.3 E2E"
     else:
         ck = torch.load("/content/omnicodec/models/omni_image_v5_refiner.pt", map_location="cpu", weights_only=False)
         refiner = OmniImageRefinerV5(**ck.get("cfg", {"base_ch": 64})).to(dev).eval()
@@ -154,7 +155,9 @@ def build_image_suites(dev: torch.device, out_dir: Path) -> list[dict[str, Any]]
         w2, h2 = max(64, (im.width // 16) * 16), max(64, (im.height // 16) * 16)
         im = im.crop((0, 0, w2, h2))
         orig_u8 = np.asarray(im, dtype=np.uint8)
-        b5, m5 = v5.compress_rgb_u8(orig_u8, qp=2 if v5.refiner is None else 0, use_roi=False)
+        from omnicodec.codecs.image_photo import _quality_to_pulse_qp
+        qp_use = _quality_to_pulse_qp(16, im.width, im.height) if v5.refiner is None else 0
+        b5, m5 = v5.compress_rgb_u8(orig_u8, qp=qp_use, use_roi=False)
         r5 = v5.decompress_rgb_u8(b5, use_refiner=(v5.refiner is not None), y_scale=0.15)
         wp_im, wp_bytes = _match_webp(im, len(b5))
         p_o, p_5, p_w = idir / f"{cid}_orig.png", idir / f"{cid}_v5.png", idir / f"{cid}_webp.png"

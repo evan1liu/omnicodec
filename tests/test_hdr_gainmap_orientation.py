@@ -98,3 +98,21 @@ def test_legacy_unoriented_gainmap_blob_auto_heals_on_save(tmp_path: Path) -> No
     sois = [i for i in range(len(raw_out) - 3) if raw_out[i : i + 3] == b"\xff\xd8\xff"]
     gm_out = Image.open(io.BytesIO(raw_out[sois[-1] :])).convert("L")
     assert gm_out.size == g_up.size  # Portrait (120x160), NEVER sideways (160x120)!
+
+
+def test_pulse_viewing_acuity_qp_scaling() -> None:
+    from omnicodec.codecs.image_photo import _quality_to_pulse_qp
+
+    # Low-MP (<0.6 MP) film scans get +2 QP viewing-acuity headroom at Maximum Compression (q=16)
+    assert _quality_to_pulse_qp(16, 768, 512) == 4
+    # Medium-MP (~1 MP) images get +1 QP
+    assert _quality_to_pulse_qp(16, 1280, 854) == 3
+    # High-MP (12 MP iPhone) stays at qp=2 for 18x-25x compression
+    assert _quality_to_pulse_qp(16, 3024, 4032) == 2
+    # Manual extreme floor q<=6 always exposes raw qp=0 regardless of resolution
+    assert _quality_to_pulse_qp(5, 768, 512) == 0
+    assert _quality_to_pulse_qp(10, 768, 512) == 1
+    # Monotonic across quality knob at fixed resolution
+    qps = [_quality_to_pulse_qp(q, 1280, 720) for q in (5, 10, 16, 32, 55, 70, 85, 95)]
+    assert qps == sorted(qps)
+

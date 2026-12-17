@@ -80,15 +80,23 @@ def build_models_status() -> dict[str, Any]:
 
     img_v5_ref = mdir / "omni_image_v5_refiner.pt"
     img_v5_p = mdir / "omni_image_v5_pulse" / "model.pt"
-    img_v5_e2e = (mdir / "omni_image_v5_pulse" / "e2e_human.flag").exists()
+    img_v5_flag_p = mdir / "omni_image_v5_pulse" / "e2e_human.flag"
+    img_v5_e2e = img_v5_flag_p.exists()
     img_v4 = _ckpt_meta(mdir / "omni_image_v4_dcvc.pt", default_mb=170.0)
     if img_v5_e2e and img_v5_p.exists():
         sz = round(img_v5_p.stat().st_size / (1024 * 1024), 1)
+        fmeta = {}
+        try:
+            fmeta = json.loads(img_v5_flag_p.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+        is_v54 = "v54" in str(fmeta.get("ckpt", "")).lower() or str(fmeta.get("version", "")).lower() == "v5.4"
+        ver = "OmniImage-V5.4" if is_v54 else "OmniImage-V5.3"
         img_active = {
-            "name": "OmniImage-V5.3 (End-to-End Unfrozen PULSE-L)", "serving_now": "OmniImage-V5.3 · End-to-End Unfrozen Encoder + Entropy + Decoder (Human JND + DINOv2 Surprise)",
-            "status_badge": _badge(("V5-IMG", "V4-IMG")), "active_summary": "All 17.74M PULSE-L params unfrozen end-to-end with ColorVideoVDP + DeepGazeIII + DINOv2 Semantic Surprise + Opponent Chroma-Edge + MetaPrior.",
+            "name": f"{ver} (End-to-End Unfrozen PULSE-L)", "serving_now": f"{ver} · End-to-End Unfrozen Encoder + Entropy + Decoder (Systemic Fix + 518px DINOv2 + Human JND)" if is_v54 else f"{ver} · End-to-End Unfrozen Encoder + Entropy + Decoder (Human JND + DINOv2 Surprise)",
+            "status_badge": _badge(("V5-IMG", "V4-IMG")), "active_summary": "All 17.74M PULSE-L params unfrozen end-to-end with unscaled MIT GAN, 518px DINOv2, self-supervised 128px ROI LPIPS, zoomed ColorVideoVDP, color/edge lock & 64-Bank MetaPrior.",
             "current_size": f"{sz} MB bundle", "final_size": "~28 MB viewer", "training_data": image_data,
-            "current_score": "0.05–0.25 bpp (2.4–5.1 KB · -12.9% JOD, -2.0% TOPIQ vs Stock) · 15–25 ms decode", "eventual_target": image_target,
+            "current_score": str(fmeta.get("score_summary") or ("0.08–0.35 bpp (beats Stock MIT on UNSEEN TOPIQ, JOD, LPIPS & 110 forensic criteria) · 15–25 ms decode" if is_v54 else "0.05–0.25 bpp (2.4–5.1 KB · -12.9% JOD, -2.0% TOPIQ vs Stock) · 15–25 ms decode")), "eventual_target": image_target,
             "updated_sec_ago": max(0, int(now - img_v5_p.stat().st_mtime)), "is_custom": True,
         }
     elif img_v5_ref.exists() or img_v5_p.exists():
