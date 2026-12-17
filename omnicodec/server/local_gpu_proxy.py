@@ -884,6 +884,48 @@ async def proxy_compress_async_fast(
         )
 
 
+EVAL_SUITES_DIR = REPO_ROOT / "eval_blind_suites"
+
+
+@app.get("/eval", response_class=HTMLResponse)
+def dev_blind_eval_page() -> HTMLResponse:
+    p = STATIC_DIR / "blind_eval.html"
+    if not p.exists():
+        return HTMLResponse("<h1>Blind evaluation page missing</h1>", status_code=404)
+    return HTMLResponse(p.read_text(encoding="utf-8"), headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/eval/suites")
+def dev_blind_eval_suites() -> JSONResponse:
+    mp = EVAL_SUITES_DIR / "manifest.json"
+    if mp.exists():
+        try:
+            return JSONResponse(json.loads(mp.read_text(encoding="utf-8")))
+        except Exception:
+            pass
+    return JSONResponse({"suites": []})
+
+
+@app.api_route("/api/eval/media/{rel_path:path}", methods=["GET", "HEAD"])
+def dev_blind_eval_media(rel_path: str) -> Response:
+    target = (EVAL_SUITES_DIR / rel_path).resolve()
+    root = EVAL_SUITES_DIR.resolve()
+    if not str(target).startswith(str(root)) or not target.is_file():
+        return JSONResponse({"error": "Not found"}, status_code=404)
+    return FileResponse(target)
+
+
+@app.post("/api/eval/submit")
+async def dev_blind_eval_submit(request: Request) -> JSONResponse:
+    payload = await request.json()
+    EVAL_SUITES_DIR.mkdir(parents=True, exist_ok=True)
+    rp = EVAL_SUITES_DIR / "results.json"
+    hist = json.loads(rp.read_text(encoding="utf-8")) if rp.exists() else []
+    hist.append({"ts": time.time(), **payload})
+    rp.write_text(json.dumps(hist, indent=2), encoding="utf-8")
+    return JSONResponse({"ok": True, "saved": len(hist)})
+
+
 @app.api_route("/api/{path:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD"])
 async def proxy_api(path: str, request: Request) -> Response:
     http_client = _get_http_client()
@@ -1104,40 +1146,15 @@ def dev_port_gpu_stop() -> JSONResponse:
     return dev_gpu_stop()
 
 
-EVAL_SUITES_DIR = REPO_ROOT / "eval_blind_suites"
-
-
-@dev_app.get("/eval", response_class=HTMLResponse)
-def dev_blind_eval_page() -> HTMLResponse:
-    p = STATIC_DIR / "blind_eval.html"
-    if not p.exists():
-        return HTMLResponse("<h1>Blind evaluation page missing</h1>", status_code=404)
-    return HTMLResponse(p.read_text(encoding="utf-8"), headers={"Cache-Control": "no-store"})
+dev_app.add_api_route("/eval", dev_blind_eval_page, methods=["GET"], response_class=HTMLResponse)
+dev_app.add_api_route("/api/eval/suites", dev_blind_eval_suites, methods=["GET"])
+dev_app.add_api_route("/api/eval/media/{rel_path:path}", dev_blind_eval_media, methods=["GET", "HEAD"])
+dev_app.add_api_route("/api/eval/submit", dev_blind_eval_submit, methods=["POST"])
 
 
 @dev_app.get("/static/media_player.js")
 def dev_media_player_js() -> FileResponse:
     return FileResponse(STATIC_DIR / "media_player.js", media_type="application/javascript", headers={"Cache-Control": "no-store"})
-
-
-@dev_app.get("/api/eval/suites")
-def dev_blind_eval_suites() -> JSONResponse:
-    mp = EVAL_SUITES_DIR / "manifest.json"
-    if mp.exists():
-        try:
-            return JSONResponse(json.loads(mp.read_text(encoding="utf-8")))
-        except Exception:
-            pass
-    return JSONResponse({"suites": []})
-
-
-@dev_app.api_route("/api/eval/media/{rel_path:path}", methods=["GET", "HEAD"])
-def dev_blind_eval_media(rel_path: str) -> Response:
-    target = (EVAL_SUITES_DIR / rel_path).resolve()
-    root = EVAL_SUITES_DIR.resolve()
-    if not str(target).startswith(str(root)) or not target.is_file():
-        return JSONResponse({"error": "Not found"}, status_code=404)
-    return FileResponse(target)
 
 
 @dev_app.get("/api/presets")
@@ -1148,17 +1165,6 @@ async def dev_get_presets() -> JSONResponse:
 @dev_app.post("/api/presets")
 async def dev_save_presets(request: Request) -> JSONResponse:
     return await proxy_save_presets(request)
-
-
-@dev_app.post("/api/eval/submit")
-async def dev_blind_eval_submit(request: Request) -> JSONResponse:
-    payload = await request.json()
-    EVAL_SUITES_DIR.mkdir(parents=True, exist_ok=True)
-    rp = EVAL_SUITES_DIR / "results.json"
-    hist = json.loads(rp.read_text(encoding="utf-8")) if rp.exists() else []
-    hist.append({"ts": time.time(), **payload})
-    rp.write_text(json.dumps(hist, indent=2), encoding="utf-8")
-    return JSONResponse({"ok": True, "saved": len(hist)})
 
 
 def main() -> None:

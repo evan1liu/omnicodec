@@ -53,9 +53,12 @@ export default {
       });
     }
 
-    // Never expose dev dashboard or private blind eval on public Cloudflare Edge
-    if (url.pathname === "/dashboard.html" || url.pathname === "/dashboard" || url.pathname === "/blind_eval.html" || url.pathname === "/eval") {
+    // Never expose private dev dashboard on public Cloudflare Edge; serve public /eval cleanly
+    if (url.pathname === "/dashboard.html" || url.pathname === "/dashboard") {
       return new Response("Not Found", { status: 404 });
+    }
+    if (url.pathname === "/eval") {
+      return env.ASSETS.fetch(new Request(new URL("/blind_eval.html", url.origin), request));
     }
 
     // Serve /static/{studio.css,media_player.js} from ASSETS root directory

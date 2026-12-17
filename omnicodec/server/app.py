@@ -17,13 +17,14 @@ import os
 import tempfile
 import time
 import urllib.parse
+import urllib.request
 import uuid
 from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response, StreamingResponse
 from PIL import Image, ImageOps
 from starlette.concurrency import run_in_threadpool
 
@@ -243,6 +244,71 @@ def static_asset(name: str) -> Response:
     p = STATIC_DIR / Path(name).name
     if not p.is_file() or p.suffix not in {".js", ".css"}: raise HTTPException(status_code=404, detail="Not found")
     return Response(p.read_text(encoding="utf-8"), media_type="application/javascript" if p.suffix == ".js" else "text/css", headers={"Cache-Control": "no-store"})
+
+
+EVAL_SUITES_DIR = Path(os.environ.get("OMNI_EVAL_SUITES_DIR", str(Path(__file__).resolve().parents[2] / "eval_blind_suites")))
+EVAL_PUBLIC_BASE_URL = os.environ.get("OMNI_EVAL_PUBLIC_BASE_URL", "https://huggingface.co/datasets/evan1liu/omnicodec-eval-public/resolve/main").rstrip("/")
+_EVAL_MANIFEST_CACHE: tuple[float, dict[str, Any]] | None = None
+
+
+@app.get("/eval", response_class=HTMLResponse)
+def public_blind_eval_page() -> HTMLResponse:
+    p = STATIC_DIR / "blind_eval.html"
+    if not p.is_file():
+        raise HTTPException(status_code=404, detail="Blind evaluation page missing")
+    return HTMLResponse(p.read_text(encoding="utf-8"), headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/eval/suites")
+def public_blind_eval_suites() -> JSONResponse:
+    global _EVAL_MANIFEST_CACHE
+    mp = EVAL_SUITES_DIR / "manifest.json"
+    if mp.is_file():
+        try:
+            return JSONResponse(json.loads(mp.read_text(encoding="utf-8")))
+        except Exception:
+            pass
+    now = time.time()
+    if _EVAL_MANIFEST_CACHE is not None and (now - _EVAL_MANIFEST_CACHE[0]) < 300.0:
+        return JSONResponse(_EVAL_MANIFEST_CACHE[1])
+    if EVAL_PUBLIC_BASE_URL:
+        try:
+            req = urllib.request.Request(f"{EVAL_PUBLIC_BASE_URL}/manifest.json", headers={"User-Agent": "OmniCodecStudio/1.0"})
+            with urllib.request.urlopen(req, timeout=8) as r:
+                data = json.loads(r.read().decode("utf-8"))
+            _EVAL_MANIFEST_CACHE = (now, data)
+            return JSONResponse(data)
+        except Exception:
+            pass
+    return JSONResponse({"suites": []})
+
+
+@app.api_route("/api/eval/media/{rel_path:path}", methods=["GET", "HEAD"])
+def public_blind_eval_media(rel_path: str) -> Response:
+    clean = Path(rel_path.lstrip("/"))
+    if ".." in clean.parts:
+        return JSONResponse({"error": "Invalid path"}, status_code=400)
+    target = (EVAL_SUITES_DIR / clean).resolve()
+    root = EVAL_SUITES_DIR.resolve()
+    if str(target).startswith(str(root)) and target.is_file():
+        return FileResponse(target)
+    if EVAL_PUBLIC_BASE_URL:
+        return RedirectResponse(f"{EVAL_PUBLIC_BASE_URL}/{clean.as_posix()}", status_code=307)
+    return JSONResponse({"error": "Not found"}, status_code=404)
+
+
+@app.post("/api/eval/submit")
+async def public_blind_eval_submit(request: Request) -> JSONResponse:
+    payload = await request.json()
+    try:
+        EVAL_SUITES_DIR.mkdir(parents=True, exist_ok=True)
+        rp = EVAL_SUITES_DIR / "results.json"
+        hist = json.loads(rp.read_text(encoding="utf-8")) if rp.exists() else []
+        hist.append({"ts": time.time(), **payload})
+        rp.write_text(json.dumps(hist, indent=2), encoding="utf-8")
+        return JSONResponse({"ok": True, "saved": len(hist)})
+    except Exception:
+        return JSONResponse({"ok": True, "saved": 0})
 
 @app.get("/api/health")
 async def health() -> dict[str, Any]:

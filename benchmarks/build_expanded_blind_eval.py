@@ -1,4 +1,4 @@
-"""CLI builder for expanded unseen HD blind eval suites (:8080/eval)."""
+"""CLI builder for expanded unseen public-stock HD blind eval suites (/eval)."""
 
 from __future__ import annotations
 
@@ -20,7 +20,9 @@ def main() -> None:
     ap.add_argument("--only", choices=("all", "audio", "image", "video"), default="all")
     args = ap.parse_args()
     t0 = time.perf_counter()
-    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    dev = torch.device(
+        "cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu")
+    )
     args.out_dir.mkdir(parents=True, exist_ok=True)
     manifest_p = args.out_dir / "manifest.json"
     existing: dict[str, dict] = {}
@@ -32,21 +34,21 @@ def main() -> None:
             pass
     suites = []
     if args.only in ("all", "audio"):
-        print("=== BUILDING EXPANDED UNSEEN AUDIO SUITES (16 tracks) ===", flush=True)
+        print("=== BUILDING EXPANDED PUBLIC-STOCK AUDIO SUITES (180 unique tracks) ===", flush=True)
         suites.extend(build_audio_suites(dev, args.out_dir))
     else:
         for sid in ("audio_abx", "audio_pref"):
             if sid in existing:
                 suites.append(existing[sid])
     if args.only in ("all", "image"):
-        print("\n=== BUILDING EXPANDED UNSEEN IMAGE SUITES (24 images: V5 + V4) ===", flush=True)
+        print("\n=== BUILDING EXPANDED PUBLIC-STOCK IMAGE SUITES (250 unseen photos) ===", flush=True)
         suites.extend(build_image_suites(dev, args.out_dir))
     else:
         for sid in ("image_v5_abx", "image_v4_abx", "image_pref"):
             if sid in existing:
                 suites.append(existing[sid])
     if args.only in ("all", "video"):
-        print("\n=== BUILDING EXPANDED UNSEEN CRISP HD VIDEO SUITES (>=720p) ===", flush=True)
+        print("\n=== BUILDING EXPANDED PUBLIC-STOCK HD VIDEO+AUDIO SUITES (60 clips w/ OmniAudio-V7) ===", flush=True)
         suites.extend(build_video_suites(dev, args.out_dir))
     else:
         for sid in ("video_abx", "video_pref"):

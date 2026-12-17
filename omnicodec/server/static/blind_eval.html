@@ -36,7 +36,7 @@
   .mask{position:absolute;inset:0;background:#161922;z-index:4;display:none;align-items:center;justify-content:center;color:rgba(201,208,223,.55);font-size:12px;letter-spacing:.01em;user-select:none}
   .mask.on{display:flex}
   .topr{display:flex;align-items:center;gap:8px}
-  .sbtn{background:#1b1f2b;color:var(--mut);border:1px solid var(--line);border-radius:8px;padding:5px 10px;font-size:12px;cursor:pointer}
+  .sbtn{background:#1b1f2b;color:var(--mut);border:1px solid var(--line);border-radius:8px;padding:5px 10px;font-size:12px;cursor:pointer;text-decoration:none;display:inline-flex;align-items:center;gap:5px}
   .sbtn:hover{color:var(--txt);border-color:var(--acc)}
   .zrow{display:flex;justify-content:center;gap:6px;margin-bottom:16px}
   .zrow button{background:#1b1f2b;color:var(--mut);border:1px solid var(--line);border-radius:8px;padding:5px 11px;font-size:13px;cursor:pointer}
@@ -53,6 +53,7 @@
 <body>
 <div class="wrap">
   <div class="top">
+    <a class="sbtn" href="/" id="studioBack">&larr; .omni Studio</a>
     <div class="tabs" id="modBar"></div>
     <div class="tabs" id="modeBar">
       <button type="button" data-m="turing" class="on">Real or Compressed?</button>
@@ -138,6 +139,9 @@
     const wasP = VP.playing || vidResume;
     if (vidTimer) { clearTimeout(vidTimer); vidTimer = null; }
     vidResume = wasP; if (VP.playing) vpPause();
+    // Unlock newly selected video audio inside the click gesture so Safari plays sound cleanly after the 5s pause
+    const nxt = VP.els[i];
+    if (nxt && !nxt.dataset.primed) { nxt.dataset.primed = '1'; nxt.muted = true; try { const p = nxt.play(); if (p && p.then) p.then(() => nxt.pause()).catch(() => {}); } catch {} }
     segPick($('vSeg'), $('vSeg').querySelector(`[data-i="${i}"]`));
     $('vidMask').classList.add('on');
     vpSetActive(i);
@@ -261,12 +265,12 @@
     if (t.mode === 'turing') {
       $('trialPrompt').textContent = t.modality === 'image'
         ? 'Zoom in if you want. Is this untouched Original or compressed?'
-        : (t.modality === 'video' ? 'Watch closely. Is this untouched Original or compressed?' : 'Listen closely. Is this untouched Original or compressed?');
+        : (t.modality === 'video' ? 'Watch and listen closely. Is this untouched Original or compressed?' : 'Listen closely. Is this untouched Original or compressed?');
       $('voteBar').innerHTML = `<button type="button" data-v="orig">Original</button><button type="button" data-v="omni">Compressed (.omni)</button>`;
     } else {
       $('trialPrompt').textContent = t.modality === 'image'
         ? 'One is Original, one is .omni. Zoom in — which looks better?'
-        : (t.modality === 'video' ? 'One is Original, one is .omni. Which looks cleaner?' : 'One is Original, one is .omni. Which sounds cleaner?');
+        : (t.modality === 'video' ? 'One is Original, one is .omni. Which looks and sounds better?' : 'One is Original, one is .omni. Which sounds cleaner?');
       $('voteBar').innerHTML = `<button type="button" data-v="A">A is better</button><button type="button" data-v="B">B is better</button>`;
     }
     $('voteBar').querySelectorAll('button').forEach(b => b.onclick = () => recordVote(b.dataset.v));

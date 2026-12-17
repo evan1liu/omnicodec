@@ -77,6 +77,26 @@ def test_blind_eval_option_a_modes_and_persistent_shuffle() -> None:
     assert "id=\"audMask\"" in html and "id=\"vidMask\"" in html and "id=\"imgMask\"" in html
     assert "onAudSwitch: switchAud" in html and "onVidSwitch: switchVid" in html
     assert "[[1, 'Fit'], [2, '2×'], [4, '4×']]" in html
+    assert "id=\"studioBack\"" in html
+    assert "Watch and listen closely." in html
     assert "onAudSwitch = null" in js
     assert "onAudSwitch ? onAudSwitch(i) : apSetActive(i)" in js
+    studio_html = (lgp.STATIC_DIR / "index.html").read_text(encoding="utf-8")
+    assert 'href="/eval"' in studio_html
+    assert TestClient(lgp.app).get("/eval").status_code == 200
+    assert TestClient(lgp.app).get("/api/eval/suites").status_code == 200
+
+
+def test_blind_eval_video_muxes_and_extracts_stereo_audio(tmp_path) -> None:
+    import numpy as np
+    from benchmarks.blind_eval_video import _extract_audio_48k_stereo, _write_mp4
+
+    frames = [np.full((64, 64, 3), 120, dtype=np.uint8) for _ in range(24)]
+    t = np.linspace(0, 1.0, 48000, endpoint=False, dtype=np.float32)
+    tone = np.stack([0.25 * np.sin(2 * np.pi * 440.0 * t), 0.25 * np.sin(2 * np.pi * 660.0 * t)], axis=0)
+    mp = tmp_path / "av_test.mp4"
+    _write_mp4(frames, 24.0, mp, audio_48k=tone)
+    ext = _extract_audio_48k_stereo(mp, 0.0, 0.9, min_rms=0.05)
+    assert ext is not None and ext.shape[0] == 2 and ext.shape[1] >= 40000
+
 

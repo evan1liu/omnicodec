@@ -3,35 +3,42 @@
 from __future__ import annotations
 
 import io
+import math
+import os
 import subprocess
 from pathlib import Path
 from typing import Any
 
+import cv2
 import numpy as np
 import soundfile as sf
 import torch
-import torchaudio
 from PIL import Image
+from scipy.signal import resample_poly
+
+
+def resolve_models_dir() -> Path:
+    env_p = os.environ.get("OMNI_MODELS_DIR")
+    if env_p and Path(env_p).exists():
+        return Path(env_p)
+    for cand in (Path("/content/omnicodec/models"), Path(__file__).resolve().parents[1] / "models"):
+        if cand.exists():
+            return cand
+    return Path("models")
+
+
+def resample_stereo_48k(wav_tc: np.ndarray, sr: int) -> np.ndarray:
+    w = wav_tc[:, None] if wav_tc.ndim == 1 else wav_tc
+    w = np.repeat(w, 2, axis=1) if w.shape[1] == 1 else w[:, :2]
+    if sr == 48000:
+        return np.ascontiguousarray(w.T, dtype=np.float32)
+    g = math.gcd(int(sr), 48000)
+    return np.ascontiguousarray(resample_poly(w.astype(np.float32), 48000 // g, int(sr) // g, axis=0).T, dtype=np.float32)
 
 
 def psnr_u8(a: np.ndarray, b: np.ndarray) -> float:
     mse = float(np.mean((a.astype(np.float32) - b.astype(np.float32)) ** 2))
     return 99.0 if mse < 1e-9 else float(10.0 * np.log10((255.0 * 255.0) / mse))
-
-
-def _match_webp(orig: Image.Image, target_bytes: int) -> tuple[Image.Image, int]:
-    lo, hi, best_b = 1, 95, b""
-    while lo <= hi:
-        mid = (lo + hi) // 2
-        buf = io.BytesIO()
-        orig.save(buf, format="WEBP", quality=mid, method=4)
-        b = buf.getvalue()
-        best_b = b
-        if len(b) < target_bytes:
-            lo = mid + 1
-        else:
-            hi = mid - 1
-    return Image.open(io.BytesIO(best_b)).convert("RGB"), len(best_b)
 
 
 def _encode_opus_wav(orig_wav: Path, out_wav: Path, n_samples: int, kbps: int = 96) -> None:
@@ -48,42 +55,46 @@ def build_audio_suites(dev: torch.device, out_dir: Path) -> list[dict[str, Any]]
     from datasets import Audio, load_dataset
     from omnicodec.neural.audio_v7_codec import OmniAudioV7Codec
 
+    models_dir = resolve_models_dir()
     adir = out_dir / "audio"
     adir.mkdir(parents=True, exist_ok=True)
     codec = OmniAudioV7Codec(
         device=dev,
-        prior_ckpt=Path("/content/omnicodec/models/omni_audio_v7_prior.pt"),
-        flow_ckpt=Path("/content/omnicodec/models/omni_audio_v7_flow.pt"),
+        prior_ckpt=models_dir / "omni_audio_v7_prior.pt",
+        flow_ckpt=models_dir / "omni_audio_v7_flow.pt",
     )
+    want_voice = int(os.environ.get("OMNI_EVAL_AUDIO_VOICE", "60"))
+    want_music = int(os.environ.get("OMNI_EVAL_AUDIO_MUSIC", "120"))
     clips: list[tuple[str, str, np.ndarray]] = []
     seen_spk: set[str] = set()
-    ds_sp = load_dataset("openslr/librispeech_asr", "clean", split="test", streaming=True).cast_column("audio", Audio(decode=False))
-    for row in ds_sp:
-        if len(clips) >= 30:
+    for split_name in ("test", "validation"):
+        if len(clips) >= want_voice:
             break
-        spk = str(row.get("speaker_id", ""))
-        if spk and spk in seen_spk:
-            continue
-        w, sr = sf.read(io.BytesIO(row["audio"]["bytes"]), always_2d=True, dtype="float32")
-        if w.shape[0] / sr < 6.0:
-            continue
-        if spk:
-            seen_spk.add(spk)
-        if w.shape[1] == 1:
-            w = np.repeat(w, 2, axis=1)
-        w48 = torchaudio.functional.resample(torch.from_numpy(w.T), sr, 48000).numpy()[:, : 48000 * 8]
-        clips.append((f"voice_{len(clips)+1:02d}", f"Clean Voice · #{len(clips)+1:02d}", w48))
+        ds_sp = load_dataset("openslr/librispeech_asr", "clean", split=split_name, streaming=True).cast_column("audio", Audio(decode=False))
+        for row in ds_sp:
+            if len(clips) >= want_voice:
+                break
+            spk = str(row.get("speaker_id", ""))
+            if spk and spk in seen_spk:
+                continue
+            w, sr = sf.read(io.BytesIO(row["audio"]["bytes"]), always_2d=True, dtype="float32")
+            if w.shape[0] / sr < 6.0:
+                continue
+            if spk:
+                seen_spk.add(spk)
+            w48 = resample_stereo_48k(w, sr)[:, : 48000 * 8]
+            clips.append((f"voice_{len(clips)+1:03d}", f"Clean Voice · #{len(clips)+1:02d}", w48))
 
     ds_mu = load_dataset(
         "amaai-lab/JamendoMaxCaps",
-        data_files=[f"data/train-{s:05d}-of-02272.parquet" for s in (2266, 2267, 2268, 2269, 2270, 2271)],
+        data_files=[f"data/train-{s:05d}-of-02272.parquet" for s in range(2254, 2272)],
         split="train",
         streaming=True,
     ).cast_column("audio", Audio(decode=False))
     m_idx = 0
     seen_tracks: set[str] = set()
     for row in ds_mu:
-        if m_idx >= 70:
+        if m_idx >= want_music:
             break
         raw_b = row["audio"].get("bytes")
         if not raw_b:
@@ -97,7 +108,7 @@ def build_audio_suites(dev: torch.device, out_dir: Path) -> list[dict[str, Any]]
             continue
         if w.shape[1] < 2 or w.shape[0] / sr < 12.0:
             continue
-        w48 = torchaudio.functional.resample(torch.from_numpy(w[:, :2].T), sr, 48000).numpy()
+        w48 = resample_stereo_48k(w, sr)
         mid = max(0, w48.shape[1] // 3)
         seg = w48[:, mid : mid + 48000 * 8]
         if seg.shape[1] < 48000 * 8 or float(np.sqrt(np.mean(seg**2))) < 0.03:
@@ -105,7 +116,7 @@ def build_audio_suites(dev: torch.device, out_dir: Path) -> list[dict[str, Any]]
         if tkey:
             seen_tracks.add(tkey)
         m_idx += 1
-        clips.append((f"music_{m_idx:02d}", f"Stereo Music · #{m_idx:02d}", seg))
+        clips.append((f"music_{m_idx:03d}", f"Stereo Music · #{m_idx:02d}", seg))
 
     abx_items, pref_items = [], []
     for cid, label, ref in clips:
@@ -137,37 +148,44 @@ def build_image_suites(dev: torch.device, out_dir: Path) -> list[dict[str, Any]]
     ensure_pulse_importable()
     from codec.checkpoint import load_model
 
+    models_dir = resolve_models_dir()
+    cache_dir = Path(os.environ.get("OMNI_PHOTO_CACHE_DIR", "/content/omnicodec/train_cache_photo"))
     idir = out_dir / "images"
     idir.mkdir(parents=True, exist_ok=True)
-    e2e_bundle = Path("/content/omnicodec/models/omni_image_v5_pulse")
+    e2e_bundle = models_dir / "omni_image_v5_pulse"
     if (e2e_bundle / "model.pt").exists() and (e2e_bundle / "entropy_control_int.pt").exists():
         v5 = OmniImageV5PulseROI(load_model(e2e_bundle, device=dev, entropy=True), refiner=None).to(dev).eval()
         flag_txt = (e2e_bundle / "e2e_human.flag").read_text() if (e2e_bundle / "e2e_human.flag").exists() else ""
         v5_name = "OmniImage-V5.4 E2E" if "v54" in flag_txt.lower() else "OmniImage-V5.3 E2E"
     else:
-        ck = torch.load("/content/omnicodec/models/omni_image_v5_refiner.pt", map_location="cpu", weights_only=False)
+        ck = torch.load(models_dir / "omni_image_v5_refiner.pt", map_location="cpu", weights_only=False)
         refiner = OmniImageRefinerV5(**ck.get("cfg", {"base_ch": 64})).to(dev).eval()
         refiner.load_state_dict(ck["state_dict"])
         v5 = OmniImageV5PulseROI(load_model(Path("/workspace/hf_models/pulse_repo/pulse-l-perceptual"), device=dev, entropy=True), refiner=refiner).to(dev).eval()
         v5_name = "OmniImage-V5"
 
+    want_div2k = int(os.environ.get("OMNI_EVAL_IMG_DIV2K", "100"))
+    want_kodak = int(os.environ.get("OMNI_EVAL_IMG_KODAK", "24"))
+    want_coco = int(os.environ.get("OMNI_EVAL_IMG_COCO", "126"))
     src_list: list[tuple[str, str, Path]] = []
-    for i, p in enumerate(sorted(Path("/content/omnicodec/train_cache_photo/DIV2K_valid_HR").glob("*.png"))[:80], 1):
-        src_list.append((f"div2k_{i:03d}", f"2K Photo · #{i:02d}", p))
-    for i, p in enumerate(sorted(Path("/content/omnicodec/train_cache_photo/kodak24").glob("kodim*.png"))[:24], 1):
+    for i, p in enumerate(sorted((cache_dir / "DIV2K_valid_HR").glob("*.png"))[:want_div2k], 1):
+        src_list.append((f"div2k_{i:03d}", f"2K Photo · #{i:03d}", p))
+    for i, p in enumerate(sorted((cache_dir / "kodak24").glob("kodim*.png"))[:want_kodak], 1):
         src_list.append((f"kodak_{i:02d}", f"Film Photo · #{i:02d}", p))
     coco_added = 0
-    for p in sorted(Path("/content/omnicodec/train_cache_photo/val2017").glob("*.jpg"))[50:]:
-        if coco_added >= 46:
+    for p in sorted((cache_dir / "val2017").glob("*.jpg"))[50:]:
+        if coco_added >= want_coco:
             break
         try:
             with Image.open(p) as probe_im:
                 if min(probe_im.size) < 420:
                     continue
+                if float(cv2.Laplacian(cv2.cvtColor(np.asarray(probe_im.convert("RGB"), dtype=np.uint8), cv2.COLOR_RGB2GRAY), cv2.CV_64F).var()) < 150.0:
+                    continue
         except Exception:
             continue
         coco_added += 1
-        src_list.append((f"scene_{coco_added:02d}", f"Real Scene · #{coco_added:02d}", p))
+        src_list.append((f"scene_{coco_added:03d}", f"Real Scene · #{coco_added:03d}", p))
 
     v5_abx, pref_items = [], []
     from omnicodec.codecs.image_photo import _quality_to_pulse_qp
