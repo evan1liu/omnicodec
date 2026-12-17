@@ -25,6 +25,8 @@
   .vbox{position:relative;width:100%;aspect-ratio:16/9;background:#000;border-radius:10px;overflow:hidden;margin-bottom:12px}
   .vbox video{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#000;z-index:0;opacity:1;transform:translateZ(0);pointer-events:none}
   .vbox video.on{z-index:2}
+  .vbox .vmask{position:absolute;inset:0;background:#161922;z-index:4;display:none}
+  .vbox .vmask.on{display:block}
   .vscrub{flex:1;height:8px;background:#262b3b;border-radius:99px;position:relative;cursor:pointer;touch-action:none}
   .vfill{height:100%;width:0;background:var(--acc);border-radius:99px}
   .vthumb{position:absolute;top:50%;width:12px;height:12px;border-radius:999px;background:#fff;transform:translate(-50%,-50%)}
@@ -71,7 +73,7 @@
 
     <div id="vidView" class="hidden">
       <div class="seg" id="vSeg"></div><span id="vSingle" class="hidden"></span>
-      <div class="vbox" id="vBox"></div>
+      <div class="vbox" id="vBox"><div class="vmask" id="vidMask"></div></div>
       <div class="player">
         <div class="prow" style="margin:0">
           <button type="button" class="pbtn" id="vPlay">&#9654;</button>
@@ -105,18 +107,77 @@
   const fmtT = s => !isFinite(s) || s < 0 ? '0:00' : `${Math.floor(s/60)}:${String(Math.floor(s%60)).padStart(2,'0')}`;
   const segPick = (seg, btn) => { if (!seg) return; seg.querySelectorAll('button').forEach(b => b.classList.toggle('on', b === btn)); };
   const withSlot = (url, slot) => url + (url.includes('?') ? '&' : '?') + 'slot=' + encodeURIComponent(slot);
+  const IMG_MASK_MS = 1500, VID_MASK_MS = 1500;
+  let vidMaskTimer = null, vidMaskWasPlaying = false, vidTargetIdx = 0;
+  function clearVidMask() {
+    if (vidMaskTimer) { clearTimeout(vidMaskTimer); vidMaskTimer = null; }
+    vidMaskWasPlaying = false;
+    const vm = $('vidMask'); if (vm) vm.classList.remove('on');
+  }
+  function switchVid(i) {
+    if (!VP.els[i]) return;
+    if (!vidMaskTimer && i === VP.active) return;
+    const wasPlaying = VP.playing || vidMaskWasPlaying;
+    if (vidMaskTimer) { clearTimeout(vidMaskTimer); vidMaskTimer = null; }
+    vidMaskWasPlaying = wasPlaying;
+    vidTargetIdx = i;
+    if (VP.playing) vpPause();
+    segPick($('vSeg'), $('vSeg').querySelector(`[data-i="${i}"]`));
+    const vm = $('vidMask'); if (vm) vm.classList.add('on');
+    vpSetActive(i);
+    vidMaskTimer = setTimeout(() => {
+      vidMaskTimer = null;
+      const resume = vidMaskWasPlaying;
+      vidMaskWasPlaying = false;
+      if (vm) vm.classList.remove('on');
+      if (resume) vpPlay();
+    }, VID_MASK_MS);
+  }
   const _dummy = {};
   const $vid = id => (id[0] === 'v' ? $(id) : (_dummy[id] || (_dummy[id] = document.createElement(id === 'wave' ? 'canvas' : 'div'))));
   const { VP, vpLoad, vpUnload, vpPlay, vpPause, vpSetActive } =
-    window.createOmniMediaPlayers({ $: $vid, esc, fmtB: () => '', fmtT, segPick, ICON_PLAY: '&#9654;', ICON_PAUSE: '&#10074;&#10074;', eagerCount: 3, loopOnEnd: true });
+    window.createOmniMediaPlayers({ $: $vid, esc, fmtB: () => '', fmtT, segPick, ICON_PLAY: '&#9654;', ICON_PAUSE: '&#10074;&#10074;', eagerCount: 3, loopOnEnd: true, onVidSwitch: switchVid });
 
   /* ===== 0-Sample-Drift Single-Clock Web Audio Engine (Pure-JS PCM WAV -> GainNode DSP) =====
      One single AudioContext drives A, B, and Mystery on the exact same CoreAudio sample clock:
-     0.000 ms drift, zero pauses, zero backwards jumps, zero Bluetooth A2DP stream flushes! */
-  let ctx = null, rawCache = {}, bufCache = {}, peaksCache = {}, trialUrls = {}, trialBufs = {};
+     0.000 ms drift, zero pauses, zero backwards jumps, zero Bluetooth A2DP stream flushes!
+     Safari-safe HAL recovery: always bind/unlock inside a trusted click gesture, close stale
+     AudioContexts across tab/video/device transitions, and kickstart the CoreAudio DAC cleanly. */
+  let ctx = null, ctxStale = true, rawCache = {}, bufCache = {}, peaksCache = {}, trialUrls = {}, trialBufs = {};
   let nodes = {}, gains = {}, playing = false, activeKey = 'A', offset = 0, startCtxTime = 0, loopDur = 0;
   let rafId = 0, trialSeq = 0, playGen = 0, rawReady = false, loadP = null, scrubT = null, peaks = null;
   const wave = $('wave');
+  try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch {}
+  if (navigator.mediaDevices && navigator.mediaDevices.addEventListener) {
+    navigator.mediaDevices.addEventListener('devicechange', () => { ctxStale = true; });
+  }
+  document.addEventListener('visibilitychange', () => { if (!document.hidden && !playing) ctxStale = true; });
+  function resetAudioCtx() {
+    stopAudNodes();
+    if (ctx) { try { ctx.close(); } catch {} ctx = null; }
+    bufCache = {}; trialBufs = {}; ctxStale = true;
+  }
+  function ensureLiveCtx() {
+    if (ctx && (ctxStale || ctx.state === 'closed' || ctx.state === 'interrupted')) {
+      try { ctx.close(); } catch {}
+      ctx = null; bufCache = {}; trialBufs = {};
+    }
+    if (!ctx) {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      ctx = new AC();
+      ctx.onstatechange = () => { if (ctx && (ctx.state === 'interrupted' || ctx.state === 'closed')) ctxStale = true; };
+      bufCache = {}; trialBufs = {};
+    }
+    ctxStale = false;
+    if (ctx.state !== 'running') { try { ctx.resume().catch(() => {}); } catch {} }
+    // Safari WebKit CoreAudio DAC kickstart: 1-frame silent buffer synchronously inside user gesture
+    try {
+      const kbuf = ctx.createBuffer(1, 1, ctx.sampleRate || 48000);
+      const ksrc = ctx.createBufferSource();
+      ksrc.buffer = kbuf; ksrc.connect(ctx.destination); ksrc.start(0);
+    } catch {}
+    return ctx;
+  }
 
   function parseWavHeader(ab) {
     const dv = new DataView(ab);
@@ -228,42 +289,54 @@
   }
   function startAud(atSec) {
     const mySeq = trialSeq, myGen = ++playGen;
-    if (!ctx) ctx = new (window.AudioContext || window.webkitAudioContext)();
-    const resP = ctx.state !== 'running' ? ctx.resume().catch(() => {}) : null;
+    const c = ensureLiveCtx();
     const go = () => {
-      if (mySeq !== trialSeq || myGen !== playGen) return;
+      if (mySeq !== trialSeq || myGen !== playGen || !ctx) return;
+      if (ctx.state !== 'running') { try { ctx.resume().catch(() => {}); } catch {} }
       ensureBuffers(ctx);
       if (!Object.keys(trialBufs).length || !loopDur) return;
       stopAudNodes();
-      const t0 = ctx.currentTime + 0.006, off = ((atSec % loopDur) + loopDur) % loopDur;
+      const t0 = ctx.currentTime + 0.008, off = ((atSec % loopDur) + loopDur) % loopDur;
       Object.entries(trialBufs).forEach(([k, buf]) => {
         const src = ctx.createBufferSource();
         src.buffer = buf; src.loop = true; src.loopStart = 0; src.loopEnd = loopDur;
-        const g = ctx.createGain(); g.gain.setValueAtTime(k === activeKey ? 1 : 0, t0);
+        const g = ctx.createGain();
+        const v = k === activeKey ? 1 : 0;
+        g.gain.value = v;
+        g.gain.setValueAtTime(v, t0);
         src.connect(g); g.connect(ctx.destination); src.start(t0, off);
         nodes[k] = src; gains[k] = g;
       });
       offset = off; startCtxTime = t0 - off; playing = true;
       $('aPlay').innerHTML = '&#10074;&#10074;'; drawWave();
     };
-    if (rawReady && !resP) go(); else Promise.all([loadP, resP].filter(Boolean)).then(go);
+    if (rawReady) {
+      // Start synchronously inside the trusted click gesture so macOS Safari binds hardware audio!
+      go();
+    } else {
+      Promise.resolve(loadP).then(() => {
+        if (mySeq !== trialSeq || myGen !== playGen) return;
+        const r = c.state !== 'running' ? c.resume().catch(() => {}) : Promise.resolve();
+        r.then(go);
+      });
+    }
   }
   function switchAud(k) {
     activeKey = k;
     $('aSeg').querySelectorAll('button').forEach(b => b.classList.toggle('on', b.dataset.k === k));
     if (playing && ctx && gains[k]) {
-      if (ctx.state === 'suspended') ctx.resume().catch(() => {});
+      if (ctx.state !== 'running') ctx.resume().catch(() => {});
       const t = ctx.currentTime;
       Object.entries(gains).forEach(([key, g]) => {
+        const v = key === k ? 1 : 0;
         if (g.gain.cancelAndHoldAtTime) g.gain.cancelAndHoldAtTime(t);
         else { g.gain.cancelScheduledValues(t); g.gain.setValueAtTime(g.gain.value, t); }
-        g.gain.linearRampToValueAtTime(key === k ? 1 : 0, t + 0.003);
+        g.gain.linearRampToValueAtTime(v, t + 0.003);
       });
     }
   }
 
-  $('aPlay').addEventListener('pointerdown', e => { if (!e.button) { e.preventDefault(); playing ? stopAud() : startAud(offset); } });
-  $('aPlay').addEventListener('click', e => { if (!e.detail) playing ? stopAud() : startAud(offset); });
+  $('aPlay').addEventListener('click', () => { playing ? stopAud() : startAud(offset); });
   const wPos = e => { const r = wave.getBoundingClientRect(); return Math.max(0, Math.min(loopDur, (e.clientX - r.left) / Math.max(1, r.width) * loopDur)); };
   wave.addEventListener('pointerdown', e => { if (!loopDur) return; wave.setPointerCapture(e.pointerId); scrubT = wPos(e); drawWave(); });
   wave.addEventListener('pointermove', e => { if (scrubT == null) return; scrubT = wPos(e); drawWave(); });
@@ -271,7 +344,6 @@
   new ResizeObserver(() => drawWave()).observe(wave);
 
   let suites = [], curSuite = null, trials = [], idx = 0, zoom = 1, panX = 0, panY = 0, imgKey = 'A', maskTimer = null, imgDrag = null;
-  const IMG_MASK_MS = 1500;
   function binomP(k, n) {
     const comb = (n, r) => { let c = 1; for (let i = 0; i < r; i++) c = c * (n - i) / (i + 1); return c; };
     let p = 0; for (let i = k; i <= n; i++) p += comb(n, i) * Math.pow(0.5, n); return p;
@@ -340,8 +412,9 @@
   }
 
   function showTrial() {
-    stopAud(true); vpUnload();
+    stopAud(true); clearVidMask(); vpUnload();
     const t = trials[idx];
+    if (t.modality !== 'audio') resetAudioCtx();
     $('progPill').textContent = `${idx + 1} / ${trials.length}`;
     $('trialTitle').textContent = t.label;
     $('trialPrompt').textContent = t.mode === 'abx' ? 'Mystery matches either A or B. Which one?' : 'Which option is closer to Original?';
@@ -366,6 +439,7 @@
       });
       loadAudTrial(t.urls);
     } else if (t.modality === 'video') {
+      vidTargetIdx = 0;
       vpLoad(keys.map(k => ({ label: labels[k], url: withSlot(t.urls[k], k) })));
     } else {
       zoom = 1; panX = 0; panY = 0;
@@ -379,7 +453,7 @@
   }
 
   async function recordVote(choice) {
-    stopAud(true); vpUnload(); trials[idx].choice = choice; idx++;
+    stopAud(true); clearVidMask(); vpUnload(); trials[idx].choice = choice; idx++;
     if (idx < trials.length) return showTrial();
     $('trialCard').classList.add('hidden'); $('resCard').classList.remove('hidden');
     let wins = 0, dec = 0;
@@ -410,11 +484,11 @@
     if (e.key === '1' || e.key === '2' || e.key === '3') {
       const i = Number(e.key) - 1;
       if (t.modality === 'audio') switchAud(keys[i]);
-      else if (t.modality === 'video') vpSetActive(i);
+      else if (t.modality === 'video') switchVid(i);
       else renderImg(keys[i]);
     } else if (e.key === ' ') {
       if (t.modality === 'audio') { e.preventDefault(); playing ? stopAud() : startAud(offset); }
-      else if (t.modality === 'video') { e.preventDefault(); VP.playing ? vpPause() : vpPlay(); }
+      else if (t.modality === 'video') { e.preventDefault(); if (vidMaskTimer) return; VP.playing ? vpPause() : vpPlay(); }
     }
   });
 

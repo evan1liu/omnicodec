@@ -1,5 +1,5 @@
 /* Zero-cutoff (<4 ms) MediaElement + GainNode Audio & GPU-composited Video A/B player for .omni Studio */
-window.createOmniMediaPlayers = function createOmniMediaPlayers({ $, esc, fmtB, fmtT, segPick, ICON_PLAY, ICON_PAUSE, eagerCount = 2, loopOnEnd = false }) {
+window.createOmniMediaPlayers = function createOmniMediaPlayers({ $, esc, fmtB, fmtT, segPick, ICON_PLAY, ICON_PAUSE, eagerCount = 2, loopOnEnd = false, onVidSwitch = null }) {
   const wave = $('wave'), audEls = $('audEls'), vBox = $('vBox');
   const IS_SAFARI = typeof navigator !== 'undefined' && /safari/i.test(navigator.userAgent || '') && !/chrome|chromium|crios|edg|android/i.test(navigator.userAgent || '');
   let sharedCtx = null;
@@ -282,7 +282,7 @@ window.createOmniMediaPlayers = function createOmniMediaPlayers({ $, esc, fmtB, 
     if (next.readyState >= 2) finish();
     else { next.addEventListener('canplay', finish, { once: true }); next.addEventListener('loadeddata', finish, { once: true }); }
   }
-  bindSegInstant($('vSeg'), vpSetActive, i => !!(VP.els[i] && !VP.els[i].dataset.lazy && VP.els[i].readyState >= 2));
+  bindSegInstant($('vSeg'), i => (onVidSwitch ? onVidSwitch(i) : vpSetActive(i)), i => !!(VP.els[i] && !VP.els[i].dataset.lazy && VP.els[i].readyState >= 2));
   $('vPlay').addEventListener('click', () => VP.playing ? vpPause() : vpPlay());
   const vScrub = $('vScrub');
   const scrubT = e => { const r = vScrub.getBoundingClientRect(), m = vMaster(), d = m && isFinite(m.duration) ? m.duration : 0; return Math.max(0, Math.min(d, (e.clientX - r.left) / r.width * d)); };
