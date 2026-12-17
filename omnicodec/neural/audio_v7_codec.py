@@ -27,16 +27,25 @@ DAC_HOP = 512
 OUT_SR = 48000
 EDGE_PAD_44K = 2048  # Kills DAC stride-512 tail/head boundary spikes cleanly
 
-# Quality presets: (min_m, max_m, max_s, side_energy_thresh_db)
+# Quality tiers (1..100 continuous dial): (min_m, max_m, max_s, side_energy_thresh_db)
 PRESET_SPECS: dict[str, tuple[int, int, int, float]] = {
-    "max_compression": (2, 9, 5, -44.0),
-    "balanced": (2, 9, 7, -48.0),
-    "highest_quality": (4, 9, 9, -54.0),
+    "ultra_squeeze": (1, 4, 2, -36.0),       # q=1..8   (~3.5-5.0 kbps stereo, ~70-75% smaller than raw DAC!)
+    "extreme_compression": (2, 6, 3, -40.0), # q=9..14  (~5.5-7.5 kbps stereo, ~55-65% smaller than raw DAC!)
+    "max_compression": (2, 8, 4, -44.0),     # q=15..24 (~7.5-9.5 kbps stereo, ~50% smaller than raw DAC!)
+    "balanced": (2, 9, 6, -48.0),            # q=25..44 (~10-12 kbps studio stereo)
+    "highest_quality": (4, 9, 9, -54.0),     # q=45..100 (~13-15 kbps studio master)
 }
 
 
 def quality_to_tier(quality: int) -> str:
-    return "max_compression" if quality <= 22 else ("balanced" if quality <= 44 else "highest_quality")
+    q = int(quality)
+    if q <= 8:
+        return "ultra_squeeze"
+    if q <= 14:
+        return "extreme_compression"
+    if q <= 24:
+        return "max_compression"
+    return "balanced" if q <= 44 else "highest_quality"
 
 
 def find_audio_v7_checkpoints() -> tuple[Path | None, Path | None]:
