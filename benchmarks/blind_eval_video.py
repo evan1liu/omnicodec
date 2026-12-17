@@ -205,6 +205,25 @@ def _load_keyframe_codec(models_dir: Path, dev: torch.device):
     )
 
 
+def _split_scene_gops(frs: list[np.ndarray]) -> list[list[np.ndarray]]:
+    """Split frame sequence into scene-cut GOPs (matching production omnicodec/codecs/video.py)."""
+    gops: list[list[np.ndarray]] = []
+    cur: list[np.ndarray] = []
+    for fr in frs:
+        if len(cur) >= 9:
+            a_s = fr[::8, ::8].astype(np.float32)
+            b_s = cur[-1][::8, ::8].astype(np.float32)
+            diff = np.abs(a_s - b_s)
+            mad = float(diff.mean())
+            if mad > 35.0 or (mad > 12.0 and float(np.percentile(diff, 98)) > 85.0):
+                gops.append(cur)
+                cur = []
+        cur.append(fr)
+    if cur:
+        gops.append(cur)
+    return gops
+
+
 def build_video_suites(dev: torch.device, out_dir: Path) -> list[dict[str, Any]]:
     from omnicodec.neural.audio_v7_codec import OmniAudioV7Codec
     from omnicodec.neural.video_dcvc_uf import HT_FRAME_DELAY, OmniVideoDCVCUF
@@ -251,19 +270,36 @@ def build_video_suites(dev: torch.device, out_dir: Path) -> list[dict[str, Any]]
             n_real += 1
             cid, label = f"hq_real_{n_real:02d}", f"Real HD · #{n_real:02d} ({tw}×{th})"
 
-        kf_blob, kf_u8 = enc_dec_kf(frs[0])
-        kf_t = torch.from_numpy(kf_u8.astype(np.float32) / 255.0).permute(2, 0, 1).unsqueeze(0).to(dev)
-        dcvc.set_keyframe_rgb(kf_t)
-        tot_b, blobs = len(kf_blob), []
-        with torch.no_grad():
-            for ci in range(n_chunks):
-                ch = [torch.from_numpy(f.astype(np.float32) / 255.0).permute(2, 0, 1).unsqueeze(0).to(dev) for f in frs[1 + ci * HT_FRAME_DELAY : 1 + (ci + 1) * HT_FRAME_DELAY]]
-                b, _ = dcvc.compress_chunk(ch, qp=vid_qp, reset_feature_memory=False)
-                tot_b += len(b)
-                blobs.append(b)
+        tot_b, v0, v5 = 0, [], []
+        gops = _split_scene_gops(frs)
+        for gop in gops:
+            kf_blob, kf_u8 = enc_dec_kf(gop[0])
+            tot_b += len(kf_blob)
+            v0.append(kf_u8)
+            v5.append(kf_u8)
+            rem = gop[1:]
+            if not rem:
+                continue
+            kf_t = torch.from_numpy(kf_u8.astype(np.float32) / 255.0).permute(2, 0, 1).unsqueeze(0).to(dev)
             dcvc.set_keyframe_rgb(kf_t)
-            dec_t = [x.clamp(0, 1) for b in blobs for x in dcvc.decompress_chunk(b, reset_feature_memory=False)]
-            ref_t = refiner.refine_sequence(dec_t, kf_t, qp_norm=float(vid_qp) / 63.0, use_static_lock=True) if refiner is not None else dec_t
+            blobs, valids = [], []
+            with torch.no_grad():
+                for pos in range(0, len(rem), HT_FRAME_DELAY):
+                    sl = rem[pos : pos + HT_FRAME_DELAY]
+                    valids.append(len(sl))
+                    if len(sl) < HT_FRAME_DELAY:
+                        sl = sl + [sl[-1]] * (HT_FRAME_DELAY - len(sl))
+                    ch = [torch.from_numpy(f.astype(np.float32) / 255.0).permute(2, 0, 1).unsqueeze(0).to(dev) for f in sl]
+                    b, _ = dcvc.compress_chunk(ch, qp=vid_qp, reset_feature_memory=False)
+                    tot_b += len(b)
+                    blobs.append(b)
+                dcvc.set_keyframe_rgb(kf_t)
+                dec_t: list[torch.Tensor] = []
+                for b, nv in zip(blobs, valids):
+                    dec_t.extend(x.clamp(0, 1) for x in dcvc.decompress_chunk(b, reset_feature_memory=False)[:nv])
+                ref_t = refiner.refine_sequence(dec_t, kf_t, qp_norm=float(vid_qp) / 63.0, use_static_lock=True) if refiner is not None else dec_t
+            v0.extend((x[0].permute(1, 2, 0).cpu().numpy() * 255.0).round().clip(0, 255).astype(np.uint8) for x in dec_t)
+            v5.extend((x[0].permute(1, 2, 0).cpu().numpy() * 255.0).round().clip(0, 255).astype(np.uint8) for x in ref_t)
 
         aud_blob, aud_meta = aud_codec.encode(orig_aud, sr=48000, quality=16, use_adaptive_ms=True, psycho_jnd=True, use_prior=True, use_flow=True)
         omni_aud, _ = aud_codec.decode(aud_blob, flow_steps=2, force_no_flow=False)
@@ -271,8 +307,6 @@ def build_video_suites(dev: torch.device, out_dir: Path) -> list[dict[str, Any]]
         if dev.type == "cuda":
             torch.cuda.empty_cache()
 
-        v0 = [kf_u8] + [(x[0].permute(1, 2, 0).cpu().numpy() * 255.0).round().clip(0, 255).astype(np.uint8) for x in dec_t]
-        v5 = [kf_u8] + [(x[0].permute(1, 2, 0).cpu().numpy() * 255.0).round().clip(0, 255).astype(np.uint8) for x in ref_t]
         p_o, p_v5, p_v0 = vdir / f"{cid}_orig.mp4", vdir / f"{cid}_v5.mp4", vdir / f"{cid}_v0.mp4"
         _write_mp4(frs, fps, p_o, audio_48k=orig_aud[:, :n_s])
         _write_mp4(v5, fps, p_v5, audio_48k=omni_aud[:, :n_s])
@@ -285,7 +319,7 @@ def build_video_suites(dev: torch.device, out_dir: Path) -> list[dict[str, Any]]
         l0 = f"Base DCVC-UF + Audio-V7 ({v_kbps:.0f} + {a_kbps:.1f} kbps · {ps0:.1f} dB)"
         abx.append({"label": label, "orig": f"/api/eval/media/video/{p_o.name}", "omni": f"/api/eval/media/video/{p_v5.name}", "omni_label": l5, "has_audio": True})
         pref.append({"label": label, "orig": f"/api/eval/media/video/{p_o.name}", "treatment": f"/api/eval/media/video/{p_v5.name}", "control": f"/api/eval/media/video/{p_v0.name}", "treatment_label": l5, "control_label": l0, "has_audio": True})
-        print(f"  [video+audio] {label:32s} | {dur:.1f}s @ {fps:.0f}fps | lap={med_lap:6.0f} | vid={v_kbps:5.0f}k + aud={a_kbps:4.1f}k | V5={ps5:.2f}dB", flush=True)
+        print(f"  [video+audio] {label:32s} | gops={len(gops)} | {dur:.1f}s @ {fps:.0f}fps | lap={med_lap:6.0f} | vid={v_kbps:5.0f}k + aud={a_kbps:4.1f}k | V5={ps5:.2f}dB", flush=True)
         if n_cin >= want_cin and n_real >= want_real:
             break
     return [

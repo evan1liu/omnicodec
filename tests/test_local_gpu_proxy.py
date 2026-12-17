@@ -98,5 +98,10 @@ def test_blind_eval_video_muxes_and_extracts_stereo_audio(tmp_path) -> None:
     _write_mp4(frames, 24.0, mp, audio_48k=tone)
     ext = _extract_audio_48k_stereo(mp, 0.0, 0.9, min_rms=0.05)
     assert ext is not None and ext.shape[0] == 2 and ext.shape[1] >= 40000
+    from benchmarks.blind_eval_video import _split_scene_gops
+
+    seq = [np.full((64, 64, 3), 30, dtype=np.uint8) for _ in range(12)] + [np.full((64, 64, 3), 210, dtype=np.uint8) for _ in range(12)]
+    gops = _split_scene_gops(seq)
+    assert len(gops) == 2 and len(gops[0]) == 12 and len(gops[1]) == 12
 
 
