@@ -1140,6 +1140,16 @@ def dev_blind_eval_media(rel_path: str) -> Response:
     return FileResponse(target)
 
 
+@dev_app.get("/api/presets")
+async def dev_get_presets() -> JSONResponse:
+    return await proxy_get_presets()
+
+
+@dev_app.post("/api/presets")
+async def dev_save_presets(request: Request) -> JSONResponse:
+    return await proxy_save_presets(request)
+
+
 @dev_app.post("/api/eval/submit")
 async def dev_blind_eval_submit(request: Request) -> JSONResponse:
     payload = await request.json()

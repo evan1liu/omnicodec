@@ -81,7 +81,7 @@
     "audio_criteria": 116,
     "image_criteria": 110,
     "video_criteria": 110,
-    "cut_spatial_roi_bpp": "+8.6%",
+    "cut_spatial_roi_bpp": "+2.7% mean (+8.2% sky)",
     "abx_switch_ms": "<4 ms"
   }
 }
