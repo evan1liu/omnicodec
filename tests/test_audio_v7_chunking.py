@@ -67,3 +67,17 @@ def test_dac_chunked_encode_and_decode_exact_length_and_parity() -> None:
 
     wav = codec._decode_mono_var_depth(codes, np.full(expected_t, 4, dtype=np.uint8), n_44)
     assert wav.shape == (n_44,) and codec.dac.max_dec_len <= 1024 + 64
+
+
+def test_polyphase_resample_48k_44k_without_torchaudio() -> None:
+    from omnicodec.neural.audio_v7_codec import DAC_SR, OUT_SR, _resample_audio
+
+    t = torch.arange(OUT_SR, dtype=torch.float32) / float(OUT_SR)
+    sig = torch.stack([torch.sin(2.0 * np.pi * 440.0 * t), torch.cos(2.0 * np.pi * 880.0 * t)], dim=0)
+    y44 = _resample_audio(sig, OUT_SR, DAC_SR)
+    assert y44.shape == (2, DAC_SR) and y44.dtype == torch.float32
+    y48 = _resample_audio(y44, DAC_SR, OUT_SR)
+    assert y48.shape == (2, OUT_SR)
+    # Interior 440/880 Hz tones should round-trip with >40 dB SNR
+    diff = (sig[:, 1000:-1000] - y48[:, 1000:-1000]).pow(2).mean().item()
+    assert diff < 1e-4

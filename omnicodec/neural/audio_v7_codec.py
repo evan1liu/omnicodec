@@ -8,15 +8,16 @@ Three independently ablatable contributions on top of MIT DAC-44k:
 
 from __future__ import annotations
 
+import math
 import struct
 import zlib
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+from scipy.signal import resample_poly
 import torch
 import torch.nn.functional as F
-import torchaudio
 
 from omnicodec.neural.audio_v7_flow import OmniStereoFlowV7
 from omnicodec.neural.audio_v7_prior import N_BOOKS_CH, TOTAL_BOOKS, VOCAB_SIZE, BiHierAudioPriorV7
@@ -26,6 +27,16 @@ DAC_SR = 44100
 DAC_HOP = 512
 OUT_SR = 48000
 EDGE_PAD_44K = 2048  # Kills DAC stride-512 tail/head boundary spikes cleanly
+
+
+def _resample_audio(x: torch.Tensor, orig_sr: int, new_sr: int) -> torch.Tensor:
+    """Studio-grade polyphase resampler immune to torchaudio C++ ABI mismatches."""
+    if orig_sr == new_sr:
+        return x
+    g = math.gcd(int(orig_sr), int(new_sr))
+    arr = x.detach().cpu().numpy().astype(np.float32, copy=False)
+    out = resample_poly(arr, int(new_sr) // g, int(orig_sr) // g, axis=-1).astype(np.float32, copy=False)
+    return torch.from_numpy(np.ascontiguousarray(out))
 
 # Quality tiers (1..100 continuous dial): (min_m, max_m, max_s, side_energy_thresh_db)
 PRESET_SPECS: dict[str, tuple[int, int, int, float]] = {
@@ -227,9 +238,9 @@ class OmniAudioV7Codec:
         if x.ndim == 1:
             x = np.stack([x, x], axis=0)
         t_in = torch.from_numpy(x)
-        x48 = torchaudio.functional.resample(t_in, sr, OUT_SR) if sr != OUT_SR else t_in
+        x48 = _resample_audio(t_in, sr, OUT_SR) if sr != OUT_SR else t_in
         n_48 = x48.shape[1]
-        x44 = torchaudio.functional.resample(x48, OUT_SR, DAC_SR)
+        x44 = _resample_audio(x48, OUT_SR, DAC_SR)
         n_44 = x44.shape[1]
 
         mid, side = 0.5 * (x44[0:1] + x44[1:2]), 0.5 * (x44[0:1] - x44[1:2])
@@ -287,7 +298,7 @@ class OmniAudioV7Codec:
         c_t = torch.from_numpy(codes_18)
         r_m = self._decode_mono_var_depth(c_t[:N_BOOKS_CH], nq_m, n_44)
         r_s = self._decode_mono_var_depth(c_t[N_BOOKS_CH:], nq_s, n_44)
-        lr_48 = torchaudio.functional.resample(torch.stack([r_m + r_s, r_m - r_s], dim=0), DAC_SR, OUT_SR)
+        lr_48 = _resample_audio(torch.stack([r_m + r_s, r_m - r_s], dim=0), DAC_SR, OUT_SR)
         if lr_48.shape[1] < n_48:
             lr_48 = F.pad(lr_48, (0, n_48 - lr_48.shape[1]), mode="replicate")
         lr_48 = lr_48[:, :n_48]
