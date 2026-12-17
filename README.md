@@ -59,7 +59,7 @@ uv run omni serve --port 8000
 Every claim is gated by our **Three-Method Non-Circular Verification Protocol** documented in [`paper/OMNICODEC_PAPER.md`](paper/OMNICODEC_PAPER.md):
 1. **Strict Train Judge ≠ Eval Judge Split:** Unseen `TOPIQ-FR-PIPAL` (1.13M human image ratings) and `Meta Audiobox Aesthetics` (audio PQ) are strictly held out of training.
 2. **336-Criterion Forensic Ablation Suite (`benchmarks/ablate_336_v5.py`):** `116` audio, `110` image, and `110` video orthogonal forensic measurements (`benchmarks/forensic100/`).
-3. **Live Blind Human ABX Testing (`:8080/eval`):** Sample-locked native audio switching + 1.5 s visual reset mask for images & 1080p HD videos.
+3. **Live Blind Human Evaluation (`:8080/eval`):** Two blind protocols across `150` unseen images, `48` audio tracks, and `16` 1080p HD clips — **Real or Compressed?** (single-stimulus Turing test, no reference; `7/10, p = 0.172` statistically indistinguishable from Original) and **Which Is Better?** (blind 2AFC `Original` vs `.omni` + exact same-size baseline head-to-head where `OmniImage-V5.4` swept `10/10, p = 0.001` vs same-KB WebP).
 
 - **Research Paper (including honest failed-experiment audit):** [`paper/OMNICODEC_PAPER.md`](paper/OMNICODEC_PAPER.md)
 - **Live ZeroGPU Studio:** [`https://huggingface.co/spaces/evan1liu/omnicodec-studio`](https://huggingface.co/spaces/evan1liu/omnicodec-studio)

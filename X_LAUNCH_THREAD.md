@@ -10,7 +10,7 @@ One file format (`.omni`).
 One generalized end-to-end neural codec per modality (Images, Audio, Video).
 Zero category splitters. Zero face or OCR detectors. Bit-exact Rust `rANS`.
 
-We unfroze and trained our neural codecs with offline human perception & dense semantic teachers (`ColorVideoVDP`, `DeepGazeIII`, `DINOv2`), proving every gain on 336 forensic criteria, held-out human judges (`TOPIQ-FR-PIPAL`, `Meta Audiobox Aesthetics`), and blind human ABX trials.
+We unfroze and trained our neural codecs with offline human perception & dense semantic teachers (`ColorVideoVDP`, `DeepGazeIII`, `DINOv2`), proving every gain on 336 forensic criteria, held-out human judges (`TOPIQ-FR-PIPAL`, `Meta Audiobox Aesthetics`), and live blind human tests (`10/10, p = 0.001` vs exact same-size WebP; `7/10, p = 0.172` indistinguishable from Original in single-image Turing trials).
 
 Open-source (MIT) & live to try: https://github.com/evan1liu/omnicodec
 
