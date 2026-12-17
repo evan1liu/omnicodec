@@ -131,13 +131,35 @@ def evaluate_pulse_rd(
     return curve
 
 
+def _filter_native_hr(paths: list[Path], min_side: int) -> list[Path]:
+    """Keep strictly native >=min_side real open-world images (zero blurry upscaling or tiny low-res JPEGs)."""
+    hr, div2k = [], []
+    for p in paths:
+        s = str(p)
+        if "DIV2K_train_HR" in s:
+            div2k.append(p)
+            continue
+        if "train2017" in s or "open_world_finevision" in s:
+            continue
+        try:
+            with Image.open(p) as im:
+                if min(im.size) >= min_side:
+                    hr.append(p)
+        except Exception:
+            pass
+    out = div2k * 4 + hr
+    print(f"  [HR native >= {min_side}px] {len(div2k)} DIV2K (x4={len(div2k)*4}) + {len(hr)} real_multidomain = {len(out)} crisp samples", flush=True)
+    return out
+
+
 def train_arm(
     arm: str, use_human_sem: bool, full_train: list[Path], kodak_val: list[Path], topiq_fn: Any, cv_std: Any,
     device: torch.device, *, steps: int, batch_size: int, crop_size: int, lr: float, seed: int, max_hours: float,
     use_gan: bool = False, bg_squeeze: bool = False, rate_mult: float = 1.0,
-    min_lambda: float = 3.0, init_ckpt: Path | None = None,
+    min_lambda: float = 3.0, max_lambda: float = 25.0, init_ckpt: Path | None = None,
+    use_soap: bool = False, hr_only: bool = False, disc_warmup: int = 200,
 ) -> tuple[Path, list[dict[str, float]]]:
-    print(f"\n=== ARM {arm} (human+sem={use_human_sem}, gan={use_gan}, bg_squeeze={bg_squeeze}, rate_mult={rate_mult}, min_lam={min_lambda}, steps={steps}) ===", flush=True)
+    print(f"\n=== ARM {arm} (human+sem={use_human_sem}, gan={use_gan}, soap={use_soap}, hr_only={hr_only}, crop={crop_size}, lam=[{min_lambda},{max_lambda}], rate_mult={rate_mult}, steps={steps}) ===", flush=True)
     _seed_all(seed); model = _load_pulse(device, ckpt=init_ckpt); _clear_entropy_caches(model)
     for p in model.parameters(): p.requires_grad_(True)
     print(f"  ALL {sum(p.numel() for p in model.parameters())/1e6:.2f}M PULSE-L params UNFROZEN!", flush=True)
@@ -155,11 +177,17 @@ def train_arm(
         from codec.training.losses import DinoDiscriminator, discriminator_loss
         disc = DinoDiscriminator(model.M).to(device)
         disc_opt = torch.optim.Adam([p for p in disc.parameters() if p.requires_grad], lr=1e-4, betas=(0.5, 0.9))
-        print("  ENABLED: MIT DinoDiscriminator (gan=0.005, disc_step=2) to preserve 100% generative realism!", flush=True)
+        print(f"  ENABLED: MIT DinoDiscriminator (gan=0.005, disc_step=2, warmup={disc_warmup})!", flush=True)
 
-    lambdas = torch.exp(torch.linspace(math.log(float(min_lambda)), math.log(25.0), model.qp_num, device=device))
-    loader = DataLoader(RandomCropPhotoDataset(full_train, crop_size=crop_size), batch_size=batch_size, shuffle=True, num_workers=6, pin_memory=True, drop_last=True, generator=torch.Generator().manual_seed(seed))
-    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4, betas=(0.9, 0.98))
+    lambdas = torch.exp(torch.linspace(math.log(float(min_lambda)), math.log(float(max_lambda)), model.qp_num, device=device))
+    train_paths = _filter_native_hr(full_train, crop_size) if hr_only else full_train
+    loader = DataLoader(RandomCropPhotoDataset(train_paths, crop_size=crop_size), batch_size=batch_size, shuffle=True, num_workers=6, pin_memory=True, drop_last=True, generator=torch.Generator().manual_seed(seed))
+    if use_soap:
+        from codec.optim.soap import SOAP
+        opt = SOAP(model.parameters(), lr=lr, betas=(0.95, 0.95), shampoo_beta=0.95, weight_decay=0.01, precondition_frequency=50, max_precond_dim=2048, merge_dims=True, data_format="channels_first")
+        print(f"  ENABLED: MIT SOAP optimizer (lr={lr}, wd=0.01, precond_freq=50)!", flush=True)
+    else:
+        opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4, betas=(0.9, 0.98))
     guard = BudgetGuard(max_hours=max_hours, name=f"pulse_e2e_{arm}")
     ckpt = OUT_DIR / f"omni_image_v5_pulse_e2e_{arm.lower()}.pt"
     model.train(); step, t0, acc = 0, time.perf_counter(), [0.0, 0.0, 0.0, 0.0, 0]
@@ -198,7 +226,7 @@ def train_arm(
             with torch.amp.autocast("cuda", dtype=torch.bfloat16):
                 rec_m11, y_hat, rates = model(x01, qp=qp, return_codec_res=True)
                 tgt_m11, rec01, bpp = x01 * 2.0 - 1.0, ((rec_m11.float() + 1.0) * 0.5).clamp(0.0, 1.0), rates["sq_loss"].float()
-                gan_t = (-disc(rec_m11, y_hat.detach()).reshape(b, -1).mean(dim=1).float()) if (disc is not None and step >= 200) else torch.zeros(b, device=device)
+                gan_t = (-disc(rec_m11, y_hat.detach()).reshape(b, -1).mean(dim=1).float()) if (disc is not None and step >= disc_warmup) else torch.zeros(b, device=device)
                 with torch.amp.autocast("cuda", enabled=False):
                     lp_v = lp_vgg(rec_m11.float(), tgt_m11.float()).flatten(1).mean(dim=1)
                     lp_a = lp_alex(rec_m11.float(), tgt_m11.float()).flatten(1).mean(dim=1)
@@ -218,8 +246,10 @@ def train_arm(
                         if step % 2 == 0:
                             c0, c1 = random.randint(0, max(0, x01.shape[-2] - 256)), random.randint(0, max(0, x01.shape[-1] - 256))
                             cv_t = cv_zoom.loss(rec01[:, :, c0 : c0 + 256, c1 : c1 + 256], x01.float()[:, :, c0 : c0 + 256, c1 : c1 + 256], dim_order="BCHW").reshape(-1)
-                        if bg_squeeze:
-                            # Aggressive background squeeze + crisp GAN realism + locked DINOv2/Chroma-Edge detail!
+                        if use_soap and hr_only:
+                            # Exact MIT RDObjective scale (mse~5 + lpips 0.25/0.125) + calibrated zero-detector Human/DINOv2 Surprise + GAN!
+                            dist = 4.2 * g_mse + 0.25 * lp_v + 0.125 * lp_a + 0.025 * cv_t + 0.16 * dn + 0.65 * _chroma_edge(rec01, x01.float()) + 0.35 * _worst32(rec01, x01.float()) + 0.005 * gan_t
+                        elif bg_squeeze:
                             dist = 2.6 * g_mse + 0.42 * lp_v + 0.21 * lp_a + 0.05 * cv_t + 0.35 * dn + 1.5 * _chroma_edge(rec01, x01.float()) + 0.8 * _worst32(rec01, x01.float()) + 0.005 * gan_t
                         else:
                             dist = 3.8 * g_mse + 0.25 * lp_v + 0.125 * lp_a + 0.06 * cv_t + 0.38 * dn + 1.8 * _chroma_edge(rec01, x01.float()) + 1.2 * _worst32(rec01, x01.float()) + 0.005 * gan_t
@@ -232,9 +262,9 @@ def train_arm(
             if step % 250 == 0 or step == steps:
                 print(f"  [Arm {arm} {step:4d}/{steps}] loss={acc[0]/acc[4]:.3f} bpp={acc[1]/acc[4]:.4f} dino={acc[2]/acc[4]:.4f} cv={acc[3]/acc[4]:.3f} ({time.perf_counter()-t0:.0f}s)", flush=True)
                 acc = [0.0, 0.0, 0.0, 0.0, 0]
-            if step == 2500 and step < steps:
+            if step == 2000 and step < steps:
                 torch.save({"arm": arm, "step": step, "state_dict": model.state_dict()}, ckpt)
-                evaluate_pulse_rd(model, kodak_val, topiq_fn, cv_std, device, tag=f"{arm}_s{step}", qps=(0, 3, 6), max_images=12)
+                evaluate_pulse_rd(model, kodak_val, topiq_fn, cv_std, device, tag=f"{arm}_s{step}", qps=(0, 2, 4, 6), max_images=24)
                 model.train()
 
     torch.save({"arm": arm, "use_human_sem": use_human_sem, "steps": step, "state_dict": model.state_dict()}, ckpt)
@@ -250,9 +280,13 @@ def main() -> None:
     ap.add_argument("--max-hours-per-arm", type=float, default=2.2)
     ap.add_argument("--run-c-gan-squeeze", action="store_true", help="Run Arm C (GAN + DINOv2 Semantic Surprise Background-Squeeze) and compare against cached Stock/Arm A/Arm B")
     ap.add_argument("--rate-mult", type=float, default=1.35)
-    ap.add_argument("--min-lambda", type=float, default=3.0, help="Lowest QP lambda (e.g. 0.45 for extreme ultra-squeeze qp=0 while keeping qp=1..7 tunable up to 25.0)")
+    ap.add_argument("--min-lambda", type=float, default=3.0, help="Lowest QP lambda (e.g. 0.45 for extreme ultra-squeeze qp=0 while keeping qp=1..7 tunable up to max-lambda)")
+    ap.add_argument("--max-lambda", type=float, default=25.0)
     ap.add_argument("--arm-name", type=str, default="C_gan_human_squeeze")
     ap.add_argument("--init-ckpt", type=Path, default=None)
+    ap.add_argument("--use-soap", action="store_true")
+    ap.add_argument("--hr-only", action="store_true")
+    ap.add_argument("--disc-warmup", type=int, default=400)
     args = ap.parse_args()
     import pycvvdp, pyiqa
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -262,19 +296,24 @@ def main() -> None:
     if args.run_c_gan_squeeze and REPORT_JSON.exists():
         rep = json.loads(REPORT_JSON.read_text(encoding="utf-8"))
         c_stock_mp, c_stock, c_a = rep["curve_stock_mp"], rep["curve_stock_gauss"], rep["curve_arm_a"]
-        ckpt_c, c_c = train_arm(args.arm_name, True, full_train, kodak_val, topiq_fn, cv_std, device, steps=args.steps, batch_size=args.batch_size, crop_size=args.crop_size, lr=args.lr, seed=2026, max_hours=args.max_hours_per_arm, use_gan=True, bg_squeeze=True, rate_mult=args.rate_mult, min_lambda=args.min_lambda, init_ckpt=args.init_ckpt)
-        rep[f"ckpt_{args.arm_name}"] = str(ckpt_c); rep[f"curve_{args.arm_name}"] = c_c
-        rep["ckpt_c"] = str(ckpt_c); rep["curve_arm_c"] = c_c
-        rep["bd_rate_c_pct"] = {
-            "C_vs_A_UNSEEN_TOPIQ": round(_bd_rate([x["bpp"] for x in c_a], [x["topiq_unseen"] for x in c_a], [x["bpp"] for x in c_c], [x["topiq_unseen"] for x in c_c]) or 0.0, 2),
-            "C_vs_Stock_Gauss_UNSEEN_TOPIQ": round(_bd_rate([x["bpp"] for x in c_stock], [x["topiq_unseen"] for x in c_stock], [x["bpp"] for x in c_c], [x["topiq_unseen"] for x in c_c]) or 0.0, 2),
-            "C_vs_Stock_MP_UNSEEN_TOPIQ": round(_bd_rate([x["bpp"] for x in c_stock_mp], [x["topiq_unseen"] for x in c_stock_mp], [x["bpp"] for x in c_c], [x["topiq_unseen"] for x in c_c]) or 0.0, 2),
-            "C_vs_Stock_Gauss_JOD": round(_bd_rate([x["bpp"] for x in c_stock], [x["cvvdp_jod"] for x in c_stock], [x["bpp"] for x in c_c], [x["cvvdp_jod"] for x in c_c]) or 0.0, 2),
-            "C_vs_Stock_Gauss_LPIPS": round(_bd_rate([x["bpp"] for x in c_stock], [-x["lpips"] for x in c_stock], [x["bpp"] for x in c_c], [-x["lpips"] for x in c_c]) or 0.0, 2),
-            "C_vs_Stock_Gauss_PSNR": round(_bd_rate([x["bpp"] for x in c_stock], [x["psnr_db"] for x in c_stock], [x["bpp"] for x in c_c], [x["psnr_db"] for x in c_c]) or 0.0, 2),
+        ckpt_c, c_c = train_arm(
+            args.arm_name, True, full_train, kodak_val, topiq_fn, cv_std, device,
+            steps=args.steps, batch_size=args.batch_size, crop_size=args.crop_size, lr=args.lr, seed=2026,
+            max_hours=args.max_hours_per_arm, use_gan=True, bg_squeeze=True, rate_mult=args.rate_mult,
+            min_lambda=args.min_lambda, max_lambda=args.max_lambda, init_ckpt=args.init_ckpt,
+            use_soap=args.use_soap, hr_only=args.hr_only, disc_warmup=args.disc_warmup,
+        )
+        bdr_this = {
+            "vs_A_UNSEEN_TOPIQ": round(_bd_rate([x["bpp"] for x in c_a], [x["topiq_unseen"] for x in c_a], [x["bpp"] for x in c_c], [x["topiq_unseen"] for x in c_c]) or 0.0, 2),
+            "vs_Stock_Gauss_UNSEEN_TOPIQ": round(_bd_rate([x["bpp"] for x in c_stock], [x["topiq_unseen"] for x in c_stock], [x["bpp"] for x in c_c], [x["topiq_unseen"] for x in c_c]) or 0.0, 2),
+            "vs_Stock_MP_UNSEEN_TOPIQ": round(_bd_rate([x["bpp"] for x in c_stock_mp], [x["topiq_unseen"] for x in c_stock_mp], [x["bpp"] for x in c_c], [x["topiq_unseen"] for x in c_c]) or 0.0, 2),
+            "vs_Stock_Gauss_JOD": round(_bd_rate([x["bpp"] for x in c_stock], [x["cvvdp_jod"] for x in c_stock], [x["bpp"] for x in c_c], [x["cvvdp_jod"] for x in c_c]) or 0.0, 2),
+            "vs_Stock_Gauss_LPIPS": round(_bd_rate([x["bpp"] for x in c_stock], [-x["lpips"] for x in c_stock], [x["bpp"] for x in c_c], [-x["lpips"] for x in c_c]) or 0.0, 2),
+            "vs_Stock_Gauss_PSNR": round(_bd_rate([x["bpp"] for x in c_stock], [x["psnr_db"] for x in c_stock], [x["bpp"] for x in c_c], [x["psnr_db"] for x in c_c]) or 0.0, 2),
         }
+        rep[f"ckpt_{args.arm_name}"] = str(ckpt_c); rep[f"curve_{args.arm_name}"] = c_c; rep[f"bd_rate_{args.arm_name}_pct"] = bdr_this
         REPORT_JSON.write_text(json.dumps(rep, indent=2), encoding="utf-8")
-        print("\n=== FINAL ARM C (GAN + HUMAN + DINOV2 SURPRISE SQUEEZE) BD-RATE (%) ===\n" + json.dumps(rep["bd_rate_c_pct"], indent=2), flush=True)
+        print(f"\n=== FINAL {args.arm_name} BD-RATE (%) ===\n" + json.dumps(bdr_this, indent=2), flush=True)
         return
     print("\n=== BASELINE 0a: Stock MIT PULSE-L (full MetaPrior + part_specific CDF) ===", flush=True)
     stock = _load_pulse(device); c_stock_mp = evaluate_pulse_rd(stock, kodak_val, topiq_fn, cv_std, device, tag="stock_mit_mp", fresh_cdfs=False)
