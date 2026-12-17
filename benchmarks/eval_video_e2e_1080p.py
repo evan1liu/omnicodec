@@ -9,7 +9,7 @@ import cv2, numpy as np, torch
 from PIL import Image, ImageDraw
 
 from benchmarks.blind_eval_media import psnr_u8
-from omnicodec.neural.image_dcvc_uf import OmniImageV4Codec
+from omnicodec.neural.image_v5_pulse_roi import OmniImageV5PulseROI, ensure_pulse_importable
 from omnicodec.neural.video_dcvc_uf import HT_FRAME_DELAY, OmniVideoDCVCUF
 from training.train_pulse_e2e_human import _bd_rate
 
@@ -27,7 +27,7 @@ def _load_clip(mp4: Path, max_frames: int = 49) -> tuple[list[np.ndarray], float
 
 
 @torch.no_grad()
-def eval_model(name: str, ckpt: Path, clips: list, img_kf: OmniImageV4Codec, topiq: Any, cv_vid: Any, dev: torch.device, crop_out: Path | None = None, refiner_ckpt: Path | None = None) -> list[dict[str, Any]]:
+def eval_model(name: str, ckpt: Path, clips: list, img_kf: OmniImageV5PulseROI, topiq: Any, cv_vid: Any, dev: torch.device, crop_out: Path | None = None, refiner_ckpt: Path | None = None) -> list[dict[str, Any]]:
     m = OmniVideoDCVCUF(model_structure="htl").to(dev).eval()
     ck = torch.load(ckpt, map_location="cpu", weights_only=False)
     m.load_state_dict(ck.get("state_dict", ck) if isinstance(ck, dict) else ck, strict=False)
@@ -43,10 +43,10 @@ def eval_model(name: str, ckpt: Path, clips: list, img_kf: OmniImageV4Codec, top
     curve, crops = [], []
     for qp in (14, 26, 37, 48):
         kb, tq, jd, ps, mp, bl = [], [], [], [], [], []
-        kf_q = 28 if qp <= 18 else (48 if qp <= 30 else (62 if qp <= 42 else 74))
+        kf_qp = 0 if qp <= 18 else (1 if qp <= 30 else (2 if qp <= 42 else 3))
         for cid, frs, fps in clips:
-            kfb, _ = img_kf.compress_pil(Image.fromarray(frs[0]), quality=kf_q)
-            kfu = np.asarray(img_kf.decompress_pil(kfb), dtype=np.uint8)
+            kfb, _ = img_kf.compress_rgb_u8(frs[0], qp=kf_qp, use_roi=False)
+            kfu = img_kf.decompress_rgb_u8(kfb, use_refiner=False)
             kft = torch.from_numpy(kfu.astype(np.float32) / 255.0).permute(2, 0, 1).unsqueeze(0).to(dev)
             m.set_keyframe_rgb(kft)
             tot_b, blobs = len(kfb), []
@@ -91,14 +91,15 @@ def eval_model(name: str, ckpt: Path, clips: list, img_kf: OmniImageV4Codec, top
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--eval-dir", type=Path, default=Path("/workspace/eval_blind_suites_v2/video"))
+    ap.add_argument("--eval-dir", type=Path, default=Path("/content/omnicodec/eval_blind_suites/video"))
     ap.add_argument("--stock-ckpt", type=Path, default=Path("/content/omnicodec/models/base_weights/cvpr2026_video_htl.pth.tar"))
     ap.add_argument("--prev-ckpt", type=Path, default=Path("/content/omnicodec/models/omni_video_dcvc_uf.pt"))
-    ap.add_argument("--prev-refiner", type=Path, default=Path("/content/omnicodec/models/omni_video_v5_refiner_s2.pt"))
+    ap.add_argument("--prev-refiner", type=Path, default=Path("/content/omnicodec/models/omni_video_v5_refiner.pt"))
+    ap.add_argument("--kf-bundle", type=Path, default=Path("/content/omnicodec/models/omni_image_v5_pulse"))
     ap.add_argument("--cand-ckpt", type=Path, required=True)
     ap.add_argument("--cand-refiner", type=Path, default=None)
     ap.add_argument("--max-clips", type=int, default=8)
-    ap.add_argument("--out-json", type=Path, default=Path("/workspace/eval_video_e2e_1080p.json"))
+    ap.add_argument("--out-json", type=Path, default=Path("/content/omnicodec/eval_video_e2e_1080p.json"))
     args = ap.parse_args()
     import pycvvdp, pyiqa
     from training.train_video_dcvc_uf import ensure_pretrained_dcvc_uf
@@ -106,12 +107,18 @@ def main() -> None:
         args.stock_ckpt = ensure_pretrained_dcvc_uf("htl")
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     topiq, cv_vid = pyiqa.create_metric("topiq_fr-pipal", device=dev), pycvvdp.cvvdp(display_name="standard_4k", device=dev, quiet=True)
-    img_kf = OmniImageV4Codec.from_checkpoint("/content/omnicodec/models/omni_image_v4_dcvc.pt", device=dev, load_encoder_vlm=False).eval()
+    kf_dir = args.kf_bundle if (args.kf_bundle / "model.pt").exists() else Path("models/omni_image_v5_pulse")
+    ensure_pulse_importable()
+    from codec.checkpoint import load_model
+    img_kf = OmniImageV5PulseROI(load_model(kf_dir, device=dev, entropy=True), refiner=None).to(dev).eval()
     clips = [(p.stem.replace("_orig", ""), *_load_clip(p)) for p in sorted(args.eval_dir.glob("hq_*_orig.mp4"))[: args.max_clips]]
-    cs = eval_model("stock_ms_p0", args.stock_ckpt, clips, img_kf, topiq, cv_vid, dev, Path("/workspace/vid_e2e_crops_stock.png"))
+    if not clips:
+        clips = [(p.stem.replace("_orig", ""), *_load_clip(p)) for p in sorted(args.eval_dir.glob("*_orig.mp4"))[: args.max_clips]]
+    args.out_json.parent.mkdir(parents=True, exist_ok=True)
+    cs = eval_model("stock_ms_p0", args.stock_ckpt, clips, img_kf, topiq, cv_vid, dev, args.out_json.parent / f"{args.out_json.stem}_crops_stock.png")
     prev_ref = args.prev_refiner if args.prev_refiner and args.prev_refiner.exists() else None
     cp = eval_model("prev_v52", args.prev_ckpt, clips, img_kf, topiq, cv_vid, dev, refiner_ckpt=prev_ref) if args.prev_ckpt.exists() else []
-    cc = eval_model("e2e_cand", args.cand_ckpt, clips, img_kf, topiq, cv_vid, dev, Path("/workspace/vid_e2e_crops_cand.png"), refiner_ckpt=args.cand_refiner)
+    cc = eval_model("e2e_cand", args.cand_ckpt, clips, img_kf, topiq, cv_vid, dev, args.out_json.parent / f"{args.out_json.stem}_crops_cand.png", refiner_ckpt=args.cand_refiner)
     bdr = {k: (None if not ref else round(_bd_rate([x["kbps"] for x in ref], [x[mk] for x in ref], [x["kbps"] for x in cc], [x[mk] for x in cc]) or 0.0, 2)) for k, ref, mk in [("vs_Stock_TOPIQ", cs, "topiq_unseen"), ("vs_Stock_JOD", cs, "cvvdp_jod"), ("vs_Stock_PSNR", cs, "psnr_db"), ("vs_Stock_MinPSNR", cs, "min_paused_psnr_db"), ("vs_Prev_TOPIQ", cp, "topiq_unseen"), ("vs_Prev_JOD", cp, "cvvdp_jod")]}
     args.out_json.write_text(json.dumps({"clips": [c[0] for c in clips], "stock": cs, "prev": cp, "cand": cc, "bd_rate_pct": bdr}, indent=2))
     print("\n=== 1080P VIDEO E2E BD-RATE (%) ===\n" + json.dumps(bdr, indent=2), flush=True)

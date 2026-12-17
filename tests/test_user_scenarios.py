@@ -358,19 +358,23 @@ def test_studio_and_dashboard_html_js_syntax() -> None:
 
 
 def test_private_dev_blind_eval_isolated_from_public_studio(tmp_path, monkeypatch) -> None:
-    """Private :8080/eval blind ABX page + media GET/HEAD/Range work on dev_app while Public Studio (:8000) stays clean."""
+    """Port :8000 serves public /eval + media GET/HEAD/Range directly while :8080/eval cleanly 302-redirects to :8000/eval."""
     from fastapi.testclient import TestClient
     from omnicodec.server import local_gpu_proxy as lgp
 
     monkeypatch.setattr(lgp, "EVAL_SUITES_DIR", tmp_path)
     (tmp_path / "sample.wav").write_bytes(b"RIFF" + b"\x00" * 128)
-    c = TestClient(lgp.dev_app)
+    c_dev = TestClient(lgp.dev_app)
+    r_redir = c_dev.get("/eval", follow_redirects=False)
+    assert r_redir.status_code == 302 and ":8000/eval" in r_redir.headers.get("location", "")
+    c = TestClient(lgp.app)
     r = c.get("/eval")
     assert r.status_code == 200 and "Can You Tell the Difference?" in r.text
     assert "decodeAudioData" not in r.text and "AudioContext" not in r.text and "createBufferSource" not in r.text
     assert "createOmniMediaPlayers" in r.text and "apLoad(" in r.text and "/static/media_player.js" in r.text
     assert "Images (V4)" not in r.text and "image_v4_abx" not in r.text
     assert "Real or Compressed?" in r.text and "Which Is Better?" in r.text
+    assert "omni_eval_active_v1" in r.text
     assert c.get("/static/media_player.js").status_code == 200
     r2 = c.get("/api/eval/suites")
     assert r2.status_code == 200 and "suites" in r2.json()

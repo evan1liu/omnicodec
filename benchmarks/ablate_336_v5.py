@@ -25,7 +25,25 @@ from benchmarks.forensic100.audio_116 import score_audio_100plus
 from benchmarks.forensic100.image_110 import score_image_100plus
 from benchmarks.forensic100.video_110 import score_video_100plus
 
-OUT_ROOT = Path("/workspace/ablation_336_v5")
+OUT_ROOT = Path("/content/omnicodec/ablation_336_v5") if Path("/content/omnicodec").is_dir() else Path("ablation_336_v5")
+
+
+def _resolve_stock_pulse_dir() -> Path | None:
+    for cand in (
+        Path("/workspace/hf_models/pulse_repo/pulse-l-perceptual"),
+        Path("/content/omnicodec/models/base_weights/pulse-l-perceptual"),
+        Path("models/base_weights/pulse-l-perceptual"),
+    ):
+        if (cand / "model.pt").exists() and (cand / "entropy_control_int.pt").exists():
+            return cand
+    try:
+        from huggingface_hub import snapshot_download
+
+        dst = (Path("/content/omnicodec/models/base_weights") if Path("/content/omnicodec").is_dir() else Path("models/base_weights")) / "pulse-l-perceptual"
+        snapshot_download("mit-han-lab/pulse-l-perceptual", local_dir=str(dst))
+        return dst if (dst / "model.pt").exists() else None
+    except Exception:
+        return None
 
 
 def _init_unseen_audio_judge():
@@ -137,8 +155,8 @@ def run_image_ablation(device: torch.device, base_bundle: Path, refiner_ckpt: Pa
         refiner = OmniImageRefinerV5(**ck.get("cfg", {"base_ch": 64})).to(device).eval()
         refiner.load_state_dict(ck["state_dict"])
     m_v5 = OmniImageV5PulseROI(load_model(base_bundle, device=device, entropy=True), refiner=refiner).to(device).eval()
-    stock_dir = Path("/workspace/hf_models/pulse_repo/pulse-l-perceptual")
-    m_stock = OmniImageV5PulseROI(load_model(stock_dir, device=device, entropy=True), refiner=None).to(device).eval() if (is_e2e and stock_dir.is_dir()) else None
+    stock_dir = _resolve_stock_pulse_dir()
+    m_stock = OmniImageV5PulseROI(load_model(stock_dir, device=device, entropy=True), refiner=None).to(device).eval() if (is_e2e and stock_dir is not None) else None
 
     imgs = sorted(Path("/workspace/bench_inputs/images").glob("*"))[:6]
     if not imgs:
@@ -248,20 +266,33 @@ def run_image_ablation(device: torch.device, base_bundle: Path, refiner_ckpt: Pa
     return report
 
 
-def run_video_ablation(device: torch.device, dcvc_ckpt: Path, refiner_ckpt: Path) -> dict[str, Any]:
-    from PIL import Image
-    from omnicodec.neural.image_dcvc_uf import OmniImageV4Codec
+def run_video_ablation(device: torch.device, dcvc_ckpt: Path, refiner_ckpt: Path, kf_bundle: Path | None = None) -> dict[str, Any]:
+    from omnicodec.neural.image_v5_pulse_roi import OmniImageV5PulseROI, ensure_pulse_importable
     from omnicodec.neural.video_dcvc_uf import HT_FRAME_DELAY, OmniVideoDCVCUF
     from omnicodec.neural.video_v5_refiner import TemporalStaticLockRefinerV5
+    from training.train_video_dcvc_uf import ensure_pretrained_dcvc_uf
 
     out_dir = OUT_ROOT / "video"
     out_dir.mkdir(parents=True, exist_ok=True)
     topiq = _init_unseen_image_judge(device)
-    img_kf = OmniImageV4Codec.from_checkpoint("/content/omnicodec/models/omni_image_v4_dcvc.pt", device=device, load_encoder_vlm=False).eval()
+    kf_dir = next(
+        (p for p in (kf_bundle, Path("/content/omnicodec/models/omni_image_v5_pulse"), Path("models/omni_image_v5_pulse")) if p and (p / "model.pt").exists()),
+        _resolve_stock_pulse_dir(),
+    )
+    ensure_pulse_importable()
+    from codec.checkpoint import load_model
+
+    img_kf = OmniImageV5PulseROI(load_model(kf_dir, device=device, entropy=True), refiner=None).to(device).eval()
+    if not dcvc_ckpt.exists():
+        dcvc_ckpt = ensure_pretrained_dcvc_uf("htl")
     dcvc = OmniVideoDCVCUF(model_structure="htl").to(device).eval()
-    dcvc.load_state_dict(torch.load(dcvc_ckpt, map_location="cpu", weights_only=False).get("state_dict", {}), strict=False)
+    dck = torch.load(dcvc_ckpt, map_location="cpu", weights_only=False)
+    dcvc.load_state_dict(dck.get("state_dict", dck) if isinstance(dck, dict) else dck, strict=False)
     ck = torch.load(refiner_ckpt, map_location="cpu", weights_only=False)
-    refiner = TemporalStaticLockRefinerV5(**ck.get("cfg", {"base_ch": 96})).to(device).eval()
+    rcfg = dict(ck.get("cfg", {"base_ch": 96}))
+    if "non_recursive" not in rcfg and "non_recursive" in ck:
+        rcfg["non_recursive"] = bool(ck["non_recursive"])
+    refiner = TemporalStaticLockRefinerV5(**rcfg).to(device).eval()
     refiner.load_state_dict(ck["state_dict"])
 
     mp4s = sorted(Path("/workspace/bench_inputs/video").glob("*.mp4"))[:4]
@@ -287,11 +318,12 @@ def run_video_ablation(device: torch.device, dcvc_ckpt: Path, refiner_ckpt: Path
         report[mp4.name] = {}
         print(f"\n=== VIDEO ABLATION: {mp4.name} ({len(frs)} frames) ===", flush=True)
         for qp in (22, 32):
+            kf_qp = 1 if qp <= 26 else 2
             t0_kf = time.perf_counter()
-            kf_blob, _ = img_kf.compress_pil(Image.fromarray(frs[0]), quality=55)
+            kf_blob, _ = img_kf.compress_rgb_u8(frs[0], qp=kf_qp, use_roi=False)
             t_enc = time.perf_counter() - t0_kf
             t1_kf = time.perf_counter()
-            kf_u8 = np.asarray(img_kf.decompress_pil(kf_blob), dtype=np.uint8)
+            kf_u8 = img_kf.decompress_rgb_u8(kf_blob, use_refiner=False)
             t_dec = time.perf_counter() - t1_kf
             kf_t = torch.from_numpy(kf_u8.astype(np.float32) / 255.0).permute(2, 0, 1).unsqueeze(0).to(device)
             dcvc.set_keyframe_rgb(kf_t)
@@ -359,18 +391,23 @@ def main() -> None:
     ap.add_argument("--image-bundle", type=Path, default=None)
     ap.add_argument("--image-refiner", type=Path, default=Path("/content/omnicodec/models/omni_image_v5_refiner.pt"))
     ap.add_argument("--video-refiner", type=Path, default=Path("/content/omnicodec/models/omni_video_v5_refiner.pt"))
+    ap.add_argument("--out-dir", type=Path, default=None)
+    ap.add_argument("--video-ckpt", type=Path, default=Path("/content/omnicodec/models/omni_video_dcvc_uf.pt"))
     args = ap.parse_args()
+    global OUT_ROOT
+    if args.out_dir is not None:
+        OUT_ROOT = args.out_dir
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     OUT_ROOT.mkdir(parents=True, exist_ok=True)
     if args.modality in ("audio", "all"):
         run_audio_ablation(dev, Path("/content/omnicodec/models/omni_audio_v7_prior.pt"), args.audio_flow)
     if args.modality in ("image", "all"):
         e2e_b = Path("/content/omnicodec/models/omni_image_v5_pulse")
-        img_b = args.image_bundle or (e2e_b if (e2e_b / "e2e_human.flag").exists() else Path("/workspace/hf_models/pulse_repo/pulse-l-perceptual"))
+        img_b = args.image_bundle or (e2e_b if (e2e_b / "e2e_human.flag").exists() else _resolve_stock_pulse_dir())
         ref_p = Path("/nonexistent_e2e") if (img_b / "e2e_human.flag").exists() else args.image_refiner
         run_image_ablation(dev, img_b, ref_p, include_kodak=args.include_kodak)
     if args.modality in ("video", "all"):
-        run_video_ablation(dev, Path("/content/omnicodec/models/omni_video_dcvc_uf.pt"), args.video_refiner)
+        run_video_ablation(dev, args.video_ckpt, args.video_refiner, kf_bundle=args.image_bundle)
 
 
 if __name__ == "__main__":
