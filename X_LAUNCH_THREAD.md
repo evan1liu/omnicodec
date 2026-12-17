@@ -20,11 +20,12 @@ Open-source (MIT) & live to try: https://github.com/evan1liu/omnicodec
 
 How do you actually beat hyperscale pretrained neural codecs on a single GPU without fooling yourself with circular metrics?
 
-Full 6-minute visual deep-dive (3Blue1Brown / Welch Labs style):
-- **Images (`OmniImage-V5.4`):** Unfreezing all `17.74M` encoder + entropy + decoder weights (`PULSE-L` + 64-bank `MetaPrior`) with offline System 2 → System 1 distillation (`0.14–0.24s` encode, `15–25 ms` decode, zero VLM overhead at runtime)
-- **Audio (`OmniAudio-V7`):** Adaptive Mid/Side RVQ + `23.18M` `BiHierAudioPriorV7` + Rust `rANS` (`23%–37%` smaller than raw MIT DAC -> `9.9–12.0 kbps` stereo, `8×–13×` smaller than Opus) + `0–6 kHz` 2-step Rectified Flow (`+0.081` unseen Audiobox PQ on `4/4` unseen songs)
-- **Video (`OmniVideo-V5.2`):** `120.54M` `DCVC-UF HT-L` (`4×–13×` smaller than H.264) + non-recursive `TemporalStaticLockRefinerV5.2` (`0.0 dB` 49-frame drift, `-35%` to `-86%` static shimmer)
-- **Every dead end we tried & cut honestly** (frozen post-filter limits, latent ROI entropy blowup, full-band flow hiss, recursive IIR drift)
+Full visual deep-dive (3Blue1Brown / Welch Labs style) from first principles:
+- **Probability Rulers & Zero-Drift Rust `rANS`:** How prediction turns into bits, how an 8-slot integer state machine encodes/decodes bit-exact on every chip
+- **Images (`OmniImage-V5.4`):** Unfreezing all `17.74M` `PULSE-L` weights + 64-bank `MetaPrior` with offline human/semantic teachers (`-5.14%` UNSEEN `TOPIQ`, `-5.35%` `JOD`, `-1.90%` `LPIPS`, `-1.86%` `PSNR` vs Stock MIT; `0.14–0.24s` encode, `15–25 ms` decode, zero VLM overhead at runtime)
+- **Audio (`OmniAudio-V7`):** Mid/Side stereo cancellation + Adaptive RVQ + `23.18M` `BiHierAudioPriorV7` + Rust `rANS` (`23%–37%` smaller than raw MIT DAC -> `9.9–12.0 kbps` stereo, `8×–13×` smaller than Opus) + `0–6 kHz` 2-step Rectified Flow (`+0.081` unseen Audiobox PQ on `4/4` unseen songs)
+- **Video (`OmniVideo-V5.2`):** `120.54M` `DCVC-UF HT-L` 8-frame motion-warped chunks (`4×–13×` smaller than H.264) + non-recursive `TemporalStaticLockRefinerV5.2` (`0.0 dB` 49-frame drift, `-35%` to `-86%` static shimmer)
+- **Non-Circular Perceptual Verification:** Strict train/eval judge split, 336 forensic criteria, and post-training tunable quality dial (no retraining needed!)
 
 ---
 

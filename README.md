@@ -6,7 +6,7 @@ Traditional codecs (`JPEG`, `PNG`, `MP3`, `Opus`, `H.264`) rely on fixed hand-cr
 
 1. **Images (`OmniImage-V5.4` — End-to-End Unfrozen `17.74M` `PULSE-L` + 64-Bank `MetaPrior`):**
    - All `17.74M` parameters (encoder + entropy model + decoder) unfrozen end-to-end with MIT `SOAP` (`weight_decay=0.0`) on native `>=768px` crisp open-world photos, guided strictly during training by offline human & semantic teachers (**`ColorVideoVDP`** zoomed `ppd=24`, **`DeepGazeIII`** human eye-tracking, high-res `518px` dense **`DINOv2-S/14`** worst-patch surprise + self-supervised peak-sampled `128×128` local perceptual crops, unscaled `DinoDiscriminator`, RGB cross-channel color/contrast lock, and $\pi_1$-inspired structural-advantage crop weighting).
-   - **Zero VLM overhead at runtime:** `0.14–0.24s` encode on `12 MP` photos, `~15–25 ms` decode, wide continuous post-training quality knob (`1–100`) with viewing-acuity scaling (`18×–26×` smaller on `7–24 MP` HDR photos, `2×–4×` smaller low end than Stock MIT `PULSE-L`).
+   - **Zero VLM overhead at runtime:** `-5.14%` UNSEEN `TOPIQ-FR-PIPAL`, `-5.35%` `ColorVideoVDP JOD`, `-1.90%` `LPIPS`, `-1.86%` `PSNR` post-`MetaPrior` BD-Rate vs Stock MIT `PULSE-L`; `0.14–0.24s` encode on `12 MP` photos, `~15–25 ms` decode, wide continuous post-training quality knob (`1–100`) with viewing-acuity scaling (`15×–25×` smaller on `7–24 MP` HDR photos, sharper & `-11.6%` smaller than Stock at `qp=0`).
    - **Container Metadata Preserved Bit-Exact:** Display P3 / AdobeRGB ICC profiles, straight-alpha RGBA, upright EXIF orientations (`1–8`), and Apple HDR Gain Maps.
 
 2. **Audio (`OmniAudio-V7` — Native 48 kHz True Stereo):**
