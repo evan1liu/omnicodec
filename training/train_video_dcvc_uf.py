@@ -293,9 +293,14 @@ def main() -> None:
     ap.add_argument("--lr", type=float, default=2.5e-5)
     ap.add_argument("--rate-weight", type=float, default=1.0, help="Multiplier on bpp_chunk to tighten file size in Round 2")
     ap.add_argument("--r2-tight-rate", action="store_true", help="Normalize equal-paused MSE + scale perceptual losses by lambda for ultra-compact R2")
+    ap.add_argument("--no-topiq-train", action="store_true", help="Keep TOPIQ-FR-PIPAL 100% held-out of training loss for non-circular proof")
+    ap.add_argument("--dino-sem", action="store_true", help="Enable Dense DINOv2-S/14 worst-12.5% local patch semantic supervision")
+    ap.add_argument("--max-hours", type=float, default=6.0)
+    ap.add_argument("--out-ckpt", type=Path, default=OUT_CKPT)
     ap.add_argument("--resume", action="store_true")
     ap.add_argument("--eval-only-save-pass0", action="store_true")
     args = ap.parse_args()
+    out_ckpt = Path(args.out_ckpt)
 
     torch.backends.cudnn.benchmark = True
     torch.backends.cuda.matmul.allow_tf32 = True
@@ -333,15 +338,25 @@ def main() -> None:
         print(f"    [ColorVideoVDP note] {exc}", flush=True)
 
     topiq_judge = None
-    try:
-        import pyiqa
+    if not args.no_topiq_train:
+        try:
+            import pyiqa
 
-        topiq_judge = pyiqa.create_metric("topiq_fr-pipal", device=device, as_loss=True)
-        for p in topiq_judge.parameters():
-            p.requires_grad_(False)
-        print(">>> Enabled Real Human Paused-Frame Artifact Judge (TOPIQ-FR-PIPAL, 1.13M human ratings)!", flush=True)
-    except Exception as exc:
-        print(f"    [TOPIQ note] {exc}", flush=True)
+            topiq_judge = pyiqa.create_metric("topiq_fr-pipal", device=device, as_loss=True)
+            for p in topiq_judge.parameters():
+                p.requires_grad_(False)
+            print(">>> Enabled Real Human Paused-Frame Artifact Judge (TOPIQ-FR-PIPAL, 1.13M human ratings)!", flush=True)
+        except Exception as exc:
+            print(f"    [TOPIQ note] {exc}", flush=True)
+    else:
+        print(">>> Keeping TOPIQ-FR-PIPAL 100% HELD OUT of Video training loss (non-circular proof)!", flush=True)
+
+    dino_judge = None
+    if args.dino_sem:
+        from training.train_pulse_e2e_human import DenseDinoSemanticLoss
+
+        dino_judge = DenseDinoSemanticLoss(device, img_size=280)
+        print(">>> Enabled Dense DINOv2-S/14 Worst-Patch Semantic Video Supervision!", flush=True)
 
     # 3. Validate & immediately save Pass 0 official HT-L baseline so Studio serves 120.5M HT-L right away!
     base_m = evaluate_dcvc_uf_on_stocks(model, device, cvvdp_eval=cvvdp_judge, quality=32)
@@ -393,11 +408,17 @@ def main() -> None:
         dip_pen = max(0.0, abs(float(m.get("val_issue167_dip_db", 0.0))) - 0.5) * 0.35
         return float(m.get("val_bpp", 0.05)) * 40.0 + jod_pen + psnr_pen + min_pen + dip_pen
 
+    from training.cu_watchdog import BudgetGuard
+    from training.train_image_v5_pulse import _sync_hf_checkpoint
+
+    guard = BudgetGuard(max_hours=args.max_hours, name="video_dcvc_e2e")
     best_score = _val_score(base_m)
     t_start = time.perf_counter()
 
     for ep in range(start_ep, args.epochs + 1):
-        if not check_cu_budget_ok(MAX_SAFE_CU):
+        stop_now, stop_reason = guard.should_stop()
+        if stop_now or not check_cu_budget_ok(MAX_SAFE_CU):
+            print(f">>> Video E2E stopped cleanly: {stop_reason or 'CU budget'}", flush=True)
             break
 
         model.train()
@@ -472,9 +493,16 @@ def main() -> None:
                     with torch.amp.autocast("cuda", enabled=False):
                         pipal_loss = 1.0 - topiq_judge(x_hat_list[p_fi].float(), chunk_frames[p_fi].float()).mean()
 
-                # 5. Dec-2026 Qwen4 3D Vision Tower System 2 Spatiotemporal Semantic Anchor (all 8 frames!)
+                # 5. Dense DINOv2-S/14 Worst-Patch Semantic Anchor (on 2 random P-frames per step) or Qwen4 3D Vision
                 s2_loss = torch.tensor(0.0, device=device)
-                if qwen4_s2 is not None:
+                if dino_judge is not None:
+                    f_a, f_b = random.sample(range(8), 2)
+                    with torch.amp.autocast("cuda", enabled=False):
+                        s2_loss = 0.5 * (
+                            dino_judge(x_hat_list[f_a].float(), chunk_frames[f_a].float()).mean()
+                            + dino_judge(x_hat_list[f_b].float(), chunk_frames[f_b].float()).mean()
+                        )
+                elif qwen4_s2 is not None:
                     o_8 = torch.stack(chunk_frames, dim=1)  # (B, 8, 3, H, W)
                     r_8 = torch.stack(x_hat_list, dim=1)
                     with torch.no_grad():
@@ -483,7 +511,7 @@ def main() -> None:
                     s2_loss = (1.0 - (f_o * f_r).sum(dim=2)).mean()
 
                 loss = rd_loss + p_scale * (
-                    0.18 * cvvdp_loss + 1.40 * wp32_loss + 0.45 * pipal_loss + 0.40 * s2_loss
+                    0.18 * cvvdp_loss + 1.40 * wp32_loss + 0.45 * pipal_loss + (0.65 if dino_judge is not None else 0.40) * s2_loss
                     + 4.00 * dc_vid_loss + 3.00 * pump_vid_loss + 2.50 * oklab_vid_loss
                     + 1.60 * edge_vid_loss + 1.80 * chroma_edge_vid_loss
                 )
@@ -537,13 +565,14 @@ def main() -> None:
             "baseline": base_m,
             **val_m,
         }
-        model.save_checkpoint(OUT_CKPT, extra=extra_m)
-        OUT_CKPT.with_suffix(".metrics.json").write_text(json.dumps(extra_m, indent=2), encoding="utf-8")
+        model.save_checkpoint(out_ckpt, extra=extra_m)
+        out_ckpt.with_suffix(".metrics.json").write_text(json.dumps(extra_m, indent=2), encoding="utf-8")
+        _sync_hf_checkpoint(out_ckpt)
         if is_best:
-            model.save_checkpoint(OUT_CKPT.with_suffix(".best.pt"), extra=extra_m)
-            print(f"    *** SAVED NEW BEST (Ep {ep}) OmniVideo-UF -> {OUT_CKPT} ***", flush=True)
+            model.save_checkpoint(out_ckpt.with_suffix(".best.pt"), extra=extra_m)
+            print(f"    *** SAVED NEW BEST (Ep {ep}) OmniVideo-UF -> {out_ckpt} ***", flush=True)
         else:
-            print(f"    *** SAVED LATEST (Ep {ep}) OmniVideo-UF -> {OUT_CKPT} ***", flush=True)
+            print(f"    *** SAVED LATEST (Ep {ep}) OmniVideo-UF -> {out_ckpt} ***", flush=True)
 
 
 if __name__ == "__main__":
