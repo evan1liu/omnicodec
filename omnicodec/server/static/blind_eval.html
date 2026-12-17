@@ -6,27 +6,25 @@
 <style>
   :root{--bg:#0b0c10;--card:#14161d;--line:#242836;--txt:#f2f4f8;--mut:#8d95a8;--acc:#5b7fff;--ok:#34d399;--warn:#fbbf24;}
   *{box-sizing:border-box} body{margin:0;background:var(--bg);color:var(--txt);font:15px/1.5 -apple-system,BlinkMacSystemFont,Inter,sans-serif;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px}
-  .wrap{width:100%;max-width:680px}
-  .top{display:flex;justify-content:space-between;align-items:center;margin-bottom:18px;gap:12px;flex-wrap:wrap}
+  .wrap{width:100%;max-width:700px}
+  .top{display:flex;justify-content:space-between;align-items:center;margin-bottom:16px;gap:10px;flex-wrap:wrap}
   .tabs{display:inline-flex;flex-wrap:wrap;background:#14161d;border:1px solid var(--line);border-radius:10px;padding:3px;gap:3px}
-  .tabs button{border:0;background:transparent;color:var(--mut);padding:6px 12px;border-radius:7px;font-size:13px;cursor:pointer}
+  .tabs button{border:0;background:transparent;color:var(--mut);padding:6px 11px;border-radius:7px;font-size:13px;cursor:pointer;white-space:nowrap}
   .tabs button.on{background:#232838;color:var(--txt);font-weight:600}
-  .card{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:26px}
-  .hdr{display:flex;justify-content:space-between;align-items:baseline;margin-bottom:6px}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:24px}
+  .hdr{display:flex;justify-content:space-between;align-items:baseline;margin-bottom:6px;gap:10px}
   h1{font-size:20px;margin:0;font-weight:600;letter-spacing:-.01em} .mut{color:var(--mut);font-size:13px}
-  .prompt{color:#c9d0df;font-size:14px;margin:0 0 18px}
-  .seg{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-bottom:16px}
-  .seg button{background:#1b1f2b;color:var(--txt);border:1px solid var(--line);border-radius:11px;padding:12px 10px;font:inherit;font-weight:500;cursor:pointer;transition:.12s}
+  .prompt{color:#c9d0df;font-size:14px;margin:0 0 16px}
+  .seg{display:grid;grid-template-columns:repeat(2,1fr);gap:8px;margin-bottom:14px}
+  .seg button{background:#1b1f2b;color:var(--txt);border:1px solid var(--line);border-radius:11px;padding:11px 10px;font:inherit;font-weight:500;cursor:pointer;transition:.12s}
   .seg button:hover{border-color:var(--acc)} .seg button.on{background:var(--acc);border-color:var(--acc);color:#fff;font-weight:600}
-  .player{background:#0e1016;border:1px solid var(--line);border-radius:12px;padding:14px;margin-bottom:20px}
+  .player{background:#0e1016;border:1px solid var(--line);border-radius:12px;padding:14px;margin-bottom:18px}
   .prow{display:flex;align-items:center;gap:12px;margin-bottom:10px}
   .pbtn{width:38px;height:38px;border-radius:999px;border:0;background:#fff;color:#0b0c10;font-size:15px;font-weight:700;cursor:pointer;flex:none;display:grid;place-items:center}
   #wave{width:100%;height:56px;display:block;cursor:pointer;touch-action:none}
   .vbox{position:relative;width:100%;aspect-ratio:16/9;background:#000;border-radius:10px;overflow:hidden;margin-bottom:12px}
   .vbox video{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#000;z-index:0;opacity:1;transform:translateZ(0);pointer-events:none}
   .vbox video.on{z-index:2}
-  .vbox .vmask{position:absolute;inset:0;background:#161922;z-index:4;display:none;align-items:center;justify-content:center;color:rgba(201,208,223,.55);font-size:12px;letter-spacing:.01em;user-select:none}
-  .vbox .vmask.on{display:flex}
   .vscrub{flex:1;height:8px;background:#262b3b;border-radius:99px;position:relative;cursor:pointer;touch-action:none}
   .vfill{height:100%;width:0;background:var(--acc);border-radius:99px}
   .vthumb{position:absolute;top:50%;width:12px;height:12px;border-radius:999px;background:#fff;transform:translate(-50%,-50%)}
@@ -34,10 +32,8 @@
   .vis.zoomed{cursor:grab} .vis.panning{cursor:grabbing}
   .vis img{display:block;width:100%;max-height:460px;object-fit:contain;transform-origin:0 0;pointer-events:none;will-change:transform}
   .vis.pix img{image-rendering:pixelated}
-  .vis .imask{position:absolute;inset:0;background:#161922;z-index:4;display:none;align-items:center;justify-content:center;color:rgba(201,208,223,.55);font-size:12px;letter-spacing:.01em;user-select:none}
-  .vis .imask.on{display:flex}
   .vis .zind{position:absolute;bottom:10px;left:50%;transform:translateX(-50%);z-index:3;background:rgba(11,12,16,.82);color:var(--txt);border:1px solid var(--line);border-radius:99px;padding:3px 10px;font-size:12px;pointer-events:none}
-  .topr{display:flex;align-items:center;gap:10px}
+  .topr{display:flex;align-items:center;gap:8px}
   .sbtn{background:#1b1f2b;color:var(--mut);border:1px solid var(--line);border-radius:8px;padding:5px 10px;font-size:12px;cursor:pointer}
   .sbtn:hover{color:var(--txt);border-color:var(--acc)}
   .zrow{display:flex;justify-content:center;gap:6px;margin-bottom:16px}
@@ -46,26 +42,32 @@
   .votes{display:flex;gap:10px}
   .votes button{flex:1;background:#19231f;color:#d6ffef;border:1px solid #285947;border-radius:12px;padding:13px;font:inherit;font-weight:600;cursor:pointer;transition:.12s}
   .votes button:hover{background:var(--ok);border-color:var(--ok);color:#081611}
-  table{width:100%;border-collapse:collapse;font-size:13px;margin:14px 0 18px} th,td{text-align:left;padding:8px 6px;border-bottom:1px solid var(--line)}
+  .votes button.tie{flex:0.7;background:#1b1f2b;color:#c9d0df;border-color:var(--line)}
+  .votes button.tie:hover{background:#2d3447;border-color:#4b5570;color:#fff}
+  table{width:100%;border-collapse:collapse;font-size:13px;margin:14px 0 18px} th,td{text-align:left;padding:8px 6px;border-bottom:1px solid var(--line);vertical-align:top}
   th{color:var(--mut);font-weight:500} .ok{color:var(--ok);font-weight:600} .warn{color:var(--warn);font-weight:600}
   .again{background:var(--acc);color:#fff;border:0;border-radius:11px;padding:11px 18px;font:inherit;font-weight:600;cursor:pointer}
-  .hidden{display:none!important}
+  .hidden,#aSingle,#vSingle{display:none!important}
 </style>
 </head>
 <body>
 <div class="wrap">
   <div class="top">
-    <div class="tabs" id="suiteBar"></div>
+    <div class="tabs" id="modBar"></div>
+    <div class="tabs" id="modeBar">
+      <button type="button" data-m="turing" class="on">Real or Compressed?</button>
+      <button type="button" data-m="pref">Which Is Better?</button>
+    </div>
     <div class="topr"><span class="mut" id="progPill"></span><button type="button" class="sbtn" id="freshBtn">New batch</button></div>
   </div>
+
   <div class="card hidden" id="trialCard">
     <div class="hdr"><h1 id="trialTitle"></h1><span class="mut" id="statusLbl"></span><span id="vPill" class="hidden"></span></div>
     <p class="prompt" id="trialPrompt"></p>
 
     <div id="audView" class="hidden">
-      <div class="seg" id="aSeg"></div><span id="aSingle" class="hidden"></span>
-      <div class="player" style="position:relative;overflow:hidden">
-        <div class="vmask" id="audMask">Brief pause to reset your ears</div>
+      <div class="seg" id="aSeg"></div><span id="aSingle"></span>
+      <div class="player">
         <div class="prow"><button type="button" class="pbtn" id="aPlay">&#9654;</button><span class="mut" id="aTime">0:00 / 0:00</span></div>
         <canvas id="wave"></canvas>
       </div>
@@ -73,8 +75,8 @@
     </div>
 
     <div id="vidView" class="hidden">
-      <div class="seg" id="vSeg"></div><span id="vSingle" class="hidden"></span>
-      <div class="vbox" id="vBox"><div class="vmask" id="vidMask">Brief pause to reset your eyes</div></div>
+      <div class="seg" id="vSeg"></div><span id="vSingle"></span>
+      <div class="vbox" id="vBox"></div>
       <div class="player">
         <div class="prow" style="margin:0">
           <button type="button" class="pbtn" id="vPlay">&#9654;</button>
@@ -86,7 +88,7 @@
 
     <div id="imgView" class="hidden">
       <div class="seg" id="iSeg"></div>
-      <div class="vis" id="visStage"><img id="evalImg" alt=""><div class="imask" id="imgMask">Brief pause to reset your eyes</div><div class="zind hidden" id="zInd"></div></div>
+      <div class="vis" id="visStage"><img id="evalImg" alt=""><div class="zind hidden" id="zInd"></div></div>
       <div class="zrow" id="zoomBar"></div>
     </div>
 
@@ -96,8 +98,8 @@
   <div class="card hidden" id="resCard">
     <h1 id="resHead" style="margin-bottom:6px"></h1>
     <p class="prompt" id="resSummary" style="margin-bottom:10px"></p>
-    <table><thead><tr><th>#</th><th>Clip</th><th>Answer</th><th>Actual</th><th></th></tr></thead><tbody id="resRows"></tbody></table>
-    <button type="button" class="again" onclick="startSuite(curSuite)">New Batch</button>
+    <table><thead><tr><th>#</th><th>Clip</th><th>Your Answer</th><th>Actual</th><th></th></tr></thead><tbody id="resRows"></tbody></table>
+    <button type="button" class="again" id="againBtn">New Batch</button>
   </div>
 </div>
 <script src="/static/media_player.js"></script>
@@ -108,60 +110,10 @@
   const fmtT = s => !isFinite(s) || s < 0 ? '0:00' : `${Math.floor(s/60)}:${String(Math.floor(s%60)).padStart(2,'0')}`;
   const segPick = (seg, btn) => { if (!seg) return; seg.querySelectorAll('button').forEach(b => b.classList.toggle('on', b === btn)); };
   const withSlot = (url, slot) => url + (url.includes('?') ? '&' : '?') + 'slot=' + encodeURIComponent(slot);
-  const IMG_MASK_MS = 5000, VID_MASK_MS = 5000, AUD_MASK_MS = 5000;
-  let audMaskTimer = null, audMaskWasPlaying = false;
-  function clearAudMask() {
-    if (audMaskTimer) { clearTimeout(audMaskTimer); audMaskTimer = null; }
-    audMaskWasPlaying = false;
-    const am = $('audMask'); if (am) am.classList.remove('on');
-  }
-  function switchAud(i) {
-    if (!AP.els[i]) return;
-    if (!audMaskTimer && i === AP.active) return;
-    const wasPlaying = AP.playing || audMaskWasPlaying;
-    if (audMaskTimer) { clearTimeout(audMaskTimer); audMaskTimer = null; }
-    audMaskWasPlaying = wasPlaying;
-    if (AP.playing) apPause();
-    segPick($('aSeg'), $('aSeg').querySelector(`[data-i="${i}"]`));
-    const am = $('audMask'); if (am) am.classList.add('on');
-    apSetActive(i);
-    audMaskTimer = setTimeout(() => {
-      audMaskTimer = null;
-      const resume = audMaskWasPlaying;
-      audMaskWasPlaying = false;
-      if (am) am.classList.remove('on');
-      if (resume) apPlay();
-    }, AUD_MASK_MS);
-  }
-  let vidMaskTimer = null, vidMaskWasPlaying = false, vidTargetIdx = 0;
-  function clearVidMask() {
-    if (vidMaskTimer) { clearTimeout(vidMaskTimer); vidMaskTimer = null; }
-    vidMaskWasPlaying = false;
-    const vm = $('vidMask'); if (vm) vm.classList.remove('on');
-  }
-  function switchVid(i) {
-    if (!VP.els[i]) return;
-    if (!vidMaskTimer && i === VP.active) return;
-    const wasPlaying = VP.playing || vidMaskWasPlaying;
-    if (vidMaskTimer) { clearTimeout(vidMaskTimer); vidMaskTimer = null; }
-    vidMaskWasPlaying = wasPlaying;
-    vidTargetIdx = i;
-    if (VP.playing) vpPause();
-    segPick($('vSeg'), $('vSeg').querySelector(`[data-i="${i}"]`));
-    const vm = $('vidMask'); if (vm) vm.classList.add('on');
-    vpSetActive(i);
-    vidMaskTimer = setTimeout(() => {
-      vidMaskTimer = null;
-      const resume = vidMaskWasPlaying;
-      vidMaskWasPlaying = false;
-      if (vm) vm.classList.remove('on');
-      if (resume) vpPlay();
-    }, VID_MASK_MS);
-  }
-  const { AP, VP, apLoad, apUnload, apPlay, apPause, apDraw, apSetActive, vpLoad, vpUnload, vpPlay, vpPause, vpSetActive } =
-    window.createOmniMediaPlayers({ $, esc, fmtB: () => '', fmtT, segPick, ICON_PLAY: '&#9654;', ICON_PAUSE: '&#10074;&#10074;', eagerCount: 3, loopOnEnd: true, onVidSwitch: switchVid, onAudSwitch: switchAud });
 
-  /* Pure-JS PCM WAV peak extractor (strictly for waveform visualization; playback uses Safari-native <audio> in media_player.js!) */
+  const { AP, VP, apLoad, apUnload, apPlay, apPause, apDraw, apSetActive, vpLoad, vpUnload, vpPlay, vpPause, vpSetActive } =
+    window.createOmniMediaPlayers({ $, esc, fmtB: () => '', fmtT, segPick, ICON_PLAY: '&#9654;', ICON_PAUSE: '&#10074;&#10074;', eagerCount: 2, loopOnEnd: true });
+
   const peaksCache = {};
   let audLoadSeq = 0;
   function computeWavPeaks(ab, bars = 120) {
@@ -186,11 +138,10 @@
     }
     return out.map(v => Math.max(0.08, v / mx));
   }
-  function loadAudTrial(keys, labels, urls) {
-    const mySeq = ++audLoadSeq;
-    const firstUrl = urls[keys[0]];
+  function loadAudTracks(tracks) {
+    const mySeq = ++audLoadSeq, firstUrl = tracks[0].rawUrl;
     $('statusLbl').textContent = '';
-    apLoad(keys.map(k => ({ label: labels[k], url: withSlot(urls[k], k), omni: true })), peaksCache[firstUrl] || null);
+    apLoad(tracks.map(x => ({ label: x.label, url: x.url, omni: true })), peaksCache[firstUrl] || null);
     if (!peaksCache[firstUrl]) {
       fetch(firstUrl).then(r => (r.ok ? r.arrayBuffer() : null)).then(ab => {
         if (!ab) return;
@@ -200,15 +151,21 @@
     }
   }
 
-  let suites = [], curSuite = null, trials = [], idx = 0, zoom = 1, panX = 0, panY = 0, imgKey = 'A', maskTimer = null, imgDrag = null;
+  const MODS = [
+    { id: 'audio', label: 'Audio', suiteId: 'audio_abx', baseName: 'Opus' },
+    { id: 'image', label: 'Images', suiteId: 'image_v5_abx', baseName: 'WebP' },
+    { id: 'video', label: 'Video (HD)', suiteId: 'video_abx', baseName: 'H.265' },
+  ];
+  let suitesByMod = {}, curMod = 'image', curMode = 'turing', trials = [], idx = 0, zoom = 1, panX = 0, panY = 0, imgKey = 'A', imgDrag = null;
+
   function binomP(k, n) {
+    if (n <= 0) return 1.0;
     const comb = (n, r) => { let c = 1; for (let i = 0; i < r; i++) c = c * (n - i) / (i + 1); return c; };
     let p = 0; for (let i = k; i <= n; i++) p += comb(n, i) * Math.pow(0.5, n); return p;
   }
   function clampImgPan() {
     const vp = $('visStage'), im = $('evalImg');
-    const vw = vp.clientWidth || 1, vh = vp.clientHeight || 1;
-    const iw = im.clientWidth || vw, ih = im.clientHeight || vh;
+    const vw = vp.clientWidth || 1, vh = vp.clientHeight || 1, iw = im.clientWidth || vw, ih = im.clientHeight || vh;
     const minX = Math.min(0, vw - iw * zoom), minY = Math.min(0, vh - ih * zoom);
     panX = zoom <= 1 ? 0 : Math.min(0, Math.max(minX, panX));
     panY = zoom <= 1 ? 0 : Math.min(0, Math.max(minY, panY));
@@ -233,167 +190,205 @@
   visVp.addEventListener('dragstart', e => e.preventDefault());
   visVp.addEventListener('pointerdown', e => {
     if (zoom <= 1 || e.button) return;
-    e.preventDefault();
-    imgDrag = { x: e.clientX, y: e.clientY, px: panX, py: panY };
-    visVp.classList.add('panning');
-    visVp.setPointerCapture(e.pointerId);
+    e.preventDefault(); imgDrag = { x: e.clientX, y: e.clientY, px: panX, py: panY };
+    visVp.classList.add('panning'); visVp.setPointerCapture(e.pointerId);
   });
   visVp.addEventListener('pointermove', e => {
     if (!imgDrag) return;
-    e.preventDefault();
-    panX = imgDrag.px + (e.clientX - imgDrag.x);
-    panY = imgDrag.py + (e.clientY - imgDrag.y);
-    applyImgView();
+    e.preventDefault(); panX = imgDrag.px + (e.clientX - imgDrag.x); panY = imgDrag.py + (e.clientY - imgDrag.y); applyImgView();
   });
   const endImgDrag = e => { if (!imgDrag) return; imgDrag = null; visVp.classList.remove('panning'); try { visVp.releasePointerCapture(e.pointerId); } catch {} };
-  visVp.addEventListener('pointerup', endImgDrag);
-  visVp.addEventListener('pointercancel', endImgDrag);
+  visVp.addEventListener('pointerup', endImgDrag); visVp.addEventListener('pointercancel', endImgDrag);
   visVp.addEventListener('dblclick', e => { e.preventDefault(); setImgZoom(zoom === 1 ? 2 : 1); });
 
-  function renderImg(k, instant = false) {
-    if (maskTimer) { clearTimeout(maskTimer); maskTimer = null; }
-    const changed = k !== imgKey;
-    imgKey = k; $('iSeg').querySelectorAll('button').forEach(b => b.classList.toggle('on', b.dataset.k === k));
-    const im = $('evalImg'), mask = $('imgMask'), url = trials[idx].urls[k];
-    if (!instant && changed) {
-      mask.classList.add('on');
-      im.src = url;
-      applyImgView();
-      maskTimer = setTimeout(() => { maskTimer = null; mask.classList.remove('on'); applyImgView(); }, IMG_MASK_MS);
-    } else {
-      mask.classList.remove('on');
-      im.src = url;
-      im.onload = () => applyImgView();
-      applyImgView();
-    }
+  function renderImg(k) {
+    imgKey = k;
+    $('iSeg').querySelectorAll('button').forEach(b => b.classList.toggle('on', b.dataset.k === k));
+    const im = $('evalImg');
+    im.onload = () => applyImgView();
+    im.src = trials[idx].urls[k];
+    applyImgView();
   }
 
   function showTrial() {
-    clearAudMask(); apUnload(); clearVidMask(); vpUnload();
+    apUnload(); vpUnload();
     const t = trials[idx];
     $('progPill').textContent = `${idx + 1} / ${trials.length}`;
     $('trialTitle').textContent = t.label;
-    $('trialPrompt').textContent = t.mode === 'abx' ? 'Mystery matches either A or B. Which one?' : 'Which option is closer to Original?';
-
-    const keys = t.mode === 'abx' ? ['A', 'B', 'X'] : ['Ref', 'S1', 'S2'];
-    const labels = t.mode === 'abx' ? { A: 'A', B: 'B', X: 'Mystery' } : { Ref: 'Original', S1: 'Option 1', S2: 'Option 2' };
-    $('voteBar').innerHTML = t.mode === 'abx'
-      ? `<button type="button" data-v="A">Mystery is A</button><button type="button" data-v="B">Mystery is B</button>`
-      : `<button type="button" data-v="S1">Option 1</button><button type="button" data-v="TIE">Identical</button><button type="button" data-v="S2">Option 2</button>`;
+    if (t.mode === 'turing') {
+      $('trialPrompt').textContent = t.modality === 'image'
+        ? 'Zoom in if you want. Is this untouched Original or compressed?'
+        : (t.modality === 'video' ? 'Watch closely. Is this untouched Original or compressed?' : 'Listen closely. Is this untouched Original or compressed?');
+      $('voteBar').innerHTML = `<button type="button" data-v="orig">Original</button><button type="button" data-v="omni">Compressed (.omni)</button>`;
+    } else {
+      const sz = t.sameSize ? ` (${t.sameSize})` : '';
+      $('trialPrompt').textContent = t.modality === 'image'
+        ? `Same file size${sz}. Zoom in — which looks better?`
+        : (t.modality === 'video' ? `Same bitrate${sz}. Which looks cleaner?` : `Same bitrate${sz}. Which sounds cleaner?`);
+      $('voteBar').innerHTML = `<button type="button" data-v="A">A is better</button><button type="button" class="tie" data-v="TIE">Tie</button><button type="button" data-v="B">B is better</button>`;
+    }
     $('voteBar').querySelectorAll('button').forEach(b => b.onclick = () => recordVote(b.dataset.v));
 
     $('audView').classList.toggle('hidden', t.modality !== 'audio');
     $('vidView').classList.toggle('hidden', t.modality !== 'video');
     $('imgView').classList.toggle('hidden', t.modality !== 'image');
 
+    const keys = t.mode === 'turing' ? ['S'] : ['A', 'B'];
+    const labels = t.mode === 'turing' ? { S: '' } : { A: 'A', B: 'B' };
+
     if (t.modality === 'audio') {
-      loadAudTrial(keys, labels, t.urls);
+      loadAudTracks(keys.map(k => ({ label: labels[k], rawUrl: t.urls[k], url: withSlot(t.urls[k], k) })));
     } else if (t.modality === 'video') {
-      vidTargetIdx = 0;
       vpLoad(keys.map(k => ({ label: labels[k], url: withSlot(t.urls[k], k) })));
     } else {
       zoom = 1; panX = 0; panY = 0;
       Object.values(t.urls).forEach(u => { const im = new Image(); im.src = u; });
-      $('iSeg').innerHTML = keys.map((k, i) => `<button type="button" data-k="${k}" class="${i===0?'on':''}">${labels[k]}</button>`).join('');
-      $('iSeg').querySelectorAll('button').forEach(b => b.addEventListener('pointerdown', e => { if (!e.button) { e.preventDefault(); renderImg(b.dataset.k); } }));
+      if (t.mode === 'turing') {
+        $('iSeg').classList.add('hidden');
+        $('iSeg').innerHTML = '';
+      } else {
+        $('iSeg').classList.remove('hidden');
+        $('iSeg').innerHTML = keys.map((k, i) => `<button type="button" data-k="${k}" class="${i===0?'on':''}">${labels[k]}</button>`).join('');
+        $('iSeg').querySelectorAll('button').forEach(b => b.addEventListener('pointerdown', e => { if (!e.button) { e.preventDefault(); renderImg(b.dataset.k); } }));
+      }
       $('zoomBar').innerHTML = [[1, 'Fit'], [2, '2×'], [4, '4×']].map(([z, lbl]) => `<button type="button" class="${z===zoom?'on':''}" data-z="${z}">${lbl}</button>`).join('');
       $('zoomBar').querySelectorAll('button[data-z]').forEach(b => b.onclick = () => setImgZoom(Number(b.dataset.z)));
-      renderImg(keys[0], true);
+      renderImg(keys[0]);
     }
   }
 
   async function recordVote(choice) {
-    clearAudMask(); apUnload(); clearVidMask(); vpUnload(); trials[idx].choice = choice; idx++;
+    apUnload(); vpUnload();
+    trials[idx].choice = choice; idx++;
     if (idx < trials.length) return showTrial();
     $('trialCard').classList.add('hidden'); $('resCard').classList.remove('hidden');
-    let wins = 0, dec = 0;
+    const modMeta = MODS.find(m => m.id === curMod) || MODS[0];
+    let wins = 0, dec = 0, omniTotal = 0, omniFooled = 0, ties = 0;
     $('resRows').innerHTML = trials.map((t, i) => {
-      let badge = '', ans = t.choice;
-      if (t.mode === 'abx') {
-        dec++; const hit = t.choice === t.truth; if (hit) wins++;
-        ans = `Clip ${t.choice}`; badge = hit ? '<span class="warn">Spotted</span>' : '<span class="ok">Couldn\'t tell</span>';
-      } else {
-        ans = t.choice === 'TIE' ? 'Identical' : t.hiddenNames[t.choice];
-        if (t.choice !== 'TIE') { dec++; if (t.choice === t.targetKey) wins++; }
-        badge = t.choice === 'TIE' ? 'Tie' : (t.choice === t.targetKey ? '<span class="ok">OmniCodec</span>' : '<span class="warn">Baseline</span>');
+      if (t.mode === 'turing') {
+        dec++;
+        const right = t.choice === t.truth;
+        if (right) wins++;
+        if (t.truth === 'omni') { omniTotal++; if (t.choice === 'orig') omniFooled++; }
+        const ans = t.choice === 'orig' ? 'Original' : 'Compressed';
+        const actual = t.truth === 'orig' ? 'Original' : t.omniLabel;
+        const badge = t.truth === 'omni' && !right
+          ? '<span class="ok">Fooled!</span>'
+          : (right ? '<span class="warn">Correct</span>' : '<span class="mut">False alarm</span>');
+        return `<tr><td>${i+1}</td><td>${esc(t.label)}</td><td>${ans}</td><td>${esc(actual)}</td><td>${badge}</td></tr>`;
       }
-      const truth = t.mode === 'abx' ? `Mystery = ${t.truth} (A: ${t.hiddenNames.A} · B: ${t.hiddenNames.B})` : `1: ${t.hiddenNames.S1} · 2: ${t.hiddenNames.S2}`;
-      return `<tr><td>${i+1}</td><td>${t.label}</td><td>${ans}</td><td>${truth}</td><td>${badge}</td></tr>`;
+      const ans = t.choice === 'TIE' ? 'Tie' : `Clip ${t.choice}`;
+      if (t.choice === 'TIE') ties++;
+      else { dec++; if (t.choice === t.omniKey) wins++; }
+      const badge = t.choice === 'TIE'
+        ? '<span class="mut">Tie</span>'
+        : (t.choice === t.omniKey ? '<span class="ok">OmniCodec</span>' : `<span class="warn">${esc(modMeta.baseName)}</span>`);
+      const truth = `A: ${t.hiddenNames.A} · B: ${t.hiddenNames.B}`;
+      return `<tr><td>${i+1}</td><td>${esc(t.label)}</td><td>${ans}</td><td>${esc(truth)}</td><td>${badge}</td></tr>`;
     }).join('');
     const pval = dec > 0 ? binomP(wins, dec) : 1.0, pct = dec > 0 ? Math.round((wins / dec) * 100) : 0;
-    $('resHead').textContent = curSuite.mode === 'abx' ? `${wins} / ${dec} matched (${pct}%)` : `OmniCodec won ${wins} / ${dec} (${pct}%)`;
-    $('resSummary').textContent = curSuite.mode === 'abx'
-      ? (pval > 0.05 ? `Same as a coin flip (p = ${pval.toFixed(3)}) — indistinguishable!` : `Detectable difference (p = ${pval.toFixed(3)}).`)
-      : `p = ${pval.toFixed(3)}`;
-    await fetch('/api/eval/submit', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ suite_id: curSuite.id, mode: curSuite.mode, wins, decided: dec, p_value: pval, trials }) }).catch(() => {});
+    if (curMode === 'turing') {
+      $('resHead').textContent = `${wins} / ${dec} correct (${pct}%)`;
+      const fooledTxt = omniTotal > 0 ? ` · .omni passed as Original on ${omniFooled}/${omniTotal} compressed clips` : '';
+      $('resSummary').textContent = pval > 0.05
+        ? `Same as guessing (p = ${pval.toFixed(3)}) — indistinguishable!${fooledTxt}`
+        : `Spotted difference (p = ${pval.toFixed(3)})${fooledTxt}`;
+    } else {
+      $('resHead').textContent = dec > 0 ? `OmniCodec won ${wins} / ${dec} (${pct}%)` : `All ${ties} tied`;
+      const tieTxt = ties > 0 ? ` · ${ties} tie${ties > 1 ? 's' : ''}` : '';
+      $('resSummary').textContent = dec > 0 && wins > dec - wins && pval <= 0.05
+        ? `OmniCodec clearly beat same-size ${modMeta.baseName} (p = ${pval.toFixed(3)})${tieTxt}`
+        : `vs same-size ${modMeta.baseName} (p = ${pval.toFixed(3)})${tieTxt}`;
+    }
+    await fetch('/api/eval/submit', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ suite_id: `${curMod}_${curMode}`, mode: curMode, modality: curMod, wins, decided: dec, ties, omni_fooled: omniFooled, omni_total: omniTotal, p_value: pval, trials })
+    }).catch(() => {});
   }
 
   window.addEventListener('keydown', e => {
     if ($('trialCard').classList.contains('hidden')) return;
-    const t = trials[idx], keys = t.mode === 'abx' ? ['A', 'B', 'X'] : ['Ref', 'S1', 'S2'];
-    if (e.key === '1' || e.key === '2' || e.key === '3') {
+    const t = trials[idx];
+    if (t.mode === 'pref' && (e.key === '1' || e.key === '2')) {
       const i = Number(e.key) - 1;
-      if (t.modality === 'audio') switchAud(i);
-      else if (t.modality === 'video') switchVid(i);
-      else renderImg(keys[i]);
+      if (t.modality === 'audio') apSetActive(i);
+      else if (t.modality === 'video') vpSetActive(i);
+      else renderImg(i === 0 ? 'A' : 'B');
     } else if (e.key === ' ') {
-      if (t.modality === 'audio') { e.preventDefault(); if (audMaskTimer) return; AP.playing ? apPause() : apPlay(); }
-      else if (t.modality === 'video') { e.preventDefault(); if (vidMaskTimer) return; VP.playing ? vpPause() : vpPlay(); }
+      if (t.modality === 'audio') { e.preventDefault(); AP.playing ? apPause() : apPlay(); }
+      else if (t.modality === 'video') { e.preventDefault(); VP.playing ? vpPause() : vpPlay(); }
     }
   });
 
-  const SEEN_KEY = 'omni_eval_seen_v2';
-  let seenBySuite = {};
-  try { seenBySuite = JSON.parse(localStorage.getItem(SEEN_KEY) || '{}') || {}; } catch (_) {}
-  function saveSeen() { try { localStorage.setItem(SEEN_KEY, JSON.stringify(seenBySuite)); } catch (_) {} }
-  function pickFreshItems(suite) {
-    const all = suite.items || [];
-    const want = Math.min(all.length, Number(suite.batch_size || 5));
-    let seen = Array.isArray(seenBySuite[suite.id]) ? seenBySuite[suite.id] : [];
+  const SEEN_KEY = 'omni_eval_seen_v3';
+  let seenByBucket = {};
+  try { seenByBucket = JSON.parse(localStorage.getItem(SEEN_KEY) || '{}') || {}; } catch (_) {}
+  const saveSeen = () => { try { localStorage.setItem(SEEN_KEY, JSON.stringify(seenByBucket)); } catch (_) {} };
+  function pickFresh(bucket, all, want) {
+    let seen = Array.isArray(seenByBucket[bucket]) ? seenByBucket[bucket] : [];
     let unseen = all.filter(it => !seen.includes(it.label));
-    if (unseen.length < want) {
-      seen = [];
-      unseen = all.slice();
-    }
-    // Fisher-Yates shuffle for true unbiased sampling without replacement
+    if (unseen.length < want) { seen = []; unseen = all.slice(); }
     for (let i = unseen.length - 1; i > 0; i--) {
       const j = Math.floor(Math.random() * (i + 1));
       [unseen[i], unseen[j]] = [unseen[j], unseen[i]];
     }
     const picked = unseen.slice(0, want);
-    seenBySuite[suite.id] = seen.concat(picked.map(it => it.label));
+    seenByBucket[bucket] = seen.concat(picked.map(it => it.label));
     saveSeen();
     return picked;
   }
 
-  window.startSuite = function(suite) {
-    curSuite = suite; idx = 0; zoom = 1;
-    trials = pickFreshItems(suite).map(it => {
-      const flip = Math.random() < 0.5;
-      if (suite.mode === 'abx') {
-        const urls = { A: flip ? it.orig : it.omni, B: flip ? it.omni : it.orig }, xIsA = Math.random() < 0.5;
-        urls.X = xIsA ? urls.A : urls.B;
-        return { mode: 'abx', modality: suite.modality, label: it.label, urls, truth: xIsA ? 'A' : 'B', hiddenNames: { A: flip ? 'Original' : it.omni_label, B: flip ? it.omni_label : 'Original' } };
+  function startBatch() {
+    const suite = suitesByMod[curMod];
+    if (!suite || !suite.items || !suite.items.length) return;
+    const pool = curMode === 'pref' ? suite.items.filter(it => it.baseline) : suite.items;
+    if (!pool.length) return;
+    const want = Math.min(pool.length, Number(suite.batch_size || 10));
+    idx = 0; zoom = 1;
+    trials = pickFresh(`${curMod}_${curMode}`, pool, want).map(it => {
+      if (curMode === 'turing') {
+        const isOmni = Math.random() < 0.5;
+        return {
+          mode: 'turing', modality: curMod, label: it.label,
+          urls: { S: isOmni ? it.omni : it.orig },
+          truth: isOmni ? 'omni' : 'orig',
+          omniLabel: it.omni_label,
+        };
       }
-      return { mode: 'pref', modality: suite.modality, label: it.label, urls: { Ref: it.orig, S1: flip ? it.treatment : it.control, S2: flip ? it.control : it.treatment }, targetKey: flip ? 'S1' : 'S2', hiddenNames: { S1: flip ? it.treatment_label : it.control_label, S2: flip ? it.control_label : it.treatment_label } };
-    }).sort(() => Math.random() - 0.5);
+      const omniIsA = Math.random() < 0.5;
+      return {
+        mode: 'pref', modality: curMod, label: it.label,
+        sameSize: it.same_size_label || '',
+        urls: { A: omniIsA ? it.omni : it.baseline, B: omniIsA ? it.baseline : it.omni },
+        omniKey: omniIsA ? 'A' : 'B',
+        hiddenNames: { A: omniIsA ? it.omni_label : it.baseline_label, B: omniIsA ? it.baseline_label : it.omni_label },
+      };
+    });
     $('resCard').classList.add('hidden'); $('trialCard').classList.remove('hidden'); showTrial();
-  };
-  $('freshBtn').onclick = () => { if (curSuite) startSuite(curSuite); };
+  }
+
+  $('freshBtn').onclick = startBatch;
+  $('againBtn').onclick = startBatch;
+  $('modeBar').querySelectorAll('button[data-m]').forEach(b => b.onclick = () => {
+    curMode = b.dataset.m;
+    $('modeBar').querySelectorAll('button').forEach(x => x.classList.toggle('on', x === b));
+    startBatch();
+  });
 
   fetch('/api/eval/suites').then(r => r.json()).then(d => {
-    const raw = d.suites || [];
-    // Unified clean tabs: one combined blind test per modality (V4 removed per owner)
-    const rename = { audio_abx: 'Audio', image_v5_abx: 'Images', video_abx: 'Video (HD)' };
-    suites = raw.filter(s => s.mode === 'abx' && s.id !== 'image_v4_abx').map(s => ({ ...s, title: rename[s.id] || s.title }));
-    if (!suites.length) suites = raw;
-    if (!suites.length) return;
-    $('suiteBar').innerHTML = suites.map((s, i) => `<button type="button" data-i="${i}" class="${i===0?'on':''}">${s.title}</button>`).join('');
-    $('suiteBar').querySelectorAll('button').forEach(b => b.onclick = () => {
-      $('suiteBar').querySelectorAll('button').forEach(x => x.classList.remove('on'));
-      b.classList.add('on'); startSuite(suites[Number(b.dataset.i)]);
+    const byId = {};
+    (d.suites || []).forEach(s => { byId[s.id] = s; });
+    MODS.forEach(m => { if (byId[m.suiteId]) suitesByMod[m.id] = byId[m.suiteId]; });
+    const avail = MODS.filter(m => suitesByMod[m.id]);
+    if (!avail.length) return;
+    curMod = suitesByMod.image ? 'image' : avail[0].id;
+    $('modBar').innerHTML = avail.map(m => `<button type="button" data-mod="${m.id}" class="${m.id===curMod?'on':''}">${m.label}</button>`).join('');
+    $('modBar').querySelectorAll('button').forEach(b => b.onclick = () => {
+      curMod = b.dataset.mod;
+      $('modBar').querySelectorAll('button').forEach(x => x.classList.toggle('on', x === b));
+      startBatch();
     });
-    startSuite(suites[0]);
+    startBatch();
   });
 })();
 </script>
