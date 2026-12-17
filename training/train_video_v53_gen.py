@@ -94,9 +94,10 @@ def train_arm(args: argparse.Namespace) -> Path:
     except Exception as exc:
         print(f"  WARN: ColorVideoVDP unavailable ({exc})", flush=True)
 
-    clips = prepare_video_corpus() if not VIDEO_CACHE_DIR.exists() else sorted(VIDEO_CACHE_DIR.rglob("*.mp4"))
+    clips = sorted(VIDEO_CACHE_DIR.rglob("*.npz")) if VIDEO_CACHE_DIR.exists() else []
     if len(clips) < 50:
         clips = prepare_video_corpus()
+    print(f"  Loaded {len(clips)} open-world video .npz clips from {VIDEO_CACHE_DIR}", flush=True)
     ds = EverydayVideo9FrameDataset(clips, crop_size=args.crop, epoch_size=max(4000, args.steps * args.batch_size + 64))
     dl = DataLoader(ds, batch_size=args.batch_size, shuffle=True, num_workers=4, pin_memory=True, drop_last=True)
 
