@@ -79,12 +79,16 @@ def test_blind_eval_option_a_modes_and_persistent_shuffle() -> None:
     assert "[[1, 'Fit'], [2, '2×'], [4, '4×']]" in html
     assert "id=\"studioBack\"" in html
     assert "Watch and listen closely." in html
+    assert "omni_eval_active_v1" in html
     assert "onAudSwitch = null" in js
     assert "onAudSwitch ? onAudSwitch(i) : apSetActive(i)" in js
     studio_html = (lgp.STATIC_DIR / "index.html").read_text(encoding="utf-8")
     assert 'href="/eval"' in studio_html
+    assert "omni_studio_last_v1" in studio_html
     assert TestClient(lgp.app).get("/eval").status_code == 200
     assert TestClient(lgp.app).get("/api/eval/suites").status_code == 200
+    dev_red = TestClient(lgp.dev_app).get("/eval", follow_redirects=False)
+    assert dev_red.status_code == 302 and dev_red.headers["location"] == "http://127.0.0.1:8000/eval"
 
 
 def test_blind_eval_video_muxes_and_extracts_stereo_audio(tmp_path) -> None:

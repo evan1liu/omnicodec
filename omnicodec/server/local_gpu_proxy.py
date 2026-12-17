@@ -1146,7 +1146,11 @@ def dev_port_gpu_stop() -> JSONResponse:
     return dev_gpu_stop()
 
 
-dev_app.add_api_route("/eval", dev_blind_eval_page, methods=["GET"], response_class=HTMLResponse)
+@dev_app.get("/eval")
+def dev_redirect_eval_to_studio() -> Response:
+    return Response(status_code=302, headers={"Location": "http://127.0.0.1:8000/eval", "Cache-Control": "no-store"})
+
+
 dev_app.add_api_route("/api/eval/suites", dev_blind_eval_suites, methods=["GET"])
 dev_app.add_api_route("/api/eval/media/{rel_path:path}", dev_blind_eval_media, methods=["GET", "HEAD"])
 dev_app.add_api_route("/api/eval/submit", dev_blind_eval_submit, methods=["POST"])

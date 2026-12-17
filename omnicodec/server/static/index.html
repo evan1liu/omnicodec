@@ -512,8 +512,12 @@ function hideViews() {
   apUnload(); vpUnload();
   $('decImg').removeAttribute('src');
 }
+const STUDIO_CACHE_KEY = 'omni_studio_last_v1';
+function saveStudioCache(obj) { try { localStorage.setItem(STUDIO_CACHE_KEY, JSON.stringify(obj)); } catch {} }
+function clearStudioCache() { try { localStorage.removeItem(STUDIO_CACHE_KEY); } catch {} }
 function resetToLanding() {
-  S.run++; S.source = null; S.file = null; S.jobId = null;
+  clearStudioCache();
+  S.run++; S.source = null; S.file = null; S.jobId = null; S.lastEncoded = null;
   hideProg(); clearNotice(); hideViews();
   $('result').classList.add('hidden');
   $('work').classList.add('hidden');
@@ -712,6 +716,8 @@ function setResult(label, big, stats, href, dlName, dlText, showCompareOrig = fa
 
 function renderEncoded(d) {
   S.jobId = d.job_id;
+  S.lastEncoded = d;
+  saveStudioCache({ fName: $('fName').textContent, fMeta: $('fMeta').textContent, encoded: d, compared: null });
   const speed = d.encode_seconds > 0 && d.original_bytes ? `${fmtB(d.original_bytes / d.encode_seconds)} per second` : null;
   setResult('Size reduction (vs original file)', ratioTxt(d.compression_ratio), [
     ['Original', fmtB(d.original_bytes)],
@@ -756,6 +762,10 @@ async function runInspect(run, encodedPayload, up) {
       d = await r.json();
     }
     if (run !== S.run || !d) return;
+    try {
+      const cleanCmp = JSON.parse(JSON.stringify(d));
+      saveStudioCache({ fName: $('fName').textContent, fMeta: $('fMeta').textContent, encoded: S.lastEncoded || encodedPayload || d, compared: cleanCmp });
+    } catch {}
     up.enterDownload();
     await renderCompared(d, up);
     up.onDownload(1);
@@ -1398,6 +1408,23 @@ document.addEventListener('keydown', e => {
   else if (!$('vidView').classList.contains('hidden')) { e.preventDefault(); VP.playing ? vpPause() : vpPlay(); }
 });
 apUI(); vpUI();
+(async () => {
+  try {
+    const saved = JSON.parse(localStorage.getItem(STUDIO_CACHE_KEY) || 'null');
+    if (!saved || !saved.encoded || !saved.encoded.download_url) return;
+    const probeUrl = (saved.compared && (saved.compared.decoded_url || saved.compared.decoded_media_url)) || saved.encoded.download_url;
+    const pr = await fetch(probeUrl, { method: 'HEAD', cache: 'no-store' });
+    if (!pr.ok) { clearStudioCache(); return; }
+    $('landing').classList.add('hidden');
+    $('work').classList.remove('hidden');
+    $('newBtn').classList.remove('hidden');
+    $('fName').textContent = saved.fName || saved.encoded.filename || 'Compressed file';
+    $('fMeta').textContent = saved.fMeta || '';
+    $('qbarWork').classList.add('hidden');
+    renderEncoded(saved.encoded);
+    if (saved.compared) await renderCompared(JSON.parse(JSON.stringify(saved.compared)));
+  } catch {}
+})();
 })();
 </script>
 </body>

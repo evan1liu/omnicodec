@@ -303,9 +303,21 @@
     }
   }
 
+  if (location.port === '8080' && $('studioBack')) {
+    $('studioBack').href = `${location.protocol}//${location.hostname}:8000/`;
+  }
+  const STATE_KEY = 'omni_eval_active_v1';
+  function saveEvalState() {
+    try { localStorage.setItem(STATE_KEY, JSON.stringify({ v: manifestVer, curMod, curMode, trials, idx })); } catch (_) {}
+  }
+  function loadEvalState() {
+    try { return JSON.parse(localStorage.getItem(STATE_KEY) || 'null'); } catch (_) { return null; }
+  }
+
   async function recordVote(choice) {
     clearMasks(); apUnload(); vpUnload();
     trials[idx].choice = choice; idx++;
+    saveEvalState();
     if (idx < trials.length) return showTrial();
     $('trialCard').classList.add('hidden'); $('resCard').classList.remove('hidden');
     let wins = 0, origWins = 0, dec = 0, omniTotal = 0, omniFooled = 0;
@@ -404,6 +416,7 @@
         hiddenNames: { A: omniIsA ? it.omni_label : 'Original', B: omniIsA ? 'Original' : it.omni_label },
       };
     });
+    saveEvalState();
     $('resCard').classList.add('hidden'); $('trialCard').classList.remove('hidden'); showTrial();
   }
 
@@ -422,14 +435,22 @@
     MODS.forEach(m => { if (byId[m.suiteId]) suitesByMod[m.id] = byId[m.suiteId]; });
     const avail = MODS.filter(m => suitesByMod[m.id]);
     if (!avail.length) return;
-    curMod = suitesByMod.image ? 'image' : avail[0].id;
+    const saved = loadEvalState();
+    curMod = (saved && suitesByMod[saved.curMod]) ? saved.curMod : (suitesByMod.image ? 'image' : avail[0].id);
+    curMode = (saved && (saved.curMode === 'turing' || saved.curMode === 'pref')) ? saved.curMode : 'turing';
+    $('modeBar').querySelectorAll('button[data-m]').forEach(x => x.classList.toggle('on', x.dataset.m === curMode));
     $('modBar').innerHTML = avail.map(m => `<button type="button" data-mod="${m.id}" class="${m.id===curMod?'on':''}">${m.label}</button>`).join('');
     $('modBar').querySelectorAll('button').forEach(b => b.onclick = () => {
       curMod = b.dataset.mod;
       $('modBar').querySelectorAll('button').forEach(x => x.classList.toggle('on', x === b));
       startBatch();
     });
-    startBatch();
+    if (saved && saved.v === manifestVer && Array.isArray(saved.trials) && saved.trials.length && typeof saved.idx === 'number' && saved.idx < saved.trials.length) {
+      trials = saved.trials; idx = saved.idx; zoom = 1;
+      $('resCard').classList.add('hidden'); $('trialCard').classList.remove('hidden'); showTrial();
+    } else {
+      startBatch();
+    }
   });
 })();
 </script>
