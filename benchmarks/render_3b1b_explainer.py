@@ -7,7 +7,8 @@
 Manim CE (Cairo), FFmpeg and edge-tts. Both sizes use the same 30 fps timeline.
 The first run fetches two pinned NPS photographs and synthesizes the public
 script. --voice local uses macOS speech instead. No model or dataset imports.
-All outputs, including 04_how_omnicodec_works_3b1b.mp4, stay inside WORK.
+Acts 2-5 read every name and number from benchmarks/explainer_metrics.json.
+All outputs, including 02_how_omnicodec_works_explainer.mp4, stay inside WORK.
 """
 from __future__ import annotations
 
@@ -17,7 +18,7 @@ import hashlib
 import json
 import math
 import os
-import statistics
+import re
 import subprocess
 import sys
 from functools import lru_cache
@@ -30,7 +31,6 @@ SAFE_X, SAFE_Y = 6.55, 3.55
 BG, IVORY, SKY = "#0A0D14", "#F4F1EA", "#4CC9F0"
 AMBER, VIOLET, CORAL = "#F5B74F", "#A78BFA", "#F27A7A"
 MUTED, RULE, PANEL = "#AFB9CD", "#384257", "#192234"
-GAINS = (0.60, 0.78, 1.00, 1.28, 1.65, 2.10, 2.75, 3.60)
 EDGE = "en-US-AndrewMultilingualNeural"
 RATE = "-4%"
 TITLES = {
@@ -59,89 +59,79 @@ def dump(path, obj):
     path.write_text(json.dumps(obj, indent=2, allow_nan=False) + "\n")
 
 
+TEACHERS = ("ColorVideoVDP", "DeepGazeIII", "DINOv2")
+
+
 def STATS_LOADER(root=REPO):
-    """One read per run. Keep reference specs, validation and file audits separate.
+    """One read per run of benchmarks/explainer_metrics.json, the single source of truth.
 
-    live_snapshot file totals and medians are frozen aggregates from the 38
-    public-stock runs logged in demo_stocks/viral_media/work/results.json
-    (grouped by decoded extension, wall seconds). No source names or media.
-    The reference budgets are the design brief, not measurements of those runs.
+    Every architecture name and number in Acts 2-5, on screen and in the narration,
+    comes from this file. Change one value there and re-render; nothing is copied here.
     """
-    live_snapshot = {
-        # files, original bytes, .omni bytes, median encode and decode seconds
-        "images": (21, 69_725_629, 8_230_164, 8.6, 10.7),
-        "audio": (7, 153_259_000, 3_338_042, 50.6, 79.9),
-        "video": (10, 174_537_037, 38_780_953, 20.2, 8.15),
+    path = root / "benchmarks/explainer_metrics.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    need = {
+        "images_v54": ("name", "base", "params_m", "teachers_train_only", "optimizer", "kodak_qp0_kb",
+                       "jpeg_kb", "ratio_vs_jpeg_qp0", "ratio_vs_jpeg_12mp", "decode_speed",
+                       "bd_rate_vs_stock_topiq_unseen"),
+        "audio_v7": ("name", "base_kbps", "prior_name", "prior_params_m", "flow_name", "flow_params_m",
+                     "stereo_kbps", "voice_kbps", "savings_vs_dac", "ratio_vs_opus", "flow_band",
+                     "pq_wins", "pq_mean_gain", "decode_speed"),
+        "video_v5": ("name", "base_params_m", "refiner_name", "refiner_params_m", "chunk_frames",
+                     "ratio_vs_h264", "bd_rate_vs_stock_topiq_unseen", "stage1_drift_db", "drift_v52",
+                     "shimmer_reduction", "train_clips", "decode_speed_1080p"),
+        "verification": ("total_criteria", "image_criteria", "audio_criteria", "video_criteria",
+                         "blind_turing_images", "blind_turing_audio", "blind_turing_video"),
     }
-    specs = {
-        # Pure 2026 V4 frontier trio checkpoints.
-        "images": (("omni_image_v4_dcvc",), "Image V4", 46.2, 25, "rans_bpp", "bpp"),
-        "audio": (("omni_audio_v4_predictor",), "Audio V4", 99.0, 198, "real_rans_kbps", "kb/s stereo"),
-        "video": (("omni_video_dcvc_uf",), "Video HT-L", 120.5, 241, "val_bpp", "bpp / frame"),
-    }
+    missing = [f"{s}.{k}" for s, keys in need.items() for k in keys if k not in data.get(s, {})]
+    if missing:
+        raise KeyError(f"{path} lacks {missing}")
+    img, aud, vid, ver = (data[s] for s in need)
+    if not all(t in img["teachers_train_only"] for t in TEACHERS):
+        raise ValueError(f"{path} teachers do not list {TEACHERS}")
 
-    def read(path):
-        if not path.exists():
-            return {}
-        data = json.loads(path.read_text())
-        if not isinstance(data, dict):
-            raise ValueError(f"Invalid report {path}")
-        return data
+    def grab(pattern, text):
+        hit = re.search(pattern, str(text))
+        if not hit:
+            raise ValueError(f"{path}: no {pattern!r} in {text!r}")
+        return hit.groups()
 
-    def valid(v):
-        return type(v) in (int, float) and math.isfinite(v) and v >= 0
+    turing = {k: grab(r"(\d+)\s*/\s*(\d+)\s*\((\d+%),\s*p\s*=\s*([\d.]+)", ver[f"blind_turing_{k}"])
+              for k in ("images", "audio", "video")}
+    return dict(
+        version=data.get("version"), source=data.get("source"),
+        images=img, audio=aud, video=vid, verification=ver, turing=turing,
+        webp=grab(r"(\d+)\s*/\s*(\d+)\s*p\s*=\s*([\d.]+)\s*sweep vs same-size WebP", ver["blind_turing_images"]),
+        photos=grab(r"([\d,]+) native", img["optimizer"])[0],
+        banks=grab(r"(\d+)-Bank", img["base"])[0],
+        dino_px=grab(r"(\d+)px Dense DINOv2", img["teachers_train_only"])[0],
+        drift=grab(r"^(\S+ dB) \((\d+) frames", vid["stage1_drift_db"]),
+        pq=grab(r"(\d+) / (\d+)", aud["pq_wins"]),
+    )
 
-    def median(items, key):
-        return statistics.median(r[key] for r in items) if items and all(valid(r.get(key)) for r in items) else None
 
-    def byte_pair(r):
-        for a, b, scale in (("orig_bytes", "omni_bytes", 1), ("original_bytes", "omni_bytes", 1),
-                            ("orig_kb", "omni_kb", 1024)):
-            if all(valid(r.get(k)) and r[k] > 0 for k in (a, b)):
-                return r[a] * scale, r[b] * scale
-        return None
+def short(s):
+    """Headline of a metrics string: the text before any parenthetical or · note."""
+    return re.split(r" \(| · ", str(s))[0].strip()
 
-    audit = read(root / "benchmark_results/stress_audit_1000.json")
-    result = {"models": {}, "audit": {}, "source": "stress_audit_1000" if audit else "live_snapshot"}
-    for kind, (names, label, params, mb, field, unit) in specs.items():
-        base = root / "models"
-        name = next((n for n in names if (base / f"{n}.metrics.json").is_file()), names[0])
-        data = read(base / f"{name}.metrics.json")
-        metrics = data.get("kodak24", data.get("metrics", data))
-        weights = base / f"{name}.pt"
-        nbytes = data.get("checkpoint_bytes")
-        if not valid(nbytes):
-            nbytes = weights.stat().st_size if weights.is_file() else None
-        nparams = data.get("params_m")
-        if not valid(nparams) and valid(data.get("num_params")):
-            nparams = data["num_params"] / 1e6
-        rate = metrics.get(field)
-        result["models"][kind] = dict(
-            label=label, name=name if data else "pending", epoch=data.get("epoch"),
-            params_m=nparams if valid(nparams) else None, checkpoint_bytes=nbytes,
-            reference_m=params, reference_mb=mb, rate=rate if valid(rate) else None, unit=unit,
-            quality=metrics.get("si_sdr_db" if kind == "audio" else "ssim"),
-            active=metrics.get("res8_active_pct"), zoom=metrics.get("cvvdp_jod_zoom"),
-            standard=metrics.get("cvvdp_jod_std"),
-        )
-        if not audit:
-            n, original, compressed, enc, dec = live_snapshot[kind]
-            errors = 0
-        else:
-            section = audit.get(kind, {})
-            rows = section.get("items", []) if isinstance(section, dict) else section
-            pairs = [(r, byte_pair(r)) for r in rows if isinstance(r, dict) and not r.get("error")]
-            items = [r for r, pair in pairs if pair]
-            n, errors = len(items), len(rows) - len(items)
-            original = sum(pair[0] for _, pair in pairs if pair)
-            compressed = sum(pair[1] for _, pair in pairs if pair)
-            # The current Colab audio audit omits dec_s. Never borrow a time from a different run.
-            enc, dec = median(items, "enc_s"), median(items, "dec_s")
-        result["audit"][kind] = dict(
-            n=n, excluded=errors, original_bytes=original, omni_bytes=compressed,
-            ratio=original / compressed if compressed else None, enc_s=enc, dec_s=dec,
-        )
-    return result
+
+def spoken(s):
+    """Read a headline aloud: 15×–25× -> 15 to 25 times, −5.14% -> 5.14 percent."""
+    s = re.sub(r"(\d)\.0\b", r"\1", short(s))
+    for a, b in (("×–", " to "), ("–", " to "), ("×", " times"), ("−", ""), ("+", ""),
+                 ("%", " percent"), ("kbps", "kilobits per second")):
+        s = s.replace(a, b)
+    return " ".join(s.split())
+
+
+def voiced(name):
+    kind, version = re.fullmatch(r"Omni(\w+?)-V([\d.]+)", name).groups()
+    return f"Omni {kind} version {version}"
+
+
+STATS = STATS_LOADER()
+IMG, AUD, VID = STATS["images"], STATS["audio"], STATS["video"]
+TUR, VER = STATS["turing"], STATS["verification"]
 
 
 # A cue starts only when the preceding animation AND spoken phrase have finished.
@@ -167,64 +157,66 @@ NARRATION = {
     2: {
         "eight": "Put a tiny eight on a sky map. Take away just one stroke, and the eight becomes a zero. Hardly any pixels changed. The meaning did.",
         "uniform": "Use fine precision everywhere and you pay to describe tiny fluctuations in the sky. Round everything more aggressively and the middle stroke can disappear.",
-        "planner": "Borrow an idea from robotics. A vision language action system can pair a planner that sees the whole scene with a fast controller that acts on its decisions.",
-        "tower": "Here the planner is a frozen vision tower from Qwen Four. Its four hundred and forty seven million weights give each patch a sense of its surroundings.",
-        "controller": "System One combines that context with local contrast and the image encoder's features. Its controller chooses one of eight precision levels for each sixteen by sixteen patch.",
-        "step": "Think of rounding a number to the nearest tick. Turn up the gain before rounding, then divide it back out. The ticks get closer together.",
-        "map": "Now the sky and the digit can use different rulers. The file carries a small index for each patch. That's enough to recover its tick spacing.",
-        "parcel": "Watch what crosses to the reader. The gain map, a sketch and the base symbols, plus a mask and any fine corrections.",
-        "gone": "We can switch off the entire vision tower. The decoder never loads System Two. System One can rebuild the picture from the decisions already in the file.",
+        "planner": "Borrow an idea from robotics. A vision language action system pairs a slow planner that sees the whole scene with a fast controller that acts. OmniCodec splits the same way.",
+        "teachers": "Here, System Two is a panel of teachers. Color Video V D P models human vision. Deep Gaze Three predicts where people look. And dense Dino V Two notices when a patch stops meaning what it meant.",
+        "student": "System One is the compact codec that actually ships: an encoder, a probability model, and a decoder. During training, the teachers grade every reconstruction, and their verdicts flow back into all three.",
+        "step": "How can a grade change a file? Through rounding. Scale a feature up before rounding, then divide it back out, and the ticks get closer together. Finer ticks cost bits.",
+        "map": "So the network learns to spend them where the teachers say people notice. The sky and the digit end up with different rulers, and nobody drew that map by hand.",
+        "parcel": "Watch what crosses to the reader. A small header, and the codec's own symbols, packed by the Rust coder. No scores, no maps, no teachers.",
+        "gone": "Now switch every teacher off. Compressing never loads them. Decoding never loads them. Only System One ships, with zero teacher overhead.",
     },
     3: {
-        "image": "Let's open that file. Omni Image version four starts with Microsoft's C V P R twenty twenty six D C V C U F Intra backbone — forty two million weights, about twenty one megabytes in eight bit.",
-        "slices": "Every sixteen pixels across and down, the encoder gives us two hundred and fifty six features. To predict their rounded values, we split them into four spatial checkerboard passes.",
-        "checker": "Start with a rough sketch of the image. Read every other square, like the light squares on a chessboard. Those are our anchors.",
-        "context": "Now the dark square can see a diagonal stripe coming. Its most likely value gets a wider slice. Both sides know the anchors, so both can make that prediction.",
-        "prior": "The four-pass checkerboard spatial prior repeats across all four groups, then universal zero-drift Rust R A N S packs the symbols bit-exact on every chip.",
-        "subtract": "Here's a second trick. The writer actually decodes the base image. Subtract it from the original. Where would you spend the next bit?",
-        "detail": "A second network works on a grid with eight pixel spacing. That's four places to put a correction where we had one before.",
-        "skip": "Each site has thirty two numbers. If they all round to zero, the mask says skip it. If the entire mask is empty, a single byte says we're done.",
-        "add": "Otherwise, System One decodes the active values into a correction and adds it to the base. Watch the thin railings return in this illustration.",
-        "open": "The training plan draws roughly eighty one thousand samples from open world images, from landscapes to web pages. Entire writing systems can be held out to test what transfers.",
+        "image": f"Let's open that file. {voiced(IMG['name'])} is built on PULSE L, a {IMG['params_m']:g} million weight image codec, trained end to end with those teachers on {STATS['photos']} open world photographs.",
+        "bank": f"To price each symbol, the reader needs a probability ruler. Meta Prior keeps a bank of {STATS['banks']} of them, written in integers, identical on both sides.",
+        "pick": "For each symbol, the model points to the ruler that fits best. A confident guess gives the likely value a wide slot, and a wide slot costs few bits.",
+        "prior": "And because every ruler is made of integers, the Rust coder from the first chapter packs those symbols bit exact, on every chip.",
         "stereo": "Now listen to a bell near the lighthouse. There's a lower note in the center, and a higher one off to one side.",
         "listen": "",
         "cancel": "Add left and right and divide by two. That's the mid. Subtract instead, and the centered note cancels out. Listen to the side alone.",
         "solo": "",
         "recover": "Add the side back for the left ear. Subtract it for the right. The stereo information survives this change of coordinates.",
-        "rlfq": "In Omni Audio version six, a forty eight kilohertz native stereo M D C T splits mid and side across twenty four human Bark bands, keeping exact phase up to thirteen point five kilohertz and exact residual air above.",
-        "tokens": "An encode-only Qwen Three Omni audio brain scores human masking across every time-frequency patch, allocating finer steps where ears are sensitive and shrinking masked frequencies.",
-        "audio_prior": "A tiny one point nine megabyte two-D ConvNeXt viewer restorer rebuilds full-band harmonics and stereo depth, packed bit-exact by four-by-four block-skip Rust R A N S.",
-        "joint": "Trained across two thousand eight hundred stereo music, speech, meeting, and soundscape clips with human-rated SongEval and MusicEval scores, it shrinks studio stereo to roughly thirty to forty five kilobits per second.",
+        "dac": f"{voiced(AUD['name'])} starts from the Descript Audio Codec. Each moment of sound becomes a stack of codebook choices. The first is a coarse match. Each next layer encodes the error left behind.",
+        "depth": "Not every channel needs every layer. Adaptive mid side gives each its own depth. The mid carries most of the music. The side, often quiet, can stop early.",
+        "audio_prior": f"Then a {AUD['prior_params_m']:g} million weight prior looks back in time and down the stack to predict each code. The better the guess, the wider the slot, and the fewer bits Rust R A N S writes.",
+        "flow": f"Last, a small rectified flow, {AUD['flow_params_m']:g} million weights, polishes just the low band, {spoken(AUD['flow_band'].split()[0])} kilohertz, in two steps, gated separately for mid and side. It adds no bits to the file.",
         "video": "Now look at the lighthouse through a moving camera. When the tower slides to the right, a subtraction lights up both edges of every stripe.",
         "arrows": "Pick a point in the new frame. Where was it in the previous one? Give every point an arrow back to its source. That's motion context.",
         "warp": "Line up the old frame using that motion. Most of the stripes cancel. But a strip of sky just entered on the left. No motion vector can tell us what was outside the frame.",
-        "features": "Omni Video version four builds on Microsoft's C V P R twenty twenty six D C V C U F H T L — one hundred and twenty million weights encoding eight frames together with equal paused-frame sharpness.",
-        "pyramid": "Fine maps keep track of edges. Coarser maps carry the big shapes. Together they predict eight frames at once, guided during training by Qwen Four's three D vision tower.",
-        "feedback": "There's a catch. If I predict from my pristine original, and you predict from your reconstruction, the gap can grow with every frame.",
-        "loop": "So the encoder feeds its own reconstruction back in. The two sides now start the next eight-frame chunk with the same picture and the same temporal memory.",
-        "unroll": "During training, we balance quality equally across every single frame in the chunk, eliminating paused-frame blur while preserving temporal stability.",
-        "tracks": "That motion network learns from everyday real video clips. For a fresh starting frame we reuse Omni Image version four. Underneath runs Omni Audio version six.",
+        "features": f"{voiced(VID['name'])} runs Microsoft's D C V C U F H T L, about {int(VID['base_params_m'])} million weights, coding {VID['chunk_frames']} frames at a time.",
+        "pyramid": "Fine maps keep track of edges. Coarser maps carry the big shapes. Together they predict each chunk from what both sides have already decoded.",
+        "feedback": "Now polish each decoded frame. Here's the catch. Feed a refiner its own previous output, and a tiny bias compounds, frame after frame.",
+        "lock": f"So our {VID['refiner_params_m']:g} million weight refiner never reads its own output. It sees only decoded frames, and locks still regions in place. Drift stays at zero, and static shimmer falls, with no extra bits.",
+        "tracks": f"It learned from {VID['train_clips']:,} open world clips. Keyframes, motion and sound then travel together, in one dot omni file.",
     },
     4: {
         "target": "Remember how little it took to change an eight into a zero? If we average the error across the whole sky, we could almost miss it.",
         "loss": "Training puts a price on bits and a price on damage. We need the second price to reflect what people actually notice.",
-        "zoom": "Color Video V D P models human vision. We compare the reconstruction twice, once at a normal distance, then as if we'd zoomed in two and a half times.",
-        "ratings": "What if a network invents convincing detail? Top I Q PIPAL, De Q A Score, and Visual Quality R One score reconstructions directly against human perceptual judgments.",
-        "gaze": "Deep Gaze learns where people look from eye tracking. A fast head distilled onto Qwen Four gives likely points of human attention extra weight.",
-        "worst": "We also score the worst five percent of patches separately. A small, costly mistake can finally compete with a whole sky of easy pixels.",
-        "ears": "For sound, Meta Audiobox Aesthetics measures production quality and enjoyment, calibrated against Fraunhofer O D A Q human listening benchmarks.",
-        "temporal": "In a movie, brightness can flicker or a paused frame can blur. Color Video V D P, Fine V Q, and Qwen Four watch both thirty frames per second and single paused frames.",
-        "judges": "These judges shape the weights during training. At playback we can remove every one of them.",
-        "dial": "After training, the image encoder still has a dial, a bit like temperature. Fifty leaves the learned decisions alone.",
-        "shift": "Turn it up to eighty five. Move two rungs toward finer precision, and amplify the detail signal before rounding. A correction that used to vanish can now survive.",
-        "test": "Ninety nine percent human indistinguishable is the target. To substantiate it, we'd need blinded tests with people, on unseen material, under stated viewing and listening conditions.",
-        "tune": "Among settings that clear the quality target, choose the smallest files. Changing this dial needs no retraining, and the very same decoder reads every setting.",
+        "zoom": "The first teacher, Color Video V D P, models human vision. We compare each reconstruction twice, once at a normal distance, then as if we'd zoomed in two and a half times.",
+        "gaze": "The second, Deep Gaze Three, learned where people look from eye tracking. Its map gives likely points of attention extra weight.",
+        "surprise": "The third, dense Dino V Two, compares meaning patch by patch. Scoring the most surprising patches on their own lets a small, costly mistake compete with a whole sky of easy pixels.",
+        "wall": "But a network can learn to flatter the judge that trains it. So the judges that grade us never teach. Top I Q scores images and video. Audiobox scores sound. Neither sees a single training step.",
+        "ears": "Meta's Audiobox Aesthetics rates production quality and enjoyment. Short windows expose the attack of a note.",
+        "temporal": "In a movie, brightness can flicker, or a paused frame can blur. So video is judged in motion at thirty frames per second, and paused, one frame at a time.",
+        "forensic": f"Then a forensic audit. {VER['total_criteria']} criteria across all three media, from micro-texture and straight edges to flicker and shimmer.",
+        "judges": "Those teachers shaped the weights during training. When you compress or play a file, every one of them is gone.",
+        "test": "Ninety nine percent human indistinguishable is the target. So we asked people. In blind tests, they tried to pick out the original.",
+        "turing": (f"For images, they were right {TUR['images'][0]} times out of {TUR['images'][1]}. "
+                   f"For sound, {TUR['audio'][0]} of {TUR['audio'][1]}. For video, {TUR['video'][0]} of {TUR['video'][1]}. "
+                   f"None is significantly better than guessing. And against a WebP of the same size, "
+                   f"people preferred dot omni {STATS['webp'][0]} times out of {STATS['webp'][1]}."),
+        "tune": "Among settings that clear the target, choose the smallest file. No retraining, and the same decoder reads every setting.",
     },
     5: {
-        "models": "Let's separate three different costs. First, the weights. The image system is shared with video. The motion network is the extra part. You don't put these weights in every file.",
-        "rates": "Next, the saved checkpoints. The image rate counts bits per pixel. Sound is measured per second in native forty eight kilohertz stereo. Video counts bits per frame across eight-frame chunks.",
-        "files": "For whole files, add up the original sizes and divide by the total dot omni size. A ratio of two would mean keeping half the bytes.",
-        "time": "Finally, how long does it take? These are median seconds per file. A clip can take longer to write than to read, or the other way around.",
+        "images": (f"Images first. On the Kodak photographs, {spoken(IMG['ratio_vs_jpeg_qp0'])} smaller than JPEG, "
+                   f"and {spoken(IMG['ratio_vs_jpeg_12mp'])} on twelve megapixel HDR photos. It decodes in "
+                   f"{spoken(IMG['decode_speed'].split(' ms')[0])} milliseconds, and an unseen judge measures "
+                   f"{spoken(IMG['bd_rate_vs_stock_topiq_unseen'])} fewer bits than stock PULSE L."),
+        "audio": (f"Sound. Stereo music at {spoken(AUD['stereo_kbps'])}, voice at {spoken(AUD['voice_kbps'])}. "
+                  f"That's {spoken(AUD['ratio_vs_opus'])} smaller than Opus, with better Audiobox quality on "
+                  f"{STATS['pq'][0]} of {STATS['pq'][1]} unseen songs."),
+        "video": (f"And motion. {spoken(VID['ratio_vs_h264'])} smaller than H two sixty four, decoding at "
+                  f"{spoken(VID['decode_speed_1080p'].split(' FPS')[0])} frames per second, with "
+                  f"{spoken(VID['bd_rate_vs_stock_topiq_unseen'])} fewer bits than stock H T L by an unseen judge."),
         "return": "Back at the lighthouse, a patch of sky, a ringing note, and a moving stripe all give the reader clues.",
         "close": "Predict what you can. Spend the bits on the surprises that matter.",
     },
@@ -854,42 +846,36 @@ class Chapter2(Chapter):
         planner = network(-3.45, .26, (4, 6, 8, 6, 4))
         action = network(3.45, .26, (3, 4, 2), SKY)
         self.go(m.Create(planner), sec=1.45)
-        self.show(label("System 2", -3.45, -1.6, 35, VIOLET), mono("scene context", -3.45, -2.2))
-        self.at(.52)
+        self.show(label("System 2", -3.45, -1.6, 35, VIOLET), mono("slow  ·  sees the whole scene", -3.45, -2.2))
+        self.at(.45)
         self.go(m.GrowArrow(arrow(-1.67, .25, 2.18, .25)), m.Create(action), sec=1.16)
-        self.show(label("System 1", 3.45, -1.6, 35, SKY), mono("local decisions", 3.45, -2.2))
+        self.show(label("System 1", 3.45, -1.6, 35, SKY), mono("fast  ·  acts on each patch", 3.45, -2.2))
         self.takeaway("Inspired by vision–language–action models in robotics", MUTED, -3.02)
-        self.cue("tower", "System 2 sees beyond the patch")
-        im = tower(-4.18, -.32, 3.48)
-        net = network(-.21, -.21, (4, 6, 7, 5), VIOLET)
-        self.show(im, arrow(-2.26, -.24, -1.49, -.24), net, sec=1.45)
-        self.show(label("Qwen4 Vision Tower", -.1, 1.52, 31, VIOLET, 4.3), mono("446.6M  /  frozen", -.18, -1.92, 20))
-        features = m.VGroup(*(box(3.68+(j-3.5)*.39, -.16+(4.5-i)*.39, .35, .35, VIOLET,
-                                  .22+.7*math.exp(-((j-3.3)/1.55)**2), 0)
-                              for i in range(10) for j in range(8)))
-        self.at(.58)
-        self.go(m.GrowArrow(arrow(1.16, -.24, 1.88, -.24)), chain(*features, lag=.017), sec=1.4)
-        self.show(mono("context grid", 3.68, -2.42, 20))
-        self.takeaway("The vision tower runs only while encoding.", AMBER, -3.08)
-        self.cue("controller", "SpatialImportanceController")
-        inputs = ("Vision context", "Local contrast", "Base features")
-        for j, (text, c) in enumerate(zip(inputs, (VIOLET, AMBER, SKY))):
-            y = 1.21 - 1.05*j
-            self.show(label(text, -4.41, y, 28, c, 3.35), arrow(-2.69, y, -1.5, .16+.33*(1-j), c), sec=.58)
-        self.go(m.Create(network(-.29, .16, color=SKY)), sec=.93)
-        self.show(arrow(1.07, .16, 2.02, .16), box(3.93, .16, 1.84, 1.84, SKY, .12),
-                  mono("16 × 16", 3.93, .16, 22, IVORY))
-        self.at(.57)
-        self.show(*(m.VGroup(box(-4.9+1.4*i, -1.88, 1.28, .15+.45*g/3.6,
-                                 AMBER if i == 2 else SKY, .75, 0),
-                             mono(f"{g:.2f}×", -4.9+1.4*i, -2.65, 20, AMBER if i == 2 else IVORY))
-                    for i, g in enumerate(GAINS)), sec=1.56, lag=.16)
-        self.cue("step", "Gain changes the spacing of the ticks")
+        self.cue("teachers", "System 2 is a panel of teachers")
+        self.show(tower(-4.18, -.32, 3.48), sec=1.0)
+        roles = ("how human vision sees error", "where people look", "what each patch means")
+        for i, (name, role, c) in enumerate(zip(TEACHERS, roles, (SKY, AMBER, VIOLET))):
+            y = 1.25 - 1.3*i
+            self.at(.2 + .24*i)
+            self.show(arrow(-2.26, -.32, -.75, y, c), label(name, 1.95, y+.2, 31, c, 5.2),
+                      mono(role, 1.95, y-.32, 20, MUTED, 5.2))
+        self.takeaway("They grade during training, and only then.", AMBER, -3.08)
+        self.cue("student", "System 1 is the codec that ships")
+        for i, name in enumerate(("encoder", "probability model", "decoder")):
+            x = (i-1)*4.1
+            self.show(box(x, .75, 3.2, .9, SKY, .12), mono(name, x, .75, 20, IVORY), sec=.55)
+            if i < 2:
+                self.go(m.GrowArrow(arrow(x+1.65, .75, x+2.45, .75)), sec=.3)
+        self.at(.55)
+        self.show(mono("   ·   ".join(TEACHERS), 0, -1.35, 21, VIOLET))
+        self.go(*(m.GrowArrow(arrow(.45*x, -1.08, x, .22, CORAL)) for x in (-4.1, 0, 4.1)), sec=1.0)
+        self.takeaway(f"{IMG['name']}   ·   {IMG['params_m']:g}M weights   ·   trained end to end", SKY)
+        self.cue("step", "Teachers move the ticks")
         # Residual 0.42 rounds to 0 at gain 1 and to 2/3.60 at gain 3.60.
         x0, v = -.52, .42
         for i, (g, c) in enumerate(((1., SKY), (3.6, AMBER))):
             y = 1.02 - 1.9*i
-            self.at(i*.44)
+            self.at(i*.4)
             nearest = round(g*v)/g
             a, b = x0 + v*1.9, x0 + nearest*1.9
             marker = dot(a, y+.34, IVORY, .09)
@@ -897,14 +883,14 @@ class Chapter2(Chapter):
                       marker, mono("0.42", a, y+.72, 19, IVORY))
             self.go(marker.animate.move_to(pos(b, y)), m.Create(line(a, y+.34, b, y, c)))
             self.show(mono(f"→ {nearest:.3f}", 4.6, y, 24, c))
-        self.at(.78)
+        self.at(.74)
         self.show(mathtex(r"\widehat r=\frac{\operatorname{round}(g\,r)}g\qquad\text{step}=1/g", 0, -2.44, 43))
-        self.cue("map", "The decisions fit on a map")
+        self.cue("map", "A map nobody drew by hand")
         self.show(picture(sky, -3.45, -.05, 3.42), *digit(3.45, -.05))
-        self.at(.39)
-        for x, ix, c in ((-3.45, 0, SKY), (3.45, 7, AMBER)):
-            self.show(box(x, -.05, 3.55, 3.55, c), mono(f"index {ix}    →    {GAINS[ix]:.2f}×", x, -2.23, 24, c))
-        self.takeaway("Illustrative choices   ·   the reader shares the eight gains", MUTED, -3.03)
+        self.at(.3)
+        for x, text, c in ((-3.45, "coarse ticks", SKY), (3.45, "fine ticks", AMBER)):
+            self.show(box(x, -.05, 3.55, 3.55, c), mono(text, x, -2.23, 24, c))
+        self.takeaway("Illustration   ·   learned from the teachers, never hand-coded", MUTED, -3.03)
         self.cue("parcel", "What actually crosses the wire?")
         guide = m.Group(network(-4.22, .54, (4, 6, 5, 3)), label("System 2", -4.22, 1.76, 28, VIOLET),
                         arrow(-4.22, -.35, -4.22, -.96, VIOLET))
@@ -914,18 +900,17 @@ class Chapter2(Chapter):
                          mono("decode", 4.22, -2.06), arrow(1.69, -1.43, 3.08, -1.43))
         self.show(guide, writer, reader, sec=1.35)
         self.at(.27)
-        parts = [m.VGroup(box(0, 1.21-i*.74, 2.8, .64, c, .14), mono(n, 0, 1.21-i*.74, 20, c))
-                 for i, (n, c) in enumerate(zip(("gains", "sketch", "base", "mask", "detail"),
-                                                 (AMBER, SKY, SKY, CORAL, CORAL)))]
-        parts.append(mono(".omni", 0, -2.4, 23, IVORY))
-        self.show(*parts, sec=3.05, lag=.63)
+        parts = [m.VGroup(box(0, .86-i*.8, 2.8, .64, c, .14), mono(n, 0, .86-i*.8, 20, c))
+                 for i, (n, c) in enumerate((("header", AMBER), ("latent symbols", SKY)))]
+        parts.append(mono(".omni", 0, -1.43, 23, IVORY))
+        self.show(*parts, sec=2.2, lag=.6)
         self.cue("gone")
         self.go(m.FadeOut(guide), m.FadeOut(writer), sec=1.18)
         self.go(*(part.animate.shift(3.65*m.LEFT) for part in parts), sec=1.1)
-        self.show(label("0", .39, .76, 94, AMBER), mono("vision weights", .39, -.35, 19),
-                  mono("loaded", .39, -.79, 19))
-        self.at(.56)
-        self.takeaway("The decoder never loads System 2.", SKY)
+        self.show(label("0", .39, .76, 94, AMBER), mono("teacher weights", .39, -.35, 19),
+                  mono("loaded to encode or decode", .39, -.79, 19))
+        self.at(.6)
+        self.takeaway("Zero teacher overhead, compressing or decoding.", SKY)
         self.finish()
 
 
@@ -951,7 +936,7 @@ def movie_data():
 
 
 def schedule(q, t):
-    """Causal multi-depth token prediction order visualized across codebook layers."""
+    """Illustrative prediction order across time and residual codebook depth."""
     if q == 0:
         return next(k for k, step in enumerate((16, 8, 4, 2, 1)) if t % step == 0)
     return (5 if q < 3 else 7 if q < 8 else 9) + t % 2
@@ -967,11 +952,12 @@ class Chapter3(Chapter):
         self.finish()
 
     def images(self):
-        self.cue("image", "OmniImage-V4")
+        self.cue("image", IMG["name"])
         self.show(tower(-4.57, -.17, 3.18))
         self.go(m.Create(network(-.4, -.07, (7, 6, 4, 3), SKY)), m.GrowArrow(arrow(-2.76, 0, -1.65, 0)))
-        self.show(label("DCVC-UF-Intra", -.47, -1.89, 27, SKY), mono("CVPR 2026  ·  42.2M", -.47, -2.48, 19))
-        self.at(.63)
+        self.show(label("PULSE-L", -.47, -1.89, 27, SKY),
+                  mono(f"{IMG['params_m']:g}M  ·  trained end to end", -.47, -2.48, 19))
+        self.at(.6)
         maps = m.Group()
         # Simple pedagogical feature views, explicitly identified on screen.
         luma = np.asarray(photo().resize((28, 38)).convert("L"), dtype=float)
@@ -979,119 +965,32 @@ class Chapter3(Chapter):
             rgb = np.clip(np.array([15, 23, 40]) + v[..., None]*np.array([.24, .69, .82]), 0, 255)
             maps.add(picture(rgb, 3.32+j*.58, .25-.29*j, 2.27, True))
         self.show(arrow(1.1, 0, 1.91, 0), *maps, mono("feature illustration", 3.82, -2.37, 19), sec=1.28)
-        self.cue("slices", "256 channels at each grid point")
-        self.show(mono("16 × 16 pixels", -4.47, 1.42), box(-4.47, .24, 1.61, 1.61, SKY, .16),
-                  arrow(-3.28, .24, -2.15, .24))
-        counts = (64, 64, 64, 64)
-        x, stacks = -1.77, []
-        for i, n in enumerate(counts):
-            w = n*.030
-            stacks.append(m.VGroup(*(line(x+k*.030, -.58, x+k*.030, 1.08, SKY if i%2 else VIOLET, 1.9)
-                                     for k in range(n)), mono(str(n), x+w/2, -1.1, 22, IVORY)))
-            x += w+.18
-        self.at(.32)
-        self.go(chain(*stacks, lag=.42), sec=2.26)
-        self.at(.7)
-        self.takeaway("Four spatial passes   ·   each uses all earlier decoded anchors", SKY, -2.43)
-
-        self.cue("checker", "What can the decoder already see?")
-        cells, anchors, missing, near = m.VGroup(), m.VGroup(), m.VGroup(), m.VGroup()
-        for i in range(7):
-            for j in range(7):
-                x, y = -3.37+(j-3)*.59, -.29+(3-i)*.59
-                cells.add(box(x, y, .545, .545, RULE, .23, 1))
-                c = IVORY if 5 <= i+j <= 7 else SKY
-                square = box(x, y, .51, .51, c, .93 if c == IVORY else .33, 0)
-                (anchors if (i+j)%2 == 0 else missing).add(square)
-                if abs(i-3)+abs(j-2) == 1:
-                    near.add(box(x, y, .56, .56, AMBER, 0, 3))
-        self.show(cells, label("A   /   decode anchors", 2.87, 1.27, 30, SKY))
-        self.at(.35)
-        self.go(chain(*anchors, lag=.08), sec=1.8)
-        self.show(mono("sketch + earlier groups", 2.89, .59, 21))
-        self.cue("context")
-        mark = box(-3.96, -.29, .53, .53, CORAL, .51, 3)
-        self.go(m.Create(near), m.Create(mark), sec=1.02)
-        self.show(label("B   /   use the neighbors", 2.87, -.37, 30, AMBER))
-        prior = ruler(2.88, -1.27, 5.16, probs=(.4, .25, .125, .225))
-        self.show(prior)
-        self.at(.43)
-        self.go(m.Transform(prior, ruler(2.88, -1.27, 5.16, probs=(.12, .1, .7, .08))),
-                m.FadeOut(mark), chain(*missing, lag=.06), sec=1.47)
-        self.show(mono("illustrative probabilities", 2.88, -1.93, 18))
-        self.takeaway("A more likely symbol takes fewer bits.", AMBER)
-        self.cue("prior", "4-pass checkerboard + zero-drift rANS")
-        for j, n in enumerate(counts):
-            x = (j-1.5)*2.85
-            self.at(.14*j)
-            even, odd = m.VGroup(), m.VGroup()
-            for i in range(16):
-                row, col = divmod(i, 4)
-                anchor = (row+col)%2 == 0
-                (even if anchor else odd).add(box(x+(col-1.5)*.42, .23+(1.5-row)*.42,
-                                                   .39, .39, SKY if anchor else VIOLET, .85, 0))
-            self.show(even, odd, mono(f"{n} ch", x, -1.25), sec=.9, lag=.55)
-        self.takeaway("4-pass checkerboard   ·   Universal Zero-Drift Rust rANS", SKY, -2.47)
-
-        original, base, delta = railings()
-        self.cue("subtract", "What did the base leave out?")
-        w = 480/135
-        for j, (data, name) in enumerate(zip((original, base, magnitude(delta)),
-                                             ("Original", "Illustrative base", "Absolute error ×3"))):
-            x = (j-1)*4.35
-            self.at(.25*j)
-            if j:
-                self.show(mathtex(("-", r"\to")[j-1], x-2.175, .17, 39), sec=.3)
-            self.show(picture(data, x, .17, w), mono(name, x, -1.46, 21, AMBER if j == 2 else IVORY, 3.93))
-        self.takeaway("Lighthouse crop   ·   1:1 at 1080p   ·   illustrative blur", MUTED, -2.53)
-        self.cue("detail", "Sparse8xDetailResidual")
-        error = picture(magnitude(delta[65:145, 176:304]), -3.29, -.03, 5.76, True)
-        grid = m.VGroup(*(box(-3.29+(j-3.5)*.72, -.03+(2-i)*.72, .72, .72, MUTED, 0, 1)
-                          for i in range(5) for j in range(8)))
-        self.show(error, grid, box(-3.65, -.03, .72, .72, AMBER, 0, 4))
-        self.at(.27)
-        area = box(3.15, -.03, 2.82, 2.82, SKY, .07, 3)
-        self.go(m.TransformFromCopy(grid[19], area), m.Create(line(-3.29, .33, 1.74, 1.38, AMBER)),
-                m.Create(line(-3.29, -.39, 1.74, -1.44, AMBER)))
-        self.at(.57)
-        self.go(m.Create(line(3.15, -1.44, 3.15, 1.38, SKY)), m.Create(line(1.74, -.03, 4.56, -.03, SKY)))
-        self.show(*(dot(3.15+u*.705, -.03+v*.705, AMBER, .104) for u in (-1, 1) for v in (-1, 1)))
-        self.show(mono("16 px stride", -3.29, -2.35, 22), mono("8 px stride", 3.15, -2.35, 22, SKY))
-        self.cue("skip", "Only active sites send values")
-        for i, active in enumerate((False, True)):
-            y = 1.09 - 1.53*i
-            self.at(.29*i)
-            self.show(*(box(-5.8+.236*k, y, .19, .53, AMBER if active and k in {3, 8, 21} else RULE,
-                            .97, 0) for k in range(32)), sec=.89, lag=.03)
-            self.show(arrow(1.94, y, 2.64, y), mono("1   send 32" if active else "0   skip", 4.33, y, 24,
-                                                    AMBER if active else MUTED))
-        self.at(.67)
-        self.show(mono("all sites zero", -3.12, -2.07), arrow(-1.3, -2.07, -.41, -2.07),
-                  label("1 mask byte  +  0 detail bytes", 2.64, -2.07, 29, SKY, 5.4))
-        self.cue("add", "Reconstruction = base + correction")
-        self.show(picture(base, -4.35, .05, w), mathtex("+", -2.18, .05),
-                  picture(magnitude(delta), 0, .05, w), mathtex("=", 2.18, .05))
-        corrected = picture(base, 4.35, .05, w)
-        self.show(corrected, mono("base", -4.35, -1.64), mono("correction |Δ| ×3", 0, -1.64, 20, AMBER),
-                  mono("sum", 4.35, -1.64, 22, SKY))
-        self.at(.5)
-
-        def reveal(obj, a):
-            n = round(a*480)
-            obj.pixel_array[:, :n, :3] = np.asarray(original)[:, :n]
-
-        self.go(m.UpdateFromAlphaFunc(corrected, reveal), sec=1.78)
-        self.takeaway("Illustration with the full error   ·   the codec learns a sparse approximation", MUTED, -2.65)
-        self.cue("open", "Learning across the open world")
-        self.show(label("≈ 81,000", 0, .98, 66, SKY), mono("planned image samples", 0, .02))
-        self.at(.4)
-        self.show(*(label(n, x, -1.21, 30, IVORY) for x, n in zip((-4.55, -1.51, 1.51, 4.55),
-                                                                  ("DIV2K", "Flickr2K", "COCO", "FineVision"))),
-                  sec=1.3)
-        self.takeaway("Unseen scripts stay in the zero-shot evaluation.", AMBER, -2.55)
+        banks, pick, confident = int(STATS["banks"]), 27, (.62, .2, .1, .08)
+        self.cue("bank", f"{banks}-Bank MetaPrior")
+        rng = np.random.default_rng(64)
+        bank = m.VGroup()
+        for k in range(banks):
+            i, j = divmod(k, 8)
+            probs = confident if k == pick else tuple(rng.dirichlet((1.2,)*4))
+            bank.add(ruler(-3.05+(j-3.5)*.72, -.1+(3.5-i)*.42, .62, .2, probs))
+        self.show(*bank, sec=2.0, lag=.03)
+        self.at(.45)
+        self.show(label(f"{banks} integer rulers", 3.3, .95, 32, SKY),
+                  mono("identical in writer and reader", 3.3, .35, 20))
+        self.cue("pick")
+        chosen = bank[pick]
+        self.go(m.Create(box(chosen.get_x(), chosen.get_y(), .76, .32, IVORY, 0, 3)))
+        self.at(.25)
+        self.go(m.TransformFromCopy(chosen, ruler(3.3, -.55, 5.0, .5, confident)), sec=1.2)
+        self.at(.6)
+        self.show(mathtex(r"-\log_2 p", 3.3, -1.35, 38, SKY))
+        self.cue("prior")
+        self.show(mono(self.hex_word, 3.3, -2.05, 26, AMBER))
+        self.at(.45)
+        self.takeaway(f"{banks} integer CDF banks   ·   Universal Zero-Drift Rust rANS", SKY, -2.85)
 
     def audio(self):
-        self.cue("stereo", "OmniAudio-V4   /   native 48 kHz stereo")
+        self.cue("stereo", f"{AUD['name']}   /   stereo")
         t = np.linspace(.009, .023, 512)
         left, right = bell(t)
         mid, side = (left+right)/2, (left-right)/2
@@ -1120,22 +1019,39 @@ class Chapter3(Chapter):
             trace = signal(1.93, y, 7.72, .46, a, IVORY)
             self.show(mathtex(expr, -4.06, y, 45, c), trace)
             self.go(m.Transform(trace, signal(1.93, y, 7.72, .46, b, c)))
-        self.takeaway("OmniAudio-V6.3   ·   native 48 kHz true stereo zero-noise psychoacoustic MDCT", MUTED, -2.54)
-        self.cue("rlfq", "48 kHz Mid/Side MDCT   /   24 Human Bark Bands")
+        self.takeaway("Mid / side   ·   a lossless change of coordinates", MUTED, -2.54)
+        self.cue("dac", "DAC-44k   /   residual vector quantization")
         point = pos(-2.35, 1.02)
         self.show(dot(*point[:2], IVORY, .1), mono("target", -2.35, 1.54, 21, IVORY))
         self.at(.3)
         origin = pos(-5.57, -1.74)
         candidates = [pos(-4.38, .95), pos(-3.37, .81), pos(-.64, 1.1), pos(-1.76, -.65), pos(-4.31, -1.2)]
         self.show(*(dot(*p[:2], VIOLET, .09) for p in candidates),
-                  line(*origin[:2], *point[:2], MUTED), mono("one entry per book", 3.03, 1.15))
+                  line(*origin[:2], *point[:2], MUTED), mono("one entry per codebook", 3.03, 1.15))
         self.at(.54)
         self.go(m.GrowArrow(arrow(*origin[:2], *candidates[1][:2])), m.FadeIn(label("1   coarse match", 3.03, .31, 30, SKY)))
         self.at(.76)
         self.go(m.GrowArrow(arrow(*candidates[1][:2], *point[:2], AMBER)),
                 m.FadeIn(label("2   encode the error", 3.03, -.59, 30, AMBER)))
-        self.takeaway("Exact phase 0–13.5 kHz   +   exact Bark residual air 13.5–24 kHz", VIOLET, -2.64)
-        self.cue("tokens", "Encode-only Qwen3-Omni psychoacoustic masking")
+        self.takeaway(f"Stock DAC-44k   ·   fixed {AUD['base_kbps']:g} kbps stereo", VIOLET, -2.64)
+        self.cue("depth", "Adaptive Mid/Side depth")
+        mids = (9, 9, 8, 9, 9, 9, 8, 9, 9, 9, 9, 8, 9, 9, 9, 9)
+        sides = (4, 3, 3, 2, 2, 3, 4, 5, 4, 3, 2, 2, 1, 2, 3, 3)
+        full, active = m.VGroup(), m.VGroup()
+        for k in range(16):
+            x = -4.35 + k*.62
+            for base, depth, c in ((.15, mids[k], IVORY), (-2.05, sides[k], AMBER)):
+                for q in range(9):
+                    full.add(box(x, base+q*.17, .5, .13, RULE, .22, 0))
+                    if q < depth:
+                        active.add(box(x, base+q*.17, .5, .13, c, .85, 0))
+        self.show(full, mono("M", -5.45, .83, 27, IVORY), mono("S", -5.45, -1.37, 27, AMBER), sec=1.0)
+        self.at(.3)
+        self.go(chain(*active, lag=.004), sec=2.3)
+        self.at(.72)
+        self.takeaway(f"Illustration   ·   {AUD['savings_vs_dac'].split()[0]} fewer bits than stock DAC on stereo music",
+                      AMBER, -2.85)
+        self.cue("audio_prior", AUD["prior_name"])
         stages = [m.VGroup() for _ in range(11)]
         outlines = m.VGroup()
         for q in range(9):
@@ -1145,30 +1061,38 @@ class Chapter3(Chapter):
                 s = schedule(q, t)
                 stages[s].add(box(x, y, .308, .308, SKY if q == 0 else VIOLET if q < 3 else AMBER,
                                   .5 + .43*((q*17+t*7)%11)/10, 0))
-        self.show(outlines, mono("time-frequency 4×4 blocks  →", -2.88, -2.41, 20), label("V6.2 design", 3.32, 1.35, 32, SKY),
-                  mono("24 Bark bands · 48 kHz stereo", 3.32, .66))
-        focus = box(-2.88, -.19, .4, 3.41, IVORY, 0, 2)
-        self.go(m.Create(focus))
-        self.at(.45)
-        self.go(m.FadeOut(focus))
-        self.show(*stages[:5], sec=2.38, lag=.65)
-        self.cue("audio_prior")
-        self.show(label("1.88M 2D ConvNeXt Restorer", 3.32, -.35, 29, VIOLET, 5.22),
-                  mono("System 2: Qwen3-Omni (encode only)", 3.32, -1.03))
-        self.at(.23)
-        self.show(*stages[5:], sec=3.14, lag=.62)
-        self.at(.67)
-        self.show(ruler(3.32, -2.04, 4.9, .38), mathtex(r"-\log_2 p", 3.32, -2.84, 35, SKY))
-        self.cue("joint", "Perceptual masking + neural restoration")
-        for i, (text, c) in enumerate(zip(("MDCT+Bark", "Qwen3 S2", "2D U-Net"), (VIOLET, AMBER, SKY))):
-            x = 3.95*(i-1)
-            self.show(label(text, x, 1.22, 32, c), sec=.44)
-            if i < 2:
-                self.go(m.GrowArrow(arrow(x+1.39, 1.22, x+2.52, 1.22)), sec=.29)
-        self.show(arrow(0, .8, 0, .25, AMBER), label("4×4 Block-Skip Rust rANS", 0, -.15, 30))
-        self.at(.5)
-        self.show(label("Native 48 kHz stereo   ·   ~25–45 kbps coded", 0, -1.53, 30, SKY))
-        self.takeaway("SongEval   /   MusicEval   /   MUSDB18-HQ   /   Jamendo   /   LibriSpeech   /   AudioSet", MUTED, -2.58)
+        self.show(outlines, mono("time  →", -2.88, -2.41, 20), label(f"{AUD['prior_params_m']:g}M weights", 3.5, 1.35, 30, SKY),
+                  mono("time  ×  codebook depth", 3.5, .7))
+        self.at(.2)
+        self.show(*stages, sec=3.4, lag=.55)
+        self.at(.62)
+        self.show(ruler(3.5, -.45, 4.6, .38), mathtex(r"-\log_2 p", 3.5, -1.25, 35, SKY))
+        self.show(mono("Universal Zero-Drift Rust rANS", 3.5, -2.0, 20))
+        self.cue("flow", "Two steps of rectified flow")
+        x0, x1, nyquist = -5.0, 5.0, 22.05
+        band = x0 + (x1-x0)*6/nyquist
+        self.show(line(x0, -1.35, x1, -1.35, MUTED), mono("0", x0, -1.75, 19),
+                  mono("6 kHz", band, -1.75, 19, AMBER), mono("22 kHz", x1, -1.75, 19))
+        f = np.linspace(0, nyquist, 420)
+        env = .9*np.exp(-f/5.5) + .12
+        low, high = f <= 6, f >= 6
+        noise = np.random.default_rng(6).standard_normal(low.sum())
+
+        def curve(k):
+            return signal((x0+band)/2, -1.35, band-x0, 2.0, env[low]*(1+k*noise), CORAL if k else SKY)
+
+        self.show(signal((band+x1)/2, -1.35, x1-band, 2.0, env[high], SKY),
+                  box((x0+band)/2, -.3, band-x0, 2.3, AMBER, .07, 2))
+        trace = curve(.32)
+        self.go(m.Create(trace), sec=.9)
+        self.show(label(AUD["flow_name"], 2.0, .95, 30, SKY, 5.6),
+                  mono(f"{AUD['flow_params_m']:g}M weights   ·   2 steps", 2.0, .35, 20))
+        self.at(.42)
+        self.show(mono("step 1  →  step 2", (x0+band)/2, 1.25, 19, AMBER))
+        self.go(m.Transform(trace, curve(.13)), sec=.9)
+        self.go(m.Transform(trace, curve(0)), sec=.9)
+        self.at(.74)
+        self.takeaway(f"{AUD['flow_band'].split()[0]} kHz   ·   per-channel mid / side gate   ·   0 extra bits", VIOLET, -2.7)
 
     def playhead(self, solo=False):
         # One column per 2.5 ms of actual PCM. Both strikes use the same envelope.
@@ -1195,7 +1119,7 @@ class Chapter3(Chapter):
 
     def video(self):
         pano, before, after, warped = movie_data()
-        self.cue("video", "OmniVideo-V4   /   DCVC-UF HT-L")
+        self.cue("video", f"{VID['name']}   /   DCVC-UF HT-L")
         moving = picture(before, 0, -.36, 8.64)
         self.show(moving, mono("Controlled pan   ·   84 pixels", 0, -3.03, 20))
 
@@ -1242,9 +1166,9 @@ class Chapter3(Chapter):
         self.at(.5)
         self.go(m.Create(box(3.12-2.92+42*5.84/640, .31, 84*5.84/640, 5.84*336/640, CORAL, 0, 3)))
         self.takeaway("Newly revealed sky needs new information.", CORAL, -2.68)
-        self.cue("features", "8-frame joint spatiotemporal chunks")
-        self.show(label("DCVC-UF HT-L (CVPR 2026)", 0, 1.29, 32, VIOLET),
-                  mono("120.5M weights   ·   Equal Paused-Frame Fix + Qwen4 3D", 0, .66, 20))
+        self.cue("features", f"{VID['chunk_frames']}-frame chunks")
+        self.show(label("DCVC-UF HT-L   ·   CVPR 2026", 0, 1.29, 32, VIOLET),
+                  mono(f"{VID['base_params_m']:g}M weights   ·   {VID['chunk_frames']} frames per chunk", 0, .66, 20))
         thumb = picture(before, -4.47, -.71, 3.25)
         output = picture(warped, 4.47, -.71, 3.25)
         self.show(thumb, arrow(-2.62, -.71, -1.71, -.71), network(0, -.71, (4, 3, 2, 3, 4), SKY))
@@ -1267,8 +1191,8 @@ class Chapter3(Chapter):
         self.show(mono("Illustrative feature maps", 0, -1.18, 18, MUTED))
         self.go(m.GrowFromEdge(ruler(0, -2, 6.3, .41), m.LEFT))
         self.takeaway("Code the motion and the remaining surprise.", SKY, -2.92)
-        self.cue("feedback", "When predictions drift apart")
-        self.show(mono("encoder", -5.22, 1.26, 20, IVORY), mono("decoder", -5.22, -1.33, 20, SKY))
+        self.cue("feedback", "When a polisher feeds on itself")
+        self.show(mono("ideal", -5.22, 1.26, 20, IVORY), mono("recursive", -5.22, -1.33, 20, SKY))
         # A simple biased predictor, illustrated in the positions of successive markers.
         for j in range(7):
             x = -3.72+j*1.51
@@ -1278,38 +1202,29 @@ class Chapter3(Chapter):
                       *( [line(x-1.51, 1.26, x, 1.26, MUTED), line(x-1.51, y+.385, x, y, SKY)]
                          if j else [] ), sec=.52)
         self.go(m.Create(line(5.7, 1.26, 5.7, -1.05, CORAL, 4)))
-        self.takeaway("Illustration   ·   a small mismatch can accumulate", CORAL, -2.47)
-        self.cue("loop", "Start from the same reconstruction")
-        self.show(picture(before, -4.31, .28, 3.5), mono("decoded reference", -4.31, -1.05, 19),
-                  arrow(-2.26, .28, -1.46, .28), network(0, .28, color=SKY), mono("predict + correct", 0, -1.05, 19))
-        self.at(.28)
-        self.show(arrow(1.46, .28, 2.26, .28), picture(after, 4.31, .28, 3.5),
-                  mono("reconstruction", 4.31, -1.05, 19))
-        self.at(.52)
-        self.go(m.Create(line(4.31, -1.46, 4.31, -2.04, AMBER)),
-                m.GrowArrow(arrow(4.31, -2.04, -4.31, -2.04, AMBER)), sec=.95)
-        self.go(m.GrowArrow(arrow(-4.31, -2.04, -4.31, -1.46, AMBER)))
-        self.takeaway("Feed back pixels and learned features.", AMBER)
-        self.cue("unroll", "Learning from a chain of predictions")
-        for j, n in enumerate((3, 4, 7)):
-            self.at(.19*j)
-            y = 1.25-1.37*j
-            self.show(mono(f"{n} frames", -5.13, y, 22, (SKY, AMBER, VIOLET)[j]),
-                      *(picture(pano[:, 84-14*i:724-14*i], -3.24+i*1.46, y, 1.32) for i in range(n)),
-                      sec=1.26, lag=.38)
-        self.at(.72)
-        self.go(m.GrowArrow(arrow(5.54, -2.26, -3.24, -2.26, CORAL)), sec=1.13)
-        self.takeaway("Backpropagation through time", CORAL)
+        self.takeaway(f"Recursive refiner   ·   {STATS['drift'][0]} by frame {STATS['drift'][1]}", CORAL, -2.47)
+        self.cue("lock", VID["refiner_name"])
+        self.show(picture(before, -4.31, .28, 3.5), mono("decoded frames", -4.31, -1.05, 19),
+                  arrow(-2.26, .28, -1.46, .28), network(0, .28, color=SKY),
+                  mono(f"{VID['refiner_params_m']:g}M  ·  non-recursive", 0, -1.05, 19))
+        self.at(.25)
+        self.show(arrow(1.46, .28, 2.26, .28), picture(after, 4.31, .28, 3.5), mono("refined", 4.31, -1.05, 19))
+        self.at(.45)
+        self.go(m.Create(m.VGroup(line(4.31, -1.46, 4.31, -2.04), line(4.31, -2.04, -4.31, -2.04),
+                                  line(-4.31, -2.04, -4.31, -1.46))), sec=.95)
+        self.go(m.Create(line(-.22, -1.82, .22, -2.26, CORAL, 5)), m.Create(line(-.22, -2.26, .22, -1.82, CORAL, 5)))
+        self.at(.7)
+        self.takeaway(f"Drift {short(VID['drift_v52'])}   ·   static shimmer {VID['shimmer_reduction']}", AMBER)
         self.cue("tracks", "The three streams meet")
-        self.show(mono("Open-Sora Pexels   /   Pexels-Videos   /   Vimeo-90k", 0, 1.55, 22, VIOLET))
+        self.show(mono(f"{VID['train_clips']:,} open-world training clips", 0, 1.55, 22, VIOLET))
         self.at(.22)
         self.show(*(picture(pano[:, 84-14*i:724-14*i], -4.92+i*1.64, .29, 1.49) for i in range(7)), sec=1.1)
-        self.show(box(-4.92, .29, 1.58, .89, SKY, 0, 3), mono("image", -4.92, -.67, 20, SKY),
+        self.show(box(-4.92, .29, 1.58, .89, SKY, 0, 3), mono("keyframe", -4.92, -.67, 20, SKY),
                   mono("motion + corrections", .85, -.67, 20, VIOLET))
-        self.at(.67)
+        self.at(.6)
         vals = np.sin(np.linspace(0, 138, 550))*np.exp(-(np.linspace(0, 9, 550)%3))
         self.go(m.Create(signal(0, -1.65, 11.25, .49, vals, AMBER)), sec=1.21)
-        self.takeaway("Shared image keyframes   +   motion   +   audio", AMBER, -2.7)
+        self.takeaway("Keyframes   +   motion   +   sound   ·   one .omni file", AMBER, -2.7)
 
 
 class Chapter4(Chapter):
@@ -1340,28 +1255,19 @@ class Chapter4(Chapter):
         self.show(picture(original.crop((144, 90, 336, 210)), 3.18, .15, 5.4, True),
                   mono("2.5×   ·   24 px / degree", 3.18, -2.01, 20, AMBER))
         self.takeaway("The same error occupies more of your field of view.", MUTED, -2.91)
-        self.cue("ratings", "Would a person prefer this reconstruction?")
-        original, base, delta = railings()
-        self.show(picture(original, -3.11, .72, 3.22), picture(base, 3.11, .72, 3.22),
-                  mono("reference", -3.11, -.65, 20), mono("illustrative blur", 3.11, -.65, 20))
-        self.at(.33)
-        self.go(m.GrowArrow(arrow(-2.81, -.99, -1.91, -1.53)),
-                m.GrowArrow(arrow(2.81, -.99, 1.91, -1.53)))
-        self.show(label("TOPIQ-FR-PIPAL  /  DeQA-Score  /  VisualQuality-R1", 0, -1.66, 27, SKY))
-        self.takeaway("PIPAL (1.13M ratings)  ·  CVPR/NeurIPS 2025 human IQA", AMBER, -2.74)
         self.cue("gaze", "Where would you look first?")
         self.show(tower(-3.43, -.25, 3.42))
         rings = m.VGroup(*(m.Circle(radius=.16+.09*k, stroke_width=2, color=AMBER,
                                      fill_color=AMBER, fill_opacity=.074).move_to(pos(-3.54, 1.44))
                            for k in range(5)))
         self.go(m.Create(rings), sec=1.3)
-        self.show(label("DeepGazeIIE", 2.35, 1.44, 36, AMBER), mono("human eye tracking", 2.35, .87, 21))
+        self.show(label("DeepGazeIII", 2.35, 1.44, 36, AMBER), mono("human eye tracking", 2.35, .87, 21))
         self.at(.45)
-        self.show(arrow(2.35, .53, 2.35, -.05, AMBER), label("Distilled fixation map", 2.35, -.5, 30, SKY))
+        self.show(arrow(2.35, .53, 2.35, -.05, AMBER), label("Attention weight map", 2.35, -.5, 30, SKY))
         self.show(*(box(.11+j*.5, -1.43, .43, .43, SKY, .2+.8*math.exp(-((j-4)/1.4)**2), 0)
                     for j in range(10)), sec=1.14)
         self.show(mono("illustrative weights", 2.35, -2.16, 19))
-        self.cue("worst", "Give the worst patches their own score")
+        self.cue("surprise", "Score the surprises separately")
         tiles = m.VGroup(*(box(-5.44+(i%5)*.87, 1.21-(i//5)*.87, .8, .8,
                                CORAL if i == 8 else SKY, .93 if i == 8 else .16+.08*(i%3), 0)
                            for i in range(20)))
@@ -1369,8 +1275,17 @@ class Chapter4(Chapter):
         self.go(m.TransformFromCopy(tiles[8], box(3.03, -.13, 2.71, 2.71, CORAL, .1, 3)))
         self.show(*digit(3.03, -.13, .285))
         self.at(.55)
-        self.show(mono("20 patches", -3.7, -2.24, 22), mono("worst 1 of 20   /   5%", 3.03, -2.24, 22, CORAL))
-        self.takeaway("Each training patch here covers 32 × 32 pixels.", MUTED, -3.03)
+        self.show(mono("20 patches", -3.7, -2.24, 22), mono("most surprising 1 of 20", 3.03, -2.24, 22, CORAL))
+        self.takeaway(f"Dense DINOv2   ·   {STATS['dino_px']} px   ·   patch-by-patch meaning", MUTED, -3.03)
+        self.cue("wall", "Never grade with the teacher")
+        for x, head, names, c in ((-3.3, "Train", TEACHERS, VIOLET),
+                                  (3.3, "Evaluate", ("TOPIQ-FR-PIPAL", "Audiobox Aesthetics", "Blind human tests"), SKY)):
+            self.show(label(head, x, 1.45, 34, c), *(mono(n, x, .7-.6*i, 22, IVORY) for i, n in enumerate(names)), sec=1.1)
+            if x < 0:
+                self.go(m.Create(line(0, 1.75, 0, -.85, CORAL, 4)))
+                self.at(.45)
+        self.at(.7)
+        self.show(mathtex(r"\text{train}\,\cap\,\text{evaluate}=\emptyset", 0, -1.75, 44, AMBER))
         self.cue("ears", "Can you hear the difference?")
         t = np.linspace(0, .055, 580)
         a = np.sin(2*np.pi*330*t)*np.exp(-46*t)
@@ -1379,10 +1294,10 @@ class Chapter4(Chapter):
             y = .83 - i*1.82
             self.go(m.Create(signal(-3.24, y, 5.38, .7, v, c)))
         self.show(label("Audiobox Aesthetics", 3.06, 1.26, 32, SKY),
-                  mono("Meta 2025  ·  PQ / PC / CE / CU", 3.06, .59, 20, MUTED, 5.77))
-        self.at(.48)
-        self.show(label("Fraunhofer ODAQ", 3.06, -.66, 32, VIOLET), mono("lab MUSHRA human listening", 3.06, -1.32))
-        self.at(.74)
+                  mono("Meta  ·  PQ / PC / CE / CU", 3.06, .59, 20, MUTED, 5.77))
+        self.at(.4)
+        self.show(label("Held out", 3.06, -.66, 32, VIOLET), mono("never used in training", 3.06, -1.32))
+        self.at(.68)
         self.go(m.Create(box(-5.34, -.08, 1.18, 3.32, AMBER, 0, 3)))
         self.takeaway("Short windows expose the attack of a note.", AMBER, -2.42)
         self.cue("temporal", "Flicker lives between frames")
@@ -1394,32 +1309,21 @@ class Chapter4(Chapter):
                 m.Create(signal(3.01, -.14, 5.3, .38, np.sin(2*np.pi*5*t), CORAL)), sec=1.98)
         self.show(mono("steady", 1.68, -1.34, 20, SKY), mono("flicker", 4.31, -1.34, 20, CORAL))
         self.at(.67)
-        self.takeaway("ColorVideoVDP (30 fps + paused)  ·  FineVQ  ·  Qwen4 Critic", IVORY, -2.66)
-        self.cue("judges", "Where do the judges go?")
-        judges = m.VGroup(*(label(n, 0, 1.44-.68*i, 28, c) for i, (n, c) in enumerate(
-            zip(("ColorVideoVDP", "DeQA / VisualQuality-R1", "DeepGazeIIE -> Qwen4", "Audiobox Aesthetics", "FineVQ"),
-                (SKY, AMBER, VIOLET, CORAL, SKY)))))
+        self.takeaway("30 fps playback   ·   single paused frames", IVORY, -2.66)
+        self.cue("forensic", f"{VER['total_criteria']} forensic criteria")
+        counts = ((VER["image_criteria"], "images", SKY), (VER["audio_criteria"], "audio", AMBER),
+                  (VER["video_criteria"], "video", VIOLET))
+        for i, (n, name, c) in enumerate(counts):
+            self.at(.12 + .14*i)
+            self.show(label(str(n), (i-1)*4.1, .6, 80, c, 3.6), mono(name, (i-1)*4.1, -.45, 21))
+        self.at(.6)
+        self.show(mathtex("+".join(str(n) for n, _, _ in counts) + f"={VER['total_criteria']}", 0, -1.75, 46))
+        self.cue("judges", "Where do the teachers go?")
+        judges = m.VGroup(*(label(n, 0, 1.1-.75*i, 30, c) for i, (n, c) in enumerate(zip(TEACHERS, (SKY, AMBER, VIOLET)))))
         self.show(judges)
         self.at(.46)
         self.go(m.FadeOut(judges, scale=.55))
-        self.show(label("0", 0, .49, 105, SKY), label("perceptual judges at decode time", 0, -.88, 34))
-        self.cue("dial", "An image quality dial, like temperature")
-        self.show(line(-4.72, 1.26, 4.72, 1.26, RULE, 5),
-                  *(mono(str(q), -4.72+9.44*(q-1)/99, 1.78, 19) for q in (1, 15, 50, 85, 100)))
-        handle = dot(-4.72+9.44*49/99, 1.26, AMBER, .14)
-        self.show(handle, *(mono(f"{g:.2f}×", -4.9+1.4*i, -.27, 20, IVORY) for i, g in enumerate(GAINS)))
-        active = box(-2.1, -.27, 1.29, .67, AMBER, .14, 2)
-        status = mono("Q 50     gain shift 0     detail ×1.00", 0, -1.42, 22, AMBER)
-        zero = mathtex(r"\operatorname{round}(0.36)=0", 0, -2.51, 42)
-        self.show(active, status, zero)
-        self.cue("shift")
-        self.go(handle.animate.set_x(-4.72+9.44*84/99), m.FadeOut(status), sec=.96)
-        self.go(active.animate.shift(2.8*m.RIGHT), m.FadeOut(zero))
-        shift = round((85-50)/18)
-        mult = 1+(85-50)/55
-        self.show(mono(f"Q 85     gain shift +{shift}     detail ×{mult:.2f}", 0, -1.42, 22, AMBER))
-        self.at(.58)
-        self.show(mathtex(r"\operatorname{round}(0.36\times1.64)=1", 0, -2.51, 42, SKY))
+        self.show(label("0", 0, .49, 105, SKY), label("teachers at encode or decode", 0, -.88, 34))
         self.cue("test", "")
         self.show(label("99%", 0, 1.43, 100, AMBER, font="Georgia"),
                   label("human-indistinguishable", 0, .24, 37))
@@ -1428,6 +1332,14 @@ class Chapter4(Chapter):
         self.show(*(label(s, x, -1.86, 27, IVORY, 3.89) for x, s in zip(
             (-4.11, 0, 4.11), ("Blinded trials", "Unseen media", "Defined conditions"))), sec=1.48)
         self.takeaway("Only human testing can establish the detection rate.", MUTED, -2.99)
+        self.cue("turing", "Can people pick the original?")
+        rows = [(name, f"{k} / {n}", rate, f"p = {p}") for name, (k, n, rate, p) in
+                zip(("Images", "Audio", "Video"), (TUR["images"], TUR["audio"], TUR["video"]))]
+        self.table(("Medium", "Picked the original", "Rate", "Binomial p"), rows, (2.8, 3.8, 2.2, 3.2),
+                   (SKY, AMBER, VIOLET))
+        self.at(.78)
+        win, total, p = STATS["webp"]
+        self.takeaway(f".omni preferred over same-size WebP   ·   {win} / {total}   ·   p = {p}", AMBER, -2.9)
         self.cue("tune", "Choose the smallest file that clears the target")
         self.show(mono("quality passes", -4.76, .8, 21, SKY), mono("quality fails", -4.76, -.98, 21, CORAL))
         for i, (w, c) in enumerate(((1.37, CORAL), (3.33, SKY), (5.26, SKY))):
@@ -1442,57 +1354,32 @@ class Chapter4(Chapter):
 class Chapter5(Chapter):
     CH = 5
 
+    def card(self, key, title, hero, sub, columns, foot, color):
+        """One modality per card. Every string is a headline from explainer_metrics.json."""
+        self.cue(key, title)
+        self.show(label(short(hero), 0, 1.05, 110, color, 9), sec=.9)
+        self.show(label(sub, 0, -.15, 32, IVORY, 9))
+        for i, (value, caption) in enumerate(columns):
+            self.at(.3 + .15*i)
+            x = (i-1)*4.1
+            self.show(label(short(value), x, -1.4, 28, IVORY, 3.7), mono(caption, x, -1.92, 18, MUTED, 3.7))
+        self.at(.8)
+        self.takeaway(foot, color, -2.9)
+
     def construct(self):
-        models = list(self.stats["models"].values())
-        colors = (SKY, AMBER, VIOLET)
-        self.cue("models", "How large are the networks?")
-        rows = []
-        for net in models:
-            # Exact file sizes and counts stay distinct from the design's rounded budgets.
-            size = net["checkpoint_bytes"]
-            rows.append((net["label"], f"≈{net['reference_m']:g}M", f"≈{net['reference_mb']} MB",
-                         f"{size:,} B" if size is not None else "pending"))
-        self.table(("Component", "Design weights", "Budget", "Saved checkpoint"),
-                   rows, (2.4, 3.2, 2.38, 4.36), colors)
-        counts = [f"{net['label']} {net['params_m']:g}M" for net in models if net["params_m"] is not None]
-        self.takeaway(("Reported counts   ·   " + "   /   ".join(counts)) if counts else
-                      "Design budgets   ·   saved files can come from smaller training runs", MUTED)
-        self.cue("rates", "Validation at each saved checkpoint")
-        rows = []
-        for net in models:
-            rate, quality = net["rate"], net["quality"]
-            score = "—"
-            if quality is not None:
-                score = f"{quality:g} dB SI-SDR" if net["label"].startswith("Audio") else f"SSIM {quality:g}"
-            rows.append((net["name"], str(net["epoch"] or "—"),
-                         score,
-                         f"{rate:g} {net['unit']}" if rate is not None else "pending"))
-        self.table(("Metrics file", "Epoch", "Quality metric", "Measured rate"),
-                   rows, (4.67, 1.38, 3.16, 3.45), colors)
-        self.takeaway("Image on Kodak   ·   48 kHz native stereo audio   ·   8-frame HT-L video", MUTED)
-        samples = list(self.stats["audit"].values())
-        source = self.stats["source"]
-        fallback = source == "live_snapshot"
-        count = sum(rec["n"] for rec in samples)
-        omitted = sum(rec["excluded"] for rec in samples)
-        provenance = (f"live_snapshot   /   {count} stock files   /   separate from full benchmark results" if fallback
-                      else f"stress_audit_1000   /   {count} valid files   /   {omitted} rows excluded")
-        self.cue("files", "Ratio vs original file")
-        rows = []
-        for name, rec in zip(("Images", "Audio", "Video"), samples):
-            rows.append((f"{name}  ({rec['n']})",
-                         f"{rec['original_bytes']/1e6:.2f} MB" if rec["n"] else "—",
-                         f"{rec['omni_bytes']/1e6:.2f} MB" if rec["n"] else "—",
-                         f"{rec['ratio']:.2f}×" if rec["n"] else "unreported"))
-        self.table(("Files", "Σ original", "Σ .omni", "Original / .omni"),
-                   rows, (2.87, 3.05, 3.05, 3.58), colors)
-        self.show(mono(provenance, 0, -2.96, 20, AMBER if fallback else MUTED))
-        self.cue("time", "Median wall time per file")
-        seconds = lambda t: f"{t:.2f} s" if t is not None else "unreported"
-        rows = [(f"{name}  ({rec['n']})", seconds(rec["enc_s"]), seconds(rec["dec_s"]))
-                for name, rec in zip(("Images", "Audio", "Video"), samples)]
-        self.table(("Files", "Encode", "Decode"), rows, (3.94, 3.94, 3.94), colors)
-        self.show(mono(provenance, 0, -2.96, 20, AMBER if fallback else MUTED))
+        self.card("images", IMG["name"], IMG["ratio_vs_jpeg_qp0"], "smaller than JPEG q85   ·   Kodak24",
+                  ((f"{IMG['kodak_qp0_kb']:g} KB", f"mean  ·  JPEG {IMG['jpeg_kb']:g} KB"),
+                   (IMG["ratio_vs_jpeg_12mp"], "12 MP HDR vs JPEG"),
+                   (IMG["decode_speed"].replace(" GPU", ""), "GPU decode")),
+                  f"{short(IMG['bd_rate_vs_stock_topiq_unseen'])} unseen TOPIQ BD-Rate vs Stock PULSE-L", SKY)
+        self.card("audio", AUD["name"], AUD["ratio_vs_opus"], "smaller than Opus",
+                  ((AUD["stereo_kbps"], "stereo music"), (AUD["voice_kbps"], "voice"),
+                   (AUD["decode_speed"].replace(" real-time", ""), "real-time decode")),
+                  f"{short(AUD['pq_mean_gain'])}   ·   {short(AUD['pq_wins'])}", AMBER)
+        self.card("video", VID["name"], VID["ratio_vs_h264"], "smaller than H.264",
+                  ((VID["bd_rate_vs_stock_topiq_unseen"], "unseen TOPIQ vs Stock HT-L"), (VID["drift_v52"], "drift"),
+                   (short(VID["decode_speed_1080p"]).replace(" GPU", ""), "1080p GPU decode")),
+                  f"Static shimmer {VID['shimmer_reduction']}   ·   0 extra bits", VIOLET)
         self.cue("return", "")
         self.show(tower(-4.39, .19, 3.43), sec=.92)
         self.at(.34)
@@ -1502,13 +1389,13 @@ class Chapter5(Chapter):
         self.show(tower(4.16, .19, 4.04, "night"), sec=1.01)
         self.show(mono("Cape Hatteras   /   U.S. National Park Service   /   public domain", 0, -2.78, 18))
         self.cue("close", "")
-        r = ruler(0, 1.53, 6.5, .22)
-        self.show(r)
-        self.show(label("Compression = Prediction", 0, .43, 55, font="Georgia"))
+        self.show(ruler(0, 1.75, 6.5, .22))
+        self.show(label("Compression = Prediction", 0, .75, 55, font="Georgia"))
         self.at(.49)
-        self.show(label("Spend bits on what matters.", 0, -.65, 33, SKY))
-        self.at(.83)
-        self.show(mono("OmniCodec    /    .omni", 0, -2.42, 21))
+        self.show(label("Spend bits on what matters.", 0, -.25, 33, SKY))
+        self.at(.8)
+        self.show(label(".omni", 0, -1.85, 60, AMBER, font="Menlo"), sec=1.0)
+        self.show(mono("OmniCodec", 0, -2.72, 19, MUTED))
         self.finish(3.4)
 
 
@@ -1529,7 +1416,7 @@ def main():
     if args.stage == "tts":
         return
     fetch_photos()
-    stats = STATS_LOADER()
+    stats = STATS
     word = rust_example()
     dump(folder / "stats.json", stats)
     report = folder / "layout.json"
@@ -1543,7 +1430,7 @@ def main():
     print(f"PASS   {total:,} frames   0 text overlaps   0 border clips   {report}", flush=True)
     if args.stage == "all":
         suffix = "" if args.chapters == list(chapters) else "_acts_" + "_".join(map(str, args.chapters))
-        output = folder / f"04_how_omnicodec_works_3b1b{suffix}.mp4"
+        output = folder / f"02_how_omnicodec_works_explainer{suffix}.mp4"
         assemble(folder, reports, voice, output)
 
 
