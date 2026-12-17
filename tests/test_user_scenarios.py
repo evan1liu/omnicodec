@@ -634,8 +634,8 @@ def test_wide_range_tunable_quality_dials_across_all_three_modalities() -> None:
     from omnicodec.neural.audio_v7_codec import PRESET_SPECS, quality_to_tier
     from omnicodec.neural.video_dcvc_uf import quality_to_dcvc_qp
 
-    img_qps = [_quality_to_pulse_qp(q) for q in (1, 14, 16, 32, 45, 55, 70, 82, 95)]
-    assert img_qps == sorted(img_qps) and img_qps[0] == 0 and img_qps[-1] == 7 and len(set(img_qps)) == 8
+    img_qps = [_quality_to_pulse_qp(q) for q in (1, 10, 16, 32, 55, 65, 80, 95)]
+    assert img_qps == [0, 1, 2, 3, 4, 5, 6, 7]
 
     vid_qps = [quality_to_dcvc_qp(q) for q in (0, 8, 16, 32, 55, 80, 100)]
     assert vid_qps == sorted(vid_qps) and vid_qps[0] == 0 and vid_qps[2] == 14 and vid_qps[3] == 28 and vid_qps[-1] == 62

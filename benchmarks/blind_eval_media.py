@@ -154,7 +154,7 @@ def build_image_suites(dev: torch.device, out_dir: Path) -> list[dict[str, Any]]
         w2, h2 = max(64, (im.width // 16) * 16), max(64, (im.height // 16) * 16)
         im = im.crop((0, 0, w2, h2))
         orig_u8 = np.asarray(im, dtype=np.uint8)
-        b5, m5 = v5.compress_rgb_u8(orig_u8, qp=0, use_roi=False)
+        b5, m5 = v5.compress_rgb_u8(orig_u8, qp=2 if v5.refiner is None else 0, use_roi=False)
         r5 = v5.decompress_rgb_u8(b5, use_refiner=(v5.refiner is not None), y_scale=0.15)
         wp_im, wp_bytes = _match_webp(im, len(b5))
         p_o, p_5, p_w = idir / f"{cid}_orig.png", idir / f"{cid}_v5.png", idir / f"{cid}_webp.png"
