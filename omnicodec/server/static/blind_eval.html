@@ -28,8 +28,13 @@
   .vscrub{flex:1;height:8px;background:#262b3b;border-radius:99px;position:relative;cursor:pointer;touch-action:none}
   .vfill{height:100%;width:0;background:var(--acc);border-radius:99px}
   .vthumb{position:absolute;top:50%;width:12px;height:12px;border-radius:999px;background:#fff;transform:translate(-50%,-50%)}
-  .vis{margin-bottom:16px;text-align:center;max-height:460px;overflow:auto;border-radius:10px} .vis img{max-width:100%;max-height:450px;border-radius:10px;transform-origin:top center}
-  .vis img.zoomed{image-rendering:pixelated}
+  .vis{position:relative;margin-bottom:14px;width:100%;max-height:460px;overflow:hidden;border-radius:10px;background:#0e1016;user-select:none;touch-action:none;display:flex;align-items:center;justify-content:center}
+  .vis.zoomed{cursor:grab} .vis.panning{cursor:grabbing}
+  .vis img{display:block;width:100%;max-height:460px;object-fit:contain;transform-origin:0 0;pointer-events:none;will-change:transform}
+  .vis.pix img{image-rendering:pixelated}
+  .vis .imask{position:absolute;inset:0;background:#161922;z-index:4;display:none}
+  .vis .imask.on{display:block}
+  .vis .zind{position:absolute;bottom:10px;left:50%;transform:translateX(-50%);z-index:3;background:rgba(11,12,16,.82);color:var(--txt);border:1px solid var(--line);border-radius:99px;padding:3px 10px;font-size:12px;pointer-events:none}
   .topr{display:flex;align-items:center;gap:10px}
   .sbtn{background:#1b1f2b;color:var(--mut);border:1px solid var(--line);border-radius:8px;padding:5px 10px;font-size:12px;cursor:pointer}
   .sbtn:hover{color:var(--txt);border-color:var(--acc)}
@@ -78,7 +83,7 @@
 
     <div id="imgView" class="hidden">
       <div class="seg" id="iSeg"></div>
-      <div class="vis" id="visStage"></div>
+      <div class="vis" id="visStage"><img id="evalImg" alt=""><div class="imask" id="imgMask"></div><div class="zind hidden" id="zInd"></div></div>
       <div class="zrow" id="zoomBar"></div>
     </div>
 
@@ -265,26 +270,72 @@
   wave.addEventListener('pointerup', e => { if (scrubT == null) return; const t = wPos(e); scrubT = null; try { wave.releasePointerCapture(e.pointerId); } catch {} offset = t; if (playing) startAud(t); else drawWave(); });
   new ResizeObserver(() => drawWave()).observe(wave);
 
-  let suites = [], curSuite = null, trials = [], idx = 0, zoom = 1, imgKey = 'A', maskTimer = null;
+  let suites = [], curSuite = null, trials = [], idx = 0, zoom = 1, panX = 0, panY = 0, imgKey = 'A', maskTimer = null, imgDrag = null;
   const IMG_MASK_MS = 1500;
   function binomP(k, n) {
     const comb = (n, r) => { let c = 1; for (let i = 0; i < r; i++) c = c * (n - i) / (i + 1); return c; };
     let p = 0; for (let i = k; i <= n; i++) p += comb(n, i) * Math.pow(0.5, n); return p;
   }
+  function clampImgPan() {
+    const vp = $('visStage'), im = $('evalImg');
+    const vw = vp.clientWidth || 1, vh = vp.clientHeight || 1;
+    const iw = im.clientWidth || vw, ih = im.clientHeight || vh;
+    const minX = Math.min(0, vw - iw * zoom), minY = Math.min(0, vh - ih * zoom);
+    panX = zoom <= 1 ? 0 : Math.min(0, Math.max(minX, panX));
+    panY = zoom <= 1 ? 0 : Math.min(0, Math.max(minY, panY));
+  }
+  function applyImgView() {
+    clampImgPan();
+    const vp = $('visStage'), im = $('evalImg');
+    im.style.transform = `translate3d(${panX}px,${panY}px,0) scale(${zoom})`;
+    vp.classList.toggle('zoomed', zoom > 1);
+    vp.classList.toggle('pix', zoom >= 4);
+    $('zInd').classList.toggle('hidden', zoom <= 1);
+    $('zInd').textContent = `${zoom}× · drag to move around`;
+  }
+  function setImgZoom(z) {
+    const vp = $('visStage'), cx = (vp.clientWidth || 1) / 2, cy = (vp.clientHeight || 1) / 2;
+    const ix = (cx - panX) / zoom, iy = (cy - panY) / zoom;
+    zoom = z; panX = cx - ix * z; panY = cy - iy * z;
+    $('zoomBar').querySelectorAll('button[data-z]').forEach(x => x.classList.toggle('on', Number(x.dataset.z) === zoom));
+    applyImgView();
+  }
+  const visVp = $('visStage');
+  visVp.addEventListener('dragstart', e => e.preventDefault());
+  visVp.addEventListener('pointerdown', e => {
+    if (zoom <= 1 || e.button) return;
+    e.preventDefault();
+    imgDrag = { x: e.clientX, y: e.clientY, px: panX, py: panY };
+    visVp.classList.add('panning');
+    visVp.setPointerCapture(e.pointerId);
+  });
+  visVp.addEventListener('pointermove', e => {
+    if (!imgDrag) return;
+    e.preventDefault();
+    panX = imgDrag.px + (e.clientX - imgDrag.x);
+    panY = imgDrag.py + (e.clientY - imgDrag.y);
+    applyImgView();
+  });
+  const endImgDrag = e => { if (!imgDrag) return; imgDrag = null; visVp.classList.remove('panning'); try { visVp.releasePointerCapture(e.pointerId); } catch {} };
+  visVp.addEventListener('pointerup', endImgDrag);
+  visVp.addEventListener('pointercancel', endImgDrag);
+  visVp.addEventListener('dblclick', e => { e.preventDefault(); setImgZoom(zoom === 1 ? 2 : 1); });
+
   function renderImg(k, instant = false) {
     if (maskTimer) { clearTimeout(maskTimer); maskTimer = null; }
     const changed = k !== imgKey;
     imgKey = k; $('iSeg').querySelectorAll('button').forEach(b => b.classList.toggle('on', b.dataset.k === k));
-    const show = () => {
-      $('visStage').innerHTML = `<img src="${trials[idx].urls[k]}" class="${zoom > 1 ? 'zoomed' : ''}" style="transform:scale(${zoom})">`;
-    };
+    const im = $('evalImg'), mask = $('imgMask'), url = trials[idx].urls[k];
     if (!instant && changed) {
-      const curEl = $('visStage').querySelector('img');
-      const h = curEl ? Math.max(240, curEl.clientHeight) : 340;
-      $('visStage').innerHTML = `<div style="height:${h}px;background:#161922;border-radius:10px;display:flex;align-items:center;justify-content:center;color:var(--mut);font-size:13px"></div>`;
-      maskTimer = setTimeout(() => { maskTimer = null; show(); }, IMG_MASK_MS);
+      mask.classList.add('on');
+      im.src = url;
+      applyImgView();
+      maskTimer = setTimeout(() => { maskTimer = null; mask.classList.remove('on'); applyImgView(); }, IMG_MASK_MS);
     } else {
-      show();
+      mask.classList.remove('on');
+      im.src = url;
+      im.onload = () => applyImgView();
+      applyImgView();
     }
   }
 
@@ -317,13 +368,12 @@
     } else if (t.modality === 'video') {
       vpLoad(keys.map(k => ({ label: labels[k], url: withSlot(t.urls[k], k) })));
     } else {
+      zoom = 1; panX = 0; panY = 0;
       Object.values(t.urls).forEach(u => { const im = new Image(); im.src = u; });
       $('iSeg').innerHTML = keys.map((k, i) => `<button type="button" data-k="${k}" class="${i===0?'on':''}">${labels[k]}</button>`).join('');
       $('iSeg').querySelectorAll('button').forEach(b => b.addEventListener('pointerdown', e => { if (!e.button) { e.preventDefault(); renderImg(b.dataset.k); } }));
-      $('zoomBar').innerHTML = [1, 2, 4].map(z => `<button type="button" class="${z===zoom?'on':''}" data-z="${z}">${z}×</button>`).join('');
-      $('zoomBar').querySelectorAll('button[data-z]').forEach(b => b.onclick = () => {
-        zoom = Number(b.dataset.z); $('zoomBar').querySelectorAll('button[data-z]').forEach(x => x.classList.toggle('on', Number(x.dataset.z) === zoom)); renderImg(imgKey, true);
-      });
+      $('zoomBar').innerHTML = [[1, 'Fit'], [2, '2×'], [4, '4×']].map(([z, lbl]) => `<button type="button" class="${z===zoom?'on':''}" data-z="${z}">${lbl}</button>`).join('');
+      $('zoomBar').querySelectorAll('button[data-z]').forEach(b => b.onclick = () => setImgZoom(Number(b.dataset.z)));
       renderImg(keys[0], true);
     }
   }
