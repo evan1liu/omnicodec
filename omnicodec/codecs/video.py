@@ -306,14 +306,21 @@ def encode_video_dcvc_uf(
     orig_size = orig_p.stat().st_size
     _report_video_progress(2.0, "Reading video stream & extracting soundtrack…")
 
-    audio_pool = ThreadPoolExecutor(max_workers=1)
-    audio_fut = audio_pool.submit(_extract_and_compress_audio, orig_p, quality, False)
+    dev = next(model.parameters()).device
+    # Apple Silicon Metal (MPS) is NOT thread-safe for concurrent GPU command buffers;
+    # keep soundtrack overlapped on CUDA/CPU and sequential on MPS.
+    if dev.type == "mps":
+        audio_pool = None
+        audio_fut = None
+        audio_omni_seq: bytes | None = _extract_and_compress_audio(orig_p, quality, False)
+    else:
+        audio_pool = ThreadPoolExecutor(max_workers=1)
+        audio_fut = audio_pool.submit(_extract_and_compress_audio, orig_p, quality, False)
+        audio_omni_seq = None
 
     color_meta = probe_video_color_info(orig_p)
     hdr_blob = extract_video_hdr_payload(orig_p, color_meta)
     width, height, ew, eh, fps, est_frames = _probe_video_encode_dims(orig_p, max_dim=max_dim)
-
-    dev = next(model.parameters()).device
     qp = quality_to_dcvc_qp(quality)
     eff_gop_chunks = int(gop_chunks) if gop_chunks is not None else max(12, min(28, int(round((fps * 5.3 - 1.0) / float(HT_FRAME_DELAY)))))
     gop_frames = 1 + eff_gop_chunks * HT_FRAME_DELAY
@@ -436,8 +443,11 @@ def encode_video_dcvc_uf(
     duration_ms = int(round((n_total / max(1.0, fps)) * 1000.0))
 
     _report_video_progress(95.0, "Finishing audio & packaging .omni container…")
-    audio_omni = audio_fut.result()
-    audio_pool.shutdown(wait=True)
+    if audio_fut is not None and audio_pool is not None:
+        audio_omni = audio_fut.result()
+        audio_pool.shutdown(wait=True)
+    else:
+        audio_omni = audio_omni_seq
 
     packed = msgpack.packb(
         {"gops": gops_out, "ew": ew, "eh": eh, "qp": qp, "num_frames": n_total},
@@ -448,7 +458,7 @@ def encode_video_dcvc_uf(
         route=OmniRoute.VIDEO_GENERAL,
         confidence=0.99,
         reason=(
-            f"Unified Neural Video (OmniImage-V3 {len(gops_out)} keyframes + "
+            f"Unified Neural Video (OmniImage-V5.4 {len(gops_out)} keyframes + "
             f"DCVC-UF {m_struct.upper()} {total_chunks}x8-frame zero-drift Rust rANS chunks, QP={qp})"
         ),
         features={"fps": round(fps, 2), "total_frames": float(n_total)},
@@ -462,7 +472,7 @@ def encode_video_dcvc_uf(
         duration_ms=duration_ms,
         original_size_bytes=orig_size,
         original_format=orig_p.suffix.lstrip("."),
-        model_id=f"omni-video-dcvc-uf-{m_struct}+omni-image-v3+omni-audio-v3",
+        model_id=f"omni-video-dcvc-uf-{m_struct}+omni-image-v5.4+omni-audio-v7",
         extra={
             "codec": "omni_video_dcvc_uf",
             "model_structure": m_struct,
@@ -749,16 +759,21 @@ def decode_video_container(
             tmp = Path(tmpdir)
             audio_wav_path: Path | None = None
             audio_bytes = container.get_chunk(ChunkType.VIDEO_AUDIO_STREAM)
-            # Overlap soundtrack decode in parallel with GPU video decode (0s added audio decode wait!)
-            audio_pool = ThreadPoolExecutor(max_workers=1)
+            # Overlap soundtrack decode in parallel with GPU video decode on CUDA/CPU;
+            # run sequentially on Apple Silicon MPS to avoid Metal command-buffer races.
+            audio_pool = None if dev.type == "mps" else ThreadPoolExecutor(max_workers=1)
             audio_fut = None
+            audio_wav_seq: Path | None = None
             if audio_bytes:
                 def _dec_audio() -> Path:
                     wav, sr = decode_audio_container(OmniContainer.from_bytes(audio_bytes))
                     ap = tmp / "audio.wav"
                     save_audio_file(ap, wav, sr)
                     return ap
-                audio_fut = audio_pool.submit(_dec_audio)
+                if audio_pool is not None:
+                    audio_fut = audio_pool.submit(_dec_audio)
+                else:
+                    audio_wav_seq = _dec_audio()
 
             cm = extra.get("color_meta") or {}
             is_hdr = bool(cm.get("is_hdr"))
@@ -773,7 +788,8 @@ def decode_video_container(
                     enc_list = ""
 
             raw_h265_path = tmp / "video_raw.h265"
-            video_only_path = raw_h265_path if inject_nals else ((tmp / "video_only.mp4") if audio_fut is not None else out_path)
+            has_audio_out = audio_fut is not None or audio_wav_seq is not None
+            video_only_path = raw_h265_path if inject_nals else ((tmp / "video_only.mp4") if has_audio_out else out_path)
             direct_pix = ("p010le" if (is_hdr and "hevc_nvenc" in enc_list) else ("nv12" if (not is_hdr and "h264_nvenc" in enc_list) else None)) if (dev.type == "cuda" and ew % 2 == 0 and eh % 2 == 0) else None
             in_color_flags = (
                 [
@@ -931,10 +947,12 @@ def decode_video_container(
                 mux_cmd = ["ffmpeg", "-y", "-v", "error", "-r", f"{fps:.6f}", "-i", str(inj_h265)]
                 if audio_fut is not None:
                     audio_wav_path = audio_fut.result()
-                    audio_pool.shutdown(wait=True)
-                    mux_cmd += ["-i", str(audio_wav_path), "-c:a", "aac", "-b:a", "320k", "-shortest"]
                 else:
+                    audio_wav_path = audio_wav_seq
+                if audio_pool is not None:
                     audio_pool.shutdown(wait=True)
+                if audio_wav_path is not None:
+                    mux_cmd += ["-i", str(audio_wav_path), "-c:a", "aac", "-b:a", "320k", "-shortest"]
                 mux_cmd += [
                     "-c:v", "copy", "-tag:v", "hvc1",
                     "-color_range", ffmpeg_mux_range(str(cm.get("color_range") or "tv")),
@@ -945,21 +963,24 @@ def decode_video_container(
                     "-movflags", "+faststart", str(out_path),
                 ]
                 subprocess.run(mux_cmd, check=True)
-            elif audio_fut is not None:
-                audio_wav_path = audio_fut.result()
-                audio_pool.shutdown(wait=True)
-                subprocess.run(
-                    [
-                        "ffmpeg", "-y", "-v", "error",
-                        "-i", str(video_only_path),
-                        "-i", str(audio_wav_path),
-                        "-c:v", "copy", "-c:a", "aac", "-b:a", "320k",
-                        "-shortest", *(["-f", "mov"] if use_mov else []), "-movflags", "+faststart", str(out_path),
-                    ],
-                    check=True,
-                )
             else:
-                audio_pool.shutdown(wait=True)
+                if audio_fut is not None:
+                    audio_wav_path = audio_fut.result()
+                else:
+                    audio_wav_path = audio_wav_seq
+                if audio_pool is not None:
+                    audio_pool.shutdown(wait=True)
+                if audio_wav_path is not None:
+                    subprocess.run(
+                        [
+                            "ffmpeg", "-y", "-v", "error",
+                            "-i", str(video_only_path),
+                            "-i", str(audio_wav_path),
+                            "-c:v", "copy", "-c:a", "aac", "-b:a", "320k",
+                            "-shortest", *(["-f", "mov"] if use_mov else []), "-movflags", "+faststart", str(out_path),
+                        ],
+                        check=True,
+                    )
             apply_mp4_hdr_boxes(out_path, hdr_payload)
         return out_path
 
