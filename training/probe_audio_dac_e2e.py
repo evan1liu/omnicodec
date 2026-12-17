@@ -16,9 +16,8 @@ from torch.utils.data import DataLoader
 from omnicodec.neural.audio_v7_codec import DAC_SR, EDGE_PAD_44K, OUT_SR, OmniAudioV7Codec
 from omnicodec.neural.audio_v7_prior import N_BOOKS_CH
 from training.audio_v7_data import SEG_44K, AudioV7Dataset, build_or_load_v7_cache
-from training.cu_watchdog import BudgetGuard
+from training.cu_watchdog import BudgetGuard, _sync_hf_checkpoint
 from training.train_audio_v7 import _PerceptualAudioLoss, _sample_depth_mask
-from training.train_image_v5_pulse import _sync_hf_checkpoint
 
 OUT_CKPT = Path("/content/omnicodec/models/omni_audio_v7_dac_e2e.pt")
 REPORT_JSON = Path("/workspace/probe_audio_dac_e2e.json")

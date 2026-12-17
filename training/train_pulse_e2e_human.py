@@ -13,16 +13,14 @@ from __future__ import annotations
 import argparse, json, math, random, time
 from pathlib import Path
 from typing import Any
-import lpips, numpy as np, timm, torch, torch.nn as nn, torch.nn.functional as F
+import lpips, numpy as np, torch, torch.nn as nn, torch.nn.functional as F
 from PIL import Image
 from torch.utils.data import DataLoader
 
 from omnicodec.metrics import compute_lpips, compute_psnr, compute_ssim
 from omnicodec.neural.image_v5_pulse_roi import ensure_pulse_importable, pad_to_64
-from training.ablate_human_datasets_e2e import _bd_rate, _seed_all
-from training.cu_watchdog import BudgetGuard
+from training.cu_watchdog import BudgetGuard, _bd_rate, _seed_all, _sync_hf_checkpoint
 from training.datasets_open_world import RandomCropPhotoDataset, _edge_grad, ensure_open_world_datasets
-from training.train_image_v5_pulse import _sync_hf_checkpoint
 
 BASE_BUNDLE = Path("/workspace/hf_models/pulse_repo/pulse-l-perceptual")
 OUT_DIR, REPORT_JSON = Path("/content/omnicodec/models"), Path("/workspace/ablation_pulse_e2e_human.json")
@@ -32,6 +30,7 @@ HYVEE_PATH = Path("/workspace/eval_blind_suites_v2/images/scene_03_orig.png")
 class DenseDinoSemanticLoss(nn.Module):
     def __init__(self, device: torch.device, img_size: int = 336) -> None:
         super().__init__()
+        import timm
         self.img_size = img_size
         self.backbone = timm.create_model("vit_small_patch14_reg4_dinov2", pretrained=True, dynamic_img_size=True).to(device).eval().requires_grad_(False)
         self.n_prefix = getattr(self.backbone, "num_prefix_tokens", 5)
@@ -66,8 +65,50 @@ def _chroma_edge(rec01: torch.Tensor, tgt01: torch.Tensor) -> torch.Tensor:
 
 
 def _worst32(rec01: torch.Tensor, tgt01: torch.Tensor) -> torch.Tensor:
-    err = F.avg_pool2d((rec01 - tgt01).abs().mean(dim=1, keepdim=True), 32, stride=16).flatten(1)
-    return err.topk(k=max(1, math.ceil(err.shape[1] * 0.05)), dim=1).values.mean(dim=1)
+    e32 = F.avg_pool2d((rec01 - tgt01).abs().mean(dim=1, keepdim=True), 32, stride=16).flatten(1)
+    e16 = F.avg_pool2d((rec01 - tgt01).abs().mean(dim=1, keepdim=True), 16, stride=8).flatten(1)
+    return 0.5 * e32.topk(k=max(1, math.ceil(e32.shape[1] * 0.05)), dim=1).values.mean(dim=1) + 0.5 * e16.topk(k=max(1, math.ceil(e16.shape[1] * 0.03)), dim=1).values.mean(dim=1)
+
+
+def _color_and_contrast_lock(rec01: torch.Tensor, tgt01: torch.Tensor) -> torch.Tensor:
+    """Fix Class 2 (color_corr_rg/gb +55-127%, chroma desat) & Class 3 (highlight/shadow crush + Laplacian softening)."""
+    # 1. Cross-channel RGB covariance & opponent saturation preservation
+    rt, gt, bt = tgt01[:, 0:1], tgt01[:, 1:2], tgt01[:, 2:3]
+    rr, gr, br = rec01[:, 0:1], rec01[:, 1:2], rec01[:, 2:3]
+    c_rg = ((rr - gr) - (rt - gt)).abs().mean(dim=(1, 2, 3)) + ((gr - br) - (gt - bt)).abs().mean(dim=(1, 2, 3))
+    sat_t = (tgt01.amax(dim=1, keepdim=True) - tgt01.amin(dim=1, keepdim=True))
+    sat_r = (rec01.amax(dim=1, keepdim=True) - rec01.amin(dim=1, keepdim=True))
+    sat_l = (sat_r.mean(dim=(1, 2, 3)) - sat_t.mean(dim=(1, 2, 3))).abs() + 0.5 * (sat_r - sat_t).abs().mean(dim=(1, 2, 3))
+    # 2. Highlight (>0.80) & shadow (<0.16) contrast lock (prevents dark shadow lift / bright highlight dulling)
+    yt = 0.2126 * rt + 0.7152 * gt + 0.0722 * bt
+    yr = 0.2126 * rr + 0.7152 * gr + 0.0722 * br
+    hi_m, lo_m = (yt > 0.80).float(), (yt < 0.16).float()
+    hi_l = ((yr - yt).abs() * hi_m).sum(dim=(1, 2, 3)) / hi_m.sum(dim=(1, 2, 3)).clamp(min=16.0)
+    lo_l = ((yr - yt).abs() * lo_m).sum(dim=(1, 2, 3)) / lo_m.sum(dim=(1, 2, 3)).clamp(min=16.0)
+    # 3. High-pass Laplacian + H/V gradient magnitude lock (kills wavy building edges & micro-texture collapse)
+    hp_t = tgt01 - F.avg_pool2d(F.pad(tgt01, (1, 1, 1, 1), mode="replicate"), 3, stride=1)
+    hp_r = rec01 - F.avg_pool2d(F.pad(rec01, (1, 1, 1, 1), mode="replicate"), 3, stride=1)
+    hp_l = (hp_r - hp_t).abs().mean(dim=(1, 2, 3))
+    return c_rg + 0.65 * sat_l + 0.50 * (hi_l + lo_l) + 1.40 * hp_l
+
+
+def _peak_patch_crops(rec: torch.Tensor, tgt: torch.Tensor, sal: torch.Tensor, side: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Sample full-res 1:1 local patches centered on self-supervised Gaze+DINOv2 surprise peak (zero category detectors!)."""
+    b, _, h, w = tgt.shape
+    s = min(side, h, w)
+    # Pool saliency to patch scale and pick peak (or stochastic top-3) center per image
+    sp = F.avg_pool2d(sal.float(), kernel_size=max(1, s // 2), stride=max(1, s // 4))
+    rc_l, tg_l = [], []
+    for i in range(b):
+        flat = sp[i, 0].flatten()
+        k = min(3, flat.numel())
+        idx = int(flat.topk(k).indices[random.randrange(k)].item())
+        gy, gx = divmod(idx, sp.shape[-1])
+        cy, cx = int((gy + 0.5) * h / sp.shape[-2]), int((gx + 0.5) * w / sp.shape[-1])
+        y0, x0 = max(0, min(h - s, cy - s // 2)), max(0, min(w - s, cx - s // 2))
+        rc_l.append(rec[i : i + 1, :, y0 : y0 + s, x0 : x0 + s])
+        tg_l.append(tgt[i : i + 1, :, y0 : y0 + s, x0 : x0 + s])
+    return torch.cat(rc_l, dim=0), torch.cat(tg_l, dim=0)
 
 
 def _clear_entropy_caches(model: nn.Module) -> None:
@@ -158,8 +199,10 @@ def train_arm(
     use_gan: bool = False, bg_squeeze: bool = False, rate_mult: float = 1.0,
     min_lambda: float = 3.0, max_lambda: float = 25.0, init_ckpt: Path | None = None,
     use_soap: bool = False, hr_only: bool = False, disc_warmup: int = 200,
+    gan_unscaled: float = 0.0, dino_size: int = 336, adv_weight: bool = False,
+    lpips_floor: float = 0.0, wd_zero: bool = False,
 ) -> tuple[Path, list[dict[str, float]]]:
-    print(f"\n=== ARM {arm} (human+sem={use_human_sem}, gan={use_gan}, soap={use_soap}, hr_only={hr_only}, crop={crop_size}, lam=[{min_lambda},{max_lambda}], rate_mult={rate_mult}, steps={steps}) ===", flush=True)
+    print(f"\n=== ARM {arm} (human+sem={use_human_sem}, gan={use_gan}, gan_unscaled={gan_unscaled}, lp_floor={lpips_floor}, dino_sz={dino_size}, adv={adv_weight}, wd0={wd_zero}, soap={use_soap}, hr_only={hr_only}, crop={crop_size}, lam=[{min_lambda},{max_lambda}], rate_mult={rate_mult}, steps={steps}) ===", flush=True)
     _seed_all(seed); model = _load_pulse(device, ckpt=init_ckpt); _clear_entropy_caches(model)
     for p in model.parameters(): p.requires_grad_(True)
     print(f"  ALL {sum(p.numel() for p in model.parameters())/1e6:.2f}M PULSE-L params UNFROZEN!", flush=True)
@@ -172,7 +215,7 @@ def train_arm(
         cv_zoom = pycvvdp.cvvdp(display_name="standard_4k", device=device, quiet=True)
         try: cv_zoom.display_geometry.ppd = 24.0
         except Exception: pass
-        dino_m = DenseDinoSemanticLoss(device, img_size=336)
+        dino_m = DenseDinoSemanticLoss(device, img_size=dino_size)
     if use_gan:
         from codec.training.losses import DinoDiscriminator, discriminator_loss
         disc = DinoDiscriminator(model.M).to(device)
@@ -184,8 +227,9 @@ def train_arm(
     loader = DataLoader(RandomCropPhotoDataset(train_paths, crop_size=crop_size), batch_size=batch_size, shuffle=True, num_workers=6, pin_memory=True, drop_last=True, generator=torch.Generator().manual_seed(seed))
     if use_soap:
         from codec.optim.soap import SOAP
-        opt = SOAP(model.parameters(), lr=lr, betas=(0.95, 0.95), shampoo_beta=0.95, weight_decay=0.01, precondition_frequency=50, max_precond_dim=2048, merge_dims=True, data_format="channels_first")
-        print(f"  ENABLED: MIT SOAP optimizer (lr={lr}, wd=0.01, precond_freq=50)!", flush=True)
+        wd = 0.0 if wd_zero else 0.01
+        opt = SOAP(model.parameters(), lr=lr, betas=(0.95, 0.95), shampoo_beta=0.95, weight_decay=wd, precondition_frequency=50, max_precond_dim=2048, merge_dims=True, data_format="channels_first")
+        print(f"  ENABLED: MIT SOAP optimizer (lr={lr}, wd={wd}, precond_freq=50)!", flush=True)
     else:
         opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4, betas=(0.9, 0.98))
     guard = BudgetGuard(max_hours=max_hours, name=f"pulse_e2e_{arm}")
@@ -244,17 +288,40 @@ def train_arm(
                         g_mse = (((rec_m11.float() - tgt_m11.float()) ** 2) * w_px).mean(dim=(1, 2, 3))
                         cv_t = torch.zeros(b, device=device)
                         if step % 2 == 0:
-                            c0, c1 = random.randint(0, max(0, x01.shape[-2] - 256)), random.randint(0, max(0, x01.shape[-1] - 256))
-                            cv_t = cv_zoom.loss(rec01[:, :, c0 : c0 + 256, c1 : c1 + 256], x01.float()[:, :, c0 : c0 + 256, c1 : c1 + 256], dim_order="BCHW").reshape(-1)
-                        if use_soap and hr_only:
-                            # Exact MIT RDObjective scale (mse~5 + lpips 0.25/0.125) + calibrated zero-detector Human/DINOv2 Surprise + GAN!
+                            rc_cv, tg_cv = _peak_patch_crops(rec01, x01.float(), w_px, 256) if lpips_floor > 0.0 else (
+                                rec01[:, :, (c0 := random.randint(0, max(0, x01.shape[-2] - 256))) : c0 + 256, (c1 := random.randint(0, max(0, x01.shape[-1] - 256))) : c1 + 256],
+                                x01.float()[:, :, c0 : c0 + 256, c1 : c1 + 256],
+                            )
+                            cv_t = cv_zoom.loss(rc_cv, tg_cv, dim_order="BCHW").reshape(-1)
+                        if use_soap and hr_only and lpips_floor > 0.0:
+                            # V5.4 Systemic Root-Cause Fix (ALL 3 110-criterion autopsy failure classes, 0 category hacks!):
+                            # 1) Peak-sampled 128x128 local roi_lpips (zero face/OCR detectors!) + unscaled perceptual/GAN floor!
+                            rc_p, tg_p = _peak_patch_crops(rec_m11.float(), tgt_m11.float(), w_px, 128)
+                            lp_loc = 0.65 * lp_vgg(rc_p, tg_p).flatten(1).mean(dim=1) + 0.35 * lp_alex(rc_p, tg_p).flatten(1).mean(dim=1)
+                            cf_l = _color_and_contrast_lock(rec01, x01.float())
+                            perc_core = 0.32 * lp_v + 0.16 * lp_a + 0.30 * lp_loc + 0.03 * cv_t + 0.24 * dn
+                            mse_core = 4.2 * g_mse + 0.85 * _chroma_edge(rec01, x01.float()) + 0.45 * _worst32(rec01, x01.float()) + 0.85 * cf_l
+                            lam_p = lam.clamp(min=float(lpips_floor))
+                            rd_vec = lam * mse_core + lam_p * perc_core + float(rate_mult) * bpp
+                        elif use_soap and hr_only:
                             dist = 4.2 * g_mse + 0.25 * lp_v + 0.125 * lp_a + 0.025 * cv_t + 0.16 * dn + 0.65 * _chroma_edge(rec01, x01.float()) + 0.35 * _worst32(rec01, x01.float()) + 0.005 * gan_t
+                            rd_vec = lam * dist + float(rate_mult) * bpp
                         elif bg_squeeze:
                             dist = 2.6 * g_mse + 0.42 * lp_v + 0.21 * lp_a + 0.05 * cv_t + 0.35 * dn + 1.5 * _chroma_edge(rec01, x01.float()) + 0.8 * _worst32(rec01, x01.float()) + 0.005 * gan_t
+                            rd_vec = lam * dist + float(rate_mult) * bpp
                         else:
                             dist = 3.8 * g_mse + 0.25 * lp_v + 0.125 * lp_a + 0.06 * cv_t + 0.38 * dn + 1.8 * _chroma_edge(rec01, x01.float()) + 1.2 * _worst32(rec01, x01.float()) + 0.005 * gan_t
+                            rd_vec = lam * dist + float(rate_mult) * bpp
                         cv_v, dn_v = float(cv_t.mean().item()), float(dn.mean().item())
-                loss = (lam * dist).mean() + float(rate_mult) * bpp.mean()
+                if not use_human_sem:
+                    loss = (lam * dist).mean() + float(rate_mult) * bpp.mean()
+                elif adv_weight:
+                    # pi-1 inspired structural-advantage crop weighting (upweight high-detail semantic crops, zero category hacks!)
+                    c_adv = surp.flatten(1).topk(k=max(4, surp.flatten(1).shape[1] // 8), dim=1).values.mean(dim=1)
+                    c_w = (c_adv / c_adv.mean().clamp(min=1e-4)).clamp(0.70, 1.45).detach()
+                    loss = (c_w * rd_vec).mean() + float(gan_unscaled) * gan_t.mean()
+                else:
+                    loss = rd_vec.mean() + float(gan_unscaled) * gan_t.mean()
 
             if not torch.isfinite(loss): opt.zero_grad(set_to_none=True); continue
             loss.backward(); torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0); opt.step()
@@ -287,6 +354,11 @@ def main() -> None:
     ap.add_argument("--use-soap", action="store_true")
     ap.add_argument("--hr-only", action="store_true")
     ap.add_argument("--disc-warmup", type=int, default=400)
+    ap.add_argument("--gan-unscaled", type=float, default=0.0, help="Unscaled MIT-style GAN weight across all QPs")
+    ap.add_argument("--lpips-floor", type=float, default=0.0, help="Minimum effective lambda for perceptual/DINOv2/roi_lpips losses at low QPs")
+    ap.add_argument("--dino-size", type=int, default=336)
+    ap.add_argument("--adv-weight", action="store_true", help="pi-1 inspired structural-advantage crop weighting")
+    ap.add_argument("--wd-zero", action="store_true", help="Use MIT Stage-3 weight_decay=0.0 in SOAP")
     args = ap.parse_args()
     import pycvvdp, pyiqa
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -307,6 +379,8 @@ def main() -> None:
             max_hours=args.max_hours_per_arm, use_gan=True, bg_squeeze=True, rate_mult=args.rate_mult,
             min_lambda=args.min_lambda, max_lambda=args.max_lambda, init_ckpt=args.init_ckpt,
             use_soap=args.use_soap, hr_only=args.hr_only, disc_warmup=args.disc_warmup,
+            gan_unscaled=args.gan_unscaled, dino_size=args.dino_size, adv_weight=args.adv_weight,
+            lpips_floor=args.lpips_floor, wd_zero=args.wd_zero,
         )
         bdr_this = {
             "vs_A_UNSEEN_TOPIQ": round(_bd_rate([x["bpp"] for x in c_a], [x["topiq_unseen"] for x in c_a], [x["bpp"] for x in c_c], [x["topiq_unseen"] for x in c_c]) or 0.0, 2),

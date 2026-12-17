@@ -817,6 +817,11 @@ def _inspect_image_sync(
         img_j, b_j, q_j = make_standard_default_baseline(orig_img, fmt="JPEG")
         p_j = job_dir / "matched_jpeg.jpg"
         p_j.write_bytes(b_j)
+        if use_hdr_pair and gm_blob:
+            from omnicodec.codecs.hdr_metadata import save_jpeg_with_hdr_gainmap
+            p_jv = job_dir / "matched_jpeg_view.jpg"
+            if save_jpeg_with_hdr_gainmap(img_j, gm_blob, p_jv, quality=98):
+                return img_j, b_j, q_j, p_jv.name
         return img_j, b_j, q_j, p_j.name
 
     def _make_alt():
@@ -825,6 +830,11 @@ def _inspect_image_sync(
         ext_a = "avif" if fmt_a == "AVIF" else "webp"
         p_a = job_dir / f"matched_alt.{ext_a}"
         p_a.write_bytes(b_a)
+        if use_hdr_pair and gm_blob:
+            from omnicodec.codecs.hdr_metadata import save_jpeg_with_hdr_gainmap
+            p_av = job_dir / "matched_alt_view.jpg"
+            if save_jpeg_with_hdr_gainmap(img_a, gm_blob, p_av, quality=98):
+                return fmt_a, img_a, b_a, q_a, p_av.name
         return fmt_a, img_a, b_a, q_a, p_a.name
 
     with ThreadPoolExecutor(max_workers=3) as pool:

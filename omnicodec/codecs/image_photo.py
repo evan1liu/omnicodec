@@ -84,27 +84,30 @@ def _load_v5_image_codec() -> tuple[OmniImageV5PulseROI | None, str]:
     return _V5_IMG_CACHE["model"], str(_V5_IMG_CACHE["sha8"])
 
 
-def _quality_to_pulse_qp(q: int) -> int:
-    """Smoothly map continuous quality knob (1..100) across all 8 trained PULSE-L QPs (0..7):
-    q=1..6 -> qp=0 (2.4 KB, 4x smaller extreme), q=7..12 -> qp=1 (3.4 KB, 2.8x smaller),
-    q=13..20 -> qp=2 (5.1 KB, ~2x smaller default MaxComp), q=21..38 -> qp=3 (8.0 KB Balanced),
-    q=39..58 -> qp=4 (12.2 KB HighQual), q=59..74 -> qp=5, q=75..88 -> qp=6, q=89..100 -> qp=7."""
+def _quality_to_pulse_qp(q: int, w: int = 0, h: int = 0) -> int:
+    """Smoothly map continuous quality knob (1..100) across all 8 PULSE-L QPs (0..7)
+    with general viewing-acuity scaling (smaller <1 MP images magnify each pixel more on screen;
+    q=1..12 always exposes raw qp=0/1 manual extreme squeeze with zero floor)."""
     q_c = max(1, min(100, int(q)))
     if q_c <= 6:
         return 0
     if q_c <= 12:
         return 1
     if q_c <= 20:
-        return 2
-    if q_c <= 38:
-        return 3
-    if q_c <= 58:
-        return 4
-    if q_c <= 74:
-        return 5
-    if q_c <= 88:
-        return 6
-    return 7
+        base = 2
+    elif q_c <= 38:
+        base = 3
+    elif q_c <= 58:
+        base = 4
+    elif q_c <= 74:
+        base = 5
+    elif q_c <= 88:
+        base = 6
+    else:
+        base = 7
+    mp = (int(w) * int(h)) / 1_000_000.0 if (w > 0 and h > 0) else 4.0
+    boost = 2 if mp < 0.6 else (1 if mp < 2.5 else 0)
+    return min(7, base + boost)
 
 
 def _file_sha8(path: Path) -> str:
@@ -322,7 +325,7 @@ def encode_photo_image(
 
     v5, v5_sha8 = _load_v5_image_codec()
     if v5 is not None:
-        pqp = _quality_to_pulse_qp(q)
+        pqp = _quality_to_pulse_qp(q, orig_w, orig_h)
         bitstream, v5_meta = v5.compress_rgb_u8(np.asarray(rgb, dtype=np.uint8), qp=pqp, use_roi=False)
         rec = Image.fromarray(v5.decompress_rgb_u8(bitstream), mode="RGB") if return_recon else None
         is_e2e = bool(_V5_IMG_CACHE.get("is_e2e"))
@@ -421,7 +424,7 @@ def encode_video_keyframes_batch(
     q = max(1, min(100, int(quality)))
     v5, v5_sha8 = _load_v5_image_codec()
     if v5 is not None:
-        pqp = _quality_to_pulse_qp(q)
+        pqp = _quality_to_pulse_qp(q, orig_w, orig_h)
         out_bytes, recs = [], []
         for fr in frames_rgb:
             eh, ew = int(fr.shape[0]), int(fr.shape[1])

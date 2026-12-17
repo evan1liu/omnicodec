@@ -115,12 +115,24 @@ class OmniAudioV7Codec:
     """End-to-end 48 kHz True-Stereo OmniAudio-V7 encoder & decoder."""
 
     def __init__(
-        self, device: torch.device | str = "cuda", prior_ckpt: str | Path | None = None, flow_ckpt: str | Path | None = None
+        self,
+        device: torch.device | str = "cuda",
+        prior_ckpt: str | Path | None = None,
+        flow_ckpt: str | Path | None = None,
+        dac_ckpt: str | Path | None = None,
     ) -> None:
         import dac
 
         self.device = torch.device(device)
         self.dac = dac.DAC.load(dac.utils.download(model_type="44khz")).to(self.device).eval()
+        if dac_ckpt is None:
+            for r in (Path("models"), Path(__file__).resolve().parents[2] / "models"):
+                if (r / "omni_audio_v7_dac_e2e.pt").exists():
+                    dac_ckpt = r / "omni_audio_v7_dac_e2e.pt"
+                    break
+        if dac_ckpt and Path(dac_ckpt).exists():
+            dck = torch.load(dac_ckpt, map_location="cpu", weights_only=False)
+            self.dac.load_state_dict(dck.get("state_dict", dck), strict=False)
         for p in self.dac.parameters():
             p.requires_grad_(False)
 

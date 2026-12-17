@@ -416,8 +416,7 @@ def main() -> None:
         dip_pen = max(0.0, abs(float(m.get("val_issue167_dip_db", 0.0))) - 0.5) * 0.35
         return float(m.get("val_bpp", 0.05)) * 40.0 + jod_pen + psnr_pen + min_pen + dip_pen
 
-    from training.cu_watchdog import BudgetGuard
-    from training.train_image_v5_pulse import _sync_hf_checkpoint
+    from training.cu_watchdog import BudgetGuard, _sync_hf_checkpoint
 
     guard = BudgetGuard(max_hours=args.max_hours, name="video_dcvc_e2e")
     best_score = _val_score(base_m)

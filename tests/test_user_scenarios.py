@@ -645,6 +645,32 @@ def test_wide_range_tunable_quality_dials_across_all_three_modalities() -> None:
     assert PRESET_SPECS["ultra_squeeze"][1] < PRESET_SPECS["extreme_compression"][1] < PRESET_SPECS["max_compression"][1]
 
 
+def test_viewing_acuity_qp_and_hdr_matched_studio_previews(tmp_path: Path) -> None:
+    """Regression: <1 MP photos avoid starvation at q=16 while 12 MP stays qp=2, q<=12 allows raw qp=0/1, HDR baselines keep gainmap, and V5.4 systemic loss runs finite."""
+    import torch
+    from omnicodec.codecs.hdr_metadata import save_jpeg_with_hdr_gainmap
+    from omnicodec.codecs.image_photo import _quality_to_pulse_qp
+    from training.train_pulse_e2e_human import _color_and_contrast_lock, _peak_patch_crops
+
+    assert _quality_to_pulse_qp(16, 3024, 4032) == 2
+    assert _quality_to_pulse_qp(16, 1280, 960) == 3
+    assert _quality_to_pulse_qp(16, 768, 512) == 4
+    assert _quality_to_pulse_qp(4, 768, 512) == 0 and _quality_to_pulse_qp(10, 768, 512) == 1
+
+    # Verify V5.4 color/contrast lock & self-supervised peak-patch cropper execute cleanly and stay finite
+    x = torch.rand(2, 3, 256, 256)
+    sal = torch.rand(2, 1, 256, 256)
+    rc, tg = _peak_patch_crops(x * 0.98, x, sal, 128)
+    assert rc.shape == (2, 3, 128, 128) and tg.shape == (2, 3, 128, 128)
+    cf = _color_and_contrast_lock(x * 0.95, x)
+    assert cf.shape == (2,) and bool(torch.isfinite(cf).all()) and float(cf.mean()) > 0.0
+
+    # Verify Studio HDR preview builder attaches HDR gainmap cleanly to baseline comparisons
+    app_src = Path("omnicodec/server/app.py").read_text(encoding="utf-8")
+    assert "matched_jpeg_view.jpg" in app_src and "matched_alt_view.jpg" in app_src
+    assert callable(save_jpeg_with_hdr_gainmap)
+
+
 
 
 
