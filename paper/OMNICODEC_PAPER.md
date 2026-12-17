@@ -148,7 +148,7 @@ the post-refiner devotes 100% of its capacity to correcting systematic base-code
 flowchart TD
     IN["48 kHz Stereo Input (L, R)"] --> MS["Mid / Side Transform\nM = (L+R)/2, S = (L-R)/2"]
     MS --> DAC["Frozen 44.1 kHz DAC Encoder\n+ Adaptive Depth (n_M, n_S in 0..9)"]
-    DAC --> PRIOR["BiHierAudioPriorV7 (23.18M)\nCausal P(c_{t,q} | c_{<t}, c_{t,<q})"]
+    DAC --> PRIOR["BiHierAudioPriorV7 (23.18M)\nCausal P(c[t,q] | past frames & lower codebooks)"]
     PRIOR --> RANS["Zero-Drift Rust rANS Bitstream\n(7.1 kbps Voice · 9.9-12.0 kbps Stereo)"]
     RANS --> DEC["DAC Decoder -> 48 kHz Resample\n-> Complex M/S STFT y_dac"]
     DEC --> FLOW["OmniStereoFlowV7 (8.00M)\n2-Step Rectified Flow Velocity v_theta"]
