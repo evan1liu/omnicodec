@@ -94,10 +94,10 @@ def train_arm(args: argparse.Namespace) -> Path:
     except Exception as exc:
         print(f"  WARN: ColorVideoVDP unavailable ({exc})", flush=True)
 
-    clips = sorted(VIDEO_CACHE_DIR.rglob("*.npz")) if VIDEO_CACHE_DIR.exists() else []
+    clips = [p for p in sorted(VIDEO_CACHE_DIR.rglob("*.npz")) if "vimeo90k" not in str(p)] if VIDEO_CACHE_DIR.exists() else []
     if len(clips) < 50:
         clips = prepare_video_corpus()
-    print(f"  Loaded {len(clips)} open-world video .npz clips from {VIDEO_CACHE_DIR}", flush=True)
+    print(f"  Loaded {len(clips)} native-res 7+ frame open-world video .npz clips (excluded 3-frame vimeo90k)", flush=True)
     ds = EverydayVideo9FrameDataset(clips, crop_size=args.crop, epoch_size=max(4000, args.steps * args.batch_size + 64))
     dl = DataLoader(ds, batch_size=args.batch_size, shuffle=True, num_workers=4, pin_memory=True, drop_last=True)
 
@@ -218,8 +218,8 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--arm", choices=["dec_only", "full_e2e"], required=True)
     ap.add_argument("--steps", type=int, default=400)
-    ap.add_argument("--batch-size", type=int, default=4)
-    ap.add_argument("--crop", type=int, default=384)
+    ap.add_argument("--batch-size", type=int, default=6)
+    ap.add_argument("--crop", type=int, default=256)
     ap.add_argument("--qp-min", type=int, default=2)
     ap.add_argument("--qp-max", type=int, default=32)
     ap.add_argument("--lr", type=float, default=5e-5)
