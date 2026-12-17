@@ -130,13 +130,15 @@ def build_models_status() -> dict[str, Any]:
         }
 
     aud_v7 = _ckpt_meta(mdir / "omni_audio_v7_prior.pt", default_mb=89.0)
+    aud_flow_m = _read_metrics_json(mdir / "omni_audio_v7_flow.pt")
     aud_done = str((training.get("audio") or {}).get("status") or "").lower() == "done" or _badge(("V7-AUD",)) == "DONE"
     if aud_v7 or aud_done:
+        aud_ver = str(aud_flow_m.get("version") or "OmniAudio-V7")
         aud_active = {
-            "name": "OmniAudio-V7 (Stereo Flow + BiHier rANS)", "serving_now": "OmniAudio-V7 · MIT DAC + 8-Pass Rust rANS + 48 kHz Stereo Flow (HF Backed Up)",
-            "status_badge": "DONE", "active_summary": "8-pass bidirectional Mid→Side Rust rANS prior (-30.8% lossless) + 0–6 kHz 2-step 48 kHz Stereo Rectified Flow + Bark JND.",
+            "name": f"{aud_ver} (Stereo Flow + BiHier rANS)", "serving_now": f"{aud_ver} · MIT DAC + 8-Pass Rust rANS + 48 kHz Stereo Flow (HF Backed Up)",
+            "status_badge": "DONE" if aud_done else _badge(("V7-AUD",)), "active_summary": "8-pass bidirectional Mid→Side Rust rANS prior (-30.8% lossless) + 0–6 kHz 2-step 48 kHz Stereo Rectified Flow + Bark JND.",
             "current_size": f"{aud_v7['size_mb']} MB" if aud_v7 else "89 MB prior + 31 MB flow", "final_size": "~25 MB viewer", "training_data": audio_data,
-            "current_score": "5.5–12.2 kbps stereo · +0.11 to +0.30 unseen Audiobox PQ (beats Opus 96k)", "eventual_target": audio_target,
+            "current_score": str(aud_flow_m.get("score_summary") or "5.5–12.2 kbps stereo · +0.081 unseen Audiobox PQ (beats raw DAC & Opus 96k)"), "eventual_target": audio_target,
             "updated_sec_ago": aud_v7["updated_sec_ago"] if aud_v7 else training.get("updated_sec_ago"), "is_custom": True,
         }
     else:
@@ -151,14 +153,15 @@ def build_models_status() -> dict[str, Any]:
     vid_uf = _ckpt_meta(mdir / "omni_video_dcvc_uf.pt", default_mb=241.4)
     if vid_uf:
         m = vid_uf["metrics"]
-        ep_lbl = "V5 Static-Lock Refiner Active" if vid_v5_ref else f"Pass {m['epoch']}/{_total_passes(('V5-VID', 'V4-VID'), 72)}" if m.get("epoch") is not None else "Pass 72"
+        vid_ver = str(m.get("version") or ("OmniVideo-V5.2" if vid_v5_ref else "OmniVideo-V5"))
+        ep_lbl = "Drift-Free Static-Lock V5.2 Active" if vid_v5_ref else f"Pass {m['epoch']}/{_total_passes(('V5-VID', 'V4-VID'), 72)}" if m.get("epoch") is not None else "Stock MS HT-L"
         sp = ([f"Motion frames {m['val_bpp']:.4f} bpp"] if "val_bpp" in m else []) + ([f"PSNR {m['val_psnr_db']:.1f} dB"] if "val_psnr_db" in m else [])
         vid_active = {
-            "name": "OmniVideo-V5 (DCVC-UF + Static-Lock)" if vid_v5_ref else "OmniVideo-V4 (V5 Queued)",
-            "serving_now": f"OmniVideo · {ep_lbl}", "status_badge": _badge(("V5-VID", "V4-VID")),
-            "active_summary": "CVPR 2026 DCVC-UF HT-L + Motion-Gated Static-Region Lock & Anti-Ringing Temporal Refiner.",
+            "name": f"{vid_ver} (DCVC-UF HT-L + Static-Lock)" if vid_v5_ref else f"{vid_ver} (DCVC-UF HT-L)",
+            "serving_now": f"{vid_ver} · {ep_lbl}", "status_badge": _badge(("V5-VID", "V4-VID")),
+            "active_summary": "Microsoft CVPR 2026 DCVC-UF HT-L (120.54M) + Non-Recursive Motion-Gated Static-Region Lock Refiner.",
             "current_size": f"{vid_uf['size_mb']} MB", "final_size": "~120 MB viewer", "training_data": video_data,
-            "current_score": " · ".join(sp) if sp else "1.7×–2.4× smaller than AV1 · 106–137 FPS",
+            "current_score": str(m.get("score_summary") or (" · ".join(sp) if sp else "4×–13× smaller than H.264 · 106–137 FPS")),
             "eventual_target": video_target, "updated_sec_ago": vid_uf["updated_sec_ago"], "is_custom": True,
         }
     else:
