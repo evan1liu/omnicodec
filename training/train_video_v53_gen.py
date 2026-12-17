@@ -27,7 +27,11 @@ from torch.utils.data import DataLoader, Dataset
 from omnicodec.neural.image_v5_pulse_roi import ensure_pulse_importable
 from omnicodec.neural.video_dcvc_uf import HT_CH_Y, HT_FRAME_DELAY, OmniVideoDCVCUF
 from training.cu_watchdog import BudgetGuard, _seed_all, _sync_hf_checkpoint
-from training.datasets_open_world import VIDEO_CACHE_DIR, prepare_video_corpus
+from training.datasets_open_world import (
+    VIDEO_CACHE_DIR,
+    _extract_7frame_clips_from_hf_video_tars,
+    _extract_7frame_clips_from_screen_recording_repos,
+)
 from training.train_pulse_e2e_human import DenseDinoSemanticLoss, _color_and_contrast_lock, _peak_patch_crops, _worst32
 from training.train_video_dcvc_uf import ensure_pretrained_dcvc_uf
 
@@ -162,10 +166,26 @@ def train_arm(args: argparse.Namespace) -> Path:
     except Exception as exc:
         print(f"  WARN: ColorVideoVDP unavailable ({exc})", flush=True)
 
-    clips = [p for p in sorted(VIDEO_CACHE_DIR.rglob("*.npz")) if "vimeo90k" not in str(p)] if VIDEO_CACHE_DIR.exists() else []
-    if len(clips) < 50:
-        clips = prepare_video_corpus()
-    print(f"  Loaded {len(clips)} native-res >=288px open-world video .npz clips (excluded 3-frame vimeo90k)", flush=True)
+    v17_dir = VIDEO_CACHE_DIR / "v53_17f"
+    clips = sorted(v17_dir.rglob("*.npz")) if v17_dir.exists() else []
+    if len(clips) < 200:
+        v17_dir.mkdir(parents=True, exist_ok=True)
+        clips = []
+        clips.extend(_extract_7frame_clips_from_hf_video_tars(
+            "lmms-lab/LLaVA-Video-178K",
+            ["0_30_s_youtube_v0_1/0_30_s_youtube_v0_1_videos_1.tar.gz", "0_30_s_nextqa/0_30_s_nextqa_videos_1.tar.gz"],
+            v17_dir / "llava_everyday", target_clips=1200, seq_len=17, crop_min=max(288, args.crop),
+        ))
+        clips.extend(_extract_7frame_clips_from_hf_video_tars(
+            "zengxianyu/open-sora-pexels-subset",
+            [f"videos/5000_0_shard_{s:04d}.tar" for s in (16, 17, 18, 19)],
+            v17_dir / "pexels_cinema", target_clips=800, seq_len=17, crop_min=max(288, args.crop),
+        ))
+        clips.extend(_extract_7frame_clips_from_screen_recording_repos(
+            ["HumynLabs/flight-booking-screen-recording", "vvijwal/Quick_Commerce_Grocery_App_Screen_Recording_Dataset"],
+            v17_dir / "screen_rec", target_clips=400, seq_len=17, crop_min=max(288, args.crop),
+        ))
+    print(f"  Loaded {len(clips)} native-res >=288px TRUE 17-frame open-world video .npz clips", flush=True)
     ds = EverydayVideo17FrameDataset(clips, crop_size=args.crop, epoch_size=max(4000, args.steps * args.batch_size + 64))
     dl = DataLoader(ds, batch_size=args.batch_size, shuffle=True, num_workers=4, pin_memory=True, drop_last=True)
 
