@@ -44,7 +44,12 @@ def main() -> None:
     cfg["model_id"] = "omni-image-v5-3-human"
     save_model(model, cfg, raw_dir)
 
-    full_train, kodak_val, _, _ = ensure_open_world_datasets()
+    hr_list = Path("/workspace/hr_native_768_list.txt")
+    if hr_list.exists():
+        full_train = [Path(l) for l in hr_list.read_text().splitlines() if l.strip()]
+        kodak_val = sorted(Path("/content/omnicodec/train_cache_photo/kodak24").glob("kodim*.png"))
+    else:
+        full_train, kodak_val, _, _ = ensure_open_world_datasets()
     calib_txt = Path("/tmp/pulse_calib_train_list.txt")
     calib_txt.write_text("\n".join(str(p) for p in full_train[: max(args.num_images, 2500)]) + "\n", encoding="utf-8")
 
