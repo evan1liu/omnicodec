@@ -27,29 +27,42 @@ PAD_MULT = 64
 
 
 def ensure_pulse_importable(pulse_repo: str | Path = "/workspace/GenCodec/PULSE") -> None:
-    candidates = [
-        Path(pulse_repo),
-        Path.home() / ".cache" / "omnicodec" / "GenCodec" / "PULSE",
-    ]
-    for cand in candidates:
-        if (cand / "codec").is_dir():
-            p = str(cand.resolve())
-            if p not in sys.path:
-                sys.path.insert(0, p)
+    import importlib
+    import subprocess
+
+    def _activate(cand: Path) -> bool:
+        if not (cand / "codec").is_dir():
+            return False
+        p = str(cand.resolve())
+        if p not in sys.path:
+            sys.path.insert(0, p)
+        try:
+            importlib.import_module("MLCodec_extensions_cpp")
+            return True
+        except Exception:
+            if (cand / "setup.py").is_file():
+                try:
+                    subprocess.run(
+                        [sys.executable, "setup.py", "build_ext", "--inplace"],
+                        cwd=str(cand), check=True, capture_output=True, timeout=180,
+                    )
+                    importlib.invalidate_caches()
+                except Exception:
+                    pass
+            return True
+
+    for cand in (Path(pulse_repo), Path.home() / ".cache" / "omnicodec" / "GenCodec" / "PULSE"):
+        if _activate(cand):
             return
     cache_root = Path.home() / ".cache" / "omnicodec" / "GenCodec"
     try:
-        import subprocess
-
         cache_root.parent.mkdir(parents=True, exist_ok=True)
         subprocess.run(
             ["git", "clone", "--depth", "1", "--filter=blob:none", "--sparse", "https://github.com/microsoft/GenCodec.git", str(cache_root)],
             check=True, capture_output=True, timeout=60,
         )
         subprocess.run(["git", "-C", str(cache_root), "sparse-checkout", "set", "PULSE"], check=True, capture_output=True, timeout=30)
-        p = str((cache_root / "PULSE").resolve())
-        if (cache_root / "PULSE" / "codec").is_dir() and p not in sys.path:
-            sys.path.insert(0, p)
+        _activate(cache_root / "PULSE")
     except Exception:
         pass
 

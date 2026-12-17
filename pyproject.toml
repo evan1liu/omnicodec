@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "omnicodec"
-version = "0.2.0"
+version = "1.0.0"
 description = "Unified end-to-end neural media codec (.omni) for 99% human-indistinguishable compression of images, audio, and video."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -25,6 +25,9 @@ dependencies = [
     "python-multipart>=0.0.9",
     "torch>=2.3.0",
     "torchvision>=0.18.0",
+    "torchaudio>=2.3.0",
+    "descript-audio-codec>=1.0.0",
+    "pybind11>=2.11.0",
     "transformers>=4.50.0",
     "safetensors>=0.4.0",
     "huggingface-hub>=0.25.0",

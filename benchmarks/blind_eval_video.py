@@ -109,7 +109,8 @@ def _collect_hd_sources(tmp_src: Path) -> list[tuple[str, Path]]:
 
     cands: list[tuple[str, Path]] = []
     # 1. Native 1080p/4K DSLR Pexels cinema footage (held-out; never used in OmniVideo training)
-    for shard_idx in (0, 1, 2, 3, 4):
+    seen_names: set[str] = set()
+    for shard_idx in range(10):
         try:
             tar_p = hf_hub_download(
                 "zengxianyu/open-sora-pexels-subset",
@@ -121,22 +122,24 @@ def _collect_hd_sources(tmp_src: Path) -> list[tuple[str, Path]]:
             continue
         with tarfile.open(tar_p, "r") as tf:
             for m in tf.getmembers():
-                if len(cands) >= 140:
+                if len(cands) >= 280:
                     break
-                if m.isfile() and m.name.endswith(".mp4") and 2_000_000 < m.size < 45_000_000:
+                bname = Path(m.name).name
+                if m.isfile() and m.name.endswith(".mp4") and bname not in seen_names and 2_000_000 < m.size < 45_000_000:
+                    seen_names.add(bname)
                     dst = tmp_src / f"pexels_{shard_idx}_{len(cands):03d}.mp4"
                     if not dst.exists():
                         sf_in = tf.extractfile(m)
                         if sf_in is not None:
                             dst.write_bytes(sf_in.read())
                     cands.append(("Cinema 1080p", dst))
-        if len(cands) >= 95:
+        if len(cands) >= 240:
             break
 
     # 2. Sharp 1080p desktop screen recordings (strictly filtered for >=350 Laplacian sharpness)
     for pat in ("datasets--HumynLabs--flight*", "datasets--vvijwal--Quick_Commerce*", "datasets--ijlewis--Food_Delivery*"):
         for root in Path.home().glob(f".cache/huggingface/hub/{pat}/snapshots/*"):
-            for mp in sorted(root.rglob("*.mp4"))[-12:]:
+            for mp in sorted(root.rglob("*.mp4"))[-24:]:
                 cands.append(("Desktop 1080p", mp))
     return cands
 
@@ -174,7 +177,7 @@ def build_video_suites(dev: torch.device, out_dir: Path) -> list[dict[str, Any]]
 
     abx, pref, n_cam, n_scr = [], [], 0, 0
     for kind, mp in _collect_hd_sources(tmp_src):
-        if (kind == "Cinema 1080p" and n_cam >= 20) or (kind == "Desktop 1080p" and n_scr >= 6):
+        if (kind == "Cinema 1080p" and n_cam >= 40) or (kind == "Desktop 1080p" and n_scr >= 8):
             continue
         sampled = _sample_clean_frames(
             mp,
@@ -238,7 +241,7 @@ def build_video_suites(dev: torch.device, out_dir: Path) -> list[dict[str, Any]]
             f"{kbps:5.0f} kbps | V0={ps0:.2f}dB -> V5.2={ps5:.2f}dB ({ps5-ps0:+.2f}dB)",
             flush=True,
         )
-        if n_cam >= 20 and n_scr >= 6:
+        if n_cam >= 40 and n_scr >= 8:
             break
 
     return [

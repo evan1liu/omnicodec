@@ -70,6 +70,7 @@ def _load_v5_image_codec() -> tuple[OmniImageV5PulseROI | None, str]:
             dev = get_device()
             pulse = load_model(bdir, device=dev, entropy=True)
             is_e2e = (bdir / "e2e_human.flag").exists()
+            e2e_tag = "v5.4" if is_e2e and "v54" in (bdir / "e2e_human.flag").read_text(encoding="utf-8", errors="ignore").lower() else "v5.3"
             refiner = None
             if ref_p is not None and not is_e2e:
                 ck = torch.load(ref_p, map_location="cpu", weights_only=False)
@@ -77,7 +78,7 @@ def _load_v5_image_codec() -> tuple[OmniImageV5PulseROI | None, str]:
                 refiner.load_state_dict(ck["state_dict"])
             m = OmniImageV5PulseROI(pulse, refiner=refiner).to(dev).eval()
             _V5_IMG_CACHE.update(
-                {"path": str(bdir), "mtime": mt, "sha8": _file_sha8(bdir / "model.pt"), "model": m, "is_e2e": is_e2e}
+                {"path": str(bdir), "mtime": mt, "sha8": _file_sha8(bdir / "model.pt"), "model": m, "is_e2e": is_e2e, "e2e_tag": e2e_tag}
             )
         except Exception:
             return None, ""
@@ -329,14 +330,15 @@ def encode_photo_image(
         bitstream, v5_meta = v5.compress_rgb_u8(np.asarray(rgb, dtype=np.uint8), qp=pqp, use_roi=False)
         rec = Image.fromarray(v5.decompress_rgb_u8(bitstream), mode="RGB") if return_recon else None
         is_e2e = bool(_V5_IMG_CACHE.get("is_e2e"))
+        e2e_tag = str(_V5_IMG_CACHE.get("e2e_tag", "v5.4"))
         header = OmniHeader(
             route=OmniRoute.IMAGE_PHOTO, quality=q, width=orig_w, height=orig_h,
             original_size_bytes=original_size_bytes, original_format=original_format,
-            model_id="omni-image-v5.3-e2e-pulse-rans" if is_e2e else "omni-image-v5-pulse-refiner-rans",
+            model_id=f"omni-image-{e2e_tag}-e2e-pulse-rans" if is_e2e else "omni-image-v5-pulse-refiner-rans",
             extra={
                 "engine": "omni-image-v5",
                 "actual_engine": (
-                    "OmniImage-V5.3 (End-to-End Unfrozen PULSE-L + Human JND & DINOv2 Surprise)"
+                    f"OmniImage-{e2e_tag.upper()} (End-to-End Unfrozen PULSE-L + Human JND & DINOv2 Surprise)"
                     if is_e2e
                     else "OmniImage-V5 (Frozen MIT PULSE-L + Band-Separated Human-JND Post-Enhancer)"
                 ),

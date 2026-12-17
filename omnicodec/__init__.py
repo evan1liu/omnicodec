@@ -1,4 +1,4 @@
-"""OmniCodec (.omni): Auto-routing semantic neural media codec."""
+"""OmniCodec (.omni): Unified end-to-end neural media codec for Images, Audio, and Video."""
 
 try:
     import pillow_heif
@@ -9,5 +9,5 @@ except Exception:
 
 from omnicodec.container import ChunkType, OmniContainer, OmniHeader, OmniRoute
 
-__version__ = "0.1.0"
+__version__ = "1.0.0"
 __all__ = ["ChunkType", "OmniContainer", "OmniHeader", "OmniRoute", "__version__"]

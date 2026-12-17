@@ -16,7 +16,7 @@ from omnicodec.engine import compress_file, decompress_file, inspect_file
 
 app = typer.Typer(
     name="omni",
-    help="OmniCodec (.omni) — Auto-routing semantic neural media codec for Images, Audio, and Video.",
+    help="OmniCodec (.omni) — Unified end-to-end neural media codec for Images, Audio, and Video.",
     no_args_is_help=True,
 )
 console = Console()
@@ -106,7 +106,7 @@ def inspect(
     omni_path: Path = typer.Argument(..., exists=True, help="Path to a .omni file."),
     as_json: bool = typer.Option(False, "--json", help="Print raw JSON metadata."),
 ) -> None:
-    """Inspect header metadata, auto-router decision, and layer-by-layer bytes of a `.omni` file."""
+    """Inspect header metadata, codec mode, and layer-by-layer bytes of a `.omni` file."""
     info = inspect_file(omni_path)
     if as_json:
         console.print_json(json.dumps(info, indent=2))

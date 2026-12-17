@@ -56,13 +56,19 @@ def build_audio_suites(dev: torch.device, out_dir: Path) -> list[dict[str, Any]]
         flow_ckpt=Path("/content/omnicodec/models/omni_audio_v7_flow.pt"),
     )
     clips: list[tuple[str, str, np.ndarray]] = []
+    seen_spk: set[str] = set()
     ds_sp = load_dataset("openslr/librispeech_asr", "clean", split="test", streaming=True).cast_column("audio", Audio(decode=False))
     for row in ds_sp:
-        if len(clips) >= 12:
+        if len(clips) >= 30:
             break
+        spk = str(row.get("speaker_id", ""))
+        if spk and spk in seen_spk:
+            continue
         w, sr = sf.read(io.BytesIO(row["audio"]["bytes"]), always_2d=True, dtype="float32")
         if w.shape[0] / sr < 6.0:
             continue
+        if spk:
+            seen_spk.add(spk)
         if w.shape[1] == 1:
             w = np.repeat(w, 2, axis=1)
         w48 = torchaudio.functional.resample(torch.from_numpy(w.T), sr, 48000).numpy()[:, : 48000 * 8]
@@ -70,16 +76,20 @@ def build_audio_suites(dev: torch.device, out_dir: Path) -> list[dict[str, Any]]
 
     ds_mu = load_dataset(
         "amaai-lab/JamendoMaxCaps",
-        data_files=["data/train-02270-of-02272.parquet", "data/train-02271-of-02272.parquet"],
+        data_files=[f"data/train-{s:05d}-of-02272.parquet" for s in (2266, 2267, 2268, 2269, 2270, 2271)],
         split="train",
         streaming=True,
     ).cast_column("audio", Audio(decode=False))
     m_idx = 0
+    seen_tracks: set[str] = set()
     for row in ds_mu:
-        if m_idx >= 36:
+        if m_idx >= 70:
             break
         raw_b = row["audio"].get("bytes")
         if not raw_b:
+            continue
+        tkey = str(row["audio"].get("path") or row.get("id") or row.get("track_id") or "").split("_")[0].split("-")[0]
+        if tkey and tkey in seen_tracks:
             continue
         try:
             w, sr = sf.read(io.BytesIO(raw_b), always_2d=True, dtype="float32")
@@ -92,6 +102,8 @@ def build_audio_suites(dev: torch.device, out_dir: Path) -> list[dict[str, Any]]
         seg = w48[:, mid : mid + 48000 * 8]
         if seg.shape[1] < 48000 * 8 or float(np.sqrt(np.mean(seg**2))) < 0.03:
             continue
+        if tkey:
+            seen_tracks.add(tkey)
         m_idx += 1
         clips.append((f"music_{m_idx:02d}", f"Stereo Music · #{m_idx:02d}", seg))
 
