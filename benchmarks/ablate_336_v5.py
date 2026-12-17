@@ -128,12 +128,15 @@ def run_image_ablation(device: torch.device, base_bundle: Path, refiner_ckpt: Pa
     out_dir = OUT_ROOT / "images"
     out_dir.mkdir(parents=True, exist_ok=True)
     topiq = _init_unseen_image_judge(device)
+    is_e2e = (base_bundle / "e2e_human.flag").exists()
     refiner = None
-    if refiner_ckpt.exists():
+    if not is_e2e and refiner_ckpt.exists():
         ck = torch.load(refiner_ckpt, map_location="cpu", weights_only=False)
         refiner = OmniImageRefinerV5(**ck.get("cfg", {"base_ch": 64})).to(device).eval()
         refiner.load_state_dict(ck["state_dict"])
     m_v5 = OmniImageV5PulseROI(load_model(base_bundle, device=device, entropy=True), refiner=refiner).to(device).eval()
+    stock_dir = Path("/workspace/hf_models/pulse_repo/pulse-l-perceptual")
+    m_stock = OmniImageV5PulseROI(load_model(stock_dir, device=device, entropy=True), refiner=None).to(device).eval() if (is_e2e and stock_dir.is_dir()) else None
 
     imgs = sorted(Path("/workspace/bench_inputs/images").glob("*"))[:6]
     if include_kodak:
@@ -150,6 +153,39 @@ def run_image_ablation(device: torch.device, base_bundle: Path, refiner_ckpt: Pa
         report[p.name] = {}
         is_main = p.parent.name == "images"
         print(f"\n=== IMAGE ABLATION: {p.name} ({orig.shape[1]}x{orig.shape[0]}) ===", flush=True)
+        if is_e2e and m_stock is not None:
+            from omnicodec.codecs.image_photo import _quality_to_pulse_qp
+            ac_qp = _quality_to_pulse_qp(16, orig.shape[1], orig.shape[0])
+            run_specs = [
+                ("I0_stock_pulse_qp0", m_stock, 0, False, None),
+                ("I1_v54_e2e_qp0", m_v5, 0, False, None),
+                ("I2_stock_pulse_qp2", m_stock, 2, False, None),
+                ("I3_v54_e2e_qp2", m_v5, 2, False, None),
+                ("I4_v54_e2e_prod_q16", m_v5, ac_qp, False, None),
+            ]
+            for tag, mdl, qp, use_ref, y_sc in run_specs:
+                t0 = time.perf_counter()
+                blob, meta = mdl.compress_rgb_u8(orig, qp=qp, use_roi=False)
+                enc_ms = (time.perf_counter() - t0) * 1000.0
+                t1 = time.perf_counter()
+                rec = mdl.decompress_rgb_u8(blob, use_refiner=use_ref, y_scale=y_sc)
+                dec_ms = (time.perf_counter() - t1) * 1000.0
+                ev = score_image_100plus(orig, rec, compressed_bytes=len(blob), enc_ms=enc_ms, dec_ms=dec_ms)
+                topiq_sc = 0.0
+                if topiq is not None:
+                    with torch.no_grad():
+                        r_t = torch.from_numpy(rec.astype(np.float32) / 255.0).permute(2, 0, 1).unsqueeze(0).to(device)
+                        topiq_sc = float(topiq(r_t, o_t).item())
+                report[p.name][tag] = {"meta": meta, "passed": ev["passed"], "fails": ev["fails"], "unseen_topiq_pipal": round(topiq_sc, 4), "metrics": ev["metrics"]}
+                m = ev["metrics"]
+                agg.setdefault(tag, []).append((meta["bpp"], topiq_sc, m.get("psnr_rgb", 0.0), m.get("de2000_mean", 0.0), abs(m.get("luma_bias_255", 0.0)), m.get("text_edge_ret_p98", 0.0), m.get("smooth_banding_p99", 0.0)))
+                print(
+                    f"  {tag:22s} | bpp={meta['bpp']:.3f} | TOPIQ={topiq_sc:.4f} PSNR={m.get('psnr_rgb',0):5.2f} "
+                    f"dE={m.get('de2000_mean',0):.2f} luma={m.get('luma_bias_255',0):+.2f} band={m.get('smooth_banding_p99',0):5.2f} "
+                    f"txt={m.get('text_edge_ret_p98',0):.3f} dec={dec_ms:.1f}ms | fails={ev['fails']}",
+                    flush=True,
+                )
+            continue
         # Bit-exact frozen Stock PULSE-L encoded once per QP, then decoded with/without band-separated OmniImageRefinerV5
         blobs_by_qp: dict[int, tuple[bytes, dict[str, Any], float]] = {}
         for qp in (0, 1):
