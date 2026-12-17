@@ -44,8 +44,6 @@
   .votes{display:flex;gap:10px}
   .votes button{flex:1;background:#19231f;color:#d6ffef;border:1px solid #285947;border-radius:12px;padding:13px;font:inherit;font-weight:600;cursor:pointer;transition:.12s}
   .votes button:hover{background:var(--ok);border-color:var(--ok);color:#081611}
-  .votes button.tie{flex:0.7;background:#1b1f2b;color:#c9d0df;border-color:var(--line)}
-  .votes button.tie:hover{background:#2d3447;border-color:#4b5570;color:#fff}
   table{width:100%;border-collapse:collapse;font-size:13px;margin:14px 0 18px} th,td{text-align:left;padding:8px 6px;border-bottom:1px solid var(--line);vertical-align:top}
   th{color:var(--mut);font-weight:500} .ok{color:var(--ok);font-weight:600} .warn{color:var(--warn);font-weight:600}
   .again{background:var(--acc);color:#fff;border:0;border-radius:11px;padding:11px 18px;font:inherit;font-weight:600;cursor:pointer}
@@ -269,7 +267,7 @@
       $('trialPrompt').textContent = t.modality === 'image'
         ? 'One is Original, one is .omni. Zoom in — which looks better?'
         : (t.modality === 'video' ? 'One is Original, one is .omni. Which looks cleaner?' : 'One is Original, one is .omni. Which sounds cleaner?');
-      $('voteBar').innerHTML = `<button type="button" data-v="A">A is better</button><button type="button" class="tie" data-v="TIE">Tie</button><button type="button" data-v="B">B is better</button>`;
+      $('voteBar').innerHTML = `<button type="button" data-v="A">A is better</button><button type="button" data-v="B">B is better</button>`;
     }
     $('voteBar').querySelectorAll('button').forEach(b => b.onclick = () => recordVote(b.dataset.v));
 
@@ -306,7 +304,7 @@
     trials[idx].choice = choice; idx++;
     if (idx < trials.length) return showTrial();
     $('trialCard').classList.add('hidden'); $('resCard').classList.remove('hidden');
-    let wins = 0, origWins = 0, dec = 0, omniTotal = 0, omniFooled = 0, ties = 0;
+    let wins = 0, origWins = 0, dec = 0, omniTotal = 0, omniFooled = 0;
     $('resRows').innerHTML = trials.map((t, i) => {
       if (t.mode === 'turing') {
         dec++;
@@ -320,12 +318,9 @@
           : (right ? '<span class="warn">Correct</span>' : '<span class="mut">False alarm</span>');
         return `<tr><td>${i+1}</td><td>${esc(t.label)}</td><td>${ans}</td><td>${esc(actual)}</td><td>${badge}</td></tr>`;
       }
-      const ans = t.choice === 'TIE' ? 'Tie' : `Clip ${t.choice}`;
-      if (t.choice === 'TIE') ties++;
-      else { dec++; if (t.choice === t.omniKey) wins++; else origWins++; }
-      const badge = t.choice === 'TIE'
-        ? '<span class="ok">Tie</span>'
-        : (t.choice === t.omniKey ? '<span class="ok">OmniCodec</span>' : '<span class="warn">Original</span>');
+      const ans = `Clip ${t.choice}`;
+      dec++; if (t.choice === t.omniKey) wins++; else origWins++;
+      const badge = t.choice === t.omniKey ? '<span class="ok">OmniCodec</span>' : '<span class="warn">Original</span>';
       const truth = `A: ${t.hiddenNames.A} · B: ${t.hiddenNames.B}`;
       return `<tr><td>${i+1}</td><td>${esc(t.label)}</td><td>${ans}</td><td>${esc(truth)}</td><td>${badge}</td></tr>`;
     }).join('');
@@ -338,15 +333,14 @@
         ? `Same as guessing (p = ${pval.toFixed(3)}) — indistinguishable!${fooledTxt}`
         : `Spotted difference (p = ${pval.toFixed(3)})${fooledTxt}`;
     } else {
-      const tieTxt = ties > 0 ? ` · ${ties} tie${ties > 1 ? 's' : ''}` : '';
-      $('resHead').textContent = dec > 0 ? `Original ${origWins} · OmniCodec ${wins}${tieTxt}` : `All ${ties} tied`;
-      $('resSummary').textContent = dec === 0 || origWins <= wins || pval > 0.05
+      $('resHead').textContent = `Original ${origWins} · OmniCodec ${wins}`;
+      $('resSummary').textContent = origWins <= wins || pval > 0.05
         ? `No clear preference for Original over .omni (p = ${pval.toFixed(3)}) — indistinguishable quality!`
         : `Original preferred over .omni (${origWins}/${dec}, p = ${pval.toFixed(3)})`;
     }
     await fetch('/api/eval/submit', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ suite_id: `${curMod}_${curMode}`, mode: curMode, modality: curMod, wins, decided: dec, ties, omni_fooled: omniFooled, omni_total: omniTotal, p_value: pval, trials })
+      body: JSON.stringify({ suite_id: `${curMod}_${curMode}`, mode: curMode, modality: curMod, wins, decided: dec, omni_fooled: omniFooled, omni_total: omniTotal, p_value: pval, trials })
     }).catch(() => {});
   }
 

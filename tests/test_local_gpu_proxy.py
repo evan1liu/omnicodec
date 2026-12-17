@@ -72,6 +72,7 @@ def test_blind_eval_option_a_modes_and_persistent_shuffle() -> None:
     assert "omni_eval_seen_v3" in html
     assert "One is Original, one is .omni." in html
     assert "it.baseline" not in html
+    assert 'data-v="TIE"' not in html
     assert "const SWITCH_PAUSE_MS = 5000;" in html
     assert "id=\"audMask\"" in html and "id=\"vidMask\"" in html and "id=\"imgMask\"" in html
     assert "onAudSwitch: switchAud" in html and "onVidSwitch: switchVid" in html
