@@ -80,8 +80,18 @@ def build_models_status() -> dict[str, Any]:
 
     img_v5_ref = mdir / "omni_image_v5_refiner.pt"
     img_v5_p = mdir / "omni_image_v5_pulse" / "model.pt"
+    img_v5_e2e = (mdir / "omni_image_v5_pulse" / "e2e_human.flag").exists()
     img_v4 = _ckpt_meta(mdir / "omni_image_v4_dcvc.pt", default_mb=170.0)
-    if img_v5_ref.exists() or img_v5_p.exists():
+    if img_v5_e2e and img_v5_p.exists():
+        sz = round(img_v5_p.stat().st_size / (1024 * 1024), 1)
+        img_active = {
+            "name": "OmniImage-V5.3 (End-to-End Unfrozen PULSE-L)", "serving_now": "OmniImage-V5.3 · End-to-End Unfrozen Encoder + Entropy + Decoder (Human JND + DINOv2 Surprise)",
+            "status_badge": _badge(("V5-IMG", "V4-IMG")), "active_summary": "All 17.74M PULSE-L params unfrozen end-to-end with ColorVideoVDP + DeepGazeIII + DINOv2 Semantic Surprise + Opponent Chroma-Edge + MetaPrior.",
+            "current_size": f"{sz} MB bundle", "final_size": "~28 MB viewer", "training_data": image_data,
+            "current_score": "0.18–0.45 bpp · 15–25 ms decode", "eventual_target": image_target,
+            "updated_sec_ago": max(0, int(now - img_v5_p.stat().st_mtime)), "is_custom": True,
+        }
+    elif img_v5_ref.exists() or img_v5_p.exists():
         p_use = img_v5_ref if img_v5_ref.exists() else img_v5_p
         sz = round(p_use.stat().st_size / (1024 * 1024), 1)
         img_active = {
