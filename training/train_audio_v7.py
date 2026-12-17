@@ -27,8 +27,8 @@ STATUS_JSON = Path("/workspace/train_audio_v7_status.json")
 
 
 def _sample_depth_mask(bsz: int, t_len: int, device: torch.device) -> torch.Tensor:
-    m_c = torch.tensor([4, 6, 9, 9, 9], device=device)
-    s_c = torch.tensor([0, 3, 5, 7, 9], device=device)
+    m_c = torch.tensor([2, 3, 4, 6, 9, 9], device=device)
+    s_c = torch.tensor([0, 1, 2, 4, 6, 9], device=device)
     nq_m = m_c[torch.randint(0, len(m_c), (bsz, 1), device=device)].expand(bsz, t_len)
     nq_s = s_c[torch.randint(0, len(s_c), (bsz, 1), device=device)].expand(bsz, t_len)
     q = torch.arange(N_BOOKS_CH, device=device).view(1, N_BOOKS_CH, 1)

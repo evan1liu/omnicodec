@@ -303,6 +303,7 @@ def main() -> None:
     ap.add_argument("--modality", choices=["audio", "image", "video", "all"], default="all")
     ap.add_argument("--include-kodak", action="store_true")
     ap.add_argument("--audio-flow", type=Path, default=Path("/content/omnicodec/models/omni_audio_v7_flow.pt"))
+    ap.add_argument("--image-bundle", type=Path, default=None)
     ap.add_argument("--image-refiner", type=Path, default=Path("/content/omnicodec/models/omni_image_v5_refiner.pt"))
     ap.add_argument("--video-refiner", type=Path, default=Path("/content/omnicodec/models/omni_video_v5_refiner.pt"))
     args = ap.parse_args()
@@ -311,7 +312,10 @@ def main() -> None:
     if args.modality in ("audio", "all"):
         run_audio_ablation(dev, Path("/content/omnicodec/models/omni_audio_v7_prior.pt"), args.audio_flow)
     if args.modality in ("image", "all"):
-        run_image_ablation(dev, Path("/workspace/hf_models/pulse_repo/pulse-l-perceptual"), args.image_refiner, include_kodak=args.include_kodak)
+        e2e_b = Path("/content/omnicodec/models/omni_image_v5_pulse")
+        img_b = args.image_bundle or (e2e_b if (e2e_b / "e2e_human.flag").exists() else Path("/workspace/hf_models/pulse_repo/pulse-l-perceptual"))
+        ref_p = Path("/nonexistent_e2e") if (img_b / "e2e_human.flag").exists() else args.image_refiner
+        run_image_ablation(dev, img_b, ref_p, include_kodak=args.include_kodak)
     if args.modality in ("video", "all"):
         run_video_ablation(dev, Path("/content/omnicodec/models/omni_video_dcvc_uf.pt"), args.video_refiner)
 
