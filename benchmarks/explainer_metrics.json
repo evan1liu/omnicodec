@@ -53,19 +53,21 @@
     ]
   },
   "video_v5": {
-    "name": "OmniVideo-V5.3",
+    "name": "OmniVideo-V5.2",
     "base": "Microsoft CVPR 2026 DCVC-UF HT-L (120.54M, 8-frame chunks)",
     "base_params_m": 120.54,
     "refiner_name": "TemporalStaticLockRefinerV5.2",
     "refiner_params_m": 2.8,
     "chunk_frames": 8,
     "ratio_vs_h264": "4×–13×",
+    "bitrate_vs_pass72": "−44% smaller (928–1,470 kbps vs 1,638–2,662 kbps @ 1080p)",
+    "bd_rate_vs_stock_topiq_unseen": "−5.36% (beats Stock MS HT-L across all 4 QPs at 0 extra bits!)",
     "stage1_drift_db": "−1.7 dB (48 frames)",
     "drift_v52": "0.0 dB (non-recursive lock)",
-    "shimmer_reduction": "−42% to −86%",
-    "wide_qp_range": "qp 0..60 (tunable 2× squeeze to studio master)",
+    "shimmer_reduction": "−30% to −86%",
+    "wide_qp_range": "qp 0..63 (tunable squeeze to studio master)",
     "train_clips": 15100,
-    "val_jod_1080p": "9.26/10 · 0.030 bpp · bit-exact Rust rANS"
+    "decode_speed_1080p": "106–137 FPS GPU · bit-exact Rust rANS"
   },
   "verification": {
     "total_criteria": 336,
