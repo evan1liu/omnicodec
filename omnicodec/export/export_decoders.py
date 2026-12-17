@@ -728,15 +728,23 @@ def _build_jobs(modalities: tuple[str, ...], lightweight: bool) -> list[dict[str
             ])
         v6_ckpt = None if lightweight else find_audio_v6_checkpoint()
         if lightweight or v6_ckpt is not None:
-            v6_net = OmniAudioV6Net.from_checkpoint(v6_ckpt, device="cpu") if v6_ckpt is not None else OmniAudioV6Net(base_ch=32 if lightweight else 128).eval()
-            torch.manual_seed(206)
-            jobs.append(dict(
-                name="audio_v6_mdct_restorer", modality="audio", model=OmniAudioV6MDCTRestorerWrapper(v6_net),
-                inputs=(torch.randn(1, 6, 512, 16),), input_names=["mdct_in_6ch"], output_names=["mdct_residual_4ch"],
-                dynamic_axes={"mdct_in_6ch": {0: "batch", 3: "frames"}, "mdct_residual_4ch": {0: "batch", 3: "frames"}},
-                peak_value=6.0, checkpoint_path=v6_ckpt,
-                extra_meta={"architecture": "OmniAudioV6-ResidualMDCT-48kStereo", "sample_rate": AUDIO_V4_SAMPLE_RATE},
-            ))
+            v6_net = None
+            if v6_ckpt is not None:
+                try:
+                    v6_net = OmniAudioV6Net.from_checkpoint(v6_ckpt, device="cpu")
+                except RuntimeError as exc:
+                    warnings.warn(f"Skipping incompatible legacy Audio V6 checkpoint {v6_ckpt.name}: {exc}")
+            else:
+                v6_net = OmniAudioV6Net(base_ch=32 if lightweight else 128).eval()
+            if v6_net is not None:
+                torch.manual_seed(206)
+                jobs.append(dict(
+                    name="audio_v6_mdct_restorer", modality="audio", model=OmniAudioV6MDCTRestorerWrapper(v6_net),
+                    inputs=(torch.randn(1, 6, 512, 16),), input_names=["mdct_in_6ch"], output_names=["mdct_residual_4ch"],
+                    dynamic_axes={"mdct_in_6ch": {0: "batch", 3: "frames"}, "mdct_residual_4ch": {0: "batch", 3: "frames"}},
+                    peak_value=6.0, checkpoint_path=v6_ckpt,
+                    extra_meta={"architecture": "OmniAudioV6-ResidualMDCT-48kStereo", "sample_rate": AUDIO_V4_SAMPLE_RATE},
+                ))
         _, v7_flow_ckpt = (None, None) if lightweight else find_audio_v7_checkpoints()
         if lightweight or v7_flow_ckpt is not None:
             if v7_flow_ckpt is not None:

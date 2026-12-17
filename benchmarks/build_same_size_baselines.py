@@ -2,9 +2,10 @@
 """Build exact same-size WebP, Opus, and 2-pass H.265 baselines for :8080/eval."""
 from __future__ import annotations
 
-import concurrent.futures as cf
-import io, json, os, pathlib, re, subprocess, tempfile, time
+import argparse, concurrent.futures as cf
+import io, json, math, os, pathlib, re, subprocess, tempfile, time
 from typing import Any
+import numpy as np
 from PIL import Image
 
 SUITES_DIR = pathlib.Path(__file__).resolve().parent.parent / "eval_blind_suites"
@@ -31,11 +32,19 @@ def _dur(p: pathlib.Path) -> float:
 
 def _build_webp(it: dict[str, Any]) -> dict[str, Any]:
     src = _path(it["orig"])
+    omni_p = _path(it["omni"])
     kb = _num(it["omni_label"], "KB")
     target = max(512, int(round(kb * 1024)))
     out_p = src.parent / f"{src.name.removesuffix('_orig.png')}_webp_same.webp"
-    with Image.open(src) as im:
+    with Image.open(src) as im, Image.open(omni_p) as im_c:
         rgb = im.convert("RGB")
+        rgb_c = im_c.convert("RGB")
+        if rgb.size != rgb_c.size:
+            raise ValueError(f"Mismatched dimensions for {it['label']}: orig={rgb.size} vs omni={rgb_c.size}")
+        mse = float(np.mean((np.asarray(rgb, np.float32) - np.asarray(rgb_c, np.float32)) ** 2))
+        psnr_oc = 99.0 if mse < 1e-9 else 20.0 * math.log10(255.0 / math.sqrt(mse))
+        if psnr_oc < 18.0:
+            raise ValueError(f"Mismatched image content for {it['label']}: PSNR(orig, omni)={psnr_oc:.2f} dB")
         px = max(1, rgb.size[0] * rgb.size[1])
 
         def enc(q: int) -> bytes:
@@ -128,19 +137,28 @@ def _build_h265(it: dict[str, Any]) -> dict[str, Any]:
 
 
 def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--only", choices=["all", "image", "audio", "video"], default="all")
+    args = ap.parse_args()
     t0 = time.time()
     m = json.loads(MANIFEST_PATH.read_text())
     by_id = {s["id"]: s for s in m["suites"]}
+    img_out = by_id["image_v5_abx"]["items"]
+    aud_out = by_id["audio_abx"]["items"]
+    vid_out = by_id["video_abx"]["items"]
     with cf.ThreadPoolExecutor(max_workers=8) as ex:
-        img_out = list(ex.map(_build_webp, by_id["image_v5_abx"]["items"]))
-        print(f"Images ({len(img_out)}) done in {time.time()-t0:.1f}s · {img_out[0]['omni_label']} vs {img_out[0]['baseline_label']}", flush=True)
-        t1 = time.time()
-        aud_out = list(ex.map(_build_opus, by_id["audio_abx"]["items"]))
-        print(f"Audio  ({len(aud_out)}) done in {time.time()-t1:.1f}s · {aud_out[0]['omni_label']} vs {aud_out[0]['baseline_label']}", flush=True)
-    t2 = time.time()
-    with cf.ThreadPoolExecutor(max_workers=4) as ex:
-        vid_out = list(ex.map(_build_h265, by_id["video_abx"]["items"]))
-    print(f"Video  ({len(vid_out)}) done in {time.time()-t2:.1f}s · {vid_out[0]['omni_label']} vs {vid_out[0]['baseline_label']}", flush=True)
+        if args.only in ("all", "image"):
+            img_out = list(ex.map(_build_webp, img_out))
+            print(f"Images ({len(img_out)}) done in {time.time()-t0:.1f}s · {img_out[0]['omni_label']} vs {img_out[0]['baseline_label']}", flush=True)
+        if args.only in ("all", "audio"):
+            t1 = time.time()
+            aud_out = list(ex.map(_build_opus, aud_out))
+            print(f"Audio  ({len(aud_out)}) done in {time.time()-t1:.1f}s · {aud_out[0]['omni_label']} vs {aud_out[0]['baseline_label']}", flush=True)
+    if args.only in ("all", "video"):
+        t2 = time.time()
+        with cf.ThreadPoolExecutor(max_workers=4) as ex:
+            vid_out = list(ex.map(_build_h265, vid_out))
+        print(f"Video  ({len(vid_out)}) done in {time.time()-t2:.1f}s · {vid_out[0]['omni_label']} vs {vid_out[0]['baseline_label']}", flush=True)
 
     by_id["image_v5_abx"]["items"] = img_out
     by_id["audio_abx"]["items"] = aud_out

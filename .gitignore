@@ -11,13 +11,7 @@ dist/
 build/
 
 # Large model checkpoints & datasets (publish weights to Hugging Face Hub / GitHub Releases instead)
-models/*.pt
-models/*.pth
-models/*.ckpt
-models/*.tar.gz
-models/*.json
-models/base_weights/
-models/exported_v4_runtime/
+models/
 colab_data/
 train_cache_*/
 audit_*_cache/

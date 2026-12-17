@@ -109,7 +109,11 @@
   const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const fmtT = s => !isFinite(s) || s < 0 ? '0:00' : `${Math.floor(s/60)}:${String(Math.floor(s%60)).padStart(2,'0')}`;
   const segPick = (seg, btn) => { if (!seg) return; seg.querySelectorAll('button').forEach(b => b.classList.toggle('on', b === btn)); };
-  const withSlot = (url, slot) => url + (url.includes('?') ? '&' : '?') + 'slot=' + encodeURIComponent(slot);
+  let manifestVer = '';
+  const withVer = (url, slot = '') => {
+    const sep = url.includes('?') ? '&' : '?';
+    return url + sep + (slot ? 'slot=' + encodeURIComponent(slot) + '&' : '') + 'v=' + encodeURIComponent(manifestVer || '1');
+  };
 
   const { AP, VP, apLoad, apUnload, apPlay, apPause, apDraw, apSetActive, vpLoad, vpUnload, vpPlay, vpPause, vpSetActive } =
     window.createOmniMediaPlayers({ $, esc, fmtB: () => '', fmtT, segPick, ICON_PLAY: '&#9654;', ICON_PAUSE: '&#10074;&#10074;', eagerCount: 2, loopOnEnd: true });
@@ -206,7 +210,7 @@
     $('iSeg').querySelectorAll('button').forEach(b => b.classList.toggle('on', b.dataset.k === k));
     const im = $('evalImg');
     im.onload = () => applyImgView();
-    im.src = trials[idx].urls[k];
+    im.src = withVer(trials[idx].urls[k]);
     applyImgView();
   }
 
@@ -237,12 +241,12 @@
     const labels = t.mode === 'turing' ? { S: '' } : { A: 'A', B: 'B' };
 
     if (t.modality === 'audio') {
-      loadAudTracks(keys.map(k => ({ label: labels[k], rawUrl: t.urls[k], url: withSlot(t.urls[k], k) })));
+      loadAudTracks(keys.map(k => ({ label: labels[k], rawUrl: withVer(t.urls[k]), url: withVer(t.urls[k], k) })));
     } else if (t.modality === 'video') {
-      vpLoad(keys.map(k => ({ label: labels[k], url: withSlot(t.urls[k], k) })));
+      vpLoad(keys.map(k => ({ label: labels[k], url: withVer(t.urls[k], k) })));
     } else {
       zoom = 1; panX = 0; panY = 0;
-      Object.values(t.urls).forEach(u => { const im = new Image(); im.src = u; });
+      Object.values(t.urls).forEach(u => { const im = new Image(); im.src = withVer(u); });
       if (t.mode === 'turing') {
         $('iSeg').classList.add('hidden');
         $('iSeg').innerHTML = '';
@@ -376,6 +380,7 @@
   });
 
   fetch('/api/eval/suites').then(r => r.json()).then(d => {
+    manifestVer = String(d.generated_at || Date.now());
     const byId = {};
     (d.suites || []).forEach(s => { byId[s.id] = s; });
     MODS.forEach(m => { if (byId[m.suiteId]) suitesByMod[m.id] = byId[m.suiteId]; });

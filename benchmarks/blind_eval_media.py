@@ -170,8 +170,7 @@ def build_image_suites(dev: torch.device, out_dir: Path) -> list[dict[str, Any]]
         b5, m5 = v5.compress_rgb_u8(orig_u8, qp=qp_use, use_roi=False)
         r5 = v5.decompress_rgb_u8(b5, use_refiner=(v5.refiner is not None), y_scale=0.15)
         p_o, p_5 = idir / f"{cid}_orig.png", idir / f"{cid}_v5.png"
-        if not p_o.exists():
-            im.save(p_o)
+        im.save(p_o)
         Image.fromarray(r5).save(p_5)
         ps5 = psnr_u8(orig_u8, r5)
         lbl5 = f"{v5_name} ({len(b5)/1024:.1f} KB · {m5['bpp']:.2f} bpp · {ps5:.1f} dB)"
