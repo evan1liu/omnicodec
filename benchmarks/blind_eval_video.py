@@ -12,6 +12,7 @@ import os
 import subprocess
 import tempfile
 import urllib.request
+import zipfile
 from pathlib import Path
 from typing import Any
 
@@ -24,9 +25,8 @@ from PIL import Image
 from benchmarks.blind_eval_media import psnr_u8, resolve_models_dir
 
 _BLENDER_MOVIES = (
-    ("sintel", "https://download.blender.org/durian/movies/sintel-2048-stereo.mp4", (68.0, 145.0, 265.0, 395.0, 520.0, 645.0)),
-    ("bbb", "https://download.blender.org/peach/bigbuckbunny_movies/big_buck_bunny_1080p_h264.mov", (52.0, 128.0, 215.0, 310.0, 412.0, 488.0)),
-    ("tos", "https://download.blender.org/demo/movies/ToS/tears_of_steel_1080p.mov", (45.0, 132.0, 240.0, 355.0, 468.0, 580.0)),
+    ("bbb", "https://ftp.nluug.nl/pub/graphics/blender/demo/movies/BBB/bbb_sunflower_1080p_30fps_normal.mp4.zip", (52.0, 128.0, 215.0, 310.0, 412.0, 488.0)),
+    ("tos", "https://ftp.nluug.nl/pub/graphics/blender/demo/movies/ToS/tears_of_steel_720p.mov", (45.0, 132.0, 240.0, 355.0, 468.0, 580.0)),
 )
 
 
@@ -139,18 +139,27 @@ def _iter_hd_av_candidates(tmp_src: Path, want_cinema: int, want_real: int):
 
     if want_cinema > 0:
         for tag, url, timestamps in _BLENDER_MOVIES:
-            dst = tmp_src / f"blender_{tag}{Path(url).suffix or '.mp4'}"
+            is_zip = url.endswith(".zip")
+            dst = tmp_src / f"blender_{tag}{'.mp4' if is_zip else (Path(url).suffix or '.mp4')}"
             if not (dst.exists() and dst.stat().st_size > 1_000_000):
-                tmp = dst.with_suffix(dst.suffix + ".part")
+                dl = tmp_src / f"blender_{tag}.dl"
                 try:
                     req = urllib.request.Request(url, headers={"User-Agent": "OmniCodecEval/1.0"})
-                    with urllib.request.urlopen(req, timeout=120) as resp, tmp.open("wb") as fout:
+                    with urllib.request.urlopen(req, timeout=180) as resp, dl.open("wb") as fout:
                         while chunk := resp.read(1024 * 1024):
                             fout.write(chunk)
-                    tmp.replace(dst)
+                    if is_zip:
+                        with zipfile.ZipFile(dl, "r") as zf:
+                            mp4_m = next(m for m in zf.namelist() if m.endswith((".mp4", ".mov")))
+                            with zf.open(mp4_m) as src_f, dst.open("wb") as out_f:
+                                while buf := src_f.read(1024 * 1024):
+                                    out_f.write(buf)
+                        dl.unlink(missing_ok=True)
+                    else:
+                        dl.replace(dst)
                 except Exception as e:
                     print(f"  [video] download skip {dst.name}: {e}", flush=True)
-                    tmp.unlink(missing_ok=True)
+                    dl.unlink(missing_ok=True)
                     continue
             for ts in timestamps:
                 yield "Cinema HD", dst, ts
@@ -223,7 +232,7 @@ def build_video_suites(dev: torch.device, out_dir: Path) -> list[dict[str, Any]]
     n_chunks = (int(os.environ.get("OMNI_EVAL_VIDEO_FRAMES", "121")) - 1) // HT_FRAME_DELAY
     target_frames = 1 + n_chunks * HT_FRAME_DELAY
     max_side = int(os.environ.get("OMNI_EVAL_VIDEO_MAX_SIDE", "1920"))
-    want_cin, want_real = int(os.environ.get("OMNI_EVAL_VIDEO_CINEMA", "18")), int(os.environ.get("OMNI_EVAL_VIDEO_REAL", "42"))
+    want_cin, want_real = int(os.environ.get("OMNI_EVAL_VIDEO_CINEMA", "12")), int(os.environ.get("OMNI_EVAL_VIDEO_REAL", "48"))
     vid_qp, ver_tag = int(os.environ.get("OMNI_EVAL_VIDEO_QP", "26")), os.environ.get("OMNI_EVAL_VIDEO_TAG", "OmniVideo-V5.2")
 
     abx, pref, n_cin, n_real = [], [], 0, 0
