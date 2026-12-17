@@ -156,9 +156,9 @@
   }
 
   const MODS = [
-    { id: 'audio', label: 'Audio', suiteId: 'audio_abx', baseName: 'Opus' },
-    { id: 'image', label: 'Images', suiteId: 'image_v5_abx', baseName: 'WebP' },
-    { id: 'video', label: 'Video (HD)', suiteId: 'video_abx', baseName: 'H.265' },
+    { id: 'audio', label: 'Audio', suiteId: 'audio_abx' },
+    { id: 'image', label: 'Images', suiteId: 'image_v5_abx' },
+    { id: 'video', label: 'Video (HD)', suiteId: 'video_abx' },
   ];
   let suitesByMod = {}, curMod = 'image', curMode = 'turing', trials = [], idx = 0, zoom = 1, panX = 0, panY = 0, imgKey = 'A', imgDrag = null;
 
@@ -225,10 +225,9 @@
         : (t.modality === 'video' ? 'Watch closely. Is this untouched Original or compressed?' : 'Listen closely. Is this untouched Original or compressed?');
       $('voteBar').innerHTML = `<button type="button" data-v="orig">Original</button><button type="button" data-v="omni">Compressed (.omni)</button>`;
     } else {
-      const sz = t.sameSize ? ` (${t.sameSize})` : '';
       $('trialPrompt').textContent = t.modality === 'image'
-        ? `Same file size${sz}. Zoom in — which looks better?`
-        : (t.modality === 'video' ? `Same bitrate${sz}. Which looks cleaner?` : `Same bitrate${sz}. Which sounds cleaner?`);
+        ? 'One is Original, one is .omni. Zoom in — which looks better?'
+        : (t.modality === 'video' ? 'One is Original, one is .omni. Which looks cleaner?' : 'One is Original, one is .omni. Which sounds cleaner?');
       $('voteBar').innerHTML = `<button type="button" data-v="A">A is better</button><button type="button" class="tie" data-v="TIE">Tie</button><button type="button" data-v="B">B is better</button>`;
     }
     $('voteBar').querySelectorAll('button').forEach(b => b.onclick = () => recordVote(b.dataset.v));
@@ -266,8 +265,7 @@
     trials[idx].choice = choice; idx++;
     if (idx < trials.length) return showTrial();
     $('trialCard').classList.add('hidden'); $('resCard').classList.remove('hidden');
-    const modMeta = MODS.find(m => m.id === curMod) || MODS[0];
-    let wins = 0, dec = 0, omniTotal = 0, omniFooled = 0, ties = 0;
+    let wins = 0, origWins = 0, dec = 0, omniTotal = 0, omniFooled = 0, ties = 0;
     $('resRows').innerHTML = trials.map((t, i) => {
       if (t.mode === 'turing') {
         dec++;
@@ -283,14 +281,15 @@
       }
       const ans = t.choice === 'TIE' ? 'Tie' : `Clip ${t.choice}`;
       if (t.choice === 'TIE') ties++;
-      else { dec++; if (t.choice === t.omniKey) wins++; }
+      else { dec++; if (t.choice === t.omniKey) wins++; else origWins++; }
       const badge = t.choice === 'TIE'
-        ? '<span class="mut">Tie</span>'
-        : (t.choice === t.omniKey ? '<span class="ok">OmniCodec</span>' : `<span class="warn">${esc(modMeta.baseName)}</span>`);
+        ? '<span class="ok">Tie</span>'
+        : (t.choice === t.omniKey ? '<span class="ok">OmniCodec</span>' : '<span class="warn">Original</span>');
       const truth = `A: ${t.hiddenNames.A} · B: ${t.hiddenNames.B}`;
       return `<tr><td>${i+1}</td><td>${esc(t.label)}</td><td>${ans}</td><td>${esc(truth)}</td><td>${badge}</td></tr>`;
     }).join('');
-    const pval = dec > 0 ? binomP(wins, dec) : 1.0, pct = dec > 0 ? Math.round((wins / dec) * 100) : 0;
+    const pval = curMode === 'turing' ? (dec > 0 ? binomP(wins, dec) : 1.0) : (dec > 0 ? binomP(origWins, dec) : 1.0);
+    const pct = dec > 0 ? Math.round(((curMode === 'turing' ? wins : origWins) / dec) * 100) : 0;
     if (curMode === 'turing') {
       $('resHead').textContent = `${wins} / ${dec} correct (${pct}%)`;
       const fooledTxt = omniTotal > 0 ? ` · .omni passed as Original on ${omniFooled}/${omniTotal} compressed clips` : '';
@@ -298,11 +297,11 @@
         ? `Same as guessing (p = ${pval.toFixed(3)}) — indistinguishable!${fooledTxt}`
         : `Spotted difference (p = ${pval.toFixed(3)})${fooledTxt}`;
     } else {
-      $('resHead').textContent = dec > 0 ? `OmniCodec won ${wins} / ${dec} (${pct}%)` : `All ${ties} tied`;
       const tieTxt = ties > 0 ? ` · ${ties} tie${ties > 1 ? 's' : ''}` : '';
-      $('resSummary').textContent = dec > 0 && wins > dec - wins && pval <= 0.05
-        ? `OmniCodec clearly beat same-size ${modMeta.baseName} (p = ${pval.toFixed(3)})${tieTxt}`
-        : `vs same-size ${modMeta.baseName} (p = ${pval.toFixed(3)})${tieTxt}`;
+      $('resHead').textContent = dec > 0 ? `Original ${origWins} · OmniCodec ${wins}${tieTxt}` : `All ${ties} tied`;
+      $('resSummary').textContent = dec === 0 || origWins <= wins || pval > 0.05
+        ? `No clear preference for Original over .omni (p = ${pval.toFixed(3)}) — indistinguishable quality!`
+        : `Original preferred over .omni (${origWins}/${dec}, p = ${pval.toFixed(3)})`;
     }
     await fetch('/api/eval/submit', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -345,8 +344,7 @@
   function startBatch() {
     const suite = suitesByMod[curMod];
     if (!suite || !suite.items || !suite.items.length) return;
-    const pool = curMode === 'pref' ? suite.items.filter(it => it.baseline) : suite.items;
-    if (!pool.length) return;
+    const pool = suite.items;
     const want = Math.min(pool.length, Number(suite.batch_size || 10));
     idx = 0; zoom = 1;
     trials = pickFresh(`${curMod}_${curMode}`, pool, want).map(it => {
@@ -362,10 +360,9 @@
       const omniIsA = Math.random() < 0.5;
       return {
         mode: 'pref', modality: curMod, label: it.label,
-        sameSize: it.same_size_label || '',
-        urls: { A: omniIsA ? it.omni : it.baseline, B: omniIsA ? it.baseline : it.omni },
+        urls: { A: omniIsA ? it.omni : it.orig, B: omniIsA ? it.orig : it.omni },
         omniKey: omniIsA ? 'A' : 'B',
-        hiddenNames: { A: omniIsA ? it.omni_label : it.baseline_label, B: omniIsA ? it.baseline_label : it.omni_label },
+        hiddenNames: { A: omniIsA ? it.omni_label : 'Original', B: omniIsA ? 'Original' : it.omni_label },
       };
     });
     $('resCard').classList.add('hidden'); $('trialCard').classList.remove('hidden'); showTrial();
