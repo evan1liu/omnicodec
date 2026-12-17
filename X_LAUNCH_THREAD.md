@@ -16,16 +16,16 @@ Open-source (MIT) & live to try: https://github.com/evan1liu/omnicodec
 
 ---
 
-### Tweet 2 — How OmniCodec Works From First Principles (Attach `x_demo_videos/02_how_omnicodec_works_explainer.mp4`)
+### Tweet 2 — How Small Can a File Get? (Attach `x_demo_videos/02_how_omnicodec_works_explainer.mp4`)
 
-How do you actually beat hyperscale pretrained neural codecs on a single GPU without fooling yourself with circular metrics?
+As SSD prices and cloud bills keep climbing, how small can you actually shrink a photo, song, or video without a human being able to tell the difference?
 
-Full visual deep-dive (3Blue1Brown / Welch Labs style) from first principles:
-- **Probability Rulers & Zero-Drift Rust `rANS`:** How prediction turns into bits, how an 8-slot integer state machine encodes/decodes bit-exact on every chip
-- **Images (`OmniImage-V5.4`):** Unfreezing all `17.74M` `PULSE-L` weights + 64-bank `MetaPrior` with offline human/semantic teachers (`-5.14%` UNSEEN `TOPIQ`, `-5.35%` `JOD`, `-1.90%` `LPIPS`, `-1.86%` `PSNR` vs Stock MIT; `0.14–0.24s` encode, `15–25 ms` decode, zero VLM overhead at runtime)
-- **Audio (`OmniAudio-V7`):** Mid/Side stereo cancellation + Adaptive RVQ + `23.18M` `BiHierAudioPriorV7` + Rust `rANS` (`23%–37%` smaller than raw MIT DAC -> `9.9–12.0 kbps` stereo, `8×–13×` smaller than Opus) + `0–6 kHz` 2-step Rectified Flow (`+0.081` unseen Audiobox PQ on `4/4` unseen songs)
-- **Video (`OmniVideo-V5.2`):** `120.54M` `DCVC-UF HT-L` 8-frame motion-warped chunks (`4×–13×` smaller than H.264) + non-recursive `TemporalStaticLockRefinerV5.2` (`0.0 dB` 49-frame drift, `-35%` to `-86%` static shimmer)
-- **Non-Circular Perceptual Verification:** Strict train/eval judge split, 336 forensic criteria, and post-training tunable quality dial (no retraining needed!)
+A 10-minute visual explainer built from first principles (inspired by 3Blue1Brown & Welch Labs):
+- **Two Walls:** Why exact lossless compression (PNG/FLAC) hits a ~2× wall on camera sensor noise, and why fixed-block lossy formats (JPEG/WebP/MP3/H.264) hit a blocky ceiling
+- **Claude Shannon (1948):** One head-calculable 4-symbol example (`2.00 → 1.75 bits`) showing why *compression = prediction*, plus modern range coding (`rANS`) in one clean idea
+- **Inside a `.omni` File:** Exactly what travels inside the file (compact compressed bits + tiny HDR/EXIF/Display P3 header—no pixels, no model weights) and how the decoder reconstructs it back on a real stock portrait (`2.8 MB → 139 KB`)
+- **Giants, Flaws, Fixes (All 3 Modalities):** Starting from open pretrained models (`PULSE-L`, `DAC-44k`, `DCVC-UF HT-L`), pinpointing where each actually breaks, and how our unfrozen end-to-end fixes (`OmniImage-V5.4`, `OmniAudio-V7`, `OmniVideo-V5.2`) solve them—verified on independent held-out judges (`TOPIQ-FR-PIPAL`, `Meta Audiobox Aesthetics`)
+- **Do the Math Yourself:** Four compounding multipliers explaining `15×–25×` vs JPEG, `130×–160×` vs WAV (`8×–13×` vs Opus), and `4×–13×` vs H.264—plus a live public blind test so you can judge with your own eyes and ears.
 
 ---
 
