@@ -255,6 +255,7 @@ def main() -> None:
     ap.add_argument("--clips", type=int, default=10000)
     ap.add_argument("--prior-epochs", type=int, default=55)
     ap.add_argument("--flow-epochs", type=int, default=65)
+    ap.add_argument("--flow-batch-size", type=int, default=32)
     ap.add_argument("--flow-lr", type=float, default=2.5e-4)
     ap.add_argument("--flow-rollout-w", type=float, default=0.0)
     ap.add_argument("--init-flow", type=Path, default=None)
@@ -274,7 +275,7 @@ def main() -> None:
         train_stage_a_prior(ds, device, epochs=args.prior_epochs)
     if args.stage in ("all", "flow"):
         train_stage_b_flow(
-            ds, device, epochs=args.flow_epochs, max_hours=args.max_hours,
+            ds, device, epochs=args.flow_epochs, batch_size=args.flow_batch_size, max_hours=args.max_hours,
             lr=args.flow_lr, init_ckpt=args.init_flow, out_ckpt=args.out_flow, rollout_w=args.flow_rollout_w,
         )
     print("\n>>> OmniAudio-V7 TRAINING COMPLETE!", flush=True)
