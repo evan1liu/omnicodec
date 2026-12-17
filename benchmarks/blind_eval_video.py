@@ -109,7 +109,7 @@ def _collect_hd_sources(tmp_src: Path) -> list[tuple[str, Path]]:
 
     cands: list[tuple[str, Path]] = []
     # 1. Native 1080p/4K DSLR Pexels cinema footage (held-out; never used in OmniVideo training)
-    for shard_idx in (0, 1, 2):
+    for shard_idx in (0, 1, 2, 3, 4):
         try:
             tar_p = hf_hub_download(
                 "zengxianyu/open-sora-pexels-subset",
@@ -121,7 +121,7 @@ def _collect_hd_sources(tmp_src: Path) -> list[tuple[str, Path]]:
             continue
         with tarfile.open(tar_p, "r") as tf:
             for m in tf.getmembers():
-                if len(cands) >= 70:
+                if len(cands) >= 140:
                     break
                 if m.isfile() and m.name.endswith(".mp4") and 2_000_000 < m.size < 45_000_000:
                     dst = tmp_src / f"pexels_{shard_idx}_{len(cands):03d}.mp4"
@@ -130,7 +130,7 @@ def _collect_hd_sources(tmp_src: Path) -> list[tuple[str, Path]]:
                         if sf_in is not None:
                             dst.write_bytes(sf_in.read())
                     cands.append(("Cinema 1080p", dst))
-        if len(cands) >= 45:
+        if len(cands) >= 95:
             break
 
     # 2. Sharp 1080p desktop screen recordings (strictly filtered for >=350 Laplacian sharpness)
@@ -174,7 +174,7 @@ def build_video_suites(dev: torch.device, out_dir: Path) -> list[dict[str, Any]]
 
     abx, pref, n_cam, n_scr = [], [], 0, 0
     for kind, mp in _collect_hd_sources(tmp_src):
-        if (kind == "Cinema 1080p" and n_cam >= 10) or (kind == "Desktop 1080p" and n_scr >= 2):
+        if (kind == "Cinema 1080p" and n_cam >= 20) or (kind == "Desktop 1080p" and n_scr >= 6):
             continue
         sampled = _sample_clean_frames(
             mp,
@@ -238,10 +238,10 @@ def build_video_suites(dev: torch.device, out_dir: Path) -> list[dict[str, Any]]
             f"{kbps:5.0f} kbps | V0={ps0:.2f}dB -> V5.2={ps5:.2f}dB ({ps5-ps0:+.2f}dB)",
             flush=True,
         )
-        if n_cam >= 10 and n_scr >= 2:
+        if n_cam >= 20 and n_scr >= 6:
             break
 
     return [
-        {"id": "video_abx", "title": "Video · Spot (HD)", "modality": "video", "mode": "abx", "batch_size": 5, "items": abx},
-        {"id": "video_pref", "title": "Video · Better (V5 vs Base)", "modality": "video", "mode": "pref", "batch_size": 5, "items": pref},
+        {"id": "video_abx", "title": "Video · Spot (HD)", "modality": "video", "mode": "abx", "batch_size": 8, "items": abx},
+        {"id": "video_pref", "title": "Video · Better (V5 vs Base)", "modality": "video", "mode": "pref", "batch_size": 8, "items": pref},
     ]

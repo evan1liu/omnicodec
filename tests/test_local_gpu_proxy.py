@@ -60,3 +60,16 @@ def test_health_auto_heals_dropped_train_forward_instead_of_reporting_paused() -
     finally:
         lgp._USER_STOPPED = orig_stopped
         lgp._GPU_STATE.update(orig_state)
+
+
+def test_blind_eval_5s_reset_pause_and_persistent_shuffle() -> None:
+    html = (lgp.STATIC_DIR / "blind_eval.html").read_text(encoding="utf-8")
+    js = (lgp.STATIC_DIR / "media_player.js").read_text(encoding="utf-8")
+    assert "const IMG_MASK_MS = 5000, VID_MASK_MS = 5000, AUD_MASK_MS = 5000;" in html
+    assert "id=\"audMask\"" in html
+    assert "onAudSwitch: switchAud" in html
+    assert "onVidSwitch: switchVid" in html
+    assert "omni_eval_seen_v2" in html
+    assert "onAudSwitch = null" in js
+    assert "onAudSwitch ? onAudSwitch(i) : apSetActive(i)" in js
+

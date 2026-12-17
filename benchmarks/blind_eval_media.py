@@ -58,7 +58,7 @@ def build_audio_suites(dev: torch.device, out_dir: Path) -> list[dict[str, Any]]
     clips: list[tuple[str, str, np.ndarray]] = []
     ds_sp = load_dataset("openslr/librispeech_asr", "clean", split="test", streaming=True).cast_column("audio", Audio(decode=False))
     for row in ds_sp:
-        if len(clips) >= 4:
+        if len(clips) >= 12:
             break
         w, sr = sf.read(io.BytesIO(row["audio"]["bytes"]), always_2d=True, dtype="float32")
         if w.shape[0] / sr < 6.0:
@@ -76,7 +76,7 @@ def build_audio_suites(dev: torch.device, out_dir: Path) -> list[dict[str, Any]]
     ).cast_column("audio", Audio(decode=False))
     m_idx = 0
     for row in ds_mu:
-        if m_idx >= 12:
+        if m_idx >= 36:
             break
         raw_b = row["audio"].get("bytes")
         if not raw_b:
@@ -113,8 +113,8 @@ def build_audio_suites(dev: torch.device, out_dir: Path) -> list[dict[str, Any]]
         pref_items.append({"label": label, "orig": f"/api/eval/media/audio/{p_o.name}", "treatment": f"/api/eval/media/audio/{p_m.name}", "control": f"/api/eval/media/audio/{p_op.name}", "treatment_label": olbl, "control_label": "Opus 96 kbps"})
         print(f"  [audio] {label:22s} | {meta['kbps']:5.2f} kbps", flush=True)
     return [
-        {"id": "audio_abx", "title": "Audio · Spot", "modality": "audio", "mode": "abx", "batch_size": 5, "items": abx_items},
-        {"id": "audio_pref", "title": "Audio · Better", "modality": "audio", "mode": "pref", "batch_size": 5, "items": pref_items},
+        {"id": "audio_abx", "title": "Audio · Spot", "modality": "audio", "mode": "abx", "batch_size": 10, "items": abx_items},
+        {"id": "audio_pref", "title": "Audio · Better", "modality": "audio", "mode": "pref", "batch_size": 10, "items": pref_items},
     ]
 
 
@@ -140,14 +140,25 @@ def build_image_suites(dev: torch.device, out_dir: Path) -> list[dict[str, Any]]
         v5_name = "OmniImage-V5"
 
     src_list: list[tuple[str, str, Path]] = []
-    for i, p in enumerate(sorted(Path("/content/omnicodec/train_cache_photo/DIV2K_valid_HR").glob("*.png"))[20:28], 1):
-        src_list.append((f"div2k_{i:02d}", f"2K Photo · #{i:02d}", p))
-    for i, p in enumerate(sorted(Path("/content/omnicodec/train_cache_photo/kodak24").glob("kodim*.png"))[4:12], 1):
+    for i, p in enumerate(sorted(Path("/content/omnicodec/train_cache_photo/DIV2K_valid_HR").glob("*.png"))[:80], 1):
+        src_list.append((f"div2k_{i:03d}", f"2K Photo · #{i:02d}", p))
+    for i, p in enumerate(sorted(Path("/content/omnicodec/train_cache_photo/kodak24").glob("kodim*.png"))[:24], 1):
         src_list.append((f"kodak_{i:02d}", f"Film Photo · #{i:02d}", p))
-    for i, p in enumerate(sorted(Path("/content/omnicodec/train_cache_photo/val2017").glob("*.jpg"))[100:108], 1):
-        src_list.append((f"scene_{i:02d}", f"Real Scene · #{i:02d}", p))
+    coco_added = 0
+    for p in sorted(Path("/content/omnicodec/train_cache_photo/val2017").glob("*.jpg"))[50:]:
+        if coco_added >= 46:
+            break
+        try:
+            with Image.open(p) as probe_im:
+                if min(probe_im.size) < 420:
+                    continue
+        except Exception:
+            continue
+        coco_added += 1
+        src_list.append((f"scene_{coco_added:02d}", f"Real Scene · #{coco_added:02d}", p))
 
     v5_abx, pref_items = [], []
+    from omnicodec.codecs.image_photo import _quality_to_pulse_qp
     for cid, label, path in src_list:
         im = Image.open(path).convert("RGB")
         if max(im.size) > 1280:
@@ -155,21 +166,18 @@ def build_image_suites(dev: torch.device, out_dir: Path) -> list[dict[str, Any]]
         w2, h2 = max(64, (im.width // 16) * 16), max(64, (im.height // 16) * 16)
         im = im.crop((0, 0, w2, h2))
         orig_u8 = np.asarray(im, dtype=np.uint8)
-        from omnicodec.codecs.image_photo import _quality_to_pulse_qp
         qp_use = _quality_to_pulse_qp(16, im.width, im.height) if v5.refiner is None else 0
         b5, m5 = v5.compress_rgb_u8(orig_u8, qp=qp_use, use_roi=False)
         r5 = v5.decompress_rgb_u8(b5, use_refiner=(v5.refiner is not None), y_scale=0.15)
-        wp_im, wp_bytes = _match_webp(im, len(b5))
-        p_o, p_5, p_w = idir / f"{cid}_orig.png", idir / f"{cid}_v5.png", idir / f"{cid}_webp.png"
-        im.save(p_o)
+        p_o, p_5 = idir / f"{cid}_orig.png", idir / f"{cid}_v5.png"
+        if not p_o.exists():
+            im.save(p_o)
         Image.fromarray(r5).save(p_5)
-        wp_im.save(p_w)
         ps5 = psnr_u8(orig_u8, r5)
         lbl5 = f"{v5_name} ({len(b5)/1024:.1f} KB · {m5['bpp']:.2f} bpp · {ps5:.1f} dB)"
         v5_abx.append({"label": label, "orig": f"/api/eval/media/images/{p_o.name}", "omni": f"/api/eval/media/images/{p_5.name}", "omni_label": lbl5})
-        pref_items.append({"label": label, "orig": f"/api/eval/media/images/{p_o.name}", "treatment": f"/api/eval/media/images/{p_5.name}", "control": f"/api/eval/media/images/{p_w.name}", "treatment_label": lbl5, "control_label": f"WebP ({wp_bytes/1024:.1f} KB)"})
-        print(f"  [image] {label:18s} {im.width}x{im.height} | V5={len(b5)/1024:5.1f}KB {ps5:4.1f}dB", flush=True)
+        if len(v5_abx) % 25 == 0 or len(v5_abx) == len(src_list):
+            print(f"  [image] {len(v5_abx):3d}/{len(src_list)} | {label:18s} {im.width}x{im.height} | V5={len(b5)/1024:5.1f}KB {ps5:4.1f}dB", flush=True)
     return [
-        {"id": "image_v5_abx", "title": "Images", "modality": "image", "mode": "abx", "batch_size": 6, "items": v5_abx},
-        {"id": "image_pref", "title": "Images · Better", "modality": "image", "mode": "pref", "batch_size": 6, "items": pref_items},
+        {"id": "image_v5_abx", "title": "Images", "modality": "image", "mode": "abx", "batch_size": 10, "items": v5_abx},
     ]

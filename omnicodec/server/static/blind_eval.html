@@ -64,7 +64,8 @@
 
     <div id="audView" class="hidden">
       <div class="seg" id="aSeg"></div><span id="aSingle" class="hidden"></span>
-      <div class="player">
+      <div class="player" style="position:relative;overflow:hidden">
+        <div class="vmask" id="audMask">Brief pause to reset your ears</div>
         <div class="prow"><button type="button" class="pbtn" id="aPlay">&#9654;</button><span class="mut" id="aTime">0:00 / 0:00</span></div>
         <canvas id="wave"></canvas>
       </div>
@@ -107,7 +108,31 @@
   const fmtT = s => !isFinite(s) || s < 0 ? '0:00' : `${Math.floor(s/60)}:${String(Math.floor(s%60)).padStart(2,'0')}`;
   const segPick = (seg, btn) => { if (!seg) return; seg.querySelectorAll('button').forEach(b => b.classList.toggle('on', b === btn)); };
   const withSlot = (url, slot) => url + (url.includes('?') ? '&' : '?') + 'slot=' + encodeURIComponent(slot);
-  const IMG_MASK_MS = 1500, VID_MASK_MS = 1500;
+  const IMG_MASK_MS = 5000, VID_MASK_MS = 5000, AUD_MASK_MS = 5000;
+  let audMaskTimer = null, audMaskWasPlaying = false;
+  function clearAudMask() {
+    if (audMaskTimer) { clearTimeout(audMaskTimer); audMaskTimer = null; }
+    audMaskWasPlaying = false;
+    const am = $('audMask'); if (am) am.classList.remove('on');
+  }
+  function switchAud(i) {
+    if (!AP.els[i]) return;
+    if (!audMaskTimer && i === AP.active) return;
+    const wasPlaying = AP.playing || audMaskWasPlaying;
+    if (audMaskTimer) { clearTimeout(audMaskTimer); audMaskTimer = null; }
+    audMaskWasPlaying = wasPlaying;
+    if (AP.playing) apPause();
+    segPick($('aSeg'), $('aSeg').querySelector(`[data-i="${i}"]`));
+    const am = $('audMask'); if (am) am.classList.add('on');
+    apSetActive(i);
+    audMaskTimer = setTimeout(() => {
+      audMaskTimer = null;
+      const resume = audMaskWasPlaying;
+      audMaskWasPlaying = false;
+      if (am) am.classList.remove('on');
+      if (resume) apPlay();
+    }, AUD_MASK_MS);
+  }
   let vidMaskTimer = null, vidMaskWasPlaying = false, vidTargetIdx = 0;
   function clearVidMask() {
     if (vidMaskTimer) { clearTimeout(vidMaskTimer); vidMaskTimer = null; }
@@ -134,7 +159,7 @@
     }, VID_MASK_MS);
   }
   const { AP, VP, apLoad, apUnload, apPlay, apPause, apDraw, apSetActive, vpLoad, vpUnload, vpPlay, vpPause, vpSetActive } =
-    window.createOmniMediaPlayers({ $, esc, fmtB: () => '', fmtT, segPick, ICON_PLAY: '&#9654;', ICON_PAUSE: '&#10074;&#10074;', eagerCount: 3, loopOnEnd: true, onVidSwitch: switchVid });
+    window.createOmniMediaPlayers({ $, esc, fmtB: () => '', fmtT, segPick, ICON_PLAY: '&#9654;', ICON_PAUSE: '&#10074;&#10074;', eagerCount: 3, loopOnEnd: true, onVidSwitch: switchVid, onAudSwitch: switchAud });
 
   /* Pure-JS PCM WAV peak extractor (strictly for waveform visualization; playback uses Safari-native <audio> in media_player.js!) */
   const peaksCache = {};
@@ -244,7 +269,7 @@
   }
 
   function showTrial() {
-    apUnload(); clearVidMask(); vpUnload();
+    clearAudMask(); apUnload(); clearVidMask(); vpUnload();
     const t = trials[idx];
     $('progPill').textContent = `${idx + 1} / ${trials.length}`;
     $('trialTitle').textContent = t.label;
@@ -278,7 +303,7 @@
   }
 
   async function recordVote(choice) {
-    apUnload(); clearVidMask(); vpUnload(); trials[idx].choice = choice; idx++;
+    clearAudMask(); apUnload(); clearVidMask(); vpUnload(); trials[idx].choice = choice; idx++;
     if (idx < trials.length) return showTrial();
     $('trialCard').classList.add('hidden'); $('resCard').classList.remove('hidden');
     let wins = 0, dec = 0;
@@ -308,27 +333,36 @@
     const t = trials[idx], keys = t.mode === 'abx' ? ['A', 'B', 'X'] : ['Ref', 'S1', 'S2'];
     if (e.key === '1' || e.key === '2' || e.key === '3') {
       const i = Number(e.key) - 1;
-      if (t.modality === 'audio') apSetActive(i);
+      if (t.modality === 'audio') switchAud(i);
       else if (t.modality === 'video') switchVid(i);
       else renderImg(keys[i]);
     } else if (e.key === ' ') {
-      if (t.modality === 'audio') { e.preventDefault(); AP.playing ? apPause() : apPlay(); }
+      if (t.modality === 'audio') { e.preventDefault(); if (audMaskTimer) return; AP.playing ? apPause() : apPlay(); }
       else if (t.modality === 'video') { e.preventDefault(); if (vidMaskTimer) return; VP.playing ? vpPause() : vpPlay(); }
     }
   });
 
-  const seenBySuite = {};
+  const SEEN_KEY = 'omni_eval_seen_v2';
+  let seenBySuite = {};
+  try { seenBySuite = JSON.parse(localStorage.getItem(SEEN_KEY) || '{}') || {}; } catch (_) {}
+  function saveSeen() { try { localStorage.setItem(SEEN_KEY, JSON.stringify(seenBySuite)); } catch (_) {} }
   function pickFreshItems(suite) {
     const all = suite.items || [];
     const want = Math.min(all.length, Number(suite.batch_size || 5));
-    let seen = seenBySuite[suite.id] || [];
+    let seen = Array.isArray(seenBySuite[suite.id]) ? seenBySuite[suite.id] : [];
     let unseen = all.filter(it => !seen.includes(it.label));
     if (unseen.length < want) {
       seen = [];
       unseen = all.slice();
     }
-    const picked = unseen.sort(() => Math.random() - 0.5).slice(0, want);
+    // Fisher-Yates shuffle for true unbiased sampling without replacement
+    for (let i = unseen.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [unseen[i], unseen[j]] = [unseen[j], unseen[i]];
+    }
+    const picked = unseen.slice(0, want);
     seenBySuite[suite.id] = seen.concat(picked.map(it => it.label));
+    saveSeen();
     return picked;
   }
 
