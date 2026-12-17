@@ -265,14 +265,26 @@
   wave.addEventListener('pointerup', e => { if (scrubT == null) return; const t = wPos(e); scrubT = null; try { wave.releasePointerCapture(e.pointerId); } catch {} offset = t; if (playing) startAud(t); else drawWave(); });
   new ResizeObserver(() => drawWave()).observe(wave);
 
-  let suites = [], curSuite = null, trials = [], idx = 0, zoom = 1, imgKey = 'A';
+  let suites = [], curSuite = null, trials = [], idx = 0, zoom = 1, imgKey = 'A', maskMs = 1000, maskTimer = null;
   function binomP(k, n) {
     const comb = (n, r) => { let c = 1; for (let i = 0; i < r; i++) c = c * (n - i) / (i + 1); return c; };
     let p = 0; for (let i = k; i <= n; i++) p += comb(n, i) * Math.pow(0.5, n); return p;
   }
-  function renderImg(k) {
+  function renderImg(k, instant = false) {
+    if (maskTimer) { clearTimeout(maskTimer); maskTimer = null; }
+    const changed = k !== imgKey;
     imgKey = k; $('iSeg').querySelectorAll('button').forEach(b => b.classList.toggle('on', b.dataset.k === k));
-    $('visStage').innerHTML = `<img src="${trials[idx].urls[k]}" class="${zoom > 1 ? 'zoomed' : ''}" style="transform:scale(${zoom})">`;
+    const show = () => {
+      $('visStage').innerHTML = `<img src="${trials[idx].urls[k]}" class="${zoom > 1 ? 'zoomed' : ''}" style="transform:scale(${zoom})">`;
+    };
+    if (!instant && changed && maskMs > 0) {
+      const curEl = $('visStage').querySelector('img');
+      const h = curEl ? Math.max(240, curEl.clientHeight) : 340;
+      $('visStage').innerHTML = `<div style="height:${h}px;background:#161922;border-radius:10px;display:flex;align-items:center;justify-content:center;color:var(--mut);font-size:13px">Resetting eyes (${(maskMs/1000).toFixed(1)}s)…</div>`;
+      maskTimer = setTimeout(() => { maskTimer = null; show(); }, maskMs);
+    } else {
+      show();
+    }
   }
 
   function showTrial() {
@@ -307,11 +319,17 @@
       Object.values(t.urls).forEach(u => { const im = new Image(); im.src = u; });
       $('iSeg').innerHTML = keys.map((k, i) => `<button type="button" data-k="${k}" class="${i===0?'on':''}">${labels[k]}</button>`).join('');
       $('iSeg').querySelectorAll('button').forEach(b => b.addEventListener('pointerdown', e => { if (!e.button) { e.preventDefault(); renderImg(b.dataset.k); } }));
-      $('zoomBar').innerHTML = [1, 2, 4].map(z => `<button type="button" class="${z===zoom?'on':''}" data-z="${z}">${z}×</button>`).join('');
-      $('zoomBar').querySelectorAll('button').forEach(b => b.onclick = () => {
-        zoom = Number(b.dataset.z); $('zoomBar').querySelectorAll('button').forEach(x => x.classList.toggle('on', Number(x.dataset.z) === zoom)); renderImg(imgKey);
+      $('zoomBar').innerHTML =
+        [1, 2, 4].map(z => `<button type="button" class="${z===zoom?'on':''}" data-z="${z}">${z}×</button>`).join('') +
+        `<span style="width:10px"></span>` +
+        [[1000, 'Delay 1s'], [2000, 'Delay 2s'], [0, 'Instant']].map(([ms, lbl]) => `<button type="button" class="${ms===maskMs?'on':''}" data-m="${ms}">${lbl}</button>`).join('');
+      $('zoomBar').querySelectorAll('button[data-z]').forEach(b => b.onclick = () => {
+        zoom = Number(b.dataset.z); $('zoomBar').querySelectorAll('button[data-z]').forEach(x => x.classList.toggle('on', Number(x.dataset.z) === zoom)); renderImg(imgKey, true);
       });
-      renderImg(keys[0]);
+      $('zoomBar').querySelectorAll('button[data-m]').forEach(b => b.onclick = () => {
+        maskMs = Number(b.dataset.m); $('zoomBar').querySelectorAll('button[data-m]').forEach(x => x.classList.toggle('on', Number(x.dataset.m) === maskMs));
+      });
+      renderImg(keys[0], true);
     }
   }
 
@@ -386,7 +404,11 @@
   $('freshBtn').onclick = () => { if (curSuite) startSuite(curSuite); };
 
   fetch('/api/eval/suites').then(r => r.json()).then(d => {
-    suites = d.suites || [];
+    const raw = d.suites || [];
+    // Unified clean tabs: one combined blind test per category (no redundant Spot vs Better split)
+    const rename = { audio_abx: 'Audio', image_v5_abx: 'Images (V5)', image_v4_abx: 'Images (V4)', video_abx: 'Video (HD)' };
+    suites = raw.filter(s => s.mode === 'abx').map(s => ({ ...s, title: rename[s.id] || s.title }));
+    if (!suites.length) suites = raw;
     if (!suites.length) return;
     $('suiteBar').innerHTML = suites.map((s, i) => `<button type="button" data-i="${i}" class="${i===0?'on':''}">${s.title}</button>`).join('');
     $('suiteBar').querySelectorAll('button').forEach(b => b.onclick = () => {
