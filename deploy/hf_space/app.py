@@ -46,11 +46,11 @@ HF_WEIGHTS_REPO = os.environ.get("OMNI_HF_WEIGHTS_REPO", "evan1liu/omnicodec-wei
 def _ensure_weights() -> None:
     models_dir = Path("models")
     if (
-        (models_dir / "omni_image_v5_refiner.pt").exists()
+        (models_dir / "omni_image_v5_pulse/model.pt").exists()
+        and (models_dir / "omni_image_v5_pulse/entropy_control_int.pt").exists()
         and (models_dir / "omni_audio_v7_prior.pt").exists()
         and (models_dir / "omni_audio_v7_flow.pt").exists()
         and (models_dir / "omni_video_dcvc_uf.pt").exists()
-        and (models_dir / "omni_video_v5_refiner.pt").exists()
     ):
         return
     try:
