@@ -109,3 +109,47 @@ def test_blind_eval_video_muxes_and_extracts_stereo_audio(tmp_path) -> None:
     assert len(gops) == 2 and len(gops[0]) == 12 and len(gops[1]) == 12
 
 
+def test_start_cloud_gpu_zero_hang_and_v54_bootstrap() -> None:
+    """Start Cloud GPU must use close_fds detached launcher (never hanging setsid), fast-fail retries, and pull V5.4/V7 weights."""
+    import inspect
+    from omnicodec.server import local_gpu_proxy as lgp
+
+    worker_src = inspect.getsource(lgp._start_gpu_worker)
+    spawn_src = inspect.getsource(lgp._spawn_remote_studio_uvicorn)
+    assert "setsid uvicorn" not in worker_src
+    assert "_spawn_remote_studio_uvicorn(ctl=STUDIO_CTL, session=SESSION_NAME)" in worker_src
+    assert 'COLAB_CLI_ASSIGN_RETRIES="0"' in worker_src
+    assert 'COLAB_CLI_REQUEST_TIMEOUT="90"' in worker_src
+    assert "omni_image_v5_pulse/*" in worker_src
+    assert "descript-audio-codec" in worker_src
+    assert "pybind11" in worker_src
+    assert "close_fds=True" in spawn_src and "start_new_session=True" in spawn_src
+    dash_html = (lgp.STATIC_DIR / "dashboard.html").read_text(encoding="utf-8")
+    assert "scheduleHealth(" in dash_html and "1500" in dash_html
+    assert "Local Apple Silicon" in dash_html
+
+
+def test_local_apple_silicon_fallback_serves_when_cloud_stopped(monkeypatch) -> None:
+    """When Cloud GPU is stopped (or Colab returns 503), :8000 seamlessly routes /api/compress_async to 0-CU local MPS :8002."""
+    from fastapi.testclient import TestClient
+    import httpx
+    from omnicodec.server import local_gpu_proxy as lgp
+
+    class _FakeLocalClient:
+        async def post(self, path, *args, **kwargs):
+            return httpx.Response(200, json={"job_id": "local_mps_ok", "status": "queued"})
+
+    monkeypatch.setattr(lgp, "_local_studio_alive", lambda force=False: True)
+    monkeypatch.setattr(lgp, "_get_local_client", lambda: _FakeLocalClient())
+    monkeypatch.setattr(lgp, "_USER_STOPPED", False)
+    with lgp._STATE_LOCK:
+        lgp._GPU_STATE["state"] = "stopped"
+    client = TestClient(lgp.app)
+    rh = client.get("/api/health").json()
+    assert rh["status"] == "ok" and rh["local_studio_online"] is True
+    rc = client.post("/api/compress_async", files={"file": ("photo.jpg", b"\xff\xd8\xff\xd9", "image/jpeg")})
+    assert rc.status_code == 200 and rc.json()["job_id"] == "local_mps_ok"
+
+
+
+

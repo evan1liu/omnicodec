@@ -13,12 +13,14 @@ a dedicated Colab NVIDIA H100 (or A100 fallback) inference VM (`omni-studio`) tu
 from __future__ import annotations
 
 import asyncio
+import atexit
 import json
 import os
 import re
 import shutil
 import signal
 import subprocess
+import sys
 import tarfile
 import tempfile
 import threading
@@ -39,6 +41,8 @@ from omnicodec.server.app import STATIC_DIR, api_models_status
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TUNNEL_PORT = 8001
+LOCAL_STUDIO_PORT = int(os.environ.get("OMNI_LOCAL_STUDIO_PORT", "8002"))
+LOCAL_STUDIO_URL = f"http://127.0.0.1:{LOCAL_STUDIO_PORT}"
 DIRECT_UPSTREAM = os.environ.get("OMNI_DIRECT_UPSTREAM_URL", "").strip().rstrip("/")
 UPSTREAM = DIRECT_UPSTREAM or f"http://127.0.0.1:{TUNNEL_PORT}"
 SSH_KEY = Path.home() / ".ssh" / "badger_oracle"
@@ -62,7 +66,10 @@ _GPU_STATE: dict[str, Any] = {
 }
 _TUNNEL_PROC: subprocess.Popen | None = None
 _TUNNEL_STOP_EVENT = threading.Event()
+_LOCAL_STUDIO_PROC: subprocess.Popen | None = None
+_LOCAL_ALIVE_CACHE: tuple[float, bool] = (0.0, False)
 _HTTP_CLIENTS: dict[int, httpx.AsyncClient] = {}
+_LOCAL_CLIENTS: dict[int, httpx.AsyncClient] = {}
 _CF_CLIENTS: dict[int, httpx.AsyncClient] = {}
 _CF_URL: str | None = None
 _CF_CHECKED_AT: float = 0.0
@@ -82,6 +89,72 @@ def _get_http_client() -> httpx.AsyncClient:
         )
         _HTTP_CLIENTS[lid] = c
     return c
+
+
+def _get_local_client() -> httpx.AsyncClient:
+    lid = id(asyncio.get_running_loop())
+    c = _LOCAL_CLIENTS.get(lid)
+    if c is None:
+        c = httpx.AsyncClient(
+            base_url=LOCAL_STUDIO_URL,
+            timeout=None,
+            trust_env=False,
+            limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
+        )
+        _LOCAL_CLIENTS[lid] = c
+    return c
+
+
+def _local_studio_alive(force: bool = False) -> bool:
+    """Fast check whether the 0-CU local Apple Silicon/CPU Studio backend (:8002) is serving."""
+    global _LOCAL_ALIVE_CACHE
+    now = time.time()
+    if not force and (now - _LOCAL_ALIVE_CACHE[0]) < 3.0:
+        return _LOCAL_ALIVE_CACHE[1]
+    ok = False
+    try:
+        r = httpx.get(f"{LOCAL_STUDIO_URL}/api/health", timeout=0.6, trust_env=False)
+        ok = r.status_code == 200
+    except Exception:
+        ok = False
+    _LOCAL_ALIVE_CACHE = (now, ok)
+    return ok
+
+
+def _start_local_studio_fallback() -> None:
+    """Spawn always-on 0-CU local Studio worker on :8002 (Apple Silicon MPS, lazy model load)."""
+    global _LOCAL_STUDIO_PROC
+    if _local_studio_alive(force=True):
+        return
+    env = dict(
+        os.environ,
+        PYTHONPATH=str(REPO_ROOT),
+        OMNI_DISABLE_PREWARM="1",
+        OMNI_DISABLE_COMPILE="1",
+        OMNI_DISABLE_VLM="1",
+    )
+    log_f = open("/tmp/omni_local_studio_8002.log", "wb")
+    _LOCAL_STUDIO_PROC = subprocess.Popen(
+        [sys.executable, "-m", "uvicorn", "omnicodec.server.app:app", "--host", "127.0.0.1", "--port", str(LOCAL_STUDIO_PORT), "--log-level", "warning"],
+        cwd=str(REPO_ROOT),
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=log_f,
+        stderr=subprocess.STDOUT,
+    )
+
+    def _cleanup() -> None:
+        if _LOCAL_STUDIO_PROC is not None and _LOCAL_STUDIO_PROC.poll() is None:
+            try:
+                _LOCAL_STUDIO_PROC.terminate()
+                _LOCAL_STUDIO_PROC.wait(timeout=3)
+            except Exception:
+                try:
+                    _LOCAL_STUDIO_PROC.kill()
+                except Exception:
+                    pass
+
+    atexit.register(_cleanup)
 
 
 def _get_cf_client() -> httpx.AsyncClient:
@@ -212,8 +285,13 @@ def _start_tunnel_loop() -> None:
             try:
                 sess = subprocess.run(["colab", "--auth", "adc", "sessions"], capture_output=True, text=True, timeout=15).stdout
                 if not any(f"[{SESSION_NAME}]" in ln and any(g in ln for g in ("A100", "H100", "G4")) for ln in sess.splitlines()):
-                    _set_state("stopped", "Cloud GPU Stopped · 0 units/hr")
-                    break
+                    with _STATE_LOCK:
+                        is_starting = _GPU_STATE["state"] == "starting"
+                    if not is_starting:
+                        _set_state("stopped", "Cloud GPU Stopped · 0 units/hr")
+                        break
+                    time.sleep(2.0)
+                    continue
             except Exception:
                 time.sleep(5.0)
                 continue
@@ -302,19 +380,20 @@ def _rebind_train_port_forward() -> bool:
     return r.returncode == 0
 
 
-def _spawn_remote_studio_uvicorn() -> None:
-    """Spawn uvicorn cleanly detached on omni-train with ALL FDs closed so ssh never hangs/times out."""
+def _spawn_remote_studio_uvicorn(ctl: str = TRAIN_CTL, session: str = TRAIN_SESSION) -> None:
+    """Spawn uvicorn cleanly detached with ALL FDs closed so ssh never hangs/times out."""
     py_launch = (
         "python3 -c 'import os, subprocess; "
-        "env = dict(os.environ, PYTHONPATH=\"/content/omnicodec\"); "
+        "env = dict(os.environ, PYTHONPATH=\"/content/omnicodec\", "
+        "PYTORCH_CUDA_ALLOC_CONF=\"expandable_segments:True\", OMNI_DISABLE_COMPILE=\"1\"); "
         "log = open(\"/tmp/omni_studio_server.log\", \"wb\"); "
         "subprocess.Popen([\"uvicorn\", \"omnicodec.server.app:app\", \"--host\", \"127.0.0.1\", \"--port\", \"8000\"], "
         "cwd=\"/content/omnicodec\", env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, "
         "close_fds=True, start_new_session=True)'"
     )
     subprocess.run(
-        ["ssh", "-n", "-S", TRAIN_CTL, "-o", "ControlMaster=no", f"root@{TRAIN_SESSION}", py_launch],
-        check=True, timeout=15,
+        ["ssh", "-n", "-S", ctl, "-o", "ControlMaster=no", f"root@{session}", py_launch],
+        check=True, timeout=20,
     )
 
 
@@ -405,33 +484,52 @@ def _start_gpu_worker() -> None:
             if _start_on_active_a100_host():
                 return
 
-        _set_state("starting", "Requesting NVIDIA H100 GPU on Colab…")
+        _set_state("starting", "Requesting Cloud GPU on Colab (H100 / Blackwell G4 / A100)…")
         # Check if session already exists
         sess_out = subprocess.run(["colab", "--auth", "adc", "sessions"], capture_output=True, text=True, timeout=20).stdout
-        has_sess = SESSION_NAME in sess_out
+        has_sess = any(f"[{SESSION_NAME}]" in ln and any(g in ln for g in ("A100", "H100", "G4")) for ln in sess_out.splitlines())
         if not has_sess:
+            if f"[{SESSION_NAME}]" in sess_out:
+                subprocess.run(["colab", "--auth", "adc", "stop", "-s", SESSION_NAME], capture_output=True, timeout=20)
             got_gpu = False
             last_err = ""
-            for label, flags, t_lim in [
-                ("NVIDIA H100", ["--gpu", "H100"], 30),
-                ("NVIDIA G4 Blackwell", ["--gpu", "G4"], 30),
-                ("NVIDIA A100", ["--gpu", "A100"], 45),
+            fast_env = dict(os.environ, COLAB_CLI_ASSIGN_RETRIES="0", COLAB_CLI_REQUEST_TIMEOUT="90")
+            for label, gpu_code, t_lim in [
+                ("NVIDIA H100", "H100", 50),
+                ("NVIDIA G4 Blackwell", "G4", 50),
+                ("NVIDIA A100", "A100", 95),
             ]:
                 _set_state("starting", f"Launching {label} on Colab…")
                 try:
                     res = subprocess.run(
-                        ["colab", "--auth", "adc", "start", "-s", SESSION_NAME] + flags,
-                        capture_output=True, text=True, timeout=t_lim,
+                        ["colab", "--auth", "adc", "new", "-s", SESSION_NAME, "--gpu", gpu_code],
+                        capture_output=True, text=True, timeout=t_lim, env=fast_env,
                     )
-                    if res.returncode == 0:
+                    chk = subprocess.run(["colab", "--auth", "adc", "sessions"], capture_output=True, text=True, timeout=20).stdout
+                    if any(f"[{SESSION_NAME}]" in ln and any(g in ln for g in ("A100", "H100", "G4")) for ln in chk.splitlines()):
                         got_gpu = True
                         break
-                    last_err = (res.stderr or res.stdout)[-300:]
+                    if f"[{SESSION_NAME}]" in chk:
+                        subprocess.run(["colab", "--auth", "adc", "stop", "-s", SESSION_NAME], capture_output=True, timeout=15)
+                    raw_err = (res.stderr or res.stdout).strip()
+                    last_err = raw_err[-300:] if raw_err else f"{label} unavailable"
                 except subprocess.TimeoutExpired:
+                    chk = subprocess.run(["colab", "--auth", "adc", "sessions"], capture_output=True, text=True, timeout=20).stdout
+                    if any(f"[{SESSION_NAME}]" in ln and any(g in ln for g in ("A100", "H100", "G4")) for ln in chk.splitlines()):
+                        got_gpu = True
+                        break
                     subprocess.run(["colab", "--auth", "adc", "stop", "-s", SESSION_NAME], capture_output=True, timeout=15)
                     last_err = f"{label} timed out after {t_lim}s"
             if not got_gpu:
-                _set_state("stopped", "Failed to start H100/A100 GPU", error=last_err)
+                low_err = last_err.lower()
+                if any(k in low_err for k in ("503", "capacity", "precondition", "timed out", "unavailable")):
+                    clean_err = (
+                        "Google Colab H100, G4, and A100 are temporarily at capacity (HTTP 503). "
+                        + (".omni Studio is active locally on Apple Silicon (0 units/hr)." if _local_studio_alive(force=True) else "Retry shortly.")
+                    )
+                else:
+                    clean_err = last_err.splitlines()[-1][:220] if last_err else "Colab GPU allocation failed"
+                _set_state("stopped", "Colab GPUs temporarily at capacity", error=clean_err)
                 return
 
         _set_state("starting", "Opening persistent SSH tunnel to Cloud GPU…")
@@ -443,7 +541,7 @@ def _start_gpu_worker() -> None:
 
         # Check GPU name immediately
         g_out = subprocess.run(
-            ["ssh", "-S", STUDIO_CTL, f"root@{SESSION_NAME}", "nvidia-smi --query-gpu=name --format=csv,noheader"],
+            ["ssh", "-n", "-S", STUDIO_CTL, "-o", "ControlMaster=no", f"root@{SESSION_NAME}", "nvidia-smi --query-gpu=name --format=csv,noheader"],
             capture_output=True, text=True, timeout=15,
         ).stdout.strip()
         gpu_clean = g_out.replace("-SXM4-80GB", "").replace("-SXM4-40GB", "").replace(" 80GB HBM3", "").replace(" PCIe", "").strip() or "NVIDIA GPU"
@@ -451,7 +549,7 @@ def _start_gpu_worker() -> None:
         _set_state("starting", f"{gpu_clean} online — syncing code & dependencies…", gpu_name=gpu_clean)
         tar_p = _make_code_tarball()
         subprocess.run(
-            ["ssh", "-S", STUDIO_CTL, f"root@{SESSION_NAME}", "mkdir -p /content/omnicodec/models"],
+            ["ssh", "-n", "-S", STUDIO_CTL, "-o", "ControlMaster=no", f"root@{SESSION_NAME}", "mkdir -p /content/omnicodec/models /workspace"],
             check=True, timeout=20,
         )
         subprocess.run(
@@ -459,38 +557,42 @@ def _start_gpu_worker() -> None:
             check=True, timeout=60,
         )
 
-        # Extract code & install any missing runtime packages cleanly on Colab 10Gbps network
+        # Extract code, sparse-clone PULSE repo, & install any missing V5.4/V7 runtime packages on Colab 10Gbps network
         setup_cmd = (
             "cd /content/omnicodec && tar -xzf /content/omnicodec_code.tar.gz -C /content/omnicodec && "
-            "python3 -c 'import constriction, fastapi, uvicorn, pillow_heif, lpips, transformers, soundfile, av, zstandard, brotli' 2>/dev/null || "
-            "pip install -q constriction fastapi uvicorn python-multipart pillow-heif lpips transformers soundfile av opencv-python-headless zstandard brotli"
+            "(test -d /workspace/GenCodec/PULSE || "
+            "(git clone --depth 1 --filter=blob:none --sparse https://github.com/microsoft/GenCodec.git /workspace/GenCodec && "
+            "git -C /workspace/GenCodec sparse-checkout set PULSE)) && "
+            "(python3 -c 'import constriction, fastapi, uvicorn, pillow_heif, pillow_avif, lpips, transformers, soundfile, av, zstandard, brotli, dac, safetensors, huggingface_hub, pybind11' 2>/dev/null || "
+            "pip install -q constriction fastapi uvicorn python-multipart pillow-heif pillow-avif-plugin lpips transformers soundfile av opencv-python-headless zstandard brotli descript-audio-codec safetensors huggingface-hub pybind11) && "
+            "(cd /workspace/GenCodec/PULSE && (python3 -c 'import MLCodec_extensions_cpp' 2>/dev/null || python3 setup.py build_ext --inplace -q))"
         )
-        subprocess.run(["ssh", "-S", STUDIO_CTL, f"root@{SESSION_NAME}", setup_cmd], check=True, timeout=240)
+        subprocess.run(["ssh", "-n", "-S", STUDIO_CTL, "-o", "ControlMaster=no", f"root@{SESSION_NAME}", setup_cmd], check=True, timeout=240)
 
-        # Sync ALL newest local trained omni_*.pt + .metrics.json + training_status.json straight onto Cloud GPU!
-        _set_state("starting", f"Syncing newest trained weights to {gpu_clean}…", gpu_name=gpu_clean)
-        local_models = REPO_ROOT / "models"
-        to_sync = sorted(
-            [p for p in local_models.glob("omni_*") if p.is_file() and (p.name.endswith(".pt") or p.name.endswith(".metrics.json"))]
+        # Pull ALL newest V5.4 / V7 / V5.2 production weights directly on Colab's 10 Gbps network (never slow Mac upload!)
+        _set_state("starting", f"Pulling latest V5.4 / V7 / V5.2 weights to {gpu_clean} (10 Gbps)…", gpu_name=gpu_clean)
+        hf_pull_cmd = (
+            "python3 -c 'from huggingface_hub import snapshot_download; "
+            "snapshot_download(\"evan1liu/omnicodec-weights\", local_dir=\"/content/omnicodec/models\", "
+            "allow_patterns=[\"omni_image_v5_pulse/*\", \"omni_audio_v7_prior.pt\", \"omni_audio_v7_flow.pt\", "
+            "\"omni_video_dcvc_uf.pt\", \"omni_video_v5_refiner.pt\"])'"
         )
-        ts_p = local_models / "training_status.json"
-        if ts_p.exists():
-            to_sync.append(ts_p)
-        if to_sync:
+        subprocess.run(["ssh", "-n", "-S", STUDIO_CTL, "-o", "ControlMaster=no", f"root@{SESSION_NAME}", hf_pull_cmd], check=True, timeout=180)
+
+        # Sync tiny local telemetry & preset overrides (<10 KB)
+        local_models = REPO_ROOT / "models"
+        tiny_sync = [p for p in (local_models / "training_status.json", local_models / "quality_presets.json") if p.exists()]
+        if tiny_sync:
             subprocess.run(
-                ["scp", "-q", "-o", f"ControlPath={STUDIO_CTL}"] + [str(p) for p in to_sync] + [f"root@{SESSION_NAME}:/content/omnicodec/models/"],
-                check=True, timeout=240,
+                ["scp", "-q", "-o", f"ControlPath={STUDIO_CTL}"] + [str(p) for p in tiny_sync] + [f"root@{SESSION_NAME}:/content/omnicodec/models/"],
+                check=True, timeout=30,
             )
 
-        # Start uvicorn cleanly & wait for /api/health (loads pure 2026 V4 models on demand in background!)
+        # Start uvicorn cleanly detached (close_fds=True, start_new_session=True -> returns in <0.3s, never hangs!)
         _set_state("starting", f"Booting Studio server on {gpu_clean}…", gpu_name=gpu_clean)
-        subprocess.run(["ssh", "-S", STUDIO_CTL, f"root@{SESSION_NAME}", "pkill -9 -f '[u]vicorn omnicodec.server.app' || true"], capture_output=True, timeout=10)
+        subprocess.run(["ssh", "-n", "-S", STUDIO_CTL, "-o", "ControlMaster=no", f"root@{SESSION_NAME}", "pkill -9 -f '[u]vicorn omnicodec.server.app' || true"], capture_output=True, timeout=10)
         time.sleep(0.5)
-        launch_cmd = (
-            "cd /content/omnicodec && PYTHONPATH=/content/omnicodec "
-            "setsid uvicorn omnicodec.server.app:app --host 127.0.0.1 --port 8000 > /tmp/omni_studio_server.log 2>&1 < /dev/null &"
-        )
-        subprocess.run(["ssh", "-S", STUDIO_CTL, f"root@{SESSION_NAME}", launch_cmd], check=True, timeout=20)
+        _spawn_remote_studio_uvicorn(ctl=STUDIO_CTL, session=SESSION_NAME)
 
         t0 = time.time()
         while time.time() - t0 < 60.0:
@@ -548,6 +650,8 @@ async def _shutdown() -> None:
     lid = id(asyncio.get_running_loop())
     if lid in _HTTP_CLIENTS:
         await _HTTP_CLIENTS.pop(lid).aclose()
+    if lid in _LOCAL_CLIENTS:
+        await _LOCAL_CLIENTS.pop(lid).aclose()
     if lid in _CF_CLIENTS:
         await _CF_CLIENTS.pop(lid).aclose()
 
@@ -640,14 +744,16 @@ async def health() -> JSONResponse:
     with _STATE_LOCK:
         err = _GPU_STATE.get("error")
         msg = _GPU_STATE.get("message") or "Cloud GPU Stopped · 0 units/hr"
+    local_ok = await asyncio.to_thread(_local_studio_alive)
     return JSONResponse({
-        "status": "stopped",
+        "status": "ok" if local_ok else "stopped",
         "version": __version__,
-        "device": "stopped",
-        "gpu_name": "",
+        "device": "mps" if local_ok else "stopped",
+        "gpu_name": "Apple Silicon (Local)" if local_ok else "",
         "gpu_state": "stopped",
         "gpu_message": msg,
         "gpu_error": err,
+        "local_studio_online": local_ok,
         "gpu_control_available": True,
     })
 
@@ -756,13 +862,16 @@ async def proxy_compress_async_fast(
     with _STATE_LOCK:
         user_stopped = _USER_STOPPED
         st = _GPU_STATE["state"]
-    if user_stopped or st == "stopping":
-        return JSONResponse(
-            status_code=503,
-            content={"detail": "Cloud GPU is currently stopped (saving compute units). Click 'Start H100 / G4 GPU' in the top bar to launch it!"},
-        )
+    cloud_active = (not user_stopped) and st == "online"
+    local_ok = False if cloud_active else await asyncio.to_thread(_local_studio_alive)
+    if (user_stopped or st in ("stopping", "stopped", "starting")) and not local_ok:
+        if user_stopped or st == "stopping":
+            return JSONResponse(
+                status_code=503,
+                content={"detail": "Cloud GPU is currently stopped (saving compute units). Click 'Start Cloud GPU' on the dev dashboard to launch it!"},
+            )
 
-    cf_url = await asyncio.to_thread(_discover_cf_url_sync)
+    cf_url = await asyncio.to_thread(_discover_cf_url_sync) if cloud_active else None
     if cf_url:
         upload_id = uuid.uuid4().hex[:16]
         chunk_size = 2 * 1024 * 1024  # 2 MB chunks across 8 parallel streams -> smooth real-time progress + ~35-55 MB/s!
@@ -861,27 +970,34 @@ async def proxy_compress_async_fast(
             print(f"[gpu_proxy] Direct cloudflared upload fallback -> SSH ({exc})", flush=True)
             await file.seek(0)
 
-    # Fallback: stream multipart cleanly over :8001 SSH tunnel
+    # Fallback: stream multipart cleanly to Cloud :8001 (if online) or 0-CU Local Apple Silicon :8002
     raw = await file.read()
     files_arg = {"file": (file.filename or "upload.bin", raw, file.content_type or "application/octet-stream")}
     data_arg: dict[str, Any] = {"quality": str(quality), "preset_tier": preset_tier, "route": route, "engine": engine, "prompt": prompt}
     if target_kb is not None:
         data_arg["target_kb"] = str(target_kb)
-    try:
-        r_fb = await http_client.post("/api/compress_async", files=files_arg, data=data_arg, timeout=None)
-        return Response(content=r_fb.content, status_code=r_fb.status_code, media_type=r_fb.headers.get("content-type", "application/json"))
-    except httpx.HTTPError:
-        if not user_stopped and _train_ctl_alive():
-            if await asyncio.to_thread(_ensure_train_online_sync):
-                try:
-                    r_fb = await http_client.post("/api/compress_async", files=files_arg, data=data_arg, timeout=None)
-                    return Response(content=r_fb.content, status_code=r_fb.status_code, media_type=r_fb.headers.get("content-type", "application/json"))
-                except httpx.HTTPError:
-                    pass
-        return JSONResponse(
-            status_code=503,
-            content={"detail": "Cloud GPU backend is reconnecting or offline — please wait a moment and try again."},
-        )
+    if cloud_active:
+        try:
+            r_fb = await http_client.post("/api/compress_async", files=files_arg, data=data_arg, timeout=None)
+            return Response(content=r_fb.content, status_code=r_fb.status_code, media_type=r_fb.headers.get("content-type", "application/json"))
+        except httpx.HTTPError:
+            if not user_stopped and _train_ctl_alive():
+                if await asyncio.to_thread(_ensure_train_online_sync):
+                    try:
+                        r_fb = await http_client.post("/api/compress_async", files=files_arg, data=data_arg, timeout=None)
+                        return Response(content=r_fb.content, status_code=r_fb.status_code, media_type=r_fb.headers.get("content-type", "application/json"))
+                    except httpx.HTTPError:
+                        pass
+    if local_ok or await asyncio.to_thread(_local_studio_alive):
+        try:
+            r_loc = await _get_local_client().post("/api/compress_async", files=files_arg, data=data_arg, timeout=None)
+            return Response(content=r_loc.content, status_code=r_loc.status_code, media_type=r_loc.headers.get("content-type", "application/json"))
+        except httpx.HTTPError:
+            pass
+    return JSONResponse(
+        status_code=503,
+        content={"detail": "Cloud GPU backend is reconnecting or offline — please wait a moment and try again."},
+    )
 
 
 EVAL_SUITES_DIR = REPO_ROOT / "eval_blind_suites"
@@ -930,15 +1046,19 @@ async def dev_blind_eval_submit(request: Request) -> JSONResponse:
 async def proxy_api(path: str, request: Request) -> Response:
     http_client = _get_http_client()
     cf_client = _get_cf_client()
-    # ONLY block requests when explicitly stopped by user — NEVER reject image/audio loads during busy inference!
+    # Route to Cloud GPU when online; seamlessly fall back to 0-CU Local Apple Silicon (:8002) when Cloud GPU is stopped!
     with _STATE_LOCK:
         user_stopped = _USER_STOPPED
         st = _GPU_STATE["state"]
-    if user_stopped or st == "stopping":
+    cloud_active = (not user_stopped) and st == "online"
+    local_ok = await asyncio.to_thread(_local_studio_alive)
+    if (user_stopped or st == "stopping") and not local_ok:
         return JSONResponse(
             status_code=503,
-            content={"detail": "Cloud GPU is currently stopped (saving compute units). Click 'Start H100 / G4 GPU' in the top bar to launch it!"},
+            content={"detail": "Cloud GPU is currently stopped (saving compute units). Click 'Start Cloud GPU' on the dev dashboard to launch it!"},
         )
+    primary_client = http_client if cloud_active else (_get_local_client() if local_ok else http_client)
+    secondary_client = _get_local_client() if (cloud_active and local_ok) else None
     url = f"/api/{path}"
     if request.url.query:
         url = f"{url}?{request.url.query}"
@@ -949,17 +1069,19 @@ async def proxy_api(path: str, request: Request) -> Response:
 
     # Streaming file & live audio/video GOP delivery with zero buffering and full HTTP Range pass-through
     if (path.startswith("files/") or path.startswith("stream/")) and request.method in {"GET", "HEAD"}:
-        cf_url = _CF_URL or await asyncio.to_thread(_discover_cf_url_sync)
+        cf_url = (_CF_URL or await asyncio.to_thread(_discover_cf_url_sync)) if cloud_active else None
         targets: list[tuple[httpx.AsyncClient, str]] = []
         if cf_url:
             targets.append((cf_client, f"{cf_url}{url}"))
-        targets.append((http_client, url))
+        targets.append((primary_client, url))
+        if secondary_client is not None:
+            targets.append((secondary_client, url))
         last_exc: Exception | None = None
-        for client, target_url in targets:
+        for idx_t, (client, target_url) in enumerate(targets):
             try:
                 req = client.build_request(request.method, target_url, headers=headers)
                 resp = await client.send(req, stream=True)
-                if resp.status_code >= 500 and client is cf_client:
+                if (resp.status_code >= 500 or resp.status_code == 404) and idx_t < len(targets) - 1:
                     await resp.aclose()
                     continue
                 resp_headers = {
@@ -981,33 +1103,39 @@ async def proxy_api(path: str, request: Request) -> Response:
             except Exception as exc:
                 last_exc = exc
                 continue
-        return JSONResponse(status_code=502, content={"detail": f"Cloud GPU file stream interrupted: {last_exc}"})
+        return JSONResponse(status_code=502, content={"detail": f"Studio file stream interrupted: {last_exc}"})
 
     # Lightweight JSON GET/HEAD/DELETE + idempotent empty-body POST /api/inspect* (retry transient 502/503/504!)
     if request.method in {"GET", "HEAD", "DELETE"} or (request.method == "POST" and path.startswith("inspect")):
         last_exc = None
         last_resp: httpx.Response | None = None
-        for attempt in range(5):
-            try:
-                r = await http_client.request(request.method, url, headers=headers)
-                if r.status_code in (502, 503, 504) and attempt < 4:
-                    last_resp = r
-                    await asyncio.sleep(0.45 * (attempt + 1))
-                    continue
-                resp_headers = {
-                    k: v for k, v in r.headers.items()
-                    if k.lower() not in {"content-encoding", "transfer-encoding", "connection", "content-length"}
-                }
-                return Response(
-                    content=r.content,
-                    status_code=r.status_code,
-                    headers=resp_headers,
-                    media_type=r.headers.get("content-type"),
-                )
-            except Exception as exc:
-                last_exc = exc
-                if attempt < 4:
-                    await asyncio.sleep(0.45 * (attempt + 1))
+        clients_to_try = [primary_client] + ([secondary_client] if secondary_client is not None else [])
+        for ci, cl in enumerate(clients_to_try):
+            max_tries = 5 if ci == 0 else 2
+            for attempt in range(max_tries):
+                try:
+                    r = await cl.request(request.method, url, headers=headers)
+                    if r.status_code == 404 and ci < len(clients_to_try) - 1:
+                        last_resp = r
+                        break
+                    if r.status_code in (502, 503, 504) and attempt < max_tries - 1:
+                        last_resp = r
+                        await asyncio.sleep(0.45 * (attempt + 1))
+                        continue
+                    resp_headers = {
+                        k: v for k, v in r.headers.items()
+                        if k.lower() not in {"content-encoding", "transfer-encoding", "connection", "content-length"}
+                    }
+                    return Response(
+                        content=r.content,
+                        status_code=r.status_code,
+                        headers=resp_headers,
+                        media_type=r.headers.get("content-type"),
+                    )
+                except Exception as exc:
+                    last_exc = exc
+                    if attempt < max_tries - 1:
+                        await asyncio.sleep(0.45 * (attempt + 1))
         if last_resp is not None:
             return Response(content=last_resp.content, status_code=last_resp.status_code, media_type=last_resp.headers.get("content-type"))
         return JSONResponse(status_code=503, content={"detail": "Cloud GPU backend is reconnecting or offline — please wait a moment and try again."})
@@ -1017,8 +1145,8 @@ async def proxy_api(path: str, request: Request) -> Response:
             yield chunk
 
     try:
-        req = http_client.build_request(request.method, url, headers=headers, content=_req_body())
-        resp = await http_client.send(req, stream=True)
+        req = primary_client.build_request(request.method, url, headers=headers, content=_req_body())
+        resp = await primary_client.send(req, stream=True)
     except Exception:
         return JSONResponse(status_code=503, content={"detail": "Cloud GPU backend is reconnecting or offline — please wait a moment and try again."})
 
@@ -1173,12 +1301,13 @@ async def dev_save_presets(request: Request) -> JSONResponse:
 
 def main() -> None:
     os.chdir(REPO_ROOT)
+    _start_local_studio_fallback()
 
     def _run_dev_dashboard() -> None:
         uvicorn.run(dev_app, host="127.0.0.1", port=DEV_PORT, log_level="warning")
 
     threading.Thread(target=_run_dev_dashboard, daemon=True).start()
-    print(f">>> Public .omni Studio:          http://127.0.0.1:8000", flush=True)
+    print(f">>> Public .omni Studio:          http://127.0.0.1:8000 (0-CU Local MPS fallback :{LOCAL_STUDIO_PORT})", flush=True)
     print(f">>> Dev & Training Dashboard:     http://127.0.0.1:{DEV_PORT}", flush=True)
     uvicorn.run(app, host="127.0.0.1", port=8000, log_level="warning")
 

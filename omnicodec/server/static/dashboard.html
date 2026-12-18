@@ -323,30 +323,43 @@ function renderHealth(j, failed) {
     btn.className = 'btn'; btn.textContent = st === 'starting' ? 'Starting…' : 'Stopping…'; btn.disabled = true;
     if (j.gpu_message) { sub.textContent = H(j.gpu_message); sub.classList.remove('hidden'); }
   } else {
-    pill.className = 'status off'; txt.textContent = 'Stopped · 0 units/hr';
+    pill.className = j.local_studio_online ? 'status on' : 'status off';
+    txt.textContent = j.local_studio_online ? 'Local Apple Silicon · 0 units/hr' : 'Stopped · 0 units/hr';
     btn.className = 'btn primary'; btn.textContent = 'Start Cloud GPU';
-    btn.title = 'Launch an H100 or Blackwell GPU and sync the newest trained weights';
+    btn.title = 'Launch a Colab H100, Blackwell G4, or A100 GPU and sync the newest trained weights';
     btn.disabled = STATE.busy || j.gpu_control_available === false;
-    if (j.gpu_error) { sub.textContent = `Last start failed: ${H(j.gpu_error)}`; sub.classList.add('err'); sub.classList.remove('hidden'); }
+    if (j.gpu_error) { sub.textContent = H(j.gpu_error); sub.classList.add('err'); sub.classList.remove('hidden'); }
   }
 }
+let healthTimer = null;
+function scheduleHealth(fast) {
+  clearTimeout(healthTimer);
+  healthTimer = setTimeout(pollHealth, fast ? 1500 : 5000);
+}
 async function pollHealth() {
+  let fast = false;
   try {
     const r = await fetch('/api/health', { cache: 'no-store' });
     const j = await r.json();
+    const st = j.gpu_state || (j.status === 'ok' ? 'online' : 'stopped');
+    fast = (st === 'starting' || st === 'stopping');
     renderHealth(j, false);
   } catch { renderHealth(null, true); }
+  scheduleHealth(fast);
 }
 $('gpuBtn').addEventListener('click', async () => {
   if (STATE.busy) return;
   const stopping = $('gpuBtn').classList.contains('stop');
   STATE.busy = true; $('gpuBtn').disabled = true;
   $('gpuBtn').textContent = stopping ? 'Stopping…' : 'Starting…';
+  const pill = $('gpuPill'), txt = $('gpuPillTxt'), sub = $('gpuSub');
+  pill.className = 'status busy'; txt.textContent = stopping ? 'Stopping…' : 'Starting…';
+  sub.textContent = stopping ? 'Stopping Cloud GPU…' : 'Requesting Cloud GPU on Colab…';
+  sub.classList.remove('err', 'hidden');
   try {
     const r = await fetch(stopping ? '/api/dev/gpu/stop' : '/api/dev/gpu/start', { method: 'POST' });
     if (!r.ok) throw new Error(`Request failed (${r.status})`);
   } catch (e) {
-    const sub = $('gpuSub');
     sub.textContent = `Couldn't ${stopping ? 'stop' : 'start'} the GPU: ${e.message}`;
     sub.classList.add('err'); sub.classList.remove('hidden');
   }
@@ -571,7 +584,7 @@ $('kReset').onclick = async () => {
 };
 knobFetch({ cache: 'no-store' }).then(j => { if (j?.presets) knobData = j.presets; renderKnobs(); });
 
-pollHealth(); setInterval(pollHealth, 6000);
+pollHealth();
 pollTraining(); setInterval(pollTraining, 5000);
 pollModels(); setInterval(pollModels, 10000);
 // keep "updated X ago" labels fresh between polls

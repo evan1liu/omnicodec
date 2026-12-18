@@ -622,6 +622,7 @@ def test_local_gpu_proxy_returns_clean_503_when_cloud_offline(monkeypatch) -> No
 
     monkeypatch.setattr(proxy, "_discover_cf_url_sync", lambda force=False: None)
     monkeypatch.setattr(proxy, "_get_http_client", lambda: _DeadClient())
+    monkeypatch.setattr(proxy, "_local_studio_alive", lambda force=False: False)
     monkeypatch.setattr(proxy, "_USER_STOPPED", False)
     with proxy._STATE_LOCK:
         proxy._GPU_STATE["state"] = "online"
