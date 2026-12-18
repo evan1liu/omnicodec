@@ -151,5 +151,24 @@ def test_local_apple_silicon_fallback_serves_when_cloud_stopped(monkeypatch) -> 
     assert rc.status_code == 200 and rc.json()["job_id"] == "local_mps_ok"
 
 
+def test_unified_hive_workspace_hosts_studio_eval_and_dev_on_single_origin() -> None:
+    """Port :8000 /workspace unifies Studio, Blind Test, and Dev & Training on one origin for Hive Workspace."""
+    from fastapi.testclient import TestClient
+    from omnicodec.server import local_gpu_proxy as lgp
+
+    c = TestClient(lgp.app)
+    rw = c.get("/workspace")
+    assert rw.status_code == 200
+    assert 'data-src="/?embed=1"' in rw.text
+    assert 'data-src="/eval?embed=1"' in rw.text
+    assert 'data-src="/dev?embed=1"' in rw.text
+    assert "omni_workspace_tab_v1" in rw.text
+    assert c.get("/dev").status_code == 200
+    assert "body.embed" in c.get("/").text
+    assert "body.embed" in c.get("/eval").text
+    assert "body.embed" in c.get("/dev").text
+
+
+
 
 

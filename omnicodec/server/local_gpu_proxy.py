@@ -1003,6 +1003,29 @@ async def proxy_compress_async_fast(
 EVAL_SUITES_DIR = REPO_ROOT / "eval_blind_suites"
 
 
+@app.get("/workspace", response_class=HTMLResponse)
+def unified_hive_workspace_page() -> HTMLResponse:
+    p = STATIC_DIR / "workspace.html"
+    if not p.exists():
+        return HTMLResponse("<h1>Workspace page missing</h1>", status_code=404)
+    return HTMLResponse(p.read_text(encoding="utf-8"), headers={"Cache-Control": "no-store"})
+
+
+@app.get("/dev", response_class=HTMLResponse)
+def studio_port_dev_dashboard() -> HTMLResponse:
+    return dev_dashboard_index()
+
+
+@app.get("/api/training_status")
+async def studio_port_training_status(request: Request) -> Response:
+    return await dev_training_status(request)
+
+
+@app.post("/api/internal/training_status")
+async def studio_port_internal_training_status(request: Request) -> JSONResponse:
+    return await dev_internal_training_status(request)
+
+
 @app.get("/eval", response_class=HTMLResponse)
 def dev_blind_eval_page() -> HTMLResponse:
     p = STATIC_DIR / "blind_eval.html"

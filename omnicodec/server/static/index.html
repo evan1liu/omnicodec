@@ -6,8 +6,15 @@
 <meta name="color-scheme" content="dark">
 <title>.omni Studio</title>
 <link rel="stylesheet" href="/static/studio.css">
+<style>
+body.embed .top{border-bottom:0;background:transparent;backdrop-filter:none;-webkit-backdrop-filter:none}
+body.embed .top .mark,body.embed #evalLink{display:none!important}
+body.embed .top-in{justify-content:flex-end;height:40px;padding-top:6px}
+body.embed .top:has(#newBtn.hidden){display:none!important}
+</style>
 </head>
 <body>
+<script>if(location.search.includes('embed=1'))document.body.classList.add('embed');</script>
 <header class="top">
   <div class="top-in">
     <a class="mark" href="/" id="home" aria-label=".omni Studio home"><i></i>.omni<span>Studio</span></a>

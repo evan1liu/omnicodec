@@ -48,9 +48,16 @@
   th{color:var(--mut);font-weight:500} .ok{color:var(--ok);font-weight:600} .warn{color:var(--warn);font-weight:600}
   .again{background:var(--acc);color:#fff;border:0;border-radius:11px;padding:11px 18px;font:inherit;font-weight:600;cursor:pointer}
   .hidden,#aSingle,#vSingle{display:none!important}
+  body.embed #studioBack{display:none!important}
+  body.embed .wrap{padding-top:10px;padding-bottom:12px}
+  body.embed .card{padding:16px}
+  body.embed .vis,body.embed .vis img{max-height:min(360px,46vh)}
+  body.embed .vbox{max-height:min(360px,46vh)}
+  body.embed .zrow{margin-bottom:10px}
 </style>
 </head>
 <body>
+<script>if(location.search.includes('embed=1'))document.body.classList.add('embed');</script>
 <div class="wrap">
   <div class="top">
     <a class="sbtn" href="/" id="studioBack">&larr; .omni Studio</a>
