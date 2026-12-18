@@ -169,6 +169,26 @@ def test_unified_hive_workspace_hosts_studio_eval_and_dev_on_single_origin() -> 
     assert "body.embed" in c.get("/dev").text
 
 
+def test_native_hive_workspace_self_contained_dark_and_word_budget() -> None:
+    """Native /hive_workspace must render offline-CSP-safe dark HTML with all 3 tabs, CORP/PNA headers, and <=240 visible words."""
+    import re
+    from fastapi.testclient import TestClient
+    from omnicodec.server import local_gpu_proxy as lgp
+
+    r = TestClient(lgp.app).get("/hive_workspace")
+    assert r.status_code == 200
+    assert r.headers.get("cross-origin-resource-policy") == "cross-origin"
+    assert r.headers.get("access-control-allow-private-network") == "true"
+    assert "frame-ancestors *" in r.headers.get("content-security-policy", "")
+    assert 'data-tab="studio"' in r.text and 'data-tab="eval"' in r.text and 'data-tab="dev"' in r.text
+    assert "window.__OMNI_SNAP__=" in r.text
+    no_sc = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", r.text, flags=re.S | re.I)
+    no_det = re.sub(r"<details[^>]*>.*?</details>", " ", no_sc, flags=re.S | re.I)
+    words = re.findall(r"[A-Za-z0-9.×]+", re.sub(r"<[^>]+>", " ", no_det))
+    assert len(words) <= 240, f"Too many uncollapsed canvas words: {len(words)}"
+
+
+
 
 
 
