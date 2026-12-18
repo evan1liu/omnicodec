@@ -66,7 +66,7 @@ CACHE = REPO / "x_demo_videos/_cache"                      # real .omni + decode
 FACTS = dict(
     img="OmniImage-V5.4", pulse_m="17.7M", img_ms="15–25 ms", topiq="−5.14%", jpeg="15×–25×",
     aud="OmniAudio-V7", dac_mono="15.7 kbps", dac_stereo="31.4 kbps", aud_kbps="6–11 kbps",
-    opus="8×–13×", wav="130×–160×", pq="+0.081", pq_wins="4 / 4", aud_speed="36×",
+    opus="8×–13×", pq="+0.081", pq_wins="4 / 4", aud_speed="36×",
     vid="OmniVideo-V5.2", dcvc_m="120.5M", chunk=8, h264="4×–13×", lock_m="2.8M",
     shimmer="−35% to −86%", drift="0.0 dB",
 )
@@ -270,10 +270,16 @@ NARRATION = {
                      "omni file."),
     },
     6: {
-        "four": ("Now, reason out the numbers. Four steps, each multiplying the last: drop invisible noise, use learned patterns, spend bits where eyes and ears focus, and predict everything."),
+        "four": ("Now, reason out the numbers. Every row starts from the lossy format you already use: JPEG "
+                 "photos, Opus audio, H two sixty four video. Each column is something those classic codecs still "
+                 "waste, and each step multiplies the last: invisible detail, fixed math instead of learned "
+                 "patterns, bits spent where nobody looks, and weak prediction."),
         "photos_math": ("Photos, versus JPEG: each step roughly halves the file. Two times two times two times two "
                         "is sixteen. Big photos repeat even more, so: fifteen to twenty five times."),
-        "audio_math": ("Music, versus WAV: dropping the inaudible gives two. Learned sound patterns, twenty two. Mid side and adaptive depth, two. Prediction, one and a half. About one thirty: a hundred thirty to a hundred sixty times smaller than WAV, eight to thirteen times smaller than Opus."),
+        "audio_math": ("Music, versus Opus, which already drops most of what you can't hear: invisible detail, one "
+                       "and a half. Learned sound patterns, two. Mid side and adaptive depth, two. Prediction, one "
+                       "and a half. One and a half times two times two times one and a half is nine: eight to "
+                       "thirteen times smaller than Opus."),
         "video_math": ("Video, versus H two sixty four, which already uses motion: each step is smaller, about one "
                        "and a half. Four of those make about five. Steady scenes give more, chaotic ones less: four "
                        "to thirteen times."),
@@ -1145,7 +1151,7 @@ class Chapter5(Chapter):
         self.go(m.Transform(trace, curve(0)), sec=.9)
 
         self.cue("dac_result", "Sound   ·   measured")
-        cols = ((FACTS["aud_kbps"], "stereo music", ()), (FACTS["opus"], "smaller than Opus", (f"{FACTS['wav']} vs WAV",)),
+        cols = ((FACTS["aud_kbps"], "stereo music", ()), (FACTS["opus"], "smaller than Opus", ()),
                 (FACTS["pq"], "Audiobox quality", (f"{FACTS['pq_wins']} unseen stereo songs",
                                                   "judge never used in training")))
         for i, (big, sub, notes) in enumerate(cols):
@@ -1231,24 +1237,25 @@ class Chapter6(Chapter):
 
     def construct(self):
         self.cue("four", "Four multipliers")
-        heads = (("drop invisible\nnoise", MUTED), ("learned neural\npatterns", SKY),
+        heads = (("skip invisible\ndetail", MUTED), ("learned neural\npatterns", SKY),
                  ("human focus +\nadaptive depth", VIOLET), ("Shannon\nprediction", AMBER))
         for k, ((text, c), x) in enumerate(zip(heads, COLS)):
             self.at(.22 + .17 * k)
             self.show(mono(f"{k + 1}", x, 2.0, 20, c), mono(text, x, 1.5, 16, IVORY, 1.6),
                       line(x - .7, 1.08, x + .7, 1.08, c, 4), sec=.5)
-        self.show(mono("each step multiplies\nthe one before", RES_X, 1.5, 16, MUTED, 3.6))
+        self.show(mono("what JPEG · Opus · H.264\nstill waste", RES_X, 1.5, 16, MUTED, 3.6))
         self.cue("photos_math")
         self.row(.35, "Photos", "vs JPEG", ("×2", "×2", "×2", "×2"), "= 16×",
                  (f"→  {FACTS['jpeg']} smaller than JPEG",), SKY)
         self.cue("audio_math")
-        self.row(-.85, "Music", "vs WAV", ("×2", "×22", "×2", "×1.5"), "≈ 130×",
-                 (f"→  {FACTS['wav']} smaller than WAV", f"{FACTS['opus']} smaller than Opus"), AMBER)
+        self.row(-.85, "Music", "vs Opus", ("×1.5", "×2", "×2", "×1.5"), "= 9×",
+                 (f"→  {FACTS['opus']} smaller than Opus",), AMBER)
         self.cue("video_math")
         self.row(-2.05, "Video", "vs H.264", ("×1.5", "×1.5", "×1.5", "×1.5"), "≈ 5×",
                  (f"→  {FACTS['h264']} smaller than H.264",), VIOLET)
         self.at(.85)
-        self.show(mono("Rounded back-of-envelope intuition, not a measurement", 0, -3.1, 17, MUTED))
+        self.show(mono("Every row starts from the everyday lossy format  ·  rounded intuition, not a measurement",
+                       0, -3.1, 17, MUTED))
 
         self.cue("honest", "Measured, not guessed")
         rows = (("Photos", f"{FACTS['topiq']} bits at equal quality", "TOPIQ-FR-PIPAL  ·  held-out photos", SKY),

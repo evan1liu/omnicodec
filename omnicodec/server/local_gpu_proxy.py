@@ -53,6 +53,15 @@ SESSION_NAME = "omni-studio"
 app = FastAPI(title="OmniCodec Local Dev GPU Controller")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
+
+@app.middleware("http")
+async def _allow_hive_workspace_embed(request: Request, call_next):
+    resp = await call_next(request)
+    resp.headers["Cross-Origin-Resource-Policy"] = "cross-origin"
+    resp.headers["Access-Control-Allow-Private-Network"] = "true"
+    resp.headers["Content-Security-Policy"] = "frame-ancestors *"
+    return resp
+
 _STATE_LOCK = threading.Lock()
 _USER_STOPPED = False
 _CONSEC_CONN_FAILS = 0
@@ -1006,9 +1015,12 @@ EVAL_SUITES_DIR = REPO_ROOT / "eval_blind_suites"
 @app.get("/workspace", response_class=HTMLResponse)
 def unified_hive_workspace_page() -> HTMLResponse:
     p = STATIC_DIR / "workspace.html"
-    if not p.exists():
-        return HTMLResponse("<h1>Workspace page missing</h1>", status_code=404)
-    return HTMLResponse(p.read_text(encoding="utf-8"), headers={"Cache-Control": "no-store"})
+    return HTMLResponse(p.read_text(encoding="utf-8") if p.exists() else "<h1>Missing</h1>", status_code=200 if p.exists() else 404, headers={"Cache-Control": "no-store"})
+
+@app.get("/hive_workspace", response_class=HTMLResponse)
+def native_hive_workspace_page() -> HTMLResponse:
+    from omnicodec.server.hive_workspace import render_hive_workspace_html
+    return HTMLResponse(render_hive_workspace_html(), headers={"Cache-Control": "no-store"})
 
 
 @app.get("/dev", response_class=HTMLResponse)
