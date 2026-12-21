@@ -29,6 +29,7 @@ from omnicodec.codecs.hdr_metadata import (
     needs_hevc_nal_injection,
     needs_qt_mov_container,
     probe_video_color_info,
+    sanitize_ffmpeg_color_tags,
     unpack_video_hdr_payload,
 )
 from omnicodec.codecs.image_photo import (
@@ -565,9 +566,7 @@ def _build_ffmpeg_video_out_args(
 ) -> list[str]:
     """Build exact color-space/range/HDR-preserving ffmpeg output flags (symmetric with _read_video_frames_fast)."""
     is_hdr = bool(cm.get("is_hdr"))
-    cs = str(cm.get("color_space") or ("bt2020nc" if is_hdr else "bt709"))
-    cp = str(cm.get("color_primaries") or ("bt2020" if is_hdr else "bt709"))
-    ct = str(cm.get("color_transfer") or ("arib-std-b67" if is_hdr else "bt709"))
+    cs, cp, ct = sanitize_ffmpeg_color_tags(cm)
     sw_rng = ffmpeg_swscale_range(str(cm.get("color_range") or "tv"))
     mux_rng = ffmpeg_mux_range(str(cm.get("color_range") or "tv"))
     mat = ffmpeg_swscale_matrix(cs)
@@ -625,10 +624,11 @@ def _encode_av1_stream(
         "yuv420p10le" if is_hdr else "yuv420p",
     ]
     if is_hdr and color_meta:
+        cs_h, cp_h, ct_h = sanitize_ffmpeg_color_tags(color_meta)
         cmd += [
-            "-colorspace", str(color_meta.get("color_space", "bt2020nc")),
-            "-color_primaries", str(color_meta.get("color_primaries", "bt2020")),
-            "-color_trc", str(color_meta.get("color_transfer", "arib-std-b67")),
+            "-colorspace", cs_h,
+            "-color_primaries", cp_h,
+            "-color_trc", ct_h,
         ]
     cmd += [
         "-f",
@@ -714,14 +714,6 @@ def encode_video_file(
     return container, decision
 
 
-def _sharpen_upscale(frame_rgb: np.ndarray, target_w: int, target_h: int) -> np.ndarray:
-    """Fast edge-aware upscale + mild unsharp mask for real-time video decoding."""
-    up = cv2.resize(frame_rgb, (target_w, target_h), interpolation=cv2.INTER_CUBIC)
-    blur = cv2.GaussianBlur(up, (0, 0), 1.2)
-    sharp = cv2.addWeighted(up, 1.35, blur, -0.35, 0)
-    return sharp
-
-
 def decode_video_container(
     container: OmniContainer,
     output_mp4_path: str | Path,
@@ -791,12 +783,13 @@ def decode_video_container(
             has_audio_out = audio_fut is not None or audio_wav_seq is not None
             video_only_path = raw_h265_path if inject_nals else ((tmp / "video_only.mp4") if has_audio_out else out_path)
             direct_pix = ("p010le" if (is_hdr and "hevc_nvenc" in enc_list) else ("nv12" if (not is_hdr and "h264_nvenc" in enc_list) else None)) if (dev.type == "cuda" and ew % 2 == 0 and eh % 2 == 0) else None
+            cs_in, cp_in, ct_in = sanitize_ffmpeg_color_tags(cm)
             in_color_flags = (
                 [
                     "-color_range", ffmpeg_mux_range(str(cm.get("color_range") or "tv")),
-                    "-colorspace", str(cm.get("color_space") or ("bt2020nc" if is_hdr else "bt709")),
-                    "-color_primaries", str(cm.get("color_primaries") or ("bt2020" if is_hdr else "bt709")),
-                    "-color_trc", str(cm.get("color_transfer") or ("arib-std-b67" if is_hdr else "bt709")),
+                    "-colorspace", cs_in,
+                    "-color_primaries", cp_in,
+                    "-color_trc", ct_in,
                 ]
                 if direct_pix
                 else []
@@ -952,13 +945,14 @@ def decode_video_container(
                 if audio_pool is not None:
                     audio_pool.shutdown(wait=True)
                 if audio_wav_path is not None:
-                    mux_cmd += ["-i", str(audio_wav_path), "-c:a", "aac", "-b:a", "320k", "-shortest"]
+                    mux_cmd += ["-i", str(audio_wav_path), "-c:a", "aac", "-b:a", "320k"]
+                cs_m, cp_m, ct_m = sanitize_ffmpeg_color_tags(cm)
                 mux_cmd += [
                     "-c:v", "copy", "-tag:v", "hvc1",
                     "-color_range", ffmpeg_mux_range(str(cm.get("color_range") or "tv")),
-                    "-colorspace", str(cm.get("color_space") or "bt2020nc"),
-                    "-color_primaries", str(cm.get("color_primaries") or "bt2020"),
-                    "-color_trc", str(cm.get("color_transfer") or "arib-std-b67"),
+                    "-colorspace", cs_m,
+                    "-color_primaries", cp_m,
+                    "-color_trc", ct_m,
                     *(["-f", "mov"] if use_mov else []),
                     "-movflags", "+faststart", str(out_path),
                 ]
@@ -977,7 +971,7 @@ def decode_video_container(
                             "-i", str(video_only_path),
                             "-i", str(audio_wav_path),
                             "-c:v", "copy", "-c:a", "aac", "-b:a", "320k",
-                            "-shortest", *(["-f", "mov"] if use_mov else []), "-movflags", "+faststart", str(out_path),
+                            *(["-f", "mov"] if use_mov else []), "-movflags", "+faststart", str(out_path),
                         ],
                         check=True,
                     )
@@ -998,87 +992,34 @@ def decode_video_container(
             audio_wav_path = tmp / "audio.wav"
             save_audio_file(audio_wav_path, wav, sr)
 
-        raw_video_path = tmp / "reconstructed.mp4"
-
-        enc_sz = extra.get("encoded_size")
-        native_direct_general = (
-            route == OmniRoute.VIDEO_GENERAL
-            and not neural_upscale_frames
-            and (
-                not enc_sz
-                or (int(enc_sz[0]) == header.width and int(enc_sz[1]) == header.height)
-            )
-        )
-        if route == OmniRoute.VIDEO_SCREEN or native_direct_general:
-            # Direct single-pass AV1 -> MP4 mux (preserves 10-bit Apple HLG/PQ HDR when present, 8x faster decode!)
-            cmd = [
-                "ffmpeg",
-                "-y",
-                "-v",
-                "error",
-                "-i",
-                str(ivf_path),
-            ]
-            if audio_wav_path:
-                cmd += ["-i", str(audio_wav_path), "-c:a", "aac", "-b:a", "320k"]
-            cm = extra.get("color_meta") or {}
-            hdr_payload = unpack_video_hdr_payload(container.get_chunk(ChunkType.VIDEO_HDR_METADATA))
-            if cm.get("is_hdr"):
-                cmd += [
-                    "-c:v", "libx265", "-tag:v", "hvc1", "-preset", "veryfast", "-crf", "16",
-                    "-x265-params", "log-level=error", "-pix_fmt", "yuv420p10le",
-                    "-color_range", ffmpeg_mux_range(str(cm.get("color_range") or "tv")),
-                    "-colorspace", str(cm.get("color_space", "bt2020nc")),
-                    "-color_primaries", str(cm.get("color_primaries", "bt2020")),
-                    "-color_trc", str(cm.get("color_transfer", "arib-std-b67")),
-                    "-movflags", "+faststart", str(out_path),
-                ]
-            else:
-                cmd += [
-                    "-c:v", "libx264", "-crf", "16", "-pix_fmt", "yuv420p",
-                    "-color_range", ffmpeg_mux_range(str(cm.get("color_range") or "tv")),
-                    "-colorspace", str(cm.get("color_space", "bt709")),
-                    "-color_primaries", str(cm.get("color_primaries", "bt709")),
-                    "-color_trc", str(cm.get("color_transfer", "bt709")),
-                    "-movflags", "+faststart", str(out_path),
-                ]
-            subprocess.run(cmd, check=True)
-            apply_mp4_hdr_boxes(out_path, hdr_payload)
-            return out_path
-
-        # Decode frames and reconstruct (Talking Head or General) via zero-generation-loss raw RGB pipe!
-        cap = cv2.VideoCapture(str(ivf_path))
-        cmd = [
-            "ffmpeg", "-y", "-v", "error",
-            "-f", "rawvideo", "-pix_fmt", "rgb24",
-            "-s", f"{header.width}x{header.height}", "-r", f"{fps:.6f}",
-            "-i", "pipe:0",
-        ]
+        cm = extra.get("color_meta") or {}
+        hdr_payload = unpack_video_hdr_payload(container.get_chunk(ChunkType.VIDEO_HDR_METADATA))
+        cmd = ["ffmpeg", "-y", "-v", "error", "-i", str(ivf_path)]
         if audio_wav_path:
-            cmd += ["-i", str(audio_wav_path), "-c:a", "aac", "-b:a", "320k", "-shortest"]
-        cmd += [
-            "-vf", "scale=in_range=full:out_range=tv:out_color_matrix=bt709:flags=accurate_rnd+full_chroma_int,format=yuv420p",
-            "-c:v", "libx264", "-crf", "16", "-pix_fmt", "yuv420p", "-color_range", "tv",
-            "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
-            "-movflags", "+faststart", str(out_path),
-        ]
-        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
-        assert proc.stdin is not None
-
-        while True:
-            ok, bgr = cap.read()
-            if not ok or bgr is None:
-                break
-            rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-            out_rgb = _sharpen_upscale(rgb, header.width, header.height)
-            proc.stdin.write(np.ascontiguousarray(out_rgb).tobytes())
-
-        cap.release()
-        proc.stdin.close()
-        if proc.wait() != 0:
-            raise RuntimeError("ffmpeg video muxing failed during video decode")
-
-    return out_path
+            cmd += ["-i", str(audio_wav_path), "-c:a", "aac", "-b:a", "320k"]
+        cs_f, cp_f, ct_f = sanitize_ffmpeg_color_tags(cm)
+        if cm.get("is_hdr"):
+            cmd += [
+                "-c:v", "libx265", "-tag:v", "hvc1", "-preset", "veryfast", "-crf", "16",
+                "-x265-params", "log-level=error", "-pix_fmt", "yuv420p10le",
+                "-color_range", ffmpeg_mux_range(str(cm.get("color_range") or "tv")),
+                "-colorspace", cs_f,
+                "-color_primaries", cp_f,
+                "-color_trc", ct_f,
+                "-movflags", "+faststart", str(out_path),
+            ]
+        else:
+            cmd += [
+                "-c:v", "libx264", "-crf", "16", "-pix_fmt", "yuv420p",
+                "-color_range", ffmpeg_mux_range(str(cm.get("color_range") or "tv")),
+                "-colorspace", cs_f,
+                "-color_primaries", cp_f,
+                "-color_trc", ct_f,
+                "-movflags", "+faststart", str(out_path),
+            ]
+        subprocess.run(cmd, check=True)
+        apply_mp4_hdr_boxes(out_path, hdr_payload)
+        return out_path
 
 
 # ---------------------------------------------------------------------------

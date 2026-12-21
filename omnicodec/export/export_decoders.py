@@ -35,11 +35,6 @@ from omnicodec.neural.audio_moss_v4 import (
     OmniAudioPredictorV4,
     find_audio_v4_predictor_checkpoint,
 )
-from omnicodec.neural.audio_qwen3_omni import CHUNK_DRIFT_DIM, FILE_CODE_DIM, FILM_CODE_DIM, MOSS_OUT_DIM, NUM_DEPTH_LEVELS, AudioDecoderWeightAdapter
-from omnicodec.neural.audio_v5_codec import OmniAudioV5Module, find_audio_v5_checkpoint
-from omnicodec.neural.audio_v5_predictor import FastVariableDepthPredictor
-from omnicodec.neural.audio_v6_codec import find_audio_v6_checkpoint
-from omnicodec.neural.audio_v6_mdct import OmniAudioV6Net
 from omnicodec.neural.audio_v7_codec import find_audio_v7_checkpoints
 from omnicodec.neural.audio_v7_flow import OmniStereoFlowV7
 from omnicodec.neural.image_dcvc_uf import (
@@ -48,7 +43,6 @@ from omnicodec.neural.image_dcvc_uf import (
     find_dcvc_intra_base_checkpoint,
     find_omni_image_v4_checkpoint,
 )
-from omnicodec.neural.image_v5_refiner import OmniImageRefinerV5, find_image_v5_refiner_checkpoint
 from omnicodec.neural.video_dcvc_uf import (
     HT_CH_D,
     HT_CH_Y,
@@ -124,43 +118,6 @@ class OmniAudioV4PredictorWrapper(nn.Module):
         return self.predictor.forward_depth_logits(h_t, audio_codes)
 
 
-class OmniAudioV5DecoderAdapterWrapper(nn.Module):
-    """Pure System-1 OmniAudio-V5 Single-Pass Rank-128 Weight-Space Adapter (ZERO Qwen3-Omni S2!)."""
-
-    def __init__(self, adapter: AudioDecoderWeightAdapter) -> None:
-        super().__init__()
-        self.adapter = adapter
-
-    def forward(self, z: torch.Tensor, file_code: torch.Tensor, film_code: torch.Tensor, chunk_drift: torch.Tensor, depth_probs: torch.Tensor) -> torch.Tensor:
-        return self.adapter(z, file_code, film_code, chunk_drift, depth_probs)
-
-
-class OmniAudioV5TemporalWrapper(nn.Module):
-    """Pure System-1 OmniAudio-V5 Fast Variable-Depth Temporal Context Backbone (ZERO Qwen3-Omni S2!)."""
-
-    def __init__(self, predictor: FastVariableDepthPredictor) -> None:
-        super().__init__()
-        self.predictor = predictor
-
-    def forward(self, audio_codes: torch.Tensor, depth_idx: torch.Tensor, file_code: torch.Tensor) -> torch.Tensor:
-        return self.predictor.forward_temporal(audio_codes, depth_idx, file_code)
-
-
-class OmniAudioV6MDCTRestorerWrapper(nn.Module):
-    """Pure System-1 OmniAudio-V6 48 kHz Stereo Residual MDCT Decoder (~1.9 MB 8-bit, ZERO Qwen3-Omni S2!)."""
-
-    def __init__(self, net: OmniAudioV6Net) -> None:
-        super().__init__()
-        self.dec_stem, self.dec_b1, self.dec_d1, self.dec_b2 = net.dec_stem, net.dec_b1, net.dec_d1, net.dec_b2
-        self.dec_u1, self.dec_b3, self.dec_out = net.dec_u1, net.dec_b3, net.dec_out
-
-    def forward(self, dec_in_6ch: torch.Tensor) -> torch.Tensor:
-        import torch.nn.functional as _F
-        h1 = self.dec_b1(_F.gelu(self.dec_stem(dec_in_6ch)))
-        h2 = self.dec_b2(_F.gelu(self.dec_d1(h1)))
-        return self.dec_out(self.dec_b3(h1 + _F.gelu(self.dec_u1(h2))))
-
-
 class OmniVideoDCVCUFDecoderWrapper(nn.Module):
     def __init__(self, video_model: OmniVideoDCVCUF) -> None:
         super().__init__()
@@ -173,17 +130,6 @@ class OmniVideoDCVCUFDecoderWrapper(nn.Module):
         feature = self.decoder(y_hat, ctx, q_dec)
         rgb_list = [ycbcr_to_rgb(xf + 0.5, clamp=True) for xf in self.recon_head(feature)]
         return torch.stack(rgb_list, dim=1), feature
-
-
-class OmniImageV5RefinerWrapper(nn.Module):
-    """Pure System-1 ~4 ms 1080p Band-Separated Human-JND Image Post-Enhancer (Zero VLM!)."""
-
-    def __init__(self, refiner: OmniImageRefinerV5) -> None:
-        super().__init__()
-        self.refiner = refiner
-
-    def forward(self, rgb01: torch.Tensor, qp_norm: torch.Tensor) -> torch.Tensor:
-        return self.refiner(rgb01, qp_norm=qp_norm)
 
 
 class OmniAudioV7FlowVelocityWrapper(nn.Module):
@@ -656,21 +602,6 @@ def _build_jobs(modalities: tuple[str, ...], lightweight: bool) -> list[dict[str
                                "mu_8": {0: "batch", 2: "h8", 3: "w8"}, "sigma_8": {0: "batch", 2: "h8", 3: "w8"}},
                  peak_value=20.0, checkpoint_path=v4_ckpt, extra_meta={"architecture": "Sparse8xDetailResidual.prior_net"}),
         ])
-        v5_ref_p = None if lightweight else find_image_v5_refiner_checkpoint()
-        if lightweight or v5_ref_p is not None:
-            if v5_ref_p is not None:
-                ck = torch.load(v5_ref_p, map_location="cpu", weights_only=False)
-                img_ref = OmniImageRefinerV5(**ck.get("cfg", {"base_ch": 64})).eval()
-                img_ref.load_state_dict(ck["state_dict"])
-            else:
-                img_ref = OmniImageRefinerV5(base_ch=16).eval()
-            jobs.append(dict(
-                name="image_v5_refiner", modality="image", model=OmniImageV5RefinerWrapper(img_ref),
-                inputs=(torch.rand(1, 3, 64, 64), torch.tensor([0.0], dtype=torch.float32)),
-                input_names=["rgb01", "qp_norm"], output_names=["rgb01_enh"],
-                dynamic_axes={"rgb01": {0: "batch", 2: "h", 3: "w"}, "qp_norm": {0: "batch"}, "rgb01_enh": {0: "batch", 2: "h", 3: "w"}},
-                peak_value=1.0, checkpoint_path=v5_ref_p, extra_meta={"architecture": "OmniImageV5-PerceptualRefiner"},
-            ))
 
     if "audio" in modalities:
         ckpt = None if lightweight else find_audio_v4_predictor_checkpoint()
@@ -697,54 +628,6 @@ def _build_jobs(modalities: tuple[str, ...], lightweight: bool) -> list[dict[str
             peak_value=10.0, checkpoint_path=ckpt,
             extra_meta={"architecture": "OmniAudioPredictorV4-MOSSv2", "sample_rate": AUDIO_V4_SAMPLE_RATE, "n_codebooks": pred.n_q},
         ))
-        v5_ckpt = None if lightweight else find_audio_v5_checkpoint()
-        if lightweight or v5_ckpt is not None:
-            v5_mod = OmniAudioV5Module.from_checkpoint(v5_ckpt, device="cpu") if v5_ckpt is not None else OmniAudioV5Module().eval()
-            torch.manual_seed(205)
-            z_ex = torch.randn(1, MOSS_OUT_DIM, 16)
-            fc_ex, fl_ex, dr_ex = torch.randn(1, FILE_CODE_DIM), torch.randn(1, FILM_CODE_DIM), torch.randn(1, 1, CHUNK_DRIFT_DIM)
-            dp_ex = torch.zeros(1, 16, NUM_DEPTH_LEVELS)
-            dp_ex[:, :, 3] = 1.0
-            c5_ex = torch.randint(0, v5_mod.entropy_predictor.vocab_size, (1, v5_mod.entropy_predictor.max_nq, 16), dtype=torch.long)
-            d5_ex = torch.full((1, 16), 3, dtype=torch.long)
-            jobs.extend([
-                dict(
-                    name="audio_v5_decoder_adapter", modality="audio", model=OmniAudioV5DecoderAdapterWrapper(v5_mod.decoder_adapter),
-                    inputs=(z_ex, fc_ex, fl_ex, dr_ex, dp_ex),
-                    input_names=["z_moss", "file_code", "film_code", "chunk_drift", "depth_probs"], output_names=["z_adapted"],
-                    dynamic_axes={"z_moss": {0: "batch", 2: "frames"}, "file_code": {0: "batch"}, "film_code": {0: "batch"},
-                                  "chunk_drift": {0: "batch", 1: "chunks"}, "depth_probs": {0: "batch", 1: "frames"}, "z_adapted": {0: "batch", 2: "frames"}},
-                    peak_value=6.0, checkpoint_path=v5_ckpt,
-                    extra_meta={"architecture": "OmniAudioV5-Rank128WeightAdapter", "sample_rate": AUDIO_V4_SAMPLE_RATE},
-                ),
-                dict(
-                    name="audio_v5_temporal_predictor", modality="audio", model=OmniAudioV5TemporalWrapper(v5_mod.entropy_predictor),
-                    inputs=(c5_ex, d5_ex, fc_ex), input_names=["audio_codes", "depth_idx", "file_code"], output_names=["temporal_ctx"],
-                    dynamic_axes={"audio_codes": {0: "batch", 2: "frames"}, "depth_idx": {0: "batch", 1: "frames"},
-                                  "file_code": {0: "batch"}, "temporal_ctx": {0: "batch", 1: "frames"}},
-                    peak_value=10.0, checkpoint_path=v5_ckpt,
-                    extra_meta={"architecture": "OmniAudioV5-FastVariableDepthPredictor", "sample_rate": AUDIO_V4_SAMPLE_RATE},
-                ),
-            ])
-        v6_ckpt = None if lightweight else find_audio_v6_checkpoint()
-        if lightweight or v6_ckpt is not None:
-            v6_net = None
-            if v6_ckpt is not None:
-                try:
-                    v6_net = OmniAudioV6Net.from_checkpoint(v6_ckpt, device="cpu")
-                except RuntimeError as exc:
-                    warnings.warn(f"Skipping incompatible legacy Audio V6 checkpoint {v6_ckpt.name}: {exc}")
-            else:
-                v6_net = OmniAudioV6Net(base_ch=32 if lightweight else 128).eval()
-            if v6_net is not None:
-                torch.manual_seed(206)
-                jobs.append(dict(
-                    name="audio_v6_mdct_restorer", modality="audio", model=OmniAudioV6MDCTRestorerWrapper(v6_net),
-                    inputs=(torch.randn(1, 6, 512, 16),), input_names=["mdct_in_6ch"], output_names=["mdct_residual_4ch"],
-                    dynamic_axes={"mdct_in_6ch": {0: "batch", 3: "frames"}, "mdct_residual_4ch": {0: "batch", 3: "frames"}},
-                    peak_value=6.0, checkpoint_path=v6_ckpt,
-                    extra_meta={"architecture": "OmniAudioV6-ResidualMDCT-48kStereo", "sample_rate": AUDIO_V4_SAMPLE_RATE},
-                ))
         _, v7_flow_ckpt = (None, None) if lightweight else find_audio_v7_checkpoints()
         if lightweight or v7_flow_ckpt is not None:
             if v7_flow_ckpt is not None:
@@ -779,7 +662,7 @@ def _build_jobs(modalities: tuple[str, ...], lightweight: bool) -> list[dict[str
             peak_value=1.0, checkpoint_path=ckpt,
             extra_meta={"architecture": f"OmniVideoDCVCUF-{vid_struct}", "model_structure": vid_struct.lower(), "params_m": vid_params_m, "frame_delay": 8},
         ))
-        v5_ref_p = None if lightweight else next((r / "omni_video_v5_refiner.pt" for r in (Path("models"), Path(__file__).resolve().parents[2] / "models") if (r / "omni_video_v5_refiner.pt").exists()), None)
+        v5_ref_p = None if lightweight else next((r / fn for fn in ("omni_video_v5_refiner.pt", "omni_video_v5_refiner_s2.pt") for r in (Path("models"), Path(__file__).resolve().parents[2] / "models") if (r / fn).exists()), None)
         if lightweight or v5_ref_p is not None:
             if v5_ref_p is not None:
                 ck = torch.load(v5_ref_p, map_location="cpu", weights_only=False)

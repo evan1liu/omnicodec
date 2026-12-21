@@ -1408,14 +1408,21 @@ class OmniVideoDCVCUF(nn.Module):
     @classmethod
     def load_checkpoint(cls, path: str | Path, device: str | torch.device = "cpu") -> "OmniVideoDCVCUF":
         ck = torch.load(str(path), map_location="cpu", weights_only=False)
-        if isinstance(ck, dict) and "config" in ck and "state_dict" in ck:
-            m = cls(**ck["config"])
-            m.load_state_dict({k: v.float() for k, v in ck["state_dict"].items()}, strict=True)
+        sd = ck.get("state_dict", ck.get("net", ck)) if isinstance(ck, dict) else ck
+        clean = {k.removeprefix("module."): v.float() for k, v in sd.items() if isinstance(v, torch.Tensor)}
+        if isinstance(ck, dict) and "config" in ck:
+            cfg = ck["config"]
+        elif isinstance(ck, dict) and "model_structure" in ck:
+            cfg = {"model_structure": str(ck["model_structure"])}
         else:
-            m = cls(model_structure="hts")
-            m.load_pretrained_microsoft(path)
-        m.bit_estimator_z.invalidate_cache()
-        m._cat_models_cache.clear()
+            is_htl = (
+                ("recon_head.conv.0.0.dc.0.weight" in clean)
+                or (clean.get("encoder.conv1.0.dc.0.weight") is not None and int(clean["encoder.conv1.0.dc.0.weight"].shape[0]) >= 512)
+            )
+            cfg = {"model_structure": "htl" if is_htl else "hts"}
+        m = cls(**cfg)
+        m.load_state_dict(clean, strict=True)
+        m.bit_estimator_z.invalidate_cache(); m._cat_models_cache.clear()
         return m.to(device).eval()
 
 

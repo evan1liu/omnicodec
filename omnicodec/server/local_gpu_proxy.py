@@ -1218,14 +1218,15 @@ def dev_dashboard_index() -> HTMLResponse:
     )
 
 
-@dev_app.get("/api/health")
-async def dev_health() -> JSONResponse:
-    return await health()
-
-
-@dev_app.get("/api/models_status")
-async def dev_models_status() -> dict[str, Any]:
-    return await models_status()
+dev_app.add_api_route("/api/health", health, methods=["GET"])
+dev_app.add_api_route("/api/models_status", models_status, methods=["GET"])
+dev_app.add_api_route("/api/dev/gpu/start", dev_gpu_start, methods=["POST"])
+dev_app.add_api_route("/api/dev/gpu/stop", dev_gpu_stop, methods=["POST"])
+dev_app.add_api_route("/api/eval/suites", dev_blind_eval_suites, methods=["GET"])
+dev_app.add_api_route("/api/eval/media/{rel_path:path}", dev_blind_eval_media, methods=["GET", "HEAD"])
+dev_app.add_api_route("/api/eval/submit", dev_blind_eval_submit, methods=["POST"])
+dev_app.add_api_route("/api/presets", proxy_get_presets, methods=["GET"])
+dev_app.add_api_route("/api/presets", proxy_save_presets, methods=["POST"])
 
 
 _COLAB_USAGE_CACHE: dict[str, Any] = {"ts": 0.0, "data": {}}
@@ -1299,39 +1300,14 @@ async def dev_internal_training_status(request: Request) -> JSONResponse:
     return JSONResponse({"ok": True})
 
 
-@dev_app.post("/api/dev/gpu/start")
-def dev_port_gpu_start() -> JSONResponse:
-    return dev_gpu_start()
-
-
-@dev_app.post("/api/dev/gpu/stop")
-def dev_port_gpu_stop() -> JSONResponse:
-    return dev_gpu_stop()
-
-
 @dev_app.get("/eval")
 def dev_redirect_eval_to_studio() -> Response:
     return Response(status_code=302, headers={"Location": "http://127.0.0.1:8000/eval", "Cache-Control": "no-store"})
 
 
-dev_app.add_api_route("/api/eval/suites", dev_blind_eval_suites, methods=["GET"])
-dev_app.add_api_route("/api/eval/media/{rel_path:path}", dev_blind_eval_media, methods=["GET", "HEAD"])
-dev_app.add_api_route("/api/eval/submit", dev_blind_eval_submit, methods=["POST"])
-
-
 @dev_app.get("/static/media_player.js")
 def dev_media_player_js() -> FileResponse:
     return FileResponse(STATIC_DIR / "media_player.js", media_type="application/javascript", headers={"Cache-Control": "no-store"})
-
-
-@dev_app.get("/api/presets")
-async def dev_get_presets() -> JSONResponse:
-    return await proxy_get_presets()
-
-
-@dev_app.post("/api/presets")
-async def dev_save_presets(request: Request) -> JSONResponse:
-    return await proxy_save_presets(request)
 
 
 def main() -> None:

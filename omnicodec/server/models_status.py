@@ -78,7 +78,6 @@ def build_models_status() -> dict[str, Any]:
     audio_data, audio_target = "SongEval & MusicEval human ratings + MUSDB18HQ, Jamendo, Speech & SFX", "116/116 forensic PASS · 6–12 kbps stereo (8×–16× smaller than M4A/Opus)"
     video_data, video_target = "15,000+ clips (phone, screen recordings, action) + 30fps ColorVideoVDP", "110/110 forensic PASS · 2.5×–5× smaller than H.265/AV1"
 
-    img_v5_ref = mdir / "omni_image_v5_refiner.pt"
     img_v5_p = mdir / "omni_image_v5_pulse" / "model.pt"
     img_v5_flag_p = mdir / "omni_image_v5_pulse" / "e2e_human.flag"
     img_v5_e2e = img_v5_flag_p.exists()
@@ -98,16 +97,6 @@ def build_models_status() -> dict[str, Any]:
             "current_size": f"{sz} MB bundle", "final_size": "~28 MB viewer", "training_data": image_data,
             "current_score": str(fmeta.get("score_summary") or ("0.08–0.35 bpp (beats Stock MIT on UNSEEN TOPIQ, JOD, LPIPS & 110 forensic criteria) · 15–25 ms decode" if is_v54 else "0.05–0.25 bpp (2.4–5.1 KB · -12.9% JOD, -2.0% TOPIQ vs Stock) · 15–25 ms decode")), "eventual_target": image_target,
             "updated_sec_ago": max(0, int(now - img_v5_p.stat().st_mtime)), "is_custom": True,
-        }
-    elif img_v5_ref.exists() or img_v5_p.exists():
-        p_use = img_v5_ref if img_v5_ref.exists() else img_v5_p
-        sz = round(p_use.stat().st_size / (1024 * 1024), 1)
-        img_active = {
-            "name": "OmniImage-V5 (Band-Separated PULSE-L)", "serving_now": "OmniImage-V5 · Frozen MIT PULSE-L + Band-Separated Human-JND Refiner",
-            "status_badge": _badge(("V5-IMG", "V4-IMG")), "active_summary": "Frozen bit-exact MIT PULSE-L + ~4 ms band-separated chroma & smooth-sky refiner (DeepGazeIII + ColorVideoVDP).",
-            "current_size": f"{sz} MB refiner", "final_size": "~28 MB viewer", "training_data": image_data,
-            "current_score": "0.09–0.19 bpp · 15–25 ms decode", "eventual_target": image_target,
-            "updated_sec_ago": max(0, int(now - p_use.stat().st_mtime)), "is_custom": True,
         }
     elif img_v4:
         m = img_v4["metrics"]
@@ -149,19 +138,19 @@ def build_models_status() -> dict[str, Any]:
             "current_score": "Stage A Done: 8.35 kbps M9S5", "eventual_target": audio_target, "updated_sec_ago": None, "is_custom": True,
         }
 
-    vid_v5_ref = _ckpt_meta(mdir / "omni_video_v5_refiner.pt", default_mb=12.0)
+    vid_v5_ref = _ckpt_meta(mdir / "omni_video_v5_refiner_s2.pt", default_mb=12.0) or _ckpt_meta(mdir / "omni_video_v5_refiner.pt", default_mb=12.0)
     vid_uf = _ckpt_meta(mdir / "omni_video_dcvc_uf.pt", default_mb=241.4)
     if vid_uf:
         m = vid_uf["metrics"]
-        vid_ver = str(m.get("version") or ("OmniVideo-V5.2" if vid_v5_ref else "OmniVideo-V5"))
-        ep_lbl = "Drift-Free Static-Lock V5.2 Active" if vid_v5_ref else f"Pass {m['epoch']}/{_total_passes(('V5-VID', 'V4-VID'), 72)}" if m.get("epoch") is not None else "Stock MS HT-L"
+        vid_ver = str(m.get("version") or m.get("model") or ("OmniVideo-V5.2" if vid_v5_ref else "OmniVideo-V5"))
+        ep_lbl = "2-Chunk Unfrozen E2E + Static-Lock Active" if "5.3" in vid_ver else ("Drift-Free Static-Lock V5.2 Active" if vid_v5_ref else "Stock MS HT-L")
         sp = ([f"Motion frames {m['val_bpp']:.4f} bpp"] if "val_bpp" in m else []) + ([f"PSNR {m['val_psnr_db']:.1f} dB"] if "val_psnr_db" in m else [])
         vid_active = {
             "name": f"{vid_ver} (DCVC-UF HT-L + Static-Lock)" if vid_v5_ref else f"{vid_ver} (DCVC-UF HT-L)",
             "serving_now": f"{vid_ver} · {ep_lbl}", "status_badge": _badge(("V5-VID", "V4-VID")),
-            "active_summary": "Microsoft CVPR 2026 DCVC-UF HT-L (120.54M) + Non-Recursive Motion-Gated Static-Region Lock Refiner.",
+            "active_summary": "Unfrozen 120.54M 2-chunk DCVC-UF HT-L (-21.4% to -31.3% unseen TOPIQ, -22.9% 30fps JOD) + Drift-Free Static-Lock Refiner.",
             "current_size": f"{vid_uf['size_mb']} MB", "final_size": "~120 MB viewer", "training_data": video_data,
-            "current_score": str(m.get("score_summary") or (" · ".join(sp) if sp else "4×–13× smaller than H.264 · 106–137 FPS")),
+            "current_score": str(m.get("score_summary") or (" · ".join(sp) if sp else "-31.3% unseen TOPIQ · -22.9% 30fps JOD · -11% to -28% smaller")),
             "eventual_target": video_target, "updated_sec_ago": vid_uf["updated_sec_ago"], "is_custom": True,
         }
     else:

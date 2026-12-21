@@ -51,3 +51,19 @@ def test_dcvc_uf_htl_rust_rans_bit_exact_roundtrip() -> None:
     assert len(dec_recon) == HT_FRAME_DELAY
     max_diff = max(float((a - b).abs().max()) for a, b in zip(enc_recon, dec_recon))
     assert max_diff < 1e-5, f"Rust rANS roundtrip drift: {max_diff}"
+
+
+def test_dcvc_uf_load_checkpoint_infers_htl_without_config(tmp_path) -> None:
+    model = OmniVideoDCVCUF("htl").eval()
+    ckpt = tmp_path / "omni_video_v53_like.pt"
+    torch.save({"model_structure": "htl", "state_dict": {k: v.half() for k, v in model.state_dict().items()}}, ckpt)
+    loaded = OmniVideoDCVCUF.load_checkpoint(ckpt, device="cpu")
+    assert loaded.model_structure == "htl"
+
+
+def test_sanitize_ffmpeg_color_tags_rejects_reserved() -> None:
+    from omnicodec.codecs.hdr_metadata import sanitize_ffmpeg_color_tags
+
+    assert sanitize_ffmpeg_color_tags({"color_space": "reserved", "color_primaries": "reserved", "color_transfer": "reserved", "is_hdr": False}) == ("bt709", "bt709", "bt709")
+    assert sanitize_ffmpeg_color_tags({"color_space": "unspecified", "color_primaries": "unknown", "color_transfer": "reserved", "is_hdr": True}) == ("bt2020nc", "bt2020", "arib-std-b67")
+    assert sanitize_ffmpeg_color_tags({"color_space": "bt2020nc", "color_primaries": "bt2020", "color_transfer": "smpte2084", "is_hdr": True}) == ("bt2020nc", "bt2020", "smpte2084")

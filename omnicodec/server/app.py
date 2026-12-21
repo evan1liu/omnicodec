@@ -68,17 +68,15 @@ def _prewarm_gpu_models() -> None:
 
     def _load() -> None:
         try:
-            from omnicodec.codecs.image_photo import _load_v4_codec
+            from omnicodec.codecs.image_photo import _load_v5_image_codec
 
-            _load_v4_codec(for_encode=True)
+            _load_v5_image_codec()
         except Exception:
             pass
         try:
-            from omnicodec.codecs.audio import _get_audio_v6_codec
+            from omnicodec.codecs.audio import _get_audio_v7_codec
 
-            a6 = _get_audio_v6_codec()
-            if a6 is not None:
-                a6._get_s2()
+            _get_audio_v7_codec()
         except Exception:
             pass
         try:
@@ -109,16 +107,11 @@ def _prewarm_gpu_models() -> None:
             mdir = Path(__file__).resolve().parents[2] / "models"
             mdir.mkdir(parents=True, exist_ok=True)
             watch_files = [
-                "omni_image_v4_dcvc.metrics.json",
-                "omni_image_v4_dcvc.pt",
-                "omni_audio_v6_mdct.metrics.json",
-                "omni_audio_v6_mdct.pt",
-                "omni_audio_v5_hyper.metrics.json",
-                "omni_audio_v5_hyper.pt",
-                "omni_audio_v4_predictor.metrics.json",
-                "omni_audio_v4_predictor.pt",
+                "omni_audio_v7_prior.pt",
+                "omni_audio_v7_flow.pt",
                 "omni_video_dcvc_uf.metrics.json",
                 "omni_video_dcvc_uf.pt",
+                "omni_video_v5_refiner_s2.pt",
             ]
             last_blobs: dict[str, str] = {}
             api = HfApi()
@@ -166,7 +159,7 @@ _TRAIN_PAUSE_LOCK = _threading.Lock()
 _GPU_INFER_LOCK = _threading.Lock()
 _TRAIN_PAUSE_COUNT = 0
 _PAUSED_TRAIN_PIDS: set[int] = set()
-_TRAIN_PATTERNS = ("train_image_v4_dcvc", "train_audio_v4_moss", "train_audio_v5_hyper", "train_audio_v6_mdct", "train_video_dcvc_uf")
+_TRAIN_PATTERNS = ("train_pulse_e2e_human", "train_audio_v7", "train_video_v53_gen", "train_video_v5_refiner", "train_video_dcvc_uf")
 
 
 def _find_training_pids() -> list[int]:

@@ -43,9 +43,8 @@ CACHE_JSON = CACHE / "results.json"
 AV_JSON = MEDIA / "work_v5" / "results.json"  # real cached Audio / Video encodes from the Studio API
 VERIFY_DIR = Path("/tmp/verify_x_demos")
 API = os.environ.get("OMNI_API", "http://127.0.0.1:8000")
-IMAGE_Q, AV_Q = 16, 32  # Studio presets: 16 = Maximum Compression (images), 32 = Balanced (audio / video)
-QUALITY: dict[str, int] = {"ui": 32, "city": 32}  # honest per-key overrides where q16 visibly softens on screen (small UI text,
-#   2560 px night aerial with little downscale headroom); the real size of that q32 encode is what the video shows
+IMAGE_Q, AV_Q = 16, 16  # Studio default: 16 = Maximum Compression across Image V5.4, Audio V7, Video V5.3
+QUALITY: dict[str, int] = {"ui": 32, "city": 32, "sintel": 32, "skate": 32, "fireworks": 32, "highway": 32, "mtn": 65, "waterfall": 65}  # honest per-key quality where lower q softens full-screen 1080p detail; exact real size shown on screen
 W, H, FPS, SR = 1920, 1080, 30, 48000
 SAFE = 100  # every text element sits >= 100 px from the frame edges
 UA = "OmniCodecDemoBot/1.0 (https://github.com/evan1liu/omnicodec)"
@@ -70,43 +69,36 @@ SOURCES: list[dict[str, Any]] = [
     dict(raw="neon_portrait_boston_cc0_3840.jpg", title="File:Glass Fractals (Unsplash).jpg", by="Alex Iby", lic="CC0", width=3840),
     dict(raw="kingfisher_full.jpg", title="File:Common kingfisher on a branch opening its wings.jpg", by="Alexis Lours", lic="CC BY 2.0"),
     dict(raw="kde_neon6.png", title="File:KDE neon 6 Breeze Desktop English.png", by="KDE", lic="GPL"),
-    dict(raw="julia_set.jpg", title="File:Julia set (highres 01).jpg", by="Solkoll", lic="Public domain"),
+    dict(raw="neon_streets_aerial_cc0_3840.jpg", title="File:Neon streets (Unsplash).jpg", by="JINDONG H", lic="CC0", width=3840),
     dict(raw="hk_night_street_cc0.jpg", title="File:Hong Kong night street.jpg", by="Wilfredo Rodríguez", lic="CC0"),
     dict(raw="siberian_cat_cc0_3840.jpg", title="File:Siberian portrait (Unsplash).jpg", by="Mona Magnussen", lic="CC0"),
     dict(raw="gal_burano_cc0.jpg", title="File:Burano, Venice, Italy (Unsplash).jpg", by="matthaeus", lic="CC0", width=2560),
     dict(raw="gal_skydiving_cc0.jpg", title="File:Skydiving (Unsplash).jpg", by="Jakob Owens", lic="CC0", width=2560),
     dict(raw="gal_macarons_cc0.jpg", title="File:Baher Khairy 2016-05-30 (Unsplash).jpg", by="Baher Khairy", lic="CC0", width=2560),
-    dict(raw="gal_jellyfish_cc0.jpg", title="File:Ripley's Aquarium of Canada, Toronto, Canada (Unsplash Krh85nEqOQc).jpg", by="Tim Gouw",
-         lic="CC0", width=2560),
+    dict(raw="gal_jellyfish_cc0.jpg", title="File:Ripley's Aquarium of Canada, Toronto, Canada (Unsplash Krh85nEqOQc).jpg", by="Tim Gouw", lic="CC0", width=2560),
     dict(raw="gal_beach_sunset_cc0.jpg", title="File:Sunset over beach (Unsplash).jpg", by="Charlie Hang", lic="CC0", width=2560),
     dict(raw="gal_desert_skies_cc0.jpg", title="File:Desert Skies (Unsplash).jpg", by="Jared Evans", lic="CC0", width=2560),
-    dict(raw="sintel_trailer_1080p_ccby3.mp4", url="https://download.blender.org/durian/trailer/sintel_trailer-1080p.mp4",
-         by="Blender Foundation", lic="CC BY 3.0"),
-    dict(raw="neon_streets_aerial_cc0_3840.jpg", title="File:Neon streets (Unsplash).jpg", by="JINDONG H", lic="CC0", width=3840),
-    dict(raw="intense_stares_cc0_full.jpg", title="File:Intense Stares (Unsplash).jpg", by="Yamon Figurs", lic="CC0"),
+    dict(raw="sintel_trailer_1080p_ccby3.mp4", url="https://download.blender.org/durian/trailer/sintel_trailer-1080p.mp4", by="Blender Foundation", lic="CC BY 3.0"),
+    dict(raw="falcon9_bluebird_pd.webm", title="File:Falcon 9 - BlueBird 8-10 Launch (1011935).webm", by="U.S. Space Force", lic="Public domain"),
     dict(raw="skate_hippy_flip_ccby3.webm", title="File:Hippy Flip on arms.webm", by="BoarderleinTV", lic="CC BY 3.0"),
+    dict(raw="zhongshan_fireworks_ccby4_1080.webm", title="File:Close-up fireworks during Lunar New Year celebration in Zhongshan, China, 2026.webm", by="JaydenChao", lic="CC BY 4.0"),
     *[dict(raw=f"mixkit_{i}.mp4", url=f"https://assets.mixkit.co/videos/{i}/{i}-1080.mp4", by="Mixkit", name=n, lic="Mixkit Free License")
-      for i, n in ((44385, "Sunny beach in a dynamic drone shot"), (1076, "Surfer riding the waves"), (44373, "Sunset in an aerial shot over the sea"),
-                   (4455, "Atop the city of Tokyo at night"))],
+      for i, n in ((4132, "Alpine peaks under drifting clouds"), (4067, "City highway light trails at dusk"), (2186, "Sunlit mossy forest waterfall"),
+                   (44385, "Sunny beach in a dynamic drone shot"), (1076, "Surfer riding the waves"), (44373, "Sunset in an aerial shot over the sea"), (4455, "Atop the city of Tokyo at night"))],
     *[dict(raw=f"music/mixkit_{i}.mp3", url=f"https://assets.mixkit.co/music/{i}/{i}.mp3", by="Mixkit", name=n, lic="Mixkit Free License")
-      for i, n in ((369, "Need for Speed"), (721, "New Bass 02"))],
-    dict(raw="music/buckley_legionnaire_ccby4.mp3", url="https://archive.org/download/sb_legionnaire2022/sb_legionnaire2022.mp3",
-         by="Scott Buckley", name="Legionnaire", lic="CC BY 4.0"),
-    dict(raw="music/ccm_hansatom_paint_the_sky_ccby3.mp3", url="https://ccmixter.org/content/hansatom/hansatom_-_Paint_the_Sky.mp3",
-         by="hansatom", name="Paint the Sky", lic="CC BY 3.0"),
+      for i, n in ((369, "Need for Speed"), (721, "New Bass 02"), (464, "Sci-Fi Score"))],
+    dict(raw="music/librispeech_voice_02.wav", url="https://www.openslr.org/12", by="LibriSpeech", name="Studio Narration", lic="CC BY 4.0"),
+    dict(raw="music/mixkit_sfx_1216.mp3", url="https://assets.mixkit.co/active_storage/sfx/1216/1216-preview.mp3", by="Mixkit", name="Forest Stream & Birds", lic="Mixkit Free License"),
+    dict(raw="music/mixkit_sfx_1247.mp3", url="https://assets.mixkit.co/active_storage/sfx/1247/1247-preview.mp3", by="Mixkit", name="Heavy Rainstorm", lic="Mixkit Free License"),
+    dict(raw="music/buckley_legionnaire_ccby4.mp3", url="https://archive.org/download/sb_legionnaire2022/sb_legionnaire2022.mp3", by="Scott Buckley", name="Legionnaire", lic="CC BY 4.0"),
+    dict(raw="music/ccm_hansatom_paint_the_sky_ccby3.mp3", url="https://ccmixter.org/content/hansatom/hansatom_-_Paint_the_Sky.mp3", by="hansatom", name="Paint the Sky", lic="CC BY 3.0"),
 ]
 
-# key -> (codec input file, raw source, prep). The codec input IS the "Original" whose size is shown on screen.
-#   image prep: None = exact stock file, int = max-side JPEG q95
-#   audio prep: (start_s, dur_s | None) -> stereo PCM16 WAV (the cached originals are 44.1 kHz; regenerated ones use SR)
-#   video prep: (start_s, dur_s) -> 1920-wide H.264 CRF 16 master (<= 30 fps, + AAC 256k when the source has sound)
 ASSETS: dict[str, tuple[Path, str | Path, Any]] = {
     "portrait": (IMG / "01_portrait_neon_boston.jpg", "neon_portrait_boston_cc0_3840.jpg", None),
     "wildlife": (IMG / "02_wildlife_kingfisher.jpg", "kingfisher_full.jpg", None),
     "ui": (IMG / "03_interface_kde_neon.png", "kde_neon6.png", None),
     "city": (IMG / "07_city_neon_aerial.jpg", "neon_streets_aerial_cc0_3840.jpg", 2560),
-    "bw": (IMG / "09_portrait_intense_bw.jpg", "intense_stares_cc0_full.jpg", 2560),
-    "art": (IMG / "04_artwork_julia_set.jpg", "julia_set.jpg", None),
     "street": (IMG / "06_street_neon_hong_kong.jpg", "hk_night_street_cc0.jpg", None),
     "pet": (IMG / "08_cat_siberian.jpg", "siberian_cat_cc0_3840.jpg", 2560),
     "g_burano": (IMG / "g_burano.jpg", "gal_burano_cc0.jpg", None),
@@ -117,10 +109,19 @@ ASSETS: dict[str, tuple[Path, str | Path, Any]] = {
     "g_desert": (IMG / "g_desert_skies.jpg", "gal_desert_skies_cc0.jpg", None),
     "bed1": (AUD / "v1_bed_need_for_speed.wav", "music/mixkit_369.mp3", (8.0, None)),
     "bass": (AUD / "new_bass_02.wav", "music/mixkit_721.mp3", (0.0, None)),
+    "voice": (AUD / "voice_hawkeye.wav", "music/librispeech_voice_02.wav", (0.0, None)),
     "orchestra": (AUD / "legionnaire.wav", "music/buckley_legionnaire_ccby4.mp3", (0.0, None)),
+    "nature": (AUD / "nature_forest_stream.wav", "music/mixkit_sfx_1216.mp3", (0.0, 30.0)),
     "vocals": (AUD / "paint_the_sky.wav", "music/ccm_hansatom_paint_the_sky_ccby3.mp3", (0.0, None)),
+    "rain": (AUD / "nature_rainstorm.wav", "music/mixkit_sfx_1247.mp3", (0.0, 30.0)),
+    "scifi": (AUD / "sci_fi_score.wav", "music/mixkit_464.mp3", (0.0, None)),
     "sintel": (VID / "01_sintel_dragon_6s.mp4", "sintel_trailer_1080p_ccby3.mp4", (26.0, 6.0)),
+    "falcon": (VID / "02_falcon9_liftoff_6s.mp4", "falcon9_bluebird_pd.webm", (0.0, 6.0)),
     "skate": (VID / "04_skate_flip_6s.mp4", "skate_hippy_flip_ccby3.webm", (0.0, 5.9)),
+    "fireworks": (VID / "h_fireworks_zhongshan.mp4", "zhongshan_fireworks_ccby4_1080.webm", (0.0, 12.0)),
+    "mtn": (VID / "h_alpine_peaks_6s.mp4", "mixkit_4132.mp4", (2.0, 6.4)),
+    "highway": (VID / "h_twilight_highway_6s.mp4", "mixkit_4067.mp4", (0.0, 6.2)),
+    "waterfall": (VID / "h_forest_waterfall_6s.mp4", "mixkit_2186.mp4", (1.0, 6.4)),
     "g_drone": (VID / "g_drone_beach.mp4", "mixkit_44385.mp4", (0.0, 13.6)),
     "g_surf": (VID / "g_surfer.mp4", "mixkit_1076.mp4", (2.0, 13.6)),
     "g_coral": (VID / "g_coral.mp4", "mixkit_44373.mp4", (0.0, 13.6)),
@@ -740,6 +741,23 @@ def _splice(sigs: list[tuple[float, np.ndarray]], start: float, dur: float) -> n
     return out
 
 
+def _dj_fade(sig: np.ndarray, fi: float = 0.0, fo: float = 0.0, lp_out: bool = False) -> np.ndarray:
+    """DJ/mixtape equal-power crossfade (cos/sin) with optional warm low-pass rolloff on exit."""
+    y = sig.copy()
+    if fi > 0:
+        n = min(len(y), int(round(fi * SR)))
+        y[:n] *= np.sin(0.5 * math.pi * np.linspace(0, 1, n, dtype=np.float32))[:, None]
+    if fo > 0:
+        n = min(len(y), int(round(fo * SR)))
+        u = np.linspace(0, 1, n, dtype=np.float32)[:, None]
+        if lp_out and n > 64:
+            k = max(5, int(SR / 900))
+            warm = np.stack([uniform_filter1d(y[-n:, c], k) for c in range(2)], axis=1)
+            y[-n:] = y[-n:] * (1.0 - 0.72 * u) + warm * (0.72 * u)
+        y[-n:] *= np.cos(0.5 * math.pi * u)
+    return y
+
+
 def _mute(x: np.ndarray, spans: list[tuple[float, float]], fade: float = 0.3) -> np.ndarray:
     """Duck a bed to silence inside `spans` (seconds) with short fades outside them."""
     tt = np.arange(len(x)) / SR
@@ -930,81 +948,68 @@ def audio_scene(dur: float, live: np.ndarray, steps: list[tuple[float, str, int]
     return fn
 
 
-def size_label(fr: np.ndarray, label: str, n: int, cx: float, y: float, alpha: float = 1.0, fl: int = 19, fs: int = 24) -> None:
-    """Glass-free size caption centred at cx with its baseline at y: champagne label + white size (pill typography)."""
-    wl, ws = _text(label, fl, 560)[0].shape[1] - 8, _text(_fmt_size(n), fs, 780)[0].shape[1] - 8
-    x = cx - (wl + 9 + ws) / 2
-    put_text(fr, label, x, y, fl, 560, ORIG_C, alpha, halo=0.75)
-    put_text(fr, _fmt_size(n), x + wl + 9, y, fs, 780, WHITE, alpha, halo=0.75)
+def _pill_width(label: str, n: int, scale: float) -> float:
+    return _text(label, max(9, int(round(35 * scale))), 560)[0].shape[1] + 18 * scale + _text(_fmt_size(n), max(9, int(round(52 * scale))), 780)[0].shape[1] - 16 + 92 * scale
 
 
-def gallery_scene(res: dict[str, Any], t0: float, t1: float, t_switch: float, bed_live: np.ndarray, bed_total: float,
-                  mix: Mix) -> Callable[[float], np.ndarray]:
-    """Live gallery: 6 photos + 4 live videos + the soundtrack player; one massive prism shockwave turns everything into .omni.
-    Every tile carries its Original size ABOVE and pops its .omni pill BELOW the instant the wave crosses it (no overlap)."""
-    TW, TH, G, GR, D = 404, 190, 24, 18, 1.3
-    X0, Y0 = (W - 4 * TW - 3 * G) // 2, SAFE + 34  # Y0 = first tile top; the label band (34 px) sits above each tile
-    UNIT, PILL_DY = TH + 88 + GR, TH + 32  # row pitch; pill centre below the tile top (10 px gap, 44 px pill)
-    cells = [("g_burano", 0, 0), ("g_drone", 0, 1), ("g_macarons", 0, 2), ("g_skydiving", 0, 3), ("g_surf", 1, 0), ("g_jellyfish", 1, 3),
-             ("g_desert", 2, 0), ("g_beach", 2, 1), ("g_coral", 2, 2), ("g_tokyo", 2, 3)]
-    ts0, dur = t_switch - t0 - D / 2, t1 - t0
-    tiles = []
+def gallery_scene(res: dict[str, Any], t0: float, t1: float, t_switch: float, bed_live: np.ndarray, bed_total: float, mix: Mix, bed_start: float | None = None) -> Callable[[float], np.ndarray]:
+    """Live gallery: 6 photos + 4 videos + soundtrack player; tags directly ON each tile (Original left, .omni right), central audio slides left side-by-side."""
+    TW, TH, G, GR, D, S_TILE, S_BED = 404, 246, 24, 24, 1.3, 0.36, 0.54
+    X0, Y0, UNIT = (W - 4 * TW - 3 * G) // 2, (H - 3 * TH - 2 * GR) // 2, TH + GR
+    cells = [("g_burano", 0, 0), ("g_drone", 0, 1), ("g_macarons", 0, 2), ("g_skydiving", 0, 3), ("g_surf", 1, 0), ("g_jellyfish", 1, 3), ("g_desert", 2, 0), ("g_beach", 2, 1), ("g_coral", 2, 2), ("g_tokyo", 2, 3)]
+    ts0, dur, t_bed_sw, b0, tiles = t_switch - t0 - D / 2, t1 - t0, t_switch - t0, (t0 if bed_start is None else bed_start), []
     for j, (key, r, c) in enumerate(cells):
         x, y, rec = X0 + c * (TW + G), Y0 + r * UNIT, res[key]
         cx, cy = x + TW / 2, y + TH / 2
-        t_cross = ts0 + D * (cx + 0.35 * W - (cy - H / 2) * 0.23) / (1.7 * W)  # when the wave front reaches the tile centre
-        tiles.append(dict(x=x, y=y, cx=cx, delay=0.06 * (r + c), t_cross=t_cross, rec=rec,
-                          src=[Clip(p, TW, TH) if key in VIDEO_KEYS else _tile_plate(p, TW, TH) for p in (rec["orig"], rec["decoded"])]))
+        t_cross = ts0 + D * (cx + 0.35 * W - (cy - H / 2) * 0.23) / (1.7 * W)
+        tiles.append(dict(x=x, y=y, cx=cx, delay=0.06 * (r + c), t_cross=t_cross, rec=rec, wo=_pill_width("Original", rec["orig_bytes"], S_TILE), wn=_pill_width(".omni", rec["omni_bytes"], S_TILE), src=[Clip(p, TW, TH) if key in VIDEO_KEYS else _tile_plate(p, TW, TH) for p in (rec["orig"], rec["decoded"])]))
         mix.add(sfx_chime(2093.0 * (1.0, 1.189, 1.335, 1.498, 1.782)[j % 5], 0.9), t0 + t_cross, 0.11)
-    ax, ay, AW, AH = X0 + TW + G, Y0 + UNIT - 34, 2 * TW + G, TH + 88  # the player fills row 1's full label + tile + pill band
-    lv = _levels(bed_live[int(t0 * SR):], int(dur * FPS) + 2, nb=44)
-    bed_pill = [(-9.0, "Original WAV", res["bed1"]["orig_bytes"]), (t_switch - t0, ".omni", res["bed1"]["omni_bytes"])]
+    ax, ay, AW, AH = X0 + TW + G, Y0 + UNIT, 2 * TW + G, TH
+    lv = _levels(bed_live[int(b0 * SR):], int(dur * FPS) + 2, nb=44)
+    wo_b, wn_b = _pill_width("Original", res["bed1"]["orig_bytes"], S_BED), _pill_width(".omni", res["bed1"]["omni_bytes"], S_BED)
     motes, mask = Motes(ts0, D, 77, n=260, seed_front=3.0), _rrect(TW, TH, 18)
+    scrim = np.clip((np.linspace(0, 1, TH, dtype=np.float32)[:, None] - 0.58) / 0.42, 0, 1) ** 1.5 * 0.58 * mask
 
     def canvas(tl: float, i: int, after: bool) -> np.ndarray:
         fr = backdrop(tl + 30)
         for T in tiles:
             a = _eo((tl - T["delay"]) / 0.4)
-            if a <= 0:
-                continue
-            s = T["src"][1 if after else 0]
-            yy = T["y"] + int(28 * (1 - a))
+            if a <= 0: continue
+            s, yy = T["src"][1 if after else 0], T["y"] + int(28 * (1 - a))
             glass(fr, T["x"], yy, TW, TH, 18, a, blur=0, dark=0.0, rim=0.0, shadow=0.5)
             sub = fr[yy:yy + TH, T["x"]:T["x"] + TW]
-            sub += ((s.get(i) if isinstance(s, Clip) else s) - sub) * (mask * a)[..., None]
+            sub += ((s.get(i) if isinstance(s, Clip) else s) * (1 - scrim[..., None]) - sub) * (mask * a)[..., None]
         a = _eo((tl - 0.15) / 0.45)
         glass(fr, ax, ay, AW, AH, 22, a, blur=18, dark=0.6, rim=0.3, shadow=0.4)
-        put_text(fr, "Soundtrack of this video", ax + 32, ay + 48, 24, 660, WHITE, a)
-        put_text(fr, "Need for Speed · Mixkit", ax + 32, ay + 77, 19, 520, DIM, 0.75 * a)
-        draw_chips(fr, ["Original WAV", ".omni"], 1.0 if after else 0.0, ax + AW - 30, ay + 50, a, fs=19)
-        draw_bars(fr, lv[min(i, len(lv) - 1)], ax + 40, ax + AW - 40, ay + 152, 42, a, gap=5)
-        draw_timebar(fr, ax + 40, ax + AW - 40, ay + AH - 58, (t0 + tl) / bed_total, t0 + tl, bed_total, a, fs=18)
+        put_text(fr, "Soundtrack of this video", ax + 32, ay + 46, 24, 660, WHITE, a)
+        put_text(fr, "Need for Speed · Mixkit", ax + 32, ay + 74, 19, 520, DIM, 0.75 * a)
+        draw_chips(fr, ["Original WAV", ".omni"], 1.0 if after else 0.0, ax + AW - 30, ay + 48, a, fs=19)
+        draw_bars(fr, lv[min(i, len(lv) - 1)], ax + 40, ax + AW - 40, ay + 136, 38, a, gap=5)
+        draw_timebar(fr, ax + 40, ax + AW - 40, ay + AH - 50, (b0 + tl) / bed_total, b0 + tl, bed_total, a, fs=18)
         return fr
 
     def fn(tl: float) -> np.ndarray:
         i = int(round(tl * FPS))
         for T in tiles:
             for s in T["src"]:
-                if isinstance(s, Clip):
-                    s.get(i)
+                if isinstance(s, Clip): s.get(i)
         p = (tl - ts0) / D
         fr = canvas(tl, i, p >= 1) if p <= 0 or p >= 1 else prism_wipe(canvas(tl, i, False), canvas(tl, i, True), p, 3.0)
         motes.draw(fr, tl)
-        for T in tiles:  # labels ride on top of the wave, never refracted or occluded
+        for T in tiles:
             dy = int(28 * (1 - _eo((tl - T["delay"]) / 0.4)))
-            size_label(fr, "Original", T["rec"]["orig_bytes"], T["cx"], T["y"] + dy - 12, _eo((tl - T["delay"] - 0.25) / 0.4))
-            k = (tl - T["t_cross"]) / 0.45
+            py, k = T["y"] + dy + TH - 27, (tl - T["t_cross"]) / 0.45
+            size_pill(fr, tl, [(-9.0, "Original", T["rec"]["orig_bytes"])], T["x"] + 12 + T["wo"] / 2, py, scale=S_TILE, alpha=_eo((tl - T["delay"] - 0.22) / 0.4), flare=False)
             if k > 0:
-                pop = 1 + 0.12 * math.sin(math.pi * min(1.0, k * 1.35))
-                size_pill(fr, tl, [(T["t_cross"], ".omni", T["rec"]["omni_bytes"])], T["cx"], T["y"] + dy + PILL_DY + 8 * (1 - _eo(k)),
-                          scale=0.46 * pop, alpha=_eo(k * 1.6), flare=False)
-        size_pill(fr, tl, bed_pill, ax + AW / 2, ay + 152, scale=0.62, alpha=_eo((tl - 0.4) / 0.4))
+                size_pill(fr, tl, [(T["t_cross"], ".omni", T["rec"]["omni_bytes"])], T["x"] + TW - 12 - T["wn"] / 2, py, scale=S_TILE * (1 + 0.12 * math.sin(math.pi * min(1.0, k * 1.35))), alpha=_eo(k * 1.6), flare=False)
+        kb, tot_b, cx0 = _eio((tl - t_bed_sw) / 0.50), wo_b + 18.0 + wn_b, ax + AW / 2
+        size_pill(fr, tl, [(-9.0, "Original", res["bed1"]["orig_bytes"])], cx0 + ((cx0 - tot_b / 2 + wo_b / 2) - cx0) * kb, ay + 136, scale=S_BED, alpha=_eo((tl - 0.35) / 0.4), flare=False)
+        if tl >= t_bed_sw + 0.06:
+            ko = (tl - t_bed_sw - 0.06) / 0.42
+            size_pill(fr, tl, [(t_bed_sw + 0.06, ".omni", res["bed1"]["omni_bytes"])], cx0 + tot_b / 2 - wn_b / 2 + 28 * (1 - kb), ay + 136, scale=S_BED * (1 + 0.12 * math.sin(math.pi * min(1.0, ko * 1.35))), alpha=_eo(ko * 1.8), flare=False)
         q = _clip01((tl - (dur - 0.6)) / 0.6)
-        z = 1 + 0.012 * tl / dur + 2.4 * q ** 2.2  # slow push, then surge into the final card through the soundtrack tile
-        cx, cy = ax + AW / 2, ay + 152
-        fr = cv2.warpAffine(np.clip(fr, 0, 1), np.float32([[z, 0, cx - z * cx], [0, z, cy - z * cy]]), (W, H), flags=cv2.INTER_LINEAR,
-                            borderMode=cv2.BORDER_REPLICATE)
-        return fr + _FLASH * (1.2 * q ** 3)
+        z, cx, cy = 1 + 0.012 * tl / dur + 2.4 * q ** 2.2, ax + AW / 2, ay + 136
+        return cv2.warpAffine(np.clip(fr, 0, 1), np.float32([[z, 0, cx - z * cx], [0, z, cy - z * cy]]), (W, H), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE) + _FLASH * (1.2 * q ** 3)
     return fn
 
 
@@ -1022,25 +1027,32 @@ def _image_case(res: dict[str, Any], key: str, title: str, dur: float, t_sw: flo
                         [(0.0, "Original", rec["orig_bytes"]), (t_sw, ".omni", rec["omni_bytes"])], title, _credit(key), (1.0, 1.06), seed=seed)
 
 
-def _video_case(res: dict[str, Any], key: str, title: str, dur: float, t_sw: float, mix: Mix, t0: float, seed: int = 0) -> Callable[[float], np.ndarray]:
+def _video_case(res: dict[str, Any], key: str, title: str, dur: float, t_sw: float, mix: Mix, t0: float, seed: int = 0, snap_own: bool = False, dj_in: float = 0.35, dj_out: float = 0.45) -> tuple[Callable[[float], np.ndarray], float]:
     rec = res[key]
     if _probe(rec["orig"], "a", "index"):
         a, b = _audio_pair(res, key)
-        mix.add(_splice([(0.0, a), (t_sw, b)], 0.0, dur), t0, _gain(a[:int(dur * SR)], -16.5))
+        if snap_own:
+            t_sw = _snap(t_sw, _onsets(a[:int(dur * SR)]), 0.35)
+        sig = _dj_fade(_splice([(0.0, a), (t_sw, b)], 0.0, dur + dj_out * 0.5), fi=dj_in, fo=dj_out, lp_out=True)
+        mix.add(sig, t0, _gain(a[:int(dur * SR)], -16.5))
     return visual_scene(dur, [(0.0, Clip(rec["orig"])), (t_sw, Clip(rec["decoded"]))], [(0.0, "Original", rec["orig_bytes"]), (t_sw, ".omni", rec["omni_bytes"])],
-                        title, _credit(key), (1.0, 1.0), seed=seed)
+                        title, _credit(key), (1.0, 1.0), seed=seed), t_sw
 
 
-def _music_case(res: dict[str, Any], key: str, title: str, dur: float, s0: float, t_sw: float, mix: Mix, t0: float) -> tuple[Callable, float]:
-    """Audio-player scene: the track plays forward from s0 and switches live from the original WAV to .omni on the nearest strong beat."""
+def _music_case(res: dict[str, Any], key: str, title: str, dur: float, s0: float, t_sw: float, mix: Mix, t0: float, snap_beat: bool = True, xf_in: float = 0.55, xf_out: float = 0.55, lp_out: bool = True) -> tuple[Callable, float]:
+    """Audio-player scene with smooth DJ/mixtape crossfade handles; switches live from Original WAV to .omni on the strongest beat/pause."""
     rec = res[key]
     a, b = _audio_pair(res, key)
     win = a[int(s0 * SR):int((s0 + dur) * SR)]
-    t_sw = _snap(t_sw, _onsets(win))
-    live = _splice([(0.0, a), (t_sw, b)], s0, dur)
-    mix.add(live, t0, _gain(win, -16.0))
+    if snap_beat:
+        t_sw = _snap(t_sw, _onsets(win), 0.35)
+    pre = min(s0, xf_in * 0.5)
+    post = min(max(0.0, len(a) / SR - (s0 + dur)), xf_out * 0.6)
+    live_ext = _splice([(0.0, a), (pre + t_sw, b)], s0 - pre, pre + dur + post)
+    mix.add(_dj_fade(live_ext, fi=xf_in, fo=xf_out, lp_out=lp_out), t0 - pre, _gain(win, -16.0))
+    live_vis = live_ext[int(round(pre * SR)):int(round((pre + dur) * SR))]
     s = _source(ASSETS[key][1])
-    scene = audio_scene(dur, live, [(0.0, "Original", rec["orig_bytes"]), (t_sw, ".omni", rec["omni_bytes"])], ["Original WAV", ".omni"], title,
+    scene = audio_scene(dur, live_vis, [(0.0, "Original", rec["orig_bytes"]), (t_sw, ".omni", rec["omni_bytes"])], ["Original WAV", ".omni"], title,
                         s["name"], s["by"] if s["lic"] in FREE else f"{s['by']} · {s['lic']}", s0, len(a) / SR)
     return scene, t_sw
 
@@ -1050,67 +1062,103 @@ CLOSER = ("One format. Indistinguishable.", 46, 560, GOLD, 0.8)
 
 def render(res: dict[str, Any]) -> None:
     bed_o, bed_x = _audio_pair(res, "bed1")
-    dur = len(bed_o) / SR  # Need for Speed from 8.0 s: drop on the opener cut, break -> re-entry hit on the gallery wave
+    bed_dur = len(bed_o) / SR  # 89.786 s of Need for Speed (break -> re-entry drop at 76.4 s)
     ons = _onsets(bed_o)
-    T_SWITCH = 76.4  # = track 84.4 s, the hit after the bed's break: the gallery wave crosses the soundtrack tile here
+    BED_G0, BED_SW, BED_CARD = 69.8, 76.4, 82.6  # exact musical phrasing in Need for Speed
+    bed_live = _splice([(0.0, bed_o), (BED_SW, bed_x)], 0.0, bed_dur)
+    bed_gain = _gain(bed_o, -18.0)
+
+    # 1. Opener (0..4.0 s) + 6 Opus-paced Photos (~4.3 s each, every cut & wipe snapped to Need for Speed beats)
+    photos = [("portrait", "Portraits"), ("wildlife", "Wildlife"), ("ui", "Interfaces"), ("city", "City Lights"), ("street", "Night Streets"), ("pet", "Pets")]
+    T_MUSIC = _snap(29.8, ons, 0.35)
+    # 2. Audio Showcase: 7 diverse 6.5 s tracks (Music + Spoken Human Voice + Nature Stream & Birds + Rainstorm) = 45.5 s
+    audio_items = [
+        ("bass", "Bass Drop", 13.43, 2.8, True, True),
+        ("voice", "Human Voice", 0.35, 3.05, False, False),       # natural clause pause after "Hawkeye,"
+        ("orchestra", "Cinematic Orchestra", 10.73, 2.8, True, True),
+        ("nature", "Forest Stream & Birds", 5.0, 2.9, False, False),
+        ("vocals", "Soulful Vocals", 30.5, 2.8, True, True),
+        ("rain", "Rainstorm", 5.0, 2.9, False, False),
+        ("scifi", "Electronic Score", 85.0, 2.8, True, True),
+    ]
+    A_DUR = 6.5
+    T_VIDEO = T_MUSIC + A_DUR * len(audio_items)
+    # 3. 1080p Hero Videos: Block A (4 sound-on clips, DJ-crossfaded) + Block B (3 brand-new scenic clips riding Need for Speed straight into Finale!)
+    vid_a = [("sintel", "Cinema", 6.0, 2.6), ("falcon", "Rocket Launch", 6.0, 2.5), ("skate", "Action Sports", 4.2, 2.0), ("fireworks", "Night Fireworks", 6.4, 2.7)]
+    T_VID_B = T_VIDEO + sum(d for _, _, d, _ in vid_a)
+    B_LEN = 18.0  # plays bed_o[BED_G0 - 18.0 : BED_G0] seamlessly straight into the Finale Gallery!
+    BED_B0 = BED_G0 - B_LEN
+    G0 = T_VID_B + B_LEN
+    T_SWITCH = G0 + (BED_SW - BED_G0)
+    t_card = G0 + (BED_CARD - BED_G0)
+    dur = G0 + (bed_dur - BED_G0)
+
     mix, scenes, impacts, keys = Mix(dur), [], [], []
-    bed_live = _splice([(0.0, bed_o), (T_SWITCH, bed_x)], 0.0, dur)
+
+    # DJ Bed Part 1 (Opener + Photos): smoothly low-pass sweeps out into Bass Drop right on beat T_MUSIC
+    bed_p1 = _dj_fade(bed_o[:int(round((T_MUSIC + 0.65) * SR))], fi=0.0, fo=0.95, lp_out=True)
+    mix.add(bed_p1, 0.0, bed_gain)
+    # DJ Bed Part 2 (Scenic 1080p Block B -> uninterrupted Finale Gallery -> Closing Card, flipping to .omni at T_SWITCH!)
+    bed_p2 = _dj_fade(bed_live[int(round(BED_B0 * SR)):], fi=0.85, fo=0.0)
+    mix.add(bed_p2, T_VID_B, bed_gain)
 
     scenes.append((0.0, 4.0, title_card(4.0, lines=(("One format.", 66, 620, WHITE, 1.35), ("Indistinguishable.", 66, 620, GOLD, 2.05)))))
     mix.add(sfx_whoosh(0.9, 120, 4000, seed=9), 0.05, 0.5)
     mix.add(sfx_thump(110, 30, 1.2), 0.55, 0.9)
     keys += [(0.9, "V1 opener sweep"), (2.6, "V1 opener tagline")]
 
-    photos = [("portrait", "Portraits"), ("wildlife", "Wildlife"), ("ui", "Interfaces"), ("city", "City Lights"), ("art", "Digital Art"),
-              ("bw", "Black & White"), ("street", "Night Streets"), ("pet", "Pets")]
-    T_MUSIC, T_VIDEO, G0 = 38.6, 59.6, 69.8  # photos 4.0 -> music -> video -> gallery
     step = (T_MUSIC - 4.0) / len(photos)
-    bounds = [4.0] + [_snap(4.0 + (k + 1) * step, ons, 0.16) for k in range(len(photos) - 1)] + [T_MUSIC]
+    bounds = [4.0] + [_snap(4.0 + (k + 1) * step, ons, 0.18) for k in range(len(photos) - 1)] + [T_MUSIC]
     for k, (key, title) in enumerate(photos):
         t0, t1 = bounds[k], bounds[k + 1]
-        t_sw = _snap(t0 + 2.05, ons, 0.16) - t0
+        t_sw = _snap(t0 + 2.0, ons, 0.18) - t0
         scenes.append((t0, t1, _image_case(res, key, title, t1 - t0, t_sw, seed=k)))
-        cut_sfx(mix, t0, seed=k)
-        sweep_sfx(mix, t0 + t_sw, seed=k)
-        impacts += [(t0, 0.7), (t0 + t_sw, 1.0)]
+        cut_sfx(mix, t0, seed=k); sweep_sfx(mix, t0 + t_sw, seed=k); impacts += [(t0, 0.7), (t0 + t_sw, 1.0)]
         keys += [(t0 + 0.5, f"{title} original"), (t0 + t_sw - 0.12, f"{title} mid-wipe"), (t0 + t_sw + 0.2, f"{title} morph"), (t1 - 0.3, f"{title} .omni")]
 
-    mutes = [(T_MUSIC, T_VIDEO)]
-    for k, (key, title, s0) in enumerate((("bass", "Bass Drop", 13.43), ("orchestra", "Cinematic Orchestra", 10.73), ("vocals", "Soulful Vocals", 30.5))):
-        t0 = T_MUSIC + 7.0 * k
-        scene, t_sw = _music_case(res, key, title, 7.0, s0, 3.0, mix, t0)
-        scenes.append((t0, t0 + 7.0, scene))
-        cut_sfx(mix, t0, seed=k + 6)
-        sweep_sfx(mix, t0 + t_sw, 0.7, seed=k + 3)
-        impacts += [(t0, 0.7), (t0 + t_sw, 0.9)]
-        keys += [(t0 + 1.5, f"{title} player original"), (t0 + t_sw + 0.15, f"{title} live switch"), (t0 + 6.5, f"{title} .omni")]
+    for k, (key, title, s0, t_sw0, snap_b, lp_o) in enumerate(audio_items):
+        t0 = T_MUSIC + A_DUR * k
+        xf_i = 0.65 if k == 0 else (0.35 if key == "voice" else 0.55)
+        xf_o = 0.75 if k == len(audio_items) - 1 else (0.40 if key == "voice" else 0.55)
+        scene, t_sw = _music_case(res, key, title, A_DUR, s0, t_sw0, mix, t0, snap_beat=snap_b, xf_in=xf_i, xf_out=xf_o, lp_out=lp_o)
+        scenes.append((t0, t0 + A_DUR, scene))
+        cut_sfx(mix, t0, seed=k + 6); sweep_sfx(mix, t0 + t_sw, 0.55 if key in ("voice", "nature", "rain") else 0.7, seed=k + 3); impacts += [(t0, 0.65), (t0 + t_sw, 0.85)]
+        keys += [(t0 + 1.2, f"{title} player original"), (t0 + t_sw + 0.15, f"{title} live switch"), (t0 + A_DUR - 0.5, f"{title} .omni")]
 
-    # (key, title, scene length, sweep) - the skate clip fades to black at 4.3 s, so its shot ends at 4.2 s
-    for k, (key, title, d, t_sw) in enumerate((("sintel", "Cinema", 6.0, 2.6), ("skate", "Action Sports", G0 - T_VIDEO - 6.0, 2.0))):
-        t0 = T_VIDEO + 6.0 * k
-        scenes.append((t0, t0 + d, _video_case(res, key, title, d, t_sw, mix, t0, seed=k + 20)))
-        if _probe(res[key]["orig"], "a", "index"):
-            mutes.append((t0, t0 + d))
-        cut_sfx(mix, t0, seed=k + 12)
-        sweep_sfx(mix, t0 + t_sw, 0.8, seed=k + 9)
-        impacts += [(t0, 0.7), (t0 + t_sw, 1.0)]
-        keys += [(t0 + 1.2, f"{title} original"), (t0 + t_sw - 0.1, f"{title} mid-wipe"), (t0 + d - 0.6, f"{title} .omni")]
-    mix.add(_mute(bed_live, mutes), 0.0, _gain(bed_o, -18.0))
+    v_t0 = T_VIDEO
+    for k, (key, title, d, t_sw0) in enumerate(vid_a):
+        t0, v_t0 = v_t0, v_t0 + d
+        sc, t_sw = _video_case(res, key, title, d, t_sw0, mix, t0, seed=k + 20, snap_own=True, dj_in=0.45 if k == 0 else 0.35, dj_out=0.75 if k == len(vid_a) - 1 else 0.40)
+        scenes.append((t0, t0 + d, sc))
+        cut_sfx(mix, t0, seed=k + 12); sweep_sfx(mix, t0 + t_sw, 0.8, seed=k + 9); impacts += [(t0, 0.7), (t0 + t_sw, 1.0)]
+        keys += [(t0 + 1.0, f"{title} original"), (t0 + t_sw - 0.1, f"{title} mid-wipe"), (t0 + d - 0.6, f"{title} .omni")]
 
-    t_card = 82.6
-    scenes.append((G0, t_card, gallery_scene(res, G0, t_card, T_SWITCH, bed_live, dur, mix)))
+    # Block B: 3 Brand-New 1080p Scenic Videos cut & wiped strictly ON-BEAT with returning Need for Speed!
+    ons_b = (ons[0] - BED_B0 + T_VID_B, ons[1])
+    vid_b = [("mtn", "Alpine Peaks"), ("highway", "Twilight Highway"), ("waterfall", "Forest Waterfall")]
+    b_step = B_LEN / len(vid_b)
+    b_bounds = [T_VID_B] + [_snap(T_VID_B + (k + 1) * b_step, ons_b, 0.25) for k in range(len(vid_b) - 1)] + [G0]
+    for k, (key, title) in enumerate(vid_b):
+        t0, t1 = b_bounds[k], b_bounds[k + 1]
+        d = t1 - t0
+        t_sw = _snap(t0 + d * 0.44, ons_b, 0.25) - t0
+        sc, _ = _video_case(res, key, title, d, t_sw, mix, t0, seed=k + 26, snap_own=False)
+        scenes.append((t0, t1, sc))
+        cut_sfx(mix, t0, seed=k + 18); sweep_sfx(mix, t0 + t_sw, 0.85, seed=k + 15); impacts += [(t0, 0.75), (t0 + t_sw, 1.0)]
+        keys += [(t0 + 1.0, f"{title} original"), (t0 + t_sw - 0.1, f"{title} mid-wipe"), (t1 - 0.5, f"{title} .omni")]
+
+    scenes.append((G0, t_card, gallery_scene(res, G0, t_card, T_SWITCH, bed_live, bed_dur, mix, bed_start=BED_G0)))
     cut_sfx(mix, G0, seed=30)
     mix.add(sfx_whoosh(1.4, 150, 7000, seed=31), T_SWITCH - 1.25, 0.6)
     mix.add(sfx_thump(120, 28, 1.4), T_SWITCH - 0.01, 1.0)
     mix.add(sfx_chime(1567.98, 2.2), T_SWITCH, 0.45)
     mix.add(sfx_whoosh(0.7, 300, 9000, seed=32), t_card - 0.62, 0.55)
     impacts += [(G0, 0.7), (T_SWITCH, 1.5), (t_card, 1.0)]
-    keys += [(G0 + 1.5, "gallery originals"), (75.0, "gallery pre-drop"), (T_SWITCH - 0.25, "gallery mid-sweep"), (T_SWITCH + 0.35, "gallery centre flip"),
-             (80.5, "gallery all .omni"), (82.3, "gallery surge")]
+    keys += [(G0 + 1.5, "gallery originals"), (G0 + 5.2, "gallery pre-drop"), (T_SWITCH - 0.25, "gallery mid-sweep"), (T_SWITCH + 0.55, "gallery centre flip"), (G0 + 10.7, "gallery all .omni"), (t_card - 0.3, "gallery surge")]
 
-    credits = ("Music: Need for Speed · New Bass 02 (Mixkit) · Legionnaire — Scott Buckley (CC BY 4.0) · Paint the Sky — hansatom (CC BY 3.0)",
-               "Video: Sintel — Blender Foundation (CC BY 3.0) · Hippy Flip — BoarderleinTV (CC BY 3.0) · Mixkit",
-               "Photos: Unsplash via Wikimedia Commons (CC0) · Kingfisher — Alexis Lours (CC BY 2.0) · KDE neon (GPL) · Julia set — Solkoll")
+    credits = ("Audio: Need for Speed · New Bass 02 · Sci-Fi Score · Nature SFX (Mixkit) · LibriSpeech (CC BY 4.0) · Scott Buckley (CC BY 4.0) · hansatom (CC BY 3.0)",
+               "Video: Sintel — Blender (CC BY 3.0) · Falcon 9 — U.S. Space Force · Hippy Flip — BoarderleinTV (CC BY 3.0) · Fireworks — JaydenChao (CC BY 4.0) · Mixkit",
+               "Photos: Unsplash via Wikimedia Commons (CC0) · Kingfisher — Alexis Lours (CC BY 2.0) · KDE neon (GPL)")
     scenes.append((t_card, dur, title_card(dur - t_card, word_size=200, lines=(CLOSER,), credits=credits, flash_out=False, fade_out=0.9, seed=4.0)))
     keys += [(t_card + 2.5, "final card")]
     _render(VIDEO, dur, scenes, mix, impacts, keys)

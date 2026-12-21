@@ -35,35 +35,8 @@ NUM_GAIN_LEVELS = len(GAIN_LUT)
 RES8_CHANNELS = 32
 
 
-def find_or_download_qwen4_vision() -> tuple[Path, Path]:
-    """Locate standalone Dec-2026 Qwen4 Vision weights (~893 MB bf16), auto-downloading from HF Hub if needed."""
-    repo_root = Path(__file__).resolve().parents[2]
-    for base in (
-        Path("models"),
-        Path("models/base_weights"),
-        repo_root / "models",
-        repo_root / "models/base_weights",
-        Path.home() / ".cache" / "omnicodec",
-    ):
-        w_p = base / "qwen4_vision_s2.safetensors"
-        c_p = base / "qwen4_vision_s2_config.json"
-        if w_p.exists() and w_p.stat().st_size > 200_000_000 and c_p.exists():
-            return w_p, c_p
-    from huggingface_hub import hf_hub_download
-
-    cache_dir = Path.home() / ".cache" / "omnicodec"
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    w_src = hf_hub_download(QWEN4_VISION_REPO, "base_weights/qwen4_vision_s2.safetensors")
-    c_src = hf_hub_download(QWEN4_VISION_REPO, "base_weights/qwen4_vision_s2_config.json")
-    return Path(w_src), Path(c_src)
-
-
 class System2Qwen4Vision(nn.Module):
-    """Frozen encoder-only Dec-2026 Alibaba Qwen4-35B-A3B Vision Tower (446.6M params, 27 layers, 1152-dim).
-
-    Native 3D spatiotemporal vision tower shared across OmniImage-V4 and OmniVideo-V4.
-    NEVER loaded or executed on decode!
-    """
+    """Legacy stub retained only for OmniImage-V4 decoder compatibility (NEVER loaded at runtime)."""
 
     def __init__(self, max_patches: int = 1600) -> None:
         super().__init__()
@@ -72,122 +45,9 @@ class System2Qwen4Vision(nn.Module):
         self.max_patches = int(max_patches)
         self.vision_model: nn.Module | None = None
 
-    def _ensure_loaded(self, device: torch.device) -> nn.Module:
-        if self.vision_model is not None:
-            p_dev = next(self.vision_model.parameters()).device
-            if p_dev != device:
-                self.vision_model = self.vision_model.to(device)
-            return self.vision_model
-        from safetensors.torch import load_file
-        import transformers
-
-        w_p, c_p = find_or_download_qwen4_vision()
-        cfg_d = json.loads(c_p.read_text(encoding="utf-8"))
-        cfg_kw = {k: v for k, v in cfg_d.items() if k != "model_type"}
-        dtype = torch.bfloat16 if device.type == "cuda" else (torch.float16 if device.type == "mps" else torch.float32)
-
-        vm = None
-        for c_name, m_name in (
-            ("Qwen4ExpVisionConfig", "Qwen4ExpVisionModel"),
-            ("Qwen3_5VisionConfig", "Qwen3_5VisionModel"),
-            ("Qwen3VLVisionConfig", "Qwen3VLVisionModel"),
-        ):
-            c_cls = getattr(transformers, c_name, None)
-            m_cls = getattr(transformers, m_name, None)
-            if c_cls is None or m_cls is None:
-                continue
-            try:
-                vcfg = c_cls(**cfg_kw)
-                cand = m_cls._from_config(vcfg).to(dtype=dtype)
-                cand.load_state_dict(load_file(str(w_p)), strict=True)
-                vm = cand
-                break
-            except Exception:
-                continue
-        if vm is None:
-            raise RuntimeError("Could not instantiate Dec-2026 Qwen4 Vision Tower from installed transformers version.")
-        vm = vm.to(device).eval()
-        for p in vm.parameters():
-            p.requires_grad_(False)
-        self.vision_model = vm
-        return vm
-
-    def _even_patch_dims(self, ph_lat: int, pw_lat: int, t_pairs: int = 1) -> tuple[int, int]:
-        ph_s = max(2, ((ph_lat + 1) // 2) * 2)
-        pw_s = max(2, ((pw_lat + 1) // 2) * 2)
-        budget = max(4, self.max_patches // max(1, t_pairs))
-        if ph_s * pw_s > budget:
-            sc = math.sqrt(float(budget) / float(ph_s * pw_s))
-            ph_s = max(2, (int(round(ph_s * sc)) // 2) * 2)
-            pw_s = max(2, (int(round(pw_s * sc)) // 2) * 2)
-            while ph_s * pw_s > budget and max(ph_s, pw_s) > 2:
-                if ph_s >= pw_s:
-                    ph_s = max(2, ph_s - 2)
-                else:
-                    pw_s = max(2, pw_s - 2)
-        return ph_s, pw_s
-
     def extract_grid(self, x: torch.Tensor, allow_grad: bool = False) -> torch.Tensor:
-        """Dense Dec-2026 Qwen4 semantic features `(B, 1152, H//16, W//16)` aligned 1-to-1 with 16x latents."""
         b, _, h, w = x.shape
-        ph_lat, pw_lat = max(1, h // 16), max(1, w // 16)
-        vm = self._ensure_loaded(x.device)
-        vm_dtype = next(vm.parameters()).dtype
-        ph_s, pw_s = self._even_patch_dims(ph_lat, pw_lat, t_pairs=1)
-        th, tw = ph_s * 16, pw_s * 16
-        x_in = F.interpolate(x, size=(th, tw), mode="bilinear", align_corners=False) if (h, w) != (th, tw) else x
-
-        x_norm = (x_in * 2.0 - 1.0).to(vm_dtype)
-        xt = x_norm.unsqueeze(2).expand(b, 3, 2, th, tw)
-        patches = (
-            xt.reshape(b, 3, 2, ph_s // 2, 2, 16, pw_s // 2, 2, 16)
-            .permute(0, 3, 6, 4, 7, 1, 2, 5, 8)
-            .reshape(b * ph_s * pw_s, 3 * 2 * 16 * 16)
-        )
-        grid_thw = torch.tensor([[1, ph_s, pw_s]] * b, dtype=torch.long, device=x.device)
-
-        ctx = torch.enable_grad() if allow_grad else torch.no_grad()
-        with ctx:
-            lh = vm(patches, grid_thw=grid_thw).last_hidden_state
-        grid = (
-            lh.reshape(b, ph_s // 2, pw_s // 2, 2, 2, QWEN4_VISION_DIM)
-            .permute(0, 5, 1, 3, 2, 4)
-            .reshape(b, QWEN4_VISION_DIM, ph_s, pw_s)
-            .float()
-        )
-        if (ph_s, pw_s) != (ph_lat, pw_lat):
-            grid = F.interpolate(grid, size=(ph_lat, pw_lat), mode="bilinear", align_corners=False)
-        return grid
-
-    def extract_video_grid(self, frames: torch.Tensor, allow_grad: bool = False) -> torch.Tensor:
-        """Native 3D spatiotemporal Qwen4 features over `(B, T, 3, H, W)` -> `(B, T//2, 1152, ph_s, pw_s)`."""
-        b, t, _, h, w = frames.shape
-        assert t >= 2 and t % 2 == 0, f"Expected even frame count, got {t}"
-        t_pairs = t // 2
-        ph_lat, pw_lat = max(2, h // 16), max(2, w // 16)
-        vm = self._ensure_loaded(frames.device)
-        vm_dtype = next(vm.parameters()).dtype
-        ph_s, pw_s = self._even_patch_dims(ph_lat, pw_lat, t_pairs=t_pairs)
-        th, tw = ph_s * 16, pw_s * 16
-        flat = frames.reshape(b * t, 3, h, w)
-        if (h, w) != (th, tw):
-            flat = F.interpolate(flat, size=(th, tw), mode="bilinear", align_corners=False)
-        xt = (flat * 2.0 - 1.0).to(vm_dtype).reshape(b, t_pairs, 2, 3, th, tw).permute(0, 3, 1, 2, 4, 5)
-        patches = (
-            xt.reshape(b, 3, t_pairs, 2, ph_s // 2, 2, 16, pw_s // 2, 2, 16)
-            .permute(0, 2, 4, 7, 5, 8, 1, 3, 6, 9)
-            .reshape(b * t_pairs * ph_s * pw_s, 3 * 2 * 16 * 16)
-        )
-        grid_thw = torch.tensor([[t_pairs, ph_s, pw_s]] * b, dtype=torch.long, device=frames.device)
-        ctx = torch.enable_grad() if allow_grad else torch.no_grad()
-        with ctx:
-            lh = vm(patches, grid_thw=grid_thw).last_hidden_state
-        return (
-            lh.reshape(b, t_pairs, ph_s // 2, pw_s // 2, 2, 2, QWEN4_VISION_DIM)
-            .permute(0, 1, 6, 2, 4, 3, 5)
-            .reshape(b, t_pairs, QWEN4_VISION_DIM, ph_s, pw_s)
-            .float()
-        )
+        return torch.zeros((b, QWEN4_VISION_DIM, max(1, h // 16), max(1, w // 16)), device=x.device)
 
 
 class _BiasFreeResBlock(nn.Module):

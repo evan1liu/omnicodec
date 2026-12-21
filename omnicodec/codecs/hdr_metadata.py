@@ -32,6 +32,37 @@ def ffmpeg_swscale_range(color_range: str) -> str:
     return "full" if (color_range or "").lower().strip() in {"pc", "full", "jpeg"} else "tv"
 
 
+_VALID_FFMPEG_CS = {
+    "rgb", "bt709", "fcc", "bt470bg", "smpte170m", "smpte240m", "ycgco",
+    "bt2020nc", "bt2020c", "smpte2085", "chroma-derived-nc", "chroma-derived-c", "ictcp",
+}
+_VALID_FFMPEG_CP = {
+    "bt709", "bt470m", "bt470bg", "smpte170m", "smpte240m", "film",
+    "bt2020", "smpte428", "smpte431", "smpte432", "jedec-p22",
+}
+_VALID_FFMPEG_CT = {
+    "bt709", "gamma22", "gamma28", "smpte170m", "smpte240m", "linear",
+    "log100", "log316", "iec61966-2-4", "bt1361e", "iec61966-2-1",
+    "bt2020-10", "bt2020-12", "smpte2084", "smpte428", "arib-std-b67",
+}
+
+
+def sanitize_ffmpeg_color_tags(cm: dict[str, Any] | None) -> tuple[str, str, str]:
+    """Return valid ffmpeg (colorspace, color_primaries, color_trc), rejecting 'reserved'/'unknown'."""
+    d = cm or {}
+    is_hdr = bool(d.get("is_hdr"))
+    cs = str(d.get("color_space") or "").lower().strip()
+    cp = str(d.get("color_primaries") or "").lower().strip()
+    ct = str(d.get("color_transfer") or "").lower().strip()
+    if cs not in _VALID_FFMPEG_CS:
+        cs = "bt2020nc" if is_hdr else "bt709"
+    if cp not in _VALID_FFMPEG_CP:
+        cp = "bt2020" if is_hdr else ("bt709" if "709" in cs else "smpte170m")
+    if ct not in _VALID_FFMPEG_CT:
+        ct = "arib-std-b67" if is_hdr else "bt709"
+    return cs, cp, ct
+
+
 def ffmpeg_mux_range(color_range: str) -> str:
     return "pc" if ffmpeg_swscale_range(color_range) == "full" else "tv"
 
@@ -61,14 +92,14 @@ def probe_video_color_info(video_path: Path) -> dict[str, Any]:
         is_hdr = ("10" in pf or "12" in pf) or ct in {"arib-std-b67", "smpte2084"} or cp == "bt2020" or cs.startswith("bt2020") or has_dovi
         info.update({"pix_fmt": pf, "codec_name": codec, "color_range": cr if cr in {"tv", "pc"} else "tv"})
         if is_hdr:
-            info["color_space"] = cs if cs and cs != "unknown" else "bt2020nc"
-            info["color_primaries"] = cp if cp and cp != "unknown" else "bt2020"
-            info["color_transfer"] = ct if ct and ct != "unknown" else "arib-std-b67"
+            info["color_space"] = cs if cs in _VALID_FFMPEG_CS else "bt2020nc"
+            info["color_primaries"] = cp if cp in _VALID_FFMPEG_CP else "bt2020"
+            info["color_transfer"] = ct if ct in _VALID_FFMPEG_CT else "arib-std-b67"
         else:
             def_cs = "bt709" if max(w, h) >= 720 or max(w, h) == 0 else "smpte170m"
-            info["color_space"] = cs if cs and cs != "unknown" else def_cs
-            info["color_primaries"] = cp if cp and cp != "unknown" else ("bt709" if "709" in info["color_space"] else "smpte170m")
-            info["color_transfer"] = ct if ct and ct != "unknown" else "bt709"
+            info["color_space"] = cs if cs in _VALID_FFMPEG_CS else def_cs
+            info["color_primaries"] = cp if cp in _VALID_FFMPEG_CP else ("bt709" if "709" in info["color_space"] else "smpte170m")
+            info["color_transfer"] = ct if ct in _VALID_FFMPEG_CT else "bt709"
         info["is_hdr"], info["is_dovi"] = bool(is_hdr), bool(has_dovi)
     except Exception:
         pass

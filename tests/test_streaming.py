@@ -128,59 +128,28 @@ def test_stream_api_endpoints_video_index_and_hls(tmp_path: Path) -> None:
 
 
 def test_audio_stream_info_and_chunk_iteration(monkeypatch) -> None:
-    # Verify OmniAudio-V4 (48 kHz stereo) stream info + streaming chunk decode without downloading 2B weights!
-    import types
-    import torch
-    from omnicodec.neural.audio_moss_v4 import (
-        AUDIO_V4_DOWNSAMPLE,
-        AUDIO_V4_SAMPLE_RATE,
-        MAGIC_AUD4,
-        _pack_10bit_codes,
-    )
+    """Verify OmniAudio-V7 (48 kHz stereo) stream info + streaming PCM16 chunk decode."""
+    from omnicodec.neural.audio_v7_codec import MAGIC_V7
     import omnicodec.codecs.audio as aud_mod
 
-    sr = AUDIO_V4_SAMPLE_RATE
-    nq, t_len = 28, 75  # 6.0 seconds @ 12.5 Hz
-    orig_samples = t_len * AUDIO_V4_DOWNSAMPLE
-    codes = np.zeros((nq, t_len), dtype=np.int32)
-    payload = _pack_10bit_codes(codes)
-    blob = struct.pack(">4sBBHIfI", MAGIC_AUD4, nq, 0, 128, t_len, 1.0, orig_samples) + payload
+    sr, orig_samples = 48_000, 48_000 * 6
+    blob = struct.pack("<4sBIII", MAGIC_V7, 1, orig_samples, 44_100 * 6, 0)
 
-    class _FakeTok:
-        def decode(self, c, num_quantizers=None, return_dict=True):
-            assert num_quantizers == nq
-            n_samp = c.shape[-1] * AUDIO_V4_DOWNSAMPLE
-            return types.SimpleNamespace(audio=torch.zeros((1, 2, n_samp), dtype=torch.float32))
+    class _FakeV7:
+        def decode(self, b: bytes):
+            assert b[:4] == MAGIC_V7
+            return np.zeros((2, orig_samples), dtype=np.float32), sr
 
-    class _FakeCodec:
-        device = torch.device("cpu")
-        predictor = None
-        def _ensure_tokenizer(self):
-            return _FakeTok()
-
-    monkeypatch.setattr(aud_mod, "_get_audio_v4_codec", lambda: _FakeCodec())
+    monkeypatch.setattr(aud_mod, "_get_audio_v7_codec", lambda: _FakeV7())
     cont = OmniContainer(
         header=OmniHeader(
-            route=OmniRoute.AUDIO_MUSIC,
-            quality=32,
-            sample_rate=sr,
-            channels=2,
-            duration_ms=6000,
-            original_size_bytes=1152000,
-            original_format="wav",
-            model_id="omni-audio-v4-moss-v2-predictor-rans",
-            extra={"codec": "omni_audio_v4_moss_v2", "orig_channels": 2},
+            route=OmniRoute.AUDIO_MUSIC, quality=32, sample_rate=sr, channels=2, duration_ms=6000,
+            original_size_bytes=orig_samples * 4, original_format="wav",
+            model_id="omni-audio-v7-bihier-flow-rans", extra={"codec": "omni_audio_v7_flow", "orig_channels": 2},
         )
     )
     cont.add_chunk(ChunkType.AUDIO_TOKENS, blob, compress=False)
-
     info = get_audio_stream_info(cont)
-    assert info["streamable"] is True
-    assert info["sample_rate"] == 48000
-    assert info["duration_sec"] == 6.0
-
+    assert info["streamable"] is True and info["sample_rate"] == 48000 and info["duration_sec"] == 6.0
     chunks = list(iter_decode_audio_chunks(cont, start_sec=2.0, end_sec=5.0, chunk_sec=1.0))
-    assert len(chunks) >= 3
-    total_bytes = sum(len(c) for c in chunks)
-    # 3 seconds @ 48 kHz * 2 channels * 2 bytes/sample = 576,000 bytes (within 1 frame alignment)
-    assert abs(total_bytes - sr * 3 * 4) <= AUDIO_V4_DOWNSAMPLE * 4
+    assert len(chunks) == 3 and sum(len(c) for c in chunks) == sr * 3 * 4

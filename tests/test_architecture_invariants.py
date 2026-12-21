@@ -36,9 +36,9 @@ def test_zero_short_fix_guards_in_codec_source() -> None:
 
 
 def test_open_world_training_has_no_cherry_picked_patches() -> None:
-    v4_src = (REPO / "training" / "train_image_v4_dcvc.py").read_text(encoding="utf-8")
+    img_src = (REPO / "training" / "train_pulse_e2e_human.py").read_text(encoding="utf-8")
     ds_path = REPO / "training" / "datasets_open_world.py"
-    combined = v4_src + (ds_path.read_text(encoding="utf-8") if ds_path.exists() else "")
+    combined = img_src + (ds_path.read_text(encoding="utf-8") if ds_path.exists() else "")
     assert "_build_universal_micro_stress_crops" not in combined
     assert "ml_train" not in combined
     assert "edge_hard_crops" not in combined

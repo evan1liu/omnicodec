@@ -1109,11 +1109,13 @@ def run_video_audit(target_videos: int = 250, quality: int = 32) -> dict[str, An
             sev = max(0.0, (35.0 - wf_psnr) * 0.2) + max(0.0, (0.95 - mssim) * 10.0) + max(0.0, (mde - 1.5) * 0.5)
             worst_vids.append((sev, rec, dec_p, wf_pair[0], wf_pair[1]))
             if (idx + 1) % 40 == 0:
-                print(
-                    f"  [Videos {idx+1}/{len(pool)}] {time.perf_counter()-t0:.0f}s | avg_PSNR={np.mean([r['mean_psnr_db'] for r in results]):.2f}dB | "
-                    f"avg_SSIM={np.mean([r['mean_ssim'] for r in results]):.4f} | avg_dE={np.mean([r['mean_delta_e'] for r in results]):.2f}",
-                    flush=True,
-                )
+                ok_r = [r for r in results if "mean_psnr_db" in r]
+                if ok_r:
+                    print(
+                        f"  [Videos {idx+1}/{len(pool)}] {time.perf_counter()-t0:.0f}s | avg_PSNR={np.mean([r['mean_psnr_db'] for r in ok_r]):.2f}dB | "
+                        f"avg_SSIM={np.mean([r['mean_ssim'] for r in ok_r]):.4f} | avg_dE={np.mean([r['mean_delta_e'] for r in ok_r]):.2f}",
+                        flush=True,
+                    )
         except Exception as e:
             results.append({"idx": idx, "category": cat, "file": p.name, "error": str(e), "fail_flag": True})
 

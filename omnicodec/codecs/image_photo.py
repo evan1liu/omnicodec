@@ -38,7 +38,6 @@ from omnicodec.neural.image_dcvc_uf import (
     find_omni_image_v4_checkpoint,
 )
 from omnicodec.neural.image_v5_pulse_roi import MAGIC_IMG5, OmniImageV5PulseROI, ensure_pulse_importable
-from omnicodec.neural.image_v5_refiner import OmniImageRefinerV5, find_image_v5_refiner_checkpoint
 
 _V4_CACHE: dict[str, Any] = {"path": None, "mtime": 0.0, "sha8": "", "enc": None, "dec": None}
 _V4_ARCHIVE: dict[str, OmniImageV4Codec] = {}
@@ -60,8 +59,7 @@ def _load_v5_image_codec() -> tuple[OmniImageV5PulseROI | None, str]:
     bdir = _find_image_v5_bundle()
     if bdir is None:
         return None, ""
-    ref_p = find_image_v5_refiner_checkpoint()
-    mt = (bdir / "model.pt").stat().st_mtime + (ref_p.stat().st_mtime if ref_p is not None else 0.0)
+    mt = (bdir / "model.pt").stat().st_mtime
     if _V5_IMG_CACHE["path"] != str(bdir) or _V5_IMG_CACHE["mtime"] != mt:
         try:
             ensure_pulse_importable()
@@ -71,12 +69,7 @@ def _load_v5_image_codec() -> tuple[OmniImageV5PulseROI | None, str]:
             pulse = load_model(bdir, device=dev, entropy=True)
             is_e2e = (bdir / "e2e_human.flag").exists()
             e2e_tag = "v5.4" if is_e2e and "v54" in (bdir / "e2e_human.flag").read_text(encoding="utf-8", errors="ignore").lower() else "v5.3"
-            refiner = None
-            if ref_p is not None and not is_e2e:
-                ck = torch.load(ref_p, map_location="cpu", weights_only=False)
-                refiner = OmniImageRefinerV5(**ck.get("cfg", {"base_ch": 64})).to(dev).eval()
-                refiner.load_state_dict(ck["state_dict"])
-            m = OmniImageV5PulseROI(pulse, refiner=refiner).to(dev).eval()
+            m = OmniImageV5PulseROI(pulse, refiner=None).to(dev).eval()
             _V5_IMG_CACHE.update(
                 {"path": str(bdir), "mtime": mt, "sha8": _file_sha8(bdir / "model.pt"), "model": m, "is_e2e": is_e2e, "e2e_tag": e2e_tag}
             )
@@ -176,92 +169,49 @@ def _load_v4_codec(for_encode: bool = True, target_sha8: str | None = None) -> t
     return _V4_CACHE[key], str(_V4_CACHE["sha8"])
 
 
+def _feather_mask(th: int, tw: int, ov: int, top: bool, bot: bool, left: bool, right: bool) -> np.ndarray:
+    wy, wx = np.ones((th, 1), dtype=np.float32), np.ones((1, tw), dtype=np.float32)
+    r = min(ov * 2, th)
+    if top: wy[:r, 0] = np.linspace(0.0, 1.0, r, dtype=np.float32)
+    if bot: wy[th - r :, 0] = np.minimum(wy[th - r :, 0], np.linspace(1.0, 0.0, r, dtype=np.float32))
+    r = min(ov * 2, tw)
+    if left: wx[0, :r] = np.linspace(0.0, 1.0, r, dtype=np.float32)
+    if right: wx[0, tw - r :] = np.minimum(wx[0, tw - r :], np.linspace(1.0, 0.0, r, dtype=np.float32))
+    return (wy * wx)[:, :, None]
+
+
 def _encode_neural_tiled(
-    codec: OmniImageV4Codec,
-    rgb: Image.Image,
-    need_rec: bool = False,
-    max_tile: int | None = None,
-    quality: int = 32,
+    codec: OmniImageV4Codec, rgb: Image.Image, need_rec: bool = False, max_tile: int | None = None, quality: int = 32
 ) -> tuple[bytes, Image.Image | None, dict[str, Any]]:
-    """Run OmniImage-V4 at full native resolution (feathered overlap tiling ONLY on >2560px images)."""
     w, h = rgb.size
     if max_tile is None:
         dev = getattr(codec, "device_obj", torch.device("cpu"))
-        if dev.type == "cuda":
-            try:
-                vram_gb = torch.cuda.get_device_properties(dev).total_memory / (1024**3)
-            except Exception:
-                vram_gb = 16.0
-            max_tile = 2560 if vram_gb >= 18 else 2048
-        else:
-            max_tile = 2048
-
+        vram_gb = (torch.cuda.get_device_properties(dev).total_memory / (1024**3)) if dev.type == "cuda" else 0.0
+        max_tile = 2560 if vram_gb >= 18 else 2048
     if max(w, h) <= max_tile:
         bs, meta = codec.compress_pil(rgb, quality=quality, return_recon=need_rec)
-        rec = meta.pop("recon_pil", None)
-        if need_rec and rec is None:
-            rec = codec.decompress_pil(bs)
+        rec = meta.pop("recon_pil", None) or (codec.decompress_pil(bs) if need_rec else None)
         return bs, rec, {**meta, "tiled": False}
-
-    nx = max(1, math.ceil(w / float(max_tile)))
-    ny = max(1, math.ceil(h / float(max_tile)))
-    xs = [int(round(i * w / nx)) for i in range(nx + 1)]
-    ys = [int(round(j * h / ny)) for j in range(ny + 1)]
-    ov = 32
-
-    tiles_meta: list[dict[str, Any]] = []
-    tile_blobs: list[bytes] = []
+    nx, ny, ov = max(1, math.ceil(w / float(max_tile))), max(1, math.ceil(h / float(max_tile))), 32
+    xs, ys = [int(round(i * w / nx)) for i in range(nx + 1)], [int(round(j * h / ny)) for j in range(ny + 1)]
+    tiles_meta, tile_blobs = [], []
     acc = np.zeros((h, w, 3), dtype=np.float32) if need_rec else None
     wgt = np.zeros((h, w, 1), dtype=np.float32) if need_rec else None
     for j in range(ny):
-        y0_base, y1_base = ys[j], ys[j + 1]
-        y0 = max(0, y0_base - ov) if j > 0 else 0
-        y1 = min(h, y1_base + ov) if j < ny - 1 else h
+        y0, y1 = (max(0, ys[j] - ov) if j > 0 else 0), (min(h, ys[j + 1] + ov) if j < ny - 1 else h)
         for i in range(nx):
-            x0_base, x1_base = xs[i], xs[i + 1]
-            x0 = max(0, x0_base - ov) if i > 0 else 0
-            x1 = min(w, x1_base + ov) if i < nx - 1 else w
-            crop = rgb.crop((x0, y0, x1, y1))
-            tb, tm = codec.compress_pil(crop, quality=quality, return_recon=need_rec)
+            x0, x1 = (max(0, xs[i] - ov) if i > 0 else 0), (min(w, xs[i + 1] + ov) if i < nx - 1 else w)
+            tb, tm = codec.compress_pil(rgb.crop((x0, y0, x1, y1)), quality=quality, return_recon=need_rec)
             if acc is not None and wgt is not None:
-                rec_tile = tm.pop("recon_pil", None) or codec.decompress_pil(tb)
-                tarr = np.asarray(rec_tile, dtype=np.float32)
-                th, tw = tarr.shape[:2]
-                wy = np.ones((th, 1), dtype=np.float32)
-                wx = np.ones((1, tw), dtype=np.float32)
-                if j > 0:
-                    r = min(ov * 2, th)
-                    wy[:r, 0] = np.linspace(0.0, 1.0, r, dtype=np.float32)
-                if j < ny - 1:
-                    r = min(ov * 2, th)
-                    wy[th - r :, 0] = np.minimum(wy[th - r :, 0], np.linspace(1.0, 0.0, r, dtype=np.float32))
-                if i > 0:
-                    r = min(ov * 2, tw)
-                    wx[0, :r] = np.linspace(0.0, 1.0, r, dtype=np.float32)
-                if i < nx - 1:
-                    r = min(ov * 2, tw)
-                    wx[0, tw - r :] = np.minimum(wx[0, tw - r :], np.linspace(1.0, 0.0, r, dtype=np.float32))
-                mw = (wy * wx)[:, :, None]
+                tarr = np.asarray(tm.pop("recon_pil", None) or codec.decompress_pil(tb), dtype=np.float32)
+                mw = _feather_mask(tarr.shape[0], tarr.shape[1], ov, j > 0, j < ny - 1, i > 0, i < nx - 1)
                 acc[y0:y1, x0:x1] += tarr * mw
                 wgt[y0:y1, x0:x1] += mw
             tile_blobs.append(tb)
-            tiles_meta.append(
-                {"x0": x0, "y0": y0, "x1": x1, "y1": y1, "ov": ov, "l": i > 0, "r": i < nx - 1, "t": j > 0, "b": j < ny - 1}
-            )
-    canvas = (
-        Image.fromarray(np.clip(np.round(acc / np.maximum(wgt, 1e-6)), 0, 255).astype(np.uint8), mode="RGB")
-        if acc is not None and wgt is not None
-        else None
-    )
+            tiles_meta.append({"x0": x0, "y0": y0, "x1": x1, "y1": y1, "ov": ov, "l": i > 0, "r": i < nx - 1, "t": j > 0, "b": j < ny - 1})
+    canvas = Image.fromarray(np.clip(np.round(acc / np.maximum(wgt, 1e-6)), 0, 255).astype(np.uint8), mode="RGB") if acc is not None and wgt is not None else None
     packed = msgpack.packb({"tiled": True, "w": w, "h": h, "tiles": tiles_meta, "blobs": tile_blobs}, use_bin_type=True)
-    return packed, canvas, {
-        "orig_h": h,
-        "orig_w": w,
-        "total_neural_bytes": len(packed),
-        "bpp": round((len(packed) * 8.0) / float(w * h), 4),
-        "tiled": True,
-        "num_tiles": len(tile_blobs),
-    }
+    return packed, canvas, {"orig_h": h, "orig_w": w, "total_neural_bytes": len(packed), "bpp": round((len(packed) * 8.0) / float(w * h), 4), "tiled": True, "num_tiles": len(tile_blobs)}
 
 
 def _decode_neural_tiled(codec: OmniImageV4Codec, bitstream: bytes, tiled: bool) -> Image.Image:
@@ -269,34 +219,11 @@ def _decode_neural_tiled(codec: OmniImageV4Codec, bitstream: bytes, tiled: bool)
         return codec.decompress_pil(bitstream)
     rec = msgpack.unpackb(bitstream, raw=False)
     w, h = int(rec["w"]), int(rec["h"])
-    has_ov = any(int(tm.get("ov", 0)) > 0 for tm in rec["tiles"])
-    if not has_ov:
-        canvas = Image.new("RGB", (w, h))
-        for tm, tb in zip(rec["tiles"], rec["blobs"]):
-            canvas.paste(codec.decompress_pil(tb), (int(tm["x0"]), int(tm["y0"])))
-        return canvas
-    acc = np.zeros((h, w, 3), dtype=np.float32)
-    wgt = np.zeros((h, w, 1), dtype=np.float32)
+    acc, wgt = np.zeros((h, w, 3), dtype=np.float32), np.zeros((h, w, 1), dtype=np.float32)
     for tm, tb in zip(rec["tiles"], rec["blobs"]):
-        x0, y0, x1, y1 = int(tm["x0"]), int(tm["y0"]), int(tm["x1"]), int(tm["y1"])
-        ov = int(tm.get("ov", 32))
+        x0, y0, x1, y1, ov = int(tm["x0"]), int(tm["y0"]), int(tm["x1"]), int(tm["y1"]), int(tm.get("ov", 32))
         tarr = np.asarray(codec.decompress_pil(tb), dtype=np.float32)
-        th, tw = tarr.shape[:2]
-        wy = np.ones((th, 1), dtype=np.float32)
-        wx = np.ones((1, tw), dtype=np.float32)
-        if tm.get("t"):
-            r = min(ov * 2, th)
-            wy[:r, 0] = np.linspace(0.0, 1.0, r, dtype=np.float32)
-        if tm.get("b"):
-            r = min(ov * 2, th)
-            wy[th - r :, 0] = np.minimum(wy[th - r :, 0], np.linspace(1.0, 0.0, r, dtype=np.float32))
-        if tm.get("l"):
-            r = min(ov * 2, tw)
-            wx[0, :r] = np.linspace(0.0, 1.0, r, dtype=np.float32)
-        if tm.get("r"):
-            r = min(ov * 2, tw)
-            wx[0, tw - r :] = np.minimum(wx[0, tw - r :], np.linspace(1.0, 0.0, r, dtype=np.float32))
-        mw = (wy * wx)[:, :, None]
+        mw = _feather_mask(tarr.shape[0], tarr.shape[1], ov, bool(tm.get("t")), bool(tm.get("b")), bool(tm.get("l")), bool(tm.get("r"))) if ov > 0 else np.ones((*tarr.shape[:2], 1), dtype=np.float32)
         acc[y0:y1, x0:x1] += tarr * mw
         wgt[y0:y1, x0:x1] += mw
     return Image.fromarray(np.clip(np.round(acc / np.maximum(wgt, 1e-6)), 0, 255).astype(np.uint8), mode="RGB")
@@ -418,72 +345,35 @@ def decode_photo_image(
 
 
 def encode_video_keyframes_batch(
-    frames_rgb: list[np.ndarray],
-    quality: int = 32,
-    r_pool: Any | None = None,
+    frames_rgb: list[np.ndarray], quality: int = 32, r_pool: Any | None = None
 ) -> tuple[list[bytes], torch.Tensor]:
-    """Encode a batch of equal-sized video keyframes on GPU via OmniImage-V5 (or V4 fallback)."""
+    """Encode a batch of equal-sized video keyframes via OmniImage-V5.4."""
+    _ = r_pool
     q = max(1, min(100, int(quality)))
     v5, v5_sha8 = _load_v5_image_codec()
-    if v5 is not None:
-        fh, fw = int(frames_rgb[0].shape[0]), int(frames_rgb[0].shape[1])
-        pqp = _quality_to_pulse_qp(q, fw, fh)
-        is_e2e = bool(getattr(v5, "is_e2e_v53", False))
-        mid = "omni-image-v5.4-e2e-pulse-rans" if is_e2e else "omni-image-v5-pulse-refiner-rans"
-        out_bytes, recs = [], []
-        for fr in frames_rgb:
-            eh, ew = int(fr.shape[0]), int(fr.shape[1])
-            bs, _ = v5.compress_rgb_u8(fr, qp=pqp, use_roi=False)
-            recs.append(torch.from_numpy(v5.decompress_rgb_u8(bs).astype(np.float32) / 255.0).permute(2, 0, 1))
-            hdr = OmniHeader(
-                route=OmniRoute.IMAGE_PHOTO, quality=q, width=ew, height=eh,
-                model_id=mid,
-                extra={"engine": "omni-image-v5", "pure_neural_v4": True, "model_sha8": v5_sha8, "tiled": False, "v5_e2e": is_e2e},
-            )
-            c = OmniContainer(header=hdr)
-            c.add_chunk(ChunkType.BASE_SCAFFOLD, bs, compress=False)
-            out_bytes.append(c.to_bytes())
-        return out_bytes, torch.stack(recs, dim=0)
-
-    v4, v4_sha8 = _load_v4_codec(for_encode=False)
-    arr = np.stack(frames_rgb, axis=0)
-    eh, ew = int(arr.shape[1]), int(arr.shape[2])
-    x_t = torch.from_numpy(arr).permute(0, 3, 1, 2).float().mul_(1.0 / 255.0)
-    blobs, recon_t = v4.compress_batch_rgb(x_t, quality=q, r_pool=r_pool)
-    out_bytes = []
-    for bs in blobs:
-        hdr = OmniHeader(
-            route=OmniRoute.IMAGE_PHOTO, quality=q, width=ew, height=eh,
-            model_id="omni-image-v4-dcvc-uf-qwen4-rans",
-            extra={"engine": "omni-image-v4", "pure_neural_v4": True, "model_sha8": v4_sha8, "tiled": False},
-        )
-        c = OmniContainer(header=hdr)
+    if v5 is None:
+        raise RuntimeError("Missing models/omni_image_v5_pulse required for video keyframes.")
+    fh, fw = int(frames_rgb[0].shape[0]), int(frames_rgb[0].shape[1])
+    pqp = _quality_to_pulse_qp(q, fw, fh)
+    out_bytes, recs = [], []
+    for fr in frames_rgb:
+        eh, ew = int(fr.shape[0]), int(fr.shape[1])
+        bs, _ = v5.compress_rgb_u8(fr, qp=pqp, use_roi=False)
+        recs.append(torch.from_numpy(v5.decompress_rgb_u8(bs).astype(np.float32) / 255.0).permute(2, 0, 1))
+        c = OmniContainer(header=OmniHeader(
+            route=OmniRoute.IMAGE_PHOTO, quality=q, width=ew, height=eh, model_id="omni-image-v5.4-e2e-pulse-rans",
+            extra={"engine": "omni-image-v5", "pure_neural_v4": True, "model_sha8": v5_sha8, "tiled": False, "v5_e2e": True},
+        ))
         c.add_chunk(ChunkType.BASE_SCAFFOLD, bs, compress=False)
         out_bytes.append(c.to_bytes())
-    return out_bytes, recon_t
+    return out_bytes, torch.stack(recs, dim=0)
 
 
-def decode_video_keyframes_batch(
-    kf_omni_bytes: list[bytes],
-    r_pool: Any | None = None,
-) -> torch.Tensor:
-    """Decode a batch of equal-sized video keyframes (supports both OI5P V5 & V4 bitstreams)."""
-    containers = [OmniContainer.from_bytes(b) for b in kf_omni_bytes]
-    if any((c.get_chunk(ChunkType.BASE_SCAFFOLD) or b"")[:4] == MAGIC_IMG5 for c in containers):
-        ts = []
-        for c in containers:
-            im, _ = decode_photo_image(c)
-            ts.append(torch.from_numpy(np.asarray(im, dtype=np.float32) / 255.0).permute(2, 0, 1).unsqueeze(0))
-        return torch.cat(ts, dim=0)
-    sha8s = {str(c.header.extra.get("model_sha8") or "").strip() for c in containers}
-    want_sha8 = next(iter(sha8s)) if len(sha8s) == 1 else None
-    tiled_any = any(bool(c.header.extra.get("tiled", False)) for c in containers)
-    v4_dec, _ = _load_v4_codec(for_encode=False, target_sha8=want_sha8 or None)
-    if tiled_any or len(sha8s) > 1:
-        ts = []
-        for c in containers:
-            im, _ = decode_photo_image(c)
-            ts.append(torch.from_numpy(np.asarray(im, dtype=np.float32) / 255.0).permute(2, 0, 1).unsqueeze(0))
-        return torch.cat(ts, dim=0)
-    blobs = [c.get_chunk(ChunkType.BASE_SCAFFOLD) or b"" for c in containers]
-    return v4_dec.decompress_batch_blobs(blobs, r_pool=r_pool)
+def decode_video_keyframes_batch(kf_omni_bytes: list[bytes], r_pool: Any | None = None) -> torch.Tensor:
+    """Decode a batch of equal-sized video keyframes."""
+    _ = r_pool
+    ts = []
+    for b in kf_omni_bytes:
+        im, _ = decode_photo_image(OmniContainer.from_bytes(b))
+        ts.append(torch.from_numpy(np.asarray(im, dtype=np.float32) / 255.0).permute(2, 0, 1).unsqueeze(0))
+    return torch.cat(ts, dim=0)
