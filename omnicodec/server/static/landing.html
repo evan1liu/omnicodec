@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="dark">
+<title>OmniCodec (.omni) — One Format. Indistinguishable.</title>
+<meta name="description" content="Open-source end-to-end neural compression for images, 48 kHz stereo audio, and 1080p HDR video in one .omni container with zero-drift Rust rANS.">
+<meta property="og:title" content="OmniCodec (.omni) — One Format. Indistinguishable.">
+<meta property="og:description" content="One generalized neural codec per modality across images, audio, and video. Zero category routers.">
+<meta property="og:url" content="https://omnicodec.org"><meta property="og:type" content="website">
+<style>
+:root{--bg:#07090f;--surf:#0e121b;--line:#1d2433;--txt:#f3f5fa;--mut:#8c96ab;--acc:#5b7fff;--cyan:#7dd3fc;--ok:#34d399;--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;--sans:-apple-system,BlinkMacSystemFont,"SF Pro Display",Inter,system-ui,sans-serif}
+*{box-sizing:border-box}html,body{margin:0;background:var(--bg);color:var(--txt);font:15px/1.55 var(--sans);-webkit-font-smoothing:antialiased}a{color:inherit;text-decoration:none}
+.nav{position:sticky;top:0;z-index:20;background:rgba(7,9,15,.84);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);border-bottom:1px solid var(--line)}
+.nav-in,.wrap{max-width:960px;margin:0 auto;padding:0 24px}.nav-in{height:56px;display:flex;align-items:center;justify-content:space-between;gap:16px}
+.brand{display:inline-flex;align-items:center;gap:9px;font-weight:700;font-size:16px;letter-spacing:-.02em}.brand i{width:10px;height:10px;border-radius:3px;background:var(--acc);display:inline-block}
+.links{display:flex;align-items:center;gap:22px;font-size:14px;color:var(--mut)}.links a:hover{color:var(--txt)}
+.hero{padding:84px 0 60px;border-bottom:1px solid var(--line)}
+h1{margin:0 0 18px;font-size:clamp(38px,6vw,58px);line-height:1.05;letter-spacing:-.035em;font-weight:750}h1 span{color:var(--mut);font-weight:500}
+.lead{margin:0 0 30px;max-width:620px;font-size:18px;line-height:1.5;color:#b8c1d4}
+.ctas{display:flex;flex-wrap:wrap;gap:12px;align-items:center}
+.btn{display:inline-flex;align-items:center;padding:11px 20px;border-radius:10px;font-size:14px;font-weight:600;border:1px solid var(--line);transition:.15s}
+.btn.pri{background:var(--acc);border-color:var(--acc);color:#fff}.btn.pri:hover{filter:brightness(1.08)}.btn.sec{background:var(--surf)}.btn.sec:hover{border-color:#3a4661}
+.blk{padding:48px 0;border-bottom:1px solid var(--line)}.hdr{display:flex;justify-content:space-between;align-items:baseline;gap:12px;margin-bottom:20px}
+h2{margin:0;font-size:12px;font-weight:600;text-transform:uppercase;letter-spacing:.08em;color:var(--mut)}
+.row{display:grid;grid-template-columns:180px 1fr auto;gap:14px 24px;padding:16px 0;border-top:1px solid var(--line);align-items:baseline}.row:first-child{border-top:0;padding-top:2px}
+.rt{font-weight:650}.rt small{display:block;font:500 12px var(--mono);color:var(--mut);margin-top:2px}.rd{color:#c2cbdc;font-size:14px}
+.rm{font:13px var(--mono);color:var(--cyan);text-align:right;white-space:nowrap}.rm b{color:var(--ok);font-weight:600}
+.code{position:relative;background:var(--surf);border:1px solid var(--line);border-radius:12px;padding:18px 20px;overflow-x:auto}
+pre{margin:0;font:13.5px/1.65 var(--mono);color:#dce4f5}
+.cp{position:absolute;top:12px;right:12px;background:#171d2b;color:var(--mut);border:1px solid var(--line);border-radius:7px;padding:5px 10px;font:12px var(--sans);cursor:pointer}.cp:hover{color:var(--txt);border-color:var(--acc)}
+.res{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px 24px}
+.ri{display:flex;justify-content:space-between;align-items:baseline;padding:10px 0;border-bottom:1px solid var(--line);font-size:14px}.ri span{color:var(--mut);font-size:13px}.ri:hover{color:var(--cyan);border-color:#2e3a54}
+footer{padding:32px 0 44px;color:var(--mut);font-size:13px;display:flex;flex-wrap:wrap;justify-content:space-between;gap:12px}
+@media(max-width:700px){.hero{padding:52px 0 40px}.row{grid-template-columns:1fr;gap:6px}.rm{text-align:left}.links{gap:14px;font-size:13px}}
+</style>
+</head>
+<body>
+<nav class="nav"><div class="nav-in">
+  <a class="brand" href="/"><i></i>.omni</a>
+  <div class="links"><a href="/studio">Studio</a><a href="/eval">Blind Test</a><a href="/paper">Paper</a><a href="/github">GitHub</a></div>
+</div></nav>
+<main class="wrap">
+  <section class="hero">
+    <h1>One format.<br><span>Indistinguishable.</span></h1>
+    <p class="lead">OmniCodec (<code style="font-family:var(--mono);color:#dce4f5">.omni</code>) unifies images, 48 kHz stereo audio, and 1080p HDR video under one generalized end-to-end neural codec per modality with bit-exact Rust rANS and zero category routers.</p>
+    <div class="ctas">
+      <a class="btn pri" href="/studio">Open Live Studio</a>
+      <a class="btn sec" href="/eval">Try the Blind Test (478 items)</a>
+    </div>
+  </section>
+  <section class="blk">
+    <div class="hdr"><h2>Verified v1.0.0 Benchmarks</h2><a href="/paper" style="font-size:13px;color:var(--cyan)">Read paper &amp; ablations &rarr;</a></div>
+    <div>
+      <div class="row"><div class="rt">Images<small>OmniImage-V5.4</small></div><div class="rd">17.74M unfrozen PULSE-L + 64-bank MetaPrior distilled from ColorVideoVDP, DeepGazeIII, and 518px DINOv2. Preserves Display P3 ICC, RGBA alpha, EXIF 1&ndash;8, and Apple HDR Gain Maps.</div><div class="rm"><b>-5.14%</b> unseen TOPIQ<br>1,232/1,232 stress &middot; 100% ICC</div></div>
+      <div class="row"><div class="rt">Audio<small>OmniAudio-V7</small></div><div class="rd">Native 48 kHz stereo with adaptive Mid/Side RVQ, 23.2M 8-pass causal prior, and 8.0M 0&ndash;6 kHz rectified flow. Ties untouched 48 kHz WAV 10&ndash;10 in 5s-pause blind 2AFC (p = 0.588).</div><div class="rm"><b>9.64 kbps</b> (-38.8% vs DAC)<br>708/708 stress &middot; 90.63 MUSHRA</div></div>
+      <div class="row"><div class="rt">Video<small>OmniVideo-V5.3</small></div><div class="rd">120.54M 2-chunk unfrozen DCVC-UF HT-L + drift-free static lock paired with OmniImage-V5.4 keyframes and OmniAudio-V7 soundtracks. Preserves BT.709 and 10-bit HDR metadata.</div><div class="rm"><b>-31.32%</b> unseen TOPIQ<br>149 HD: 33.54 dB &middot; 7.49&times;</div></div>
+    </div>
+  </section>
+  <section class="blk">
+    <div class="hdr"><h2>Quickstart</h2><span style="font-size:13px;color:var(--mut)">Python 3.11+ &middot; CUDA / Apple Silicon / CPU</span></div>
+    <div class="code"><button type="button" class="cp" id="cp">Copy</button><pre id="cli">git clone https://github.com/evan1liu/omnicodec &amp;&amp; cd omnicodec
+uv sync --python 3.11
+uv run omni compress photo.heic -o photo.omni
+uv run omni decompress photo.omni -o restored.png
+uv run omni serve --port 8000</pre></div>
+  </section>
+  <section class="blk" style="border-bottom:0">
+    <div class="hdr"><h2>Resources</h2></div>
+    <div class="res">
+      <a class="ri" href="/release">Release Notes <span>v1.0.0 &rarr;</span></a>
+      <a class="ri" href="/paper">Research Paper <span>Ablations &amp; Audit &rarr;</span></a>
+      <a class="ri" href="/weights">Weights &amp; Runtimes <span>48/48 ONNX/CoreML &rarr;</span></a>
+      <a class="ri" href="/dataset">Blind Eval Dataset <span>478 Items &rarr;</span></a>
+    </div>
+  </section>
+  <footer><span>OmniCodec v1.0.0 &middot; One generalized neural codec per modality</span><span><a href="/github">github.com/evan1liu/omnicodec</a></span></footer>
+</main>
+<script>document.getElementById('cp').onclick=async function(){await navigator.clipboard.writeText(document.getElementById('cli').textContent);this.textContent='Copied';setTimeout(()=>this.textContent='Copy',1500);};</script>
+</body>
+</html>

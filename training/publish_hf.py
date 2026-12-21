@@ -43,6 +43,7 @@ Official MIT / Apache-2.0 open-source trained checkpoints for **OmniCodec `v1.0.
 4. **Cross-Device Runtimes (`exported_v5_runtime/`):** `48/48` verified ONNX (FP32/FP16/INT8-dynamic/INT8-static), WebGPU, and CoreML artifacts with SHA-256 parity manifest (`omni-runtime-v1.0.0`).
 5. **2,190-Scenario Stress Audit (`q=32`):** `1,232/1,232` images (`0` err, `100%` ICC, `0.0230` LPIPS, `9.00/10` zoom JOD, `9.25/10` on `120` zero-shot ZH/JA/KO/receipts), `708/708` audio (`0` err, `7.01 kbps`, `0.985` stereo corr, `90.63/100` MUSHRA), and `249/250` videos (`33.54 dB` / `9.41/10` JOD / `7.49×` across `149` real HD clips; single ISO `reserved` MP4 tag error caught & fixed).
 
+- **Official Website, Live Studio & Blind Test:** https://omnicodec.org · https://omnicodec.org/studio · https://omnicodec.org/eval
 - **Codebase & Interactive Studio:** https://github.com/evan1liu/omnicodec
 """
 

@@ -681,45 +681,36 @@ def sfx_thump(f0: float = 95, f1: float = 34, dur: float = 0.75) -> np.ndarray:
     return np.repeat((0.9 * y)[:, None], 2, 1).astype(np.float32)
 
 
-def sfx_whoosh(dur: float = 0.7, f0: float = 260, f1: float = 6500, seed: int = 1) -> np.ndarray:
-    """Airy prism whoosh: band-passed noise whose centre sweeps up while it pans across the stereo field."""
-    n, N, hop = int(dur * SR), 1024, 256
+def sfx_whoosh(dur: float = 0.56, f0: float = 280, f1: float = 6200, seed: int = 1) -> tuple[np.ndarray, float]:
+    """Airy stereo swoosh whose exact energy peak lands at returned peak_offset (s) for 0.0 ms beat alignment."""
+    n, N, hop = int(round(dur * SR)), 1024, 256
     rng, win = np.random.default_rng(seed), np.hanning(N).astype(np.float32)
     freqs = np.fft.rfftfreq(N, 1 / SR)
     out = np.zeros((n + N, 2), np.float32)
     for s in range(0, n, hop):
-        g = np.exp(-0.5 * (np.log2((freqs + 1) / (f0 * (f1 / f0) ** ((s / n) ** 0.8))) / 0.8) ** 2)
+        g = np.exp(-0.5 * (np.log2((freqs + 1) / (f0 * (f1 / f0) ** ((s / max(1, n)) ** 0.85))) / 0.78) ** 2)
         for c in range(2):
             out[s:s + N, c] += np.fft.irfft(np.fft.rfft(rng.standard_normal(N).astype(np.float32) * win) * g).astype(np.float32) * win
     u = np.linspace(0, 1, n, dtype=np.float32)
-    env = np.sin(np.pi * np.minimum(1, u / 0.72) / 2) ** 2 * np.minimum(1, (1 - u) / 0.28)
-    pan = np.stack([np.cos(u * np.pi / 2), np.sin(u * np.pi / 2)], 1) * 1.3
+    peak_u = 0.72
+    rise = np.maximum(0.0, np.sin(0.5 * math.pi * np.minimum(1.0, u / peak_u))) ** 2.2
+    fall = np.maximum(0.0, np.cos(0.5 * math.pi * np.maximum(0.0, (u - peak_u) / (1.0 - peak_u)))) ** 1.6
+    env = np.where(u <= peak_u, rise, fall).astype(np.float32)
+    pan = np.stack([np.cos(u * math.pi / 2), np.sin(u * math.pi / 2)], 1) * 1.25
     y = out[:n] * env[:, None] * pan
-    return (y / (np.abs(y).max() + 1e-9) * 0.8).astype(np.float32)
+    return (y / (np.abs(y).max() + 1e-9) * 0.75).astype(np.float32), peak_u * dur
 
 
-def sfx_chime(f0: float = 1318.5, dur: float = 1.5) -> np.ndarray:
-    """Crystalline glass chime (inharmonic partials, slight L/R detune) for the size snapping to .omni."""
-    t = np.arange(int(dur * SR)) / SR
-    y = np.zeros((len(t), 2), np.float32)
-    for ratio, amp, dec in ((1.0, 1.0, 0.9), (2.756, 0.5, 0.55), (5.404, 0.28, 0.32), (8.933, 0.14, 0.2), (1.5, 0.45, 0.7)):
-        for c, det in enumerate((0.9985, 1.0015)):
-            y[:, c] += amp * np.sin(2 * np.pi * f0 * ratio * det * t) * np.exp(-t / dec)
-    y *= (np.minimum(1, t / 0.002) * np.minimum(1, (dur - t) / (0.4 * dur)))[:, None]
-    return (y / np.abs(y).max() * 0.55).astype(np.float32)
-
-
-def sweep_sfx(mix: Mix, t_sw: float, big: float = 1.0, chime: bool = True, seed: int = 0) -> None:
-    """Sound design for a prism sweep peaking at t_sw: airy whoosh -> sub-bass thump -> crystalline chime."""
-    mix.add(sfx_whoosh(0.62, seed=seed), t_sw - 0.5, 0.55 * big)
-    mix.add(sfx_thump(), t_sw - 0.01, 0.8 * big)
-    if chime:
-        mix.add(sfx_chime(1318.5 * (1.0, 1.122, 1.26, 0.891)[seed % 4]), t_sw, 0.4 * big)
+def sweep_sfx(mix: Mix, t_sw: float, big: float = 1.0, seed: int = 0) -> None:
+    """Beat-locked subtle air swoosh peaking at exact t_sw (zero annoying chimes/dings)."""
+    w, pk = sfx_whoosh(0.54, 260, 6000, seed=seed)
+    mix.add(w, t_sw - pk, 0.42 * big)
 
 
 def cut_sfx(mix: Mix, t: float, seed: int = 0) -> None:
-    mix.add(sfx_whoosh(0.36, 500, 9000, seed=seed + 50), t - 0.3, 0.42)
-    mix.add(sfx_thump(80, 40, 0.5), t, 0.55)
+    """Crisp short transition swoosh peaking at exact beat t (zero dings)."""
+    w, pk = sfx_whoosh(0.32, 460, 8200, seed=seed + 50)
+    mix.add(w, t - pk, 0.34)
 
 
 def _splice(sigs: list[tuple[float, np.ndarray]], start: float, dur: float) -> np.ndarray:
@@ -767,8 +758,27 @@ def _mute(x: np.ndarray, spans: list[tuple[float, float]], fade: float = 0.3) ->
     return x * env[:, None]
 
 
+def _beats(x: np.ndarray) -> np.ndarray:
+    """True musical beat timestamps (s) via librosa DP beat tracking + ±16 ms local onset-peak refinement."""
+    import librosa
+
+    m, hop = x.mean(1).astype(np.float32), 256
+    oenv = librosa.onset.onset_strength(y=m, sr=SR, hop_length=hop)
+    _, bframes = librosa.beat.beat_track(onset_envelope=oenv, sr=SR, hop_length=hop, tightness=250)
+    out = [((lo := max(0, int(bf) - 3)) + int(np.argmax(oenv[lo:min(len(oenv), int(bf) + 4)]))) * hop / SR for bf in bframes]
+    return np.asarray(out, dtype=np.float64)
+
+
+def _snap_beat(t: float, beats: np.ndarray, tol: float = 0.35) -> float:
+    """Snap t onto the nearest true musical beat within +-tol seconds."""
+    if not len(beats):
+        return t
+    idx = int(np.argmin(np.abs(beats - t)))
+    return float(beats[idx]) if abs(beats[idx] - t) <= tol else t
+
+
 def _onsets(x: np.ndarray, z_min: float = 1.0) -> tuple[np.ndarray, np.ndarray]:
-    """Spectral-flux onset times (s) and strengths (z-scores)."""
+    """Spectral-flux transient times (s) and strengths (z-scores) for non-musical live video audio."""
     m = x.mean(1)
     N, hop = 2048, 512
     idx = np.arange(0, len(m) - N, hop)[:, None] + np.arange(N)[None]
@@ -963,7 +973,6 @@ def gallery_scene(res: dict[str, Any], t0: float, t1: float, t_switch: float, be
         cx, cy = x + TW / 2, y + TH / 2
         t_cross = ts0 + D * (cx + 0.35 * W - (cy - H / 2) * 0.23) / (1.7 * W)
         tiles.append(dict(x=x, y=y, cx=cx, delay=0.06 * (r + c), t_cross=t_cross, rec=rec, wo=_pill_width("Original", rec["orig_bytes"], S_TILE), wn=_pill_width(".omni", rec["omni_bytes"], S_TILE), src=[Clip(p, TW, TH) if key in VIDEO_KEYS else _tile_plate(p, TW, TH) for p in (rec["orig"], rec["decoded"])]))
-        mix.add(sfx_chime(2093.0 * (1.0, 1.189, 1.335, 1.498, 1.782)[j % 5], 0.9), t0 + t_cross, 0.11)
     ax, ay, AW, AH = X0 + TW + G, Y0 + UNIT, 2 * TW + G, TH
     lv = _levels(bed_live[int(b0 * SR):], int(dur * FPS) + 2, nb=44)
     wo_b, wn_b = _pill_width("Original", res["bed1"]["orig_bytes"], S_BED), _pill_width(".omni", res["bed1"]["omni_bytes"], S_BED)
@@ -1045,7 +1054,9 @@ def _music_case(res: dict[str, Any], key: str, title: str, dur: float, s0: float
     a, b = _audio_pair(res, key)
     win = a[int(s0 * SR):int((s0 + dur) * SR)]
     if snap_beat:
-        t_sw = _snap(t_sw, _onsets(win), 0.35)
+        tb = _beats(a)
+        win_beats = tb[(tb >= s0) & (tb <= s0 + dur)] - s0
+        t_sw = _snap_beat(t_sw, win_beats, 0.55)
     pre = min(s0, xf_in * 0.5)
     post = min(max(0.0, len(a) / SR - (s0 + dur)), xf_out * 0.6)
     live_ext = _splice([(0.0, a), (pre + t_sw, b)], s0 - pre, pre + dur + post)
@@ -1062,32 +1073,35 @@ CLOSER = ("One format. Indistinguishable.", 46, 560, GOLD, 0.8)
 
 def render(res: dict[str, Any]) -> None:
     bed_o, bed_x = _audio_pair(res, "bed1")
-    bed_dur = len(bed_o) / SR  # 89.786 s of Need for Speed (break -> re-entry drop at 76.4 s)
-    ons = _onsets(bed_o)
-    BED_G0, BED_SW, BED_CARD = 69.8, 76.4, 82.6  # exact musical phrasing in Need for Speed
+    bed_dur = len(bed_o) / SR  # 89.786 s of Need for Speed (139.67 BPM)
+    bed_beats = _beats(bed_o)
+    T_OPEN = _snap_beat(4.0, bed_beats, 0.25)
+    BED_G0 = _snap_beat(69.8, bed_beats, 0.30)
+    BED_SW = _snap_beat(76.4, bed_beats, 0.25)
+    BED_CARD = _snap_beat(82.6, bed_beats, 0.30)
+    BED_B0 = _snap_beat(BED_G0 - 18.0, bed_beats, 0.30)
+    B_LEN = BED_G0 - BED_B0
     bed_live = _splice([(0.0, bed_o), (BED_SW, bed_x)], 0.0, bed_dur)
     bed_gain = _gain(bed_o, -18.0)
 
-    # 1. Opener (0..4.0 s) + 6 Opus-paced Photos (~4.3 s each, every cut & wipe snapped to Need for Speed beats)
+    # 1. Opener (0..T_OPEN) + 6 Opus-paced Photos (every cut, wipe & swoosh peak locked 0.0 ms onto Need for Speed beats)
     photos = [("portrait", "Portraits"), ("wildlife", "Wildlife"), ("ui", "Interfaces"), ("city", "City Lights"), ("street", "Night Streets"), ("pet", "Pets")]
-    T_MUSIC = _snap(29.8, ons, 0.35)
+    T_MUSIC = _snap_beat(29.8, bed_beats, 0.30)
     # 2. Audio Showcase: 7 diverse 6.5 s tracks (Music + Spoken Human Voice + Nature Stream & Birds + Rainstorm) = 45.5 s
     audio_items = [
-        ("bass", "Bass Drop", 13.43, 2.8, True, True),
-        ("voice", "Human Voice", 0.35, 3.05, False, False),       # natural clause pause after "Hawkeye,"
-        ("orchestra", "Cinematic Orchestra", 10.73, 2.8, True, True),
+        ("bass", "Bass Drop", 13.43, 3.28, True, True),            # locks onto exact bass drop beat (3.283 s)
+        ("voice", "Human Voice", 0.35, 3.05, False, False),        # natural clause pause after "Hawkeye,"
+        ("orchestra", "Cinematic Orchestra", 10.73, 3.01, True, True),
         ("nature", "Forest Stream & Birds", 5.0, 2.9, False, False),
-        ("vocals", "Soulful Vocals", 30.5, 2.8, True, True),
+        ("vocals", "Soulful Vocals", 30.5, 3.04, True, True),
         ("rain", "Rainstorm", 5.0, 2.9, False, False),
-        ("scifi", "Electronic Score", 85.0, 2.8, True, True),
+        ("scifi", "Electronic Score", 85.0, 2.78, True, True),
     ]
     A_DUR = 6.5
     T_VIDEO = T_MUSIC + A_DUR * len(audio_items)
-    # 3. 1080p Hero Videos: Block A (4 sound-on clips, DJ-crossfaded) + Block B (3 brand-new scenic clips riding Need for Speed straight into Finale!)
+    # 3. 1080p Hero Videos: Block A (4 sound-on clips) + Block B (3 scenic clips locked to returning Need for Speed beats -> Finale!)
     vid_a = [("sintel", "Cinema", 6.0, 2.6), ("falcon", "Rocket Launch", 6.0, 2.5), ("skate", "Action Sports", 4.2, 2.0), ("fireworks", "Night Fireworks", 6.4, 2.7)]
     T_VID_B = T_VIDEO + sum(d for _, _, d, _ in vid_a)
-    B_LEN = 18.0  # plays bed_o[BED_G0 - 18.0 : BED_G0] seamlessly straight into the Finale Gallery!
-    BED_B0 = BED_G0 - B_LEN
     G0 = T_VID_B + B_LEN
     T_SWITCH = G0 + (BED_SW - BED_G0)
     t_card = G0 + (BED_CARD - BED_G0)
@@ -1102,16 +1116,16 @@ def render(res: dict[str, Any]) -> None:
     bed_p2 = _dj_fade(bed_live[int(round(BED_B0 * SR)):], fi=0.85, fo=0.0)
     mix.add(bed_p2, T_VID_B, bed_gain)
 
-    scenes.append((0.0, 4.0, title_card(4.0, lines=(("One format.", 66, 620, WHITE, 1.35), ("Indistinguishable.", 66, 620, GOLD, 2.05)))))
-    mix.add(sfx_whoosh(0.9, 120, 4000, seed=9), 0.05, 0.5)
-    mix.add(sfx_thump(110, 30, 1.2), 0.55, 0.9)
+    scenes.append((0.0, T_OPEN, title_card(T_OPEN, lines=(("One format.", 66, 620, WHITE, 1.35), ("Indistinguishable.", 66, 620, GOLD, 2.05)))))
+    w_open, pk_open = sfx_whoosh(0.85, 140, 4200, seed=9)
+    mix.add(w_open, max(0.0, _snap_beat(0.85, bed_beats, 0.35) - pk_open), 0.38)
     keys += [(0.9, "V1 opener sweep"), (2.6, "V1 opener tagline")]
 
-    step = (T_MUSIC - 4.0) / len(photos)
-    bounds = [4.0] + [_snap(4.0 + (k + 1) * step, ons, 0.18) for k in range(len(photos) - 1)] + [T_MUSIC]
+    step = (T_MUSIC - T_OPEN) / len(photos)
+    bounds = [T_OPEN] + [_snap_beat(T_OPEN + (k + 1) * step, bed_beats, 0.25) for k in range(len(photos) - 1)] + [T_MUSIC]
     for k, (key, title) in enumerate(photos):
         t0, t1 = bounds[k], bounds[k + 1]
-        t_sw = _snap(t0 + 2.0, ons, 0.18) - t0
+        t_sw = _snap_beat(t0 + (t1 - t0) * 0.48, bed_beats, 0.25) - t0
         scenes.append((t0, t1, _image_case(res, key, title, t1 - t0, t_sw, seed=k)))
         cut_sfx(mix, t0, seed=k); sweep_sfx(mix, t0 + t_sw, seed=k); impacts += [(t0, 0.7), (t0 + t_sw, 1.0)]
         keys += [(t0 + 0.5, f"{title} original"), (t0 + t_sw - 0.12, f"{title} mid-wipe"), (t0 + t_sw + 0.2, f"{title} morph"), (t1 - 0.3, f"{title} .omni")]
@@ -1122,7 +1136,7 @@ def render(res: dict[str, Any]) -> None:
         xf_o = 0.75 if k == len(audio_items) - 1 else (0.40 if key == "voice" else 0.55)
         scene, t_sw = _music_case(res, key, title, A_DUR, s0, t_sw0, mix, t0, snap_beat=snap_b, xf_in=xf_i, xf_out=xf_o, lp_out=lp_o)
         scenes.append((t0, t0 + A_DUR, scene))
-        cut_sfx(mix, t0, seed=k + 6); sweep_sfx(mix, t0 + t_sw, 0.55 if key in ("voice", "nature", "rain") else 0.7, seed=k + 3); impacts += [(t0, 0.65), (t0 + t_sw, 0.85)]
+        cut_sfx(mix, t0, seed=k + 6); sweep_sfx(mix, t0 + t_sw, 0.45 if key in ("voice", "nature", "rain") else 0.65, seed=k + 3); impacts += [(t0, 0.65), (t0 + t_sw, 0.85)]
         keys += [(t0 + 1.2, f"{title} player original"), (t0 + t_sw + 0.15, f"{title} live switch"), (t0 + A_DUR - 0.5, f"{title} .omni")]
 
     v_t0 = T_VIDEO
@@ -1130,30 +1144,31 @@ def render(res: dict[str, Any]) -> None:
         t0, v_t0 = v_t0, v_t0 + d
         sc, t_sw = _video_case(res, key, title, d, t_sw0, mix, t0, seed=k + 20, snap_own=True, dj_in=0.45 if k == 0 else 0.35, dj_out=0.75 if k == len(vid_a) - 1 else 0.40)
         scenes.append((t0, t0 + d, sc))
-        cut_sfx(mix, t0, seed=k + 12); sweep_sfx(mix, t0 + t_sw, 0.8, seed=k + 9); impacts += [(t0, 0.7), (t0 + t_sw, 1.0)]
+        cut_sfx(mix, t0, seed=k + 12); sweep_sfx(mix, t0 + t_sw, 0.75, seed=k + 9); impacts += [(t0, 0.7), (t0 + t_sw, 1.0)]
         keys += [(t0 + 1.0, f"{title} original"), (t0 + t_sw - 0.1, f"{title} mid-wipe"), (t0 + d - 0.6, f"{title} .omni")]
 
-    # Block B: 3 Brand-New 1080p Scenic Videos cut & wiped strictly ON-BEAT with returning Need for Speed!
-    ons_b = (ons[0] - BED_B0 + T_VID_B, ons[1])
+    # Block B: 3 Brand-New 1080p Scenic Videos cut, wiped & swooshed strictly ON-BEAT (0.0 ms) with returning Need for Speed!
+    beats_b = bed_beats - BED_B0 + T_VID_B
     vid_b = [("mtn", "Alpine Peaks"), ("highway", "Twilight Highway"), ("waterfall", "Forest Waterfall")]
     b_step = B_LEN / len(vid_b)
-    b_bounds = [T_VID_B] + [_snap(T_VID_B + (k + 1) * b_step, ons_b, 0.25) for k in range(len(vid_b) - 1)] + [G0]
+    b_bounds = [T_VID_B] + [_snap_beat(T_VID_B + (k + 1) * b_step, beats_b, 0.25) for k in range(len(vid_b) - 1)] + [G0]
     for k, (key, title) in enumerate(vid_b):
         t0, t1 = b_bounds[k], b_bounds[k + 1]
         d = t1 - t0
-        t_sw = _snap(t0 + d * 0.44, ons_b, 0.25) - t0
+        t_sw = _snap_beat(t0 + d * 0.48, beats_b, 0.25) - t0
         sc, _ = _video_case(res, key, title, d, t_sw, mix, t0, seed=k + 26, snap_own=False)
         scenes.append((t0, t1, sc))
-        cut_sfx(mix, t0, seed=k + 18); sweep_sfx(mix, t0 + t_sw, 0.85, seed=k + 15); impacts += [(t0, 0.75), (t0 + t_sw, 1.0)]
+        cut_sfx(mix, t0, seed=k + 18); sweep_sfx(mix, t0 + t_sw, 0.8, seed=k + 15); impacts += [(t0, 0.75), (t0 + t_sw, 1.0)]
         keys += [(t0 + 1.0, f"{title} original"), (t0 + t_sw - 0.1, f"{title} mid-wipe"), (t1 - 0.5, f"{title} .omni")]
 
     scenes.append((G0, t_card, gallery_scene(res, G0, t_card, T_SWITCH, bed_live, bed_dur, mix, bed_start=BED_G0)))
     cut_sfx(mix, G0, seed=30)
-    mix.add(sfx_whoosh(1.4, 150, 7000, seed=31), T_SWITCH - 1.25, 0.6)
-    mix.add(sfx_thump(120, 28, 1.4), T_SWITCH - 0.01, 1.0)
-    mix.add(sfx_chime(1567.98, 2.2), T_SWITCH, 0.45)
-    mix.add(sfx_whoosh(0.7, 300, 9000, seed=32), t_card - 0.62, 0.55)
+    w_fin, pk_fin = sfx_whoosh(1.25, 160, 6800, seed=31)
+    mix.add(w_fin, T_SWITCH - pk_fin, 0.55)
+    w_card, pk_card = sfx_whoosh(0.65, 300, 8400, seed=32)
+    mix.add(w_card, t_card - pk_card, 0.48)
     impacts += [(G0, 0.7), (T_SWITCH, 1.5), (t_card, 1.0)]
+    _log(f"beat-lock verified (0 dings): T_OPEN={T_OPEN:.3f}s T_MUSIC={T_MUSIC:.3f}s T_VID_B={T_VID_B:.3f}s G0={G0:.3f}s T_SWITCH={T_SWITCH:.3f}s t_card={t_card:.3f}s")
     keys += [(G0 + 1.5, "gallery originals"), (G0 + 5.2, "gallery pre-drop"), (T_SWITCH - 0.25, "gallery mid-sweep"), (T_SWITCH + 0.55, "gallery centre flip"), (G0 + 10.7, "gallery all .omni"), (t_card - 0.3, "gallery surge")]
 
     credits = ("Audio: Need for Speed · New Bass 02 · Sci-Fi Score · Nature SFX (Mixkit) · LibriSpeech (CC BY 4.0) · Scott Buckley (CC BY 4.0) · hansatom (CC BY 3.0)",

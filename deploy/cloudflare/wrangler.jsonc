@@ -3,11 +3,19 @@
   "name": "omnicodec-studio",
   "main": "worker.js",
   "compatibility_date": "2026-01-01",
+  "workers_dev": true,
+  "routes": [
+    { "pattern": "omnicodec.org", "custom_domain": true },
+    { "pattern": "www.omnicodec.org", "custom_domain": true },
+    { "pattern": "omnicodec.com", "custom_domain": true },
+    { "pattern": "www.omnicodec.com", "custom_domain": true }
+  ],
   "assets": {
     "directory": "../../omnicodec/server/static",
-    "binding": "ASSETS"
+    "binding": "ASSETS",
+    "run_worker_first": true
   },
   "vars": {
-    "OMNI_BACKEND_URL": ""
+    "OMNI_BACKEND_URL": "https://evan1liu-omnicodec-studio.hf.space"
   }
 }
