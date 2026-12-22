@@ -1196,7 +1196,9 @@ def get_session_file(job_id: str, filename: str, download: bool = False) -> File
     if not target.exists() or not target.is_file():
         raise HTTPException(status_code=404, detail="File not found")
     # Never send Content-Disposition: attachment on inline audio/video/image previews (breaks Safari <audio>!)
-    if download or target.suffix.lower() in {".omni", ".svg"}:
+    if target.suffix.lower() == ".omni":
+        return FileResponse(target, filename=safe_name, media_type="application/vnd.omnicodec.omni")
+    if download or target.suffix.lower() == ".svg":
         return FileResponse(target, filename=safe_name)
     return FileResponse(target)
 

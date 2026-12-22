@@ -1013,10 +1013,6 @@ EVAL_SUITES_DIR = REPO_ROOT / "eval_blind_suites"
 
 
 @app.get("/workspace", response_class=HTMLResponse)
-def unified_hive_workspace_page() -> HTMLResponse:
-    p = STATIC_DIR / "workspace.html"
-    return HTMLResponse(p.read_text(encoding="utf-8") if p.exists() else "<h1>Missing</h1>", status_code=200 if p.exists() else 404, headers={"Cache-Control": "no-store"})
-
 @app.get("/hive_workspace", response_class=HTMLResponse)
 def native_hive_workspace_page() -> HTMLResponse:
     from omnicodec.server.hive_workspace import render_hive_workspace_html

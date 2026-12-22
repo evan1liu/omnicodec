@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import mimetypes
 import struct
 import zlib
 from dataclasses import dataclass, field
@@ -14,6 +15,8 @@ import zstandard as zstd
 
 MAGIC = b"OMNI"
 FORMAT_VERSION = 1
+OMNI_MIME_TYPE = "application/vnd.omnicodec.omni"
+mimetypes.add_type(OMNI_MIME_TYPE, ".omni")
 
 _ZSTD_COMPRESSOR = zstd.ZstdCompressor(level=3)
 _ZSTD_DECOMPRESSOR = zstd.ZstdDecompressor()

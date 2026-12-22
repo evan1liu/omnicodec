@@ -1,0 +1,19 @@
+# $File: omnicodec $ — OmniCodec (.omni) container (https://omnicodec.org/spec)
+0	string		OMNI
+>4	byte		1
+>>5	byte		0
+>>>11	ulelong		0xFD2FB528	OmniCodec (.omni) neural media container, version 1
+!:mime	application/vnd.omnicodec.omni
+!:ext	omni
+>>>>6	byte		10		\b, image (vector)
+>>>>6	byte		11		\b, image (document/UI)
+>>>>6	byte		12		\b, image (photo)
+>>>>6	byte		13		\b, image (illustration)
+>>>>6	byte		20		\b, audio (speech)
+>>>>6	byte		21		\b, audio (music)
+>>>>6	byte		22		\b, audio (ambient/SFX)
+>>>>6	byte		30		\b, video (talking head)
+>>>>6	byte		31		\b, video (screen)
+>>>>6	byte		32		\b, video (general)
+>>>>6	byte		33		\b, video (static cam)
+>>>>7	ubelong		x		\b, %u-byte header
