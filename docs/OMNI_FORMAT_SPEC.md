@@ -1,7 +1,7 @@
 # OmniCodec (`.omni`) Container Format Specification — v1
 
 - **Status:** Published Specification (v1.0.0) · **URL:** `https://omnicodec.org/spec`
-- **Media Type (IANA Vendor Tree):** `application/vnd.omnicodec.omni` · **Extension:** `.omni`
+- **Media Type (IANA Vendor Tree):** `application/vnd.omnicodec.omni` (IANA Registration Ticket `#1499931`) · **Extension:** `.omni`
 - **Apple UTI:** `org.omnicodec.omni` (conforms to `public.data`, `public.content`, `public.audiovisual-content`)
 - **Reference Implementation:** `https://github.com/evan1liu/omnicodec/blob/main/omnicodec/container.py`
 
