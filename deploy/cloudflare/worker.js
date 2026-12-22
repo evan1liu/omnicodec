@@ -60,7 +60,74 @@ export default {
       return new Response(request.method === "HEAD" ? null : resp.body, { status: resp.status, headers: outHeaders });
     }
     if (url.pathname === "/api/eval/submit" && request.method === "POST") {
-      return Response.json({ ok: true, saved: 0 });
+      try {
+        const body = await request.json();
+        const mode = String(body.mode || "eval").slice(0, 24);
+        const mod = String(body.modality || "audio").slice(0, 24);
+        const ts = Date.now();
+        const rid = crypto.randomUUID().slice(0, 8);
+        const record = {
+          id: `${ts}_${rid}`,
+          ts,
+          mode,
+          modality: mod,
+          listener: String(body.listener || "").slice(0, 48),
+          gear: String(body.gear || "unspecified").slice(0, 24),
+          trials: Array.isArray(body.trials) ? body.trials.slice(0, 40) : [],
+          mushra_screened_pass: typeof body.mushra_screened_pass === "boolean" ? body.mushra_screened_pass : null,
+        };
+        if (env.EVAL_KV) {
+          await env.EVAL_KV.put(`sub:${mode}:${ts}:${rid}`, JSON.stringify(record));
+        }
+        return Response.json({ ok: true, saved: record.trials.length, id: record.id }, { headers: { "Access-Control-Allow-Origin": "*" } });
+      } catch (e) {
+        return Response.json({ ok: false, error: String(e) }, { status: 400 });
+      }
+    }
+    if (url.pathname === "/api/eval/results" && request.method === "GET") {
+      if (!env.EVAL_KV) return Response.json({ ok: true, mushra: { listeners: 0, screened: 0, systems: {} }, abx: {} });
+      const listed = await env.EVAL_KV.list({ prefix: "sub:", limit: 500 });
+      const recs = (await Promise.all(listed.keys.map(k => env.EVAL_KV.get(k.name, "json")))).filter(Boolean);
+      const mAll = {}, mValid = {};
+      let mTotal = 0, mPassed = 0;
+      const abx = {};
+      for (const r of recs) {
+        if (r.mode === "mushra") {
+          mTotal++;
+          const ok = r.mushra_screened_pass !== false;
+          if (ok) mPassed++;
+          for (const tr of r.trials || []) {
+            for (const [sys, sc] of Object.entries(tr.scores || {})) {
+              const v = Number(sc);
+              if (!Number.isFinite(v)) continue;
+              (mAll[sys] ||= []).push(v);
+              if (ok) (mValid[sys] ||= []).push(v);
+            }
+          }
+        } else {
+          const k = `${r.modality || "unknown"}_${r.mode || "abx"}`;
+          abx[k] ||= { sessions: 0, trials: 0, omni_wins: 0, orig_wins: 0, fooled: 0, omni_shown: 0 };
+          abx[k].sessions++;
+          for (const tr of r.trials || []) {
+            abx[k].trials++;
+            if (tr.mode === "turing" && tr.truth === "omni") {
+              abx[k].omni_shown++;
+              if (tr.choice === "orig") abx[k].fooled++;
+            } else if (tr.mode === "pref" && tr.choice && tr.omniKey) {
+              if (tr.choice === tr.omniKey) abx[k].omni_wins++; else abx[k].orig_wins++;
+            }
+          }
+        }
+      }
+      const stats = m => Object.fromEntries(Object.entries(m).map(([k, arr]) => {
+        const n = arr.length, mean = arr.reduce((a, b) => a + b, 0) / n;
+        const sd = n > 1 ? Math.sqrt(arr.reduce((a, b) => a + (b - mean) ** 2, 0) / (n - 1)) : 0;
+        return [k, { n, mean: +mean.toFixed(2), sd: +sd.toFixed(2), ci95: +(1.96 * sd / Math.sqrt(n)).toFixed(2) }];
+      }));
+      return Response.json(
+        { ok: true, total_submissions: recs.length, mushra: { listeners: mTotal, screened: mPassed, systems_screened: stats(mValid), systems_all: stats(mAll) }, abx },
+        { headers: { "Access-Control-Allow-Origin": "*", "Cache-Control": "no-store" } }
+      );
     }
 
     // 4. API routes -> proxy to configured GPU inference backend (HF ZeroGPU Space)
@@ -105,6 +172,9 @@ export default {
     }
     if (url.pathname === "/eval" || url.pathname === "/eval/") {
       return env.ASSETS.fetch(new Request(new URL("/blind_eval", url.origin), request));
+    }
+    if (url.pathname === "/mushra" || url.pathname === "/mushra/") {
+      return env.ASSETS.fetch(new Request(new URL("/mushra", url.origin), request));
     }
     if (url.pathname.startsWith("/static/")) {
       return env.ASSETS.fetch(new Request(new URL(url.pathname.slice("/static".length), url.origin), request));

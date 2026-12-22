@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MUSHRA Audio Study — .omni</title>
+<style>
+  :root{--bg:#0b0c10;--card:#14161d;--line:#242836;--txt:#f2f4f8;--mut:#8d95a8;--acc:#5b7fff;--ok:#34d399;--warn:#fbbf24;}
+  *{box-sizing:border-box} body{margin:0;background:var(--bg);color:var(--txt);font:15px/1.5 -apple-system,BlinkMacSystemFont,Inter,sans-serif;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px}
+  .wrap{width:100%;max-width:760px}
+  .top,.topr,.hdr,.foot{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+  .top{margin-bottom:14px} .hdr{align-items:baseline;margin-bottom:4px} .foot{margin-top:18px}
+  .sbtn{background:#1b1f2b;color:var(--mut);border:1px solid var(--line);border-radius:8px;padding:6px 11px;font-size:12px;cursor:pointer;text-decoration:none}
+  .sbtn:hover,.sbtn.on{color:var(--txt);border-color:var(--acc)}
+  .tabs{display:inline-flex;background:#14161d;border:1px solid var(--line);border-radius:9px;padding:2px;gap:2px}
+  .tabs button{border:0;background:transparent;color:var(--mut);padding:5px 10px;border-radius:7px;font-size:12px;cursor:pointer}
+  .tabs button.on{background:#232838;color:var(--txt);font-weight:600}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:24px}
+  h1{font-size:20px;margin:0;font-weight:600;letter-spacing:-.01em} .mut{color:var(--mut);font-size:13px}
+  .prompt{color:#c9d0df;font-size:13px;margin:0 0 16px}
+  .bar{display:flex;align-items:center;gap:12px;background:#0e1016;border:1px solid var(--line);border-radius:12px;padding:11px 14px;margin-bottom:16px}
+  .refbtn,.pbtn{background:#1b1f2b;color:var(--txt);border:1px solid var(--line);border-radius:9px;padding:7px 12px;font:inherit;font-size:13px;font-weight:600;cursor:pointer;white-space:nowrap}
+  .refbtn.on,.pbtn.on{background:var(--acc);border-color:var(--acc);color:#fff}
+  .pbtn{display:flex;align-items:center;justify-content:center;gap:6px}
+  .pbtn .dot{width:6px;height:6px;border-radius:99px;background:transparent} .pbtn.heard .dot{background:var(--ok)} .pbtn.on .dot{background:#fff}
+  .scrub{flex:1;height:7px;background:#262b3b;border-radius:99px;cursor:pointer;touch-action:none} .fill{height:100%;width:0;background:var(--acc);border-radius:99px}
+  .scale,.row{display:grid;grid-template-columns:84px 1fr 42px;align-items:center;gap:12px;padding:10px 4px}
+  .scale{padding:0 4px 6px;font-size:11px;color:var(--mut)} .ticks{display:flex;justify-content:space-between} .row{border-top:1px solid var(--line)}
+  input[type=range]{width:100%;accent-color:var(--acc);cursor:pointer;height:6px}
+  .sc{text-align:right;font-variant-numeric:tabular-nums;font-weight:600;font-size:14px}
+  .cta{background:var(--acc);color:#fff;border:0;border-radius:11px;padding:11px 20px;font:inherit;font-weight:600;cursor:pointer} .cta:disabled{opacity:.4;cursor:not-allowed}
+  table{width:100%;border-collapse:collapse;font-size:13px;margin:12px 0 18px}
+  th,td{text-align:left;padding:8px 6px;border-bottom:1px solid var(--line);font-variant-numeric:tabular-nums}
+  th{color:var(--mut);font-weight:500} .ok{color:var(--ok);font-weight:600} .warn{color:var(--warn);font-weight:600}
+  .mbar{height:8px;border-radius:99px;background:#232838;overflow:hidden;min-width:110px}
+  .mbar i{display:block;height:100%;background:var(--acc);border-radius:99px} .mbar i.omni{background:var(--ok)}
+  .hidden{display:none!important}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="top">
+    <a class="sbtn" href="/eval">&larr; Blind Test</a>
+    <div class="tabs" id="gearBar"><button type="button" data-g="headphones" class="on">Headphones</button><button type="button" data-g="speakers">Speakers</button></div>
+    <div class="topr"><span class="mut" id="prog">1 / 10</span><button type="button" class="sbtn" id="commBtn">Community Results</button></div>
+  </div>
+  <div class="card" id="trialCard">
+    <div class="hdr"><h1 id="title">Loading MUSHRA study…</h1><span class="mut" id="status"></span></div>
+    <p class="prompt">Rate A–F against the Reference (0–100). One blind clip is identical to Reference — rate it 100.</p>
+    <div class="bar">
+      <button type="button" class="refbtn" id="refBtn">&#9654; Reference</button>
+      <div class="scrub" id="scrub"><div class="fill" id="fill"></div></div>
+      <span class="mut" id="time" style="min-width:74px;text-align:right;font-variant-numeric:tabular-nums">0:00 / 0:00</span>
+    </div>
+    <div class="scale"><span>Clip</span><div class="ticks"><span>0 Bad</span><span>20 Poor</span><span>40 Fair</span><span>60 Good</span><span>80 Excellent</span><span>100</span></div><span style="text-align:right">Score</span></div>
+    <div id="rows"></div>
+    <div class="foot"><span class="mut" id="hint">Listen to Reference and all 6 clips, then rate at least one clip 100.</span><button type="button" class="cta" id="nextBtn" disabled>Next Clip</button></div>
+  </div>
+  <div class="card hidden" id="resCard">
+    <div class="hdr"><h1 id="resTitle">MUSHRA Results</h1><span class="mut" id="screenBadge"></span></div>
+    <p class="prompt" id="resSub"></p>
+    <div id="personalWrap"><table><thead><tr><th>System</th><th>Mean Score</th><th style="width:34%">Quality</th></tr></thead><tbody id="myRows"></tbody></table></div>
+    <h1 style="font-size:16px;margin:16px 0 4px" id="commHead">Live Community MUSHRA</h1>
+    <p class="prompt" id="commSub" style="margin-bottom:8px"></p>
+    <table><thead><tr><th>System</th><th>Mean ± 95% CI</th><th>Ratings</th><th style="width:28%">Quality</th></tr></thead><tbody id="commRows"></tbody></table>
+    <div class="foot"><button type="button" class="sbtn" id="copyBtn">Copy Share Link</button><button type="button" class="cta" id="restartBtn">Start Fresh Session</button></div>
+  </div>
+</div>
+<script>
+(() => {
+  const $ = id => document.getElementById(id), LETTERS = ['A','B','C','D','E','F'], STORE_KEY = 'omni_mushra_v1';
+  const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  const fmtT = s => !isFinite(s) || s < 0 ? '0:00' : `${Math.floor(s/60)}:${String(Math.floor(s%60)).padStart(2,'0')}`;
+  const SYS = { ref:'Hidden Reference (48 kHz WAV)', omni_v7:'OmniAudio-V7 (6–10.5 kbps)', opus_matched:'Opus Matched (6–10.3 kbps)', heaac_20k:'Apple HE-AAC v2 (20–21 kbps)', dac_raw:'Raw DAC-44k (15.5 kbps)', anchor_3500:'3.5 kHz Low-Pass Anchor' };
+  const aud = new Audio(); aud.preload = 'auto'; aud.loop = true;
+  let items = [], idx = 0, gear = 'headphones', active = null, playing = false, raf = 0, ver = '1';
+  let ses = { ver:'', gear:'headphones', idx:0, responses:[], submitted:false };
+  const save = () => { try { localStorage.setItem(STORE_KEY, JSON.stringify(ses)); } catch (_) {} };
+  const withV = u => u + (u.includes('?') ? '&' : '?') + 'v=' + encodeURIComponent(ver);
+  const shuf = a => { const b = a.slice(); for (let i = b.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [b[i], b[j]] = [b[j], b[i]]; } return b; };
+
+  function stopAud() { playing = false; active = null; cancelAnimationFrame(raf); aud.pause(); syncUI(); }
+  function playSlot(slot, url) {
+    if (active === slot && playing) return stopAud();
+    const keepT = active !== null && isFinite(aud.currentTime) ? aud.currentTime : 0;
+    const same = aud.dataset.u === url; active = slot; playing = true;
+    if (ses.responses[idx]) { ses.responses[idx].heard[slot] = true; save(); }
+    if (!same) {
+      aud.dataset.u = url; aud.src = withV(url);
+      aud.addEventListener('loadedmetadata', () => { if (keepT > 0 && isFinite(aud.duration) && keepT < aud.duration - 0.1) try { aud.currentTime = keepT; } catch {} }, { once: true });
+    }
+    const pm = aud.play();
+    if (pm && pm.catch) pm.catch(() => { playing = false; $('status').textContent = 'Tap play to start audio'; syncUI(); }); else $('status').textContent = '';
+    syncUI(); checkGate(); cancelAnimationFrame(raf); raf = requestAnimationFrame(tick);
+  }
+  function tick() {
+    const d = isFinite(aud.duration) ? aud.duration : 0, c = aud.currentTime || 0;
+    $('fill').style.width = `${d ? Math.min(100, c / d * 100) : 0}%`; $('time').textContent = `${fmtT(c)} / ${fmtT(d)}`;
+    if (playing) raf = requestAnimationFrame(tick);
+  }
+  function syncUI() {
+    const cur = ses.responses[idx];
+    $('refBtn').classList.toggle('on', playing && active === 'ref');
+    $('refBtn').innerHTML = (playing && active === 'ref' ? '&#10074;&#10074;' : '&#9654;') + ' Reference';
+    $('rows').querySelectorAll('button[data-slot]').forEach(b => {
+      const s = b.dataset.slot, on = playing && active === s;
+      b.classList.toggle('on', on); b.classList.toggle('heard', !!(cur && cur.heard[s]));
+      b.innerHTML = `<span class="dot"></span>${on ? '&#10074;&#10074;' : '&#9654;'} ${s}`;
+    });
+  }
+  function checkGate() {
+    const cur = ses.responses[idx]; if (!cur) return;
+    const okH = cur.heard.ref && LETTERS.every(L => cur.heard[L]), ok100 = Object.values(cur.scores).some(v => Number(v) === 100);
+    $('nextBtn').disabled = !(okH && ok100);
+    $('hint').textContent = !okH ? 'Listen to Reference and all 6 clips first.' : (!ok100 ? 'Rate at least one clip 100 (the Hidden Reference).' : 'Ready to continue.');
+  }
+  function renderTrial() {
+    stopAud(); const it = items[idx], cur = ses.responses[idx];
+    $('prog').textContent = `${idx + 1} / ${items.length}`; $('title').textContent = it.label;
+    $('nextBtn').textContent = idx === items.length - 1 ? 'Finish & Submit' : 'Next Clip';
+    $('refBtn').onclick = () => playSlot('ref', it.ref_url);
+    $('rows').innerHTML = LETTERS.map(L => {
+      const sid = cur.map[L], v = cur.scores[sid];
+      return `<div class="row"><button type="button" class="pbtn" data-slot="${L}" data-url="${esc(it.systems[sid].url)}"><span class="dot"></span>&#9654; ${L}</button><input type="range" min="0" max="100" step="1" value="${v}" data-sid="${sid}"><span class="sc" id="sc_${sid}">${v}</span></div>`;
+    }).join('');
+    $('rows').querySelectorAll('button[data-slot]').forEach(b => b.onclick = () => playSlot(b.dataset.slot, b.dataset.url));
+    $('rows').querySelectorAll('input[type=range]').forEach(inp => inp.oninput = () => { cur.scores[inp.dataset.sid] = Number(inp.value); $('sc_' + inp.dataset.sid).textContent = inp.value; save(); checkGate(); });
+    syncUI(); checkGate(); $('fill').style.width = '0%'; $('time').textContent = '0:00 / 0:00';
+  }
+  async function loadCommunity() {
+    try {
+      const d = await fetch('/api/eval/results').then(r => r.json()), m = d.mushra || { listeners:0, screened:0, systems_screened:{}, systems_all:{} };
+      const src = m.screened > 0 ? m.systems_screened : m.systems_all;
+      $('commHead').textContent = `Live Community MUSHRA (${m.screened} screened / ${m.listeners} listeners)`;
+      $('commSub').textContent = m.listeners ? 'ITU-R BS.1534 post-screened mean ± 95% CI across independent listeners.' : 'No submissions yet — complete all 10 clips to record the first session.';
+      const keys = Object.keys(src).sort((a, b) => (src[b].mean || 0) - (src[a].mean || 0));
+      $('commRows').innerHTML = keys.length ? keys.map(k => `<tr><td>${esc(SYS[k]||k)}</td><td><b>${src[k].mean.toFixed(1)}</b> ± ${src[k].ci95.toFixed(1)}</td><td>${src[k].n}</td><td><div class="mbar"><i class="${k==='omni_v7'?'omni':''}" style="width:${Math.min(100,src[k].mean)}%"></i></div></td></tr>`).join('') : '<tr><td colspan="4" class="mut">Waiting for first completed session…</td></tr>';
+    } catch (_) {}
+  }
+  async function showResults(onlyComm = false) {
+    stopAud(); $('trialCard').classList.add('hidden'); $('resCard').classList.remove('hidden');
+    if (onlyComm) {
+      $('personalWrap').classList.add('hidden'); $('resTitle').textContent = 'Community MUSHRA Benchmark'; $('screenBadge').textContent = '';
+      $('resSub').textContent = 'Share https://omnicodec.org/mushra to gather independent listeners.';
+      $('restartBtn').textContent = 'Back to Test'; $('restartBtn').onclick = () => { $('resCard').classList.add('hidden'); $('trialCard').classList.remove('hidden'); };
+      return loadCommunity();
+    }
+    $('personalWrap').classList.remove('hidden'); $('restartBtn').textContent = 'Start Fresh Session';
+    $('restartBtn').onclick = () => { localStorage.removeItem(STORE_KEY); location.reload(); };
+    const sums = {}, cnts = {}; let refLow = 0;
+    for (const r of ses.responses) { if (Number(r.scores.ref) < 90) refLow++; for (const [k, v] of Object.entries(r.scores)) { sums[k] = (sums[k]||0) + Number(v); cnts[k] = (cnts[k]||0) + 1; } }
+    const pass = (refLow / Math.max(1, ses.responses.length)) <= 0.15;
+    $('resTitle').textContent = 'Your MUSHRA Scores';
+    $('screenBadge').innerHTML = pass ? '<span class="ok">ITU-R Screen Passed</span>' : `<span class="warn">Hidden Ref &lt; 90 on ${refLow} clips</span>`;
+    $('resSub').textContent = `Completed ${ses.responses.length} stereo clips on ${ses.gear}.`;
+    $('myRows').innerHTML = Object.keys(sums).sort((a,b) => sums[b]/cnts[b] - sums[a]/cnts[a]).map(k => { const m = sums[k]/cnts[k]; return `<tr><td>${esc(SYS[k]||k)}</td><td><b>${m.toFixed(1)}</b> / 100</td><td><div class="mbar"><i class="${k==='omni_v7'?'omni':''}" style="width:${Math.min(100,m)}%"></i></div></td></tr>`; }).join('');
+    if (!ses.submitted) {
+      ses.submitted = true; save();
+      await fetch('/api/eval/submit', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ mode:'mushra', modality:'audio', gear:ses.gear, mushra_screened_pass:pass, trials:ses.responses.map((r,i) => ({ id:items[i].id, category:items[i].category, scores:r.scores })) }) }).catch(() => {});
+    }
+    loadCommunity();
+  }
+  $('scrub').onclick = e => { if (!isFinite(aud.duration) || aud.duration <= 0) return; const r = $('scrub').getBoundingClientRect(); aud.currentTime = Math.max(0, Math.min(aud.duration, (e.clientX - r.left) / r.width * aud.duration)); tick(); };
+  $('nextBtn').onclick = () => { if (idx < items.length - 1) { idx++; ses.idx = idx; save(); renderTrial(); } else { ses.idx = items.length; save(); showResults(false); } };
+  $('commBtn').onclick = () => showResults(true);
+  $('copyBtn').onclick = () => { navigator.clipboard?.writeText('https://omnicodec.org/mushra'); $('copyBtn').textContent = 'Copied!'; setTimeout(() => { $('copyBtn').textContent = 'Copy Share Link'; }, 1500); };
+  $('gearBar').querySelectorAll('button').forEach(b => b.onclick = () => { gear = b.dataset.g; ses.gear = gear; save(); $('gearBar').querySelectorAll('button').forEach(x => x.classList.toggle('on', x === b)); });
+
+  fetch('/api/eval/suites').then(r => r.json()).then(d => {
+    ver = String(d.generated_at || '1');
+    const suite = (d.suites || []).find(s => s.id === 'mushra_audio');
+    if (!suite || !suite.items?.length) { $('title').textContent = 'MUSHRA suite unavailable'; return; }
+    items = suite.items;
+    let saved = null; try { saved = JSON.parse(localStorage.getItem(STORE_KEY) || 'null'); } catch (_) {}
+    if (saved && saved.ver === ver && Array.isArray(saved.responses) && saved.responses.length === items.length) { ses = saved; idx = ses.idx || 0; gear = ses.gear || 'headphones'; }
+    else { ses = { ver, gear, idx:0, submitted:false, responses: items.map(it => { const sids = shuf(Object.keys(it.systems)), map = {}, scores = {}; LETTERS.forEach((L,k) => { map[L] = sids[k]; scores[sids[k]] = 50; }); return { map, scores, heard:{ref:false} }; }) }; save(); }
+    $('gearBar').querySelectorAll('button').forEach(x => x.classList.toggle('on', x.dataset.g === gear));
+    if (idx >= items.length) showResults(false); else renderTrial();
+  });
+})();
+</script>
+</body>
+</html>
