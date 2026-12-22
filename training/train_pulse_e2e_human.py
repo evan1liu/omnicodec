@@ -1,7 +1,7 @@
 """End-to-End Unfrozen PULSE-L (18.55M: Encoder + Entropy Model + Decoder) Human + Dense-Semantic Ablation.
 
 Zero face/OCR detectors or bounding boxes (pure Bitter Lesson):
-  - Stock MIT PULSE-L (untouched baseline)
+  - Stock Microsoft Research Asia PULSE-L (untouched baseline, MIT license)
   - Arm A (`A_cv_only`)  : Unfrozen PULSE-L end-to-end with standard CV loss ONLY (Rate + MSE + LPIPS)
   - Arm B (`B_human_sem`): Unfrozen PULSE-L end-to-end with Rate + Zoomed 1:1 ColorVideoVDP
                            + Floor-clamped DeepGazeIII + Dense Local DINOv2-S/14 Worst-Patch Semantics
@@ -220,7 +220,7 @@ def train_arm(
         from codec.training.losses import DinoDiscriminator, discriminator_loss
         disc = DinoDiscriminator(model.M).to(device)
         disc_opt = torch.optim.Adam([p for p in disc.parameters() if p.requires_grad], lr=1e-4, betas=(0.5, 0.9))
-        print(f"  ENABLED: MIT DinoDiscriminator (gan=0.005, disc_step=2, warmup={disc_warmup})!", flush=True)
+        print(f"  ENABLED: PULSE DinoDiscriminator (gan=0.005, disc_step=2, warmup={disc_warmup})!", flush=True)
 
     lambdas = torch.exp(torch.linspace(math.log(float(min_lambda)), math.log(float(max_lambda)), model.qp_num, device=device))
     train_paths = full_train if (not hr_only or Path("/workspace/hr_native_768_list.txt").exists()) else _filter_native_hr(full_train, crop_size)
@@ -229,7 +229,7 @@ def train_arm(
         from codec.optim.soap import SOAP
         wd = 0.0 if wd_zero else 0.01
         opt = SOAP(model.parameters(), lr=lr, betas=(0.95, 0.95), shampoo_beta=0.95, weight_decay=wd, precondition_frequency=50, max_precond_dim=2048, merge_dims=True, data_format="channels_first")
-        print(f"  ENABLED: MIT SOAP optimizer (lr={lr}, wd={wd}, precond_freq=50)!", flush=True)
+        print(f"  ENABLED: PULSE SOAP optimizer (lr={lr}, wd={wd}, precond_freq=50)!", flush=True)
     else:
         opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4, betas=(0.9, 0.98))
     guard = BudgetGuard(max_hours=max_hours, name=f"pulse_e2e_{arm}")
@@ -354,11 +354,11 @@ def main() -> None:
     ap.add_argument("--use-soap", action="store_true")
     ap.add_argument("--hr-only", action="store_true")
     ap.add_argument("--disc-warmup", type=int, default=400)
-    ap.add_argument("--gan-unscaled", type=float, default=0.0, help="Unscaled MIT-style GAN weight across all QPs")
+    ap.add_argument("--gan-unscaled", type=float, default=0.0, help="Unscaled PULSE-style GAN weight across all QPs")
     ap.add_argument("--lpips-floor", type=float, default=0.0, help="Minimum effective lambda for perceptual/DINOv2/roi_lpips losses at low QPs")
     ap.add_argument("--dino-size", type=int, default=336)
     ap.add_argument("--adv-weight", action="store_true", help="pi-1 inspired structural-advantage crop weighting")
-    ap.add_argument("--wd-zero", action="store_true", help="Use MIT Stage-3 weight_decay=0.0 in SOAP")
+    ap.add_argument("--wd-zero", action="store_true", help="Use PULSE Stage-3 weight_decay=0.0 in SOAP")
     args = ap.parse_args()
     import pycvvdp, pyiqa
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -394,10 +394,10 @@ def main() -> None:
         REPORT_JSON.write_text(json.dumps(rep, indent=2), encoding="utf-8")
         print(f"\n=== FINAL {args.arm_name} BD-RATE (%) ===\n" + json.dumps(bdr_this, indent=2), flush=True)
         return
-    print("\n=== BASELINE 0a: Stock MIT PULSE-L (full MetaPrior + part_specific CDF) ===", flush=True)
-    stock = _load_pulse(device); c_stock_mp = evaluate_pulse_rd(stock, kodak_val, topiq_fn, cv_std, device, tag="stock_mit_mp", fresh_cdfs=False)
-    print("\n=== BASELINE 0b: Stock MIT PULSE-L (matched Gaussian CDF, apples-to-apples pre-postprocess) ===", flush=True)
-    c_stock = evaluate_pulse_rd(stock, kodak_val, topiq_fn, cv_std, device, tag="stock_mit_gauss", fresh_cdfs=True)
+    print("\n=== BASELINE 0a: Stock Microsoft PULSE-L (full MetaPrior + part_specific CDF) ===", flush=True)
+    stock = _load_pulse(device); c_stock_mp = evaluate_pulse_rd(stock, kodak_val, topiq_fn, cv_std, device, tag="stock_ms_mp", fresh_cdfs=False)
+    print("\n=== BASELINE 0b: Stock Microsoft PULSE-L (matched Gaussian CDF, apples-to-apples pre-postprocess) ===", flush=True)
+    c_stock = evaluate_pulse_rd(stock, kodak_val, topiq_fn, cv_std, device, tag="stock_ms_gauss", fresh_cdfs=True)
     del stock; torch.cuda.empty_cache()
     ckpt_a, c_a = train_arm("A_cv_only", False, full_train, kodak_val, topiq_fn, cv_std, device, steps=args.steps, batch_size=args.batch_size, crop_size=args.crop_size, lr=args.lr, seed=2026, max_hours=args.max_hours_per_arm)
     torch.cuda.empty_cache()

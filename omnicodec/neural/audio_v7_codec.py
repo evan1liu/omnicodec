@@ -1,6 +1,6 @@
 """OmniAudio-V7 Unified 48 kHz True-Stereo Codec (100% MIT / Apache-2.0).
 
-Three independently ablatable contributions on top of MIT DAC-44k:
+Three independently ablatable contributions on top of Descript DAC-44k (MIT license):
   1. Edge-padded Adaptive Per-Frame Stereo Mid/Side Variable-Rate RVQ Depth Allocator
   2. 8-Pass Bidirectional Hierarchical RVQ Transformer (`BiHierAudioPriorV7`) + Rust rANS
   3. 48 kHz Joint-Stereo 2-Step Rectified Conditional Flow Refiner (`OmniStereoFlowV7`)

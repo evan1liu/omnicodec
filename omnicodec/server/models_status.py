@@ -93,9 +93,9 @@ def build_models_status() -> dict[str, Any]:
         ver = "OmniImage-V5.4" if is_v54 else "OmniImage-V5.3"
         img_active = {
             "name": f"{ver} (End-to-End Unfrozen PULSE-L)", "serving_now": f"{ver} · End-to-End Unfrozen Encoder + Entropy + Decoder (Systemic Fix + 518px DINOv2 + Human JND)" if is_v54 else f"{ver} · End-to-End Unfrozen Encoder + Entropy + Decoder (Human JND + DINOv2 Surprise)",
-            "status_badge": _badge(("V5-IMG", "V4-IMG")), "active_summary": "All 17.74M PULSE-L params unfrozen end-to-end with unscaled MIT GAN, 518px DINOv2, self-supervised 128px ROI LPIPS, zoomed ColorVideoVDP, color/edge lock & 64-Bank MetaPrior.",
+            "status_badge": _badge(("V5-IMG", "V4-IMG")), "active_summary": "All 17.74M Microsoft PULSE-L params unfrozen end-to-end (refiner=None, C++ MLCodec rANS) with unscaled DinoDiscriminator, 518px DINOv2, self-supervised 128px ROI LPIPS, zoomed ColorVideoVDP, color/edge lock & 64-Bank MetaPrior.",
             "current_size": f"{sz} MB bundle", "final_size": "~28 MB viewer", "training_data": image_data,
-            "current_score": str(fmeta.get("score_summary") or ("0.08–0.35 bpp (beats Stock MIT on UNSEEN TOPIQ, JOD, LPIPS & 110 forensic criteria) · 15–25 ms decode" if is_v54 else "0.05–0.25 bpp (2.4–5.1 KB · -12.9% JOD, -2.0% TOPIQ vs Stock) · 15–25 ms decode")), "eventual_target": image_target,
+            "current_score": str(fmeta.get("score_summary") or ("0.08–0.35 bpp (beats Stock Microsoft PULSE-L on UNSEEN TOPIQ, JOD, LPIPS & 110 forensic criteria) · 15–25 ms decode" if is_v54 else "0.05–0.25 bpp (2.4–5.1 KB · -12.9% JOD, -2.0% TOPIQ vs Stock) · 15–25 ms decode")), "eventual_target": image_target,
             "updated_sec_ago": max(0, int(now - img_v5_p.stat().st_mtime)), "is_custom": True,
         }
     elif img_v4:
@@ -105,7 +105,7 @@ def build_models_status() -> dict[str, Any]:
         ep_lbl = f"Pass {m['epoch']}/{_total_passes(('V4-IMG', 'R2-IMG'), 54)}" if m.get("epoch") is not None else "Pass 0 (2026 Base)"
         img_active = {
             "name": "2026 Image Engine", "serving_now": f"2026 Image Engine · {ep_lbl} (omni_image_v4_dcvc.pt)",
-            "status_badge": _badge(("V5-IMG", "V4-IMG")), "active_summary": "Upgrading to OmniImage-V5 (MIT PULSE-L + Human-Gaze Spatial ROI).",
+            "status_badge": _badge(("V5-IMG", "V4-IMG")), "active_summary": "Upgrading to OmniImage-V5.4 (Microsoft PULSE-L end-to-end fine-tuned).",
             "current_size": f"{img_v4['size_mb']} MB", "final_size": "~28 MB viewer", "training_data": image_data,
             "current_score": " · ".join(sp) if sp else "Pass 54 active · V5 ROI-PULSE queued",
             "eventual_target": image_target, "updated_sec_ago": img_v4["updated_sec_ago"], "is_custom": True,
@@ -113,7 +113,7 @@ def build_models_status() -> dict[str, Any]:
     else:
         img_active = {
             "name": "OmniImage-V5 (ROI-PULSE)", "serving_now": "OmniImage-V5 · Queued on Blackwell",
-            "status_badge": _badge(("V5-IMG", "V4-IMG")), "active_summary": "MIT PULSE-L Perceptual + Human-Gaze Spatial ROI Quantizer.",
+            "status_badge": _badge(("V5-IMG", "V4-IMG")), "active_summary": "Microsoft PULSE-L Perceptual end-to-end fine-tuned.",
             "current_size": "Pending", "final_size": "~28 MB viewer", "training_data": image_data,
             "current_score": "0.087–0.19 bpp verified base", "eventual_target": image_target, "updated_sec_ago": None, "is_custom": True,
         }
@@ -124,7 +124,7 @@ def build_models_status() -> dict[str, Any]:
     if aud_v7 or aud_done:
         aud_ver = str(aud_flow_m.get("version") or "OmniAudio-V7")
         aud_active = {
-            "name": f"{aud_ver} (Stereo Flow + BiHier rANS)", "serving_now": f"{aud_ver} · MIT DAC + 8-Pass Rust rANS + 48 kHz Stereo Flow (HF Backed Up)",
+            "name": f"{aud_ver} (Stereo Flow + BiHier rANS)", "serving_now": f"{aud_ver} · Descript DAC-44k + 8-Pass Rust rANS + 48 kHz Stereo Flow (HF Backed Up)",
             "status_badge": "DONE" if aud_done else _badge(("V7-AUD",)), "active_summary": "8-pass bidirectional Mid→Side Rust rANS prior (-30.8% lossless) + 0–6 kHz 2-step 48 kHz Stereo Rectified Flow + Bark JND.",
             "current_size": f"{aud_v7['size_mb']} MB" if aud_v7 else "89 MB prior + 31 MB flow", "final_size": "~25 MB viewer", "training_data": audio_data,
             "current_score": str(aud_flow_m.get("score_summary") or "5.5–12.2 kbps stereo · +0.081 unseen Audiobox PQ (beats raw DAC & Opus 96k)"), "eventual_target": audio_target,
@@ -133,7 +133,7 @@ def build_models_status() -> dict[str, Any]:
     else:
         aud_active = {
             "name": "OmniAudio-V7 (Stereo Flow + BiHier rANS)", "serving_now": "OmniAudio-V7 · Training live on Blackwell",
-            "status_badge": _badge(("V7-AUD", "V4-AUD")), "active_summary": "MIT DAC + 8-Pass BiHier Rust rANS + 48 kHz Stereo Rectified Flow.",
+            "status_badge": _badge(("V7-AUD", "V4-AUD")), "active_summary": "Descript DAC-44k + 8-Pass BiHier Rust rANS + 48 kHz Stereo Rectified Flow.",
             "current_size": "89 MB prior + 31 MB flow", "final_size": "~25 MB viewer", "training_data": audio_data,
             "current_score": "Stage A Done: 8.35 kbps M9S5", "eventual_target": audio_target, "updated_sec_ago": None, "is_custom": True,
         }

@@ -1,8 +1,11 @@
-"""Unified 2025-2026 Human Perceptual Evaluation Toolkit for OmniCodec (ColorVideoVDP, TOPIQ-FR-PIPAL, Audiobox Aesthetics, ODAQ MUSHRA)."""
+"""Unified 2025-2026 Perceptual & Objective Evaluation Toolkit for OmniCodec (ColorVideoVDP, TOPIQ-FR-PIPAL, Audiobox Aesthetics, Objective Audio Metrics)."""
 
 from __future__ import annotations
 
+import importlib.util
 import math
+import shutil
+import subprocess
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -14,7 +17,6 @@ import torch.nn.functional as F
 from PIL import Image
 
 AUDIOBOX_MODEL_ID = "facebook/audiobox-aesthetics"
-ODAQ_MUSHRA_BANDS = {"indistinguishable_transparent": 90.0, "excellent": 80.0, "good": 60.0, "fair": 40.0, "poor": 20.0}
 
 
 def _pil_to_bchw(img: Image.Image, device: torch.device) -> torch.Tensor:
@@ -188,7 +190,8 @@ class TOPIQPIPALJudge:
 
 
 # ---------------------------------------------------------------------------
-# 2. Audio Judges: Meta 2025 Audiobox Aesthetics + Fraunhofer-IIS ODAQ MUSHRA
+# 2. Audio Judges: Meta 2025 Audiobox Aesthetics + Standard Objective Metrics
+#    (+ Optional ViSQOL / CLAP-FAD if installed; NEVER synthetic MUSHRA scores)
 # ---------------------------------------------------------------------------
 
 
@@ -258,46 +261,136 @@ class AudioboxAestheticsJudge:
         return out
 
 
-class ODAQMushraCalibrator:
-    """Fraunhofer-IIS ODAQ MUSHRA listening-test proxy calibrator (0..100 scale)."""
+def _to_channels_first_stereo(wav: np.ndarray) -> np.ndarray:
+    """Normalize `(N,)`, `(N, C)`, or `(C, N)` audio arrays -> `(2, N)` float64 stereo."""
+    arr = np.asarray(wav, dtype=np.float64)
+    if arr.ndim == 1:
+        return np.stack([arr, arr], axis=0)
+    ch_first = arr if (arr.shape[0] in (1, 2) and arr.shape[1] > arr.shape[0]) else (arr.T if arr.shape[1] in (1, 2) else arr[:2])
+    return np.concatenate([ch_first, ch_first], axis=0) if ch_first.shape[0] == 1 else ch_first[:2]
 
-    def __init__(self, odaq_root: str | Path | None = None) -> None:
-        self.odaq_root = Path(odaq_root) if odaq_root is not None else Path("eval_stocks/odaq")
 
-    def list_odaq_items(self) -> list[Path]:
-        return sorted(p for p in self.odaq_root.rglob("*.wav") if not p.name.startswith("._")) if self.odaq_root.exists() else []
+class ObjectiveAudioMetricsJudge:
+    """Standard objective full-reference audio metrics: SI-SDR, M/S stereo correlation, multi-res STFT log-mag L1."""
+
+    def __init__(self, fft_sizes: tuple[int, ...] = (512, 1024, 2048), max_eval_seconds: float = 60.0) -> None:
+        self.fft_sizes, self.max_eval_seconds = fft_sizes, max_eval_seconds
 
     @staticmethod
-    def estimate_mushra_proxy(
-        audiobox_delta_pq: float | None, audiobox_delta_ce: float | None,
-        log_spec_l1: float | None, stereo_side_corr: float | None = None,
-    ) -> dict[str, Any]:
-        pen = (
-            max(0.0, -(audiobox_delta_pq or 0.0)) * 18.0
-            + max(0.0, -(audiobox_delta_ce or 0.0)) * 14.0
-            + max(0.0, (log_spec_l1 or 0.0) - 0.04) * 55.0
-            + max(0.0, 0.98 - (stereo_side_corr if stereo_side_corr is not None else 1.0)) * 60.0
-        )
-        est = float(np.clip(100.0 - pen, 0.0, 100.0))
-        tier = next((name for name, th in ODAQ_MUSHRA_BANDS.items() if est >= th), "bad")
-        return {"odaq_mushra_proxy": round(est, 1), "odaq_tier": tier, "odaq_transparent_pass": est >= ODAQ_MUSHRA_BANDS["indistinguishable_transparent"]}
+    def _pearson_corr(a: np.ndarray, b: np.ndarray) -> float:
+        ea, eb = float(np.sqrt(np.mean(a * a))), float(np.sqrt(np.mean(b * b)))
+        if ea < 1e-6 and eb < 1e-6:
+            return 1.0
+        if ea < 1e-6 or eb < 1e-6:
+            return 0.0
+        az, bz = a - float(np.mean(a)), b - float(np.mean(b))
+        denom = float(np.linalg.norm(az) * np.linalg.norm(bz))
+        return (1.0 if np.allclose(a, b, atol=1e-6) else 0.0) if denom < 1e-12 else float(np.clip(np.dot(az, bz) / denom, -1.0, 1.0))
+
+    def score_pair(self, ref_wav: np.ndarray, dec_wav: np.ndarray, sample_rate: int) -> dict[str, float]:
+        r2, d2 = _to_channels_first_stereo(ref_wav), _to_channels_first_stereo(dec_wav)
+        n = min(r2.shape[1], d2.shape[1], max(64, int(round(self.max_eval_seconds * max(1, int(sample_rate))))))
+        if n <= 0:
+            return {"si_sdr_db": 0.0, "mr_stft_log_mag_l1": 0.0, "log_spec_l1": 0.0, "stereo_mid_corr": 0.0, "stereo_side_corr": 0.0, "ms_stereo_corr": 0.0}
+        r_m, d_m = 0.5 * (r2[0, :n] + r2[1, :n]), 0.5 * (d2[0, :n] + d2[1, :n])
+        r_s, d_s = 0.5 * (r2[0, :n] - r2[1, :n]), 0.5 * (d2[0, :n] - d2[1, :n])
+
+        rz, dz = r_m - float(np.mean(r_m)), d_m - float(np.mean(d_m))
+        proj = (float(np.dot(dz, rz)) / (float(np.dot(rz, rz)) + 1e-12)) * rz
+        si_sdr = float(10.0 * math.log10((float(np.sum(proj * proj)) + 1e-12) / (float(np.sum((dz - proj) ** 2)) + 1e-12)))
+
+        res_dists, l1_1024 = [], None
+        for n_fft in self.fft_sizes:
+            nf = min(n_fft, n)
+            if nf < 16:
+                continue
+            hop, win = max(8, nf // 4), np.hanning(nf).astype(np.float64)
+            ch_errs = [
+                float(np.mean(np.abs(np.log1p(np.abs(np.fft.rfft(np.lib.stride_tricks.sliding_window_view(rc, nf)[::hop] * win, axis=1)))
+                                     - np.log1p(np.abs(np.fft.rfft(np.lib.stride_tricks.sliding_window_view(dc, nf)[::hop] * win, axis=1))))))
+                for rc, dc in ((r_m, d_m), (r_s, d_s))
+            ]
+            res_dists.append(float(np.mean(ch_errs)))
+            if n_fft == 1024:
+                l1_1024 = ch_errs[0]
+        mr_stft_l1 = float(np.mean(res_dists)) if res_dists else 0.0
+        mid_corr, side_corr = self._pearson_corr(r_m, d_m), self._pearson_corr(r_s, d_s)
+        has_stereo = float(np.sqrt(np.mean(r_s * r_s))) >= 1e-4 or float(np.sqrt(np.mean(d_s * d_s))) >= 1e-4
+        return {
+            "si_sdr_db": round(si_sdr, 3),
+            "mr_stft_log_mag_l1": round(mr_stft_l1, 5),
+            "log_spec_l1": round(l1_1024 if l1_1024 is not None else mr_stft_l1, 5),
+            "stereo_mid_corr": round(mid_corr, 4),
+            "stereo_side_corr": round(side_corr, 4),
+            "ms_stereo_corr": round(0.5 * (mid_corr + side_corr) if has_stereo else mid_corr, 4),
+        }
 
 
-# ---------------------------------------------------------------------------
-# 3. Video Judge: CVPR 2025 Highlight FineVQ (`IntMeGroup/FineVQ_score`)
-# ---------------------------------------------------------------------------
+class OptionalViSQOLJudge:
+    """Optional Google ViSQOL v3 audio quality evaluator (MOS-LQO 1.0..4.75) when installed."""
+
+    def __init__(self) -> None:
+        self._cli: str | None = shutil.which("visqol")
+
+    @property
+    def available(self) -> bool:
+        return self._cli is not None or importlib.util.find_spec("visqol") is not None
+
+    def score_pair(self, ref_wav: np.ndarray, dec_wav: np.ndarray, sample_rate: int) -> dict[str, Any]:
+        if not self.available:
+            return {"visqol_available": False, "visqol_mos_lqo": None}
+        r_m, d_m = _to_channels_first_stereo(ref_wav).mean(axis=0), _to_channels_first_stereo(dec_wav).mean(axis=0)
+        n = min(len(r_m), len(d_m))
+        r_m, d_m = np.clip(r_m[:n], -1.0, 1.0), np.clip(d_m[:n], -1.0, 1.0)
+        if self._cli:
+            try:
+                with tempfile.NamedTemporaryFile(suffix=".wav", delete=True) as fr, tempfile.NamedTemporaryFile(suffix=".wav", delete=True) as fd:
+                    sf.write(fr.name, r_m.astype(np.float32), int(sample_rate), subtype="PCM_16")
+                    sf.write(fd.name, d_m.astype(np.float32), int(sample_rate), subtype="PCM_16")
+                    out = subprocess.run([self._cli, "--reference_file", fr.name, "--degraded_file", fd.name], capture_output=True, text=True, timeout=60, check=False)
+                    for line in (out.stdout + "\n" + out.stderr).splitlines():
+                        if "MOS-LQO:" in line:
+                            return {"visqol_available": True, "visqol_mos_lqo": round(float(line.split("MOS-LQO:")[-1].strip().split()[0]), 4)}
+            except Exception:
+                pass
+        return {"visqol_available": True, "visqol_mos_lqo": None}
+
+
+class OptionalFADJudge:
+    """Optional corpus-level Fréchet Audio Distance / CLAP-FAD evaluator (`fadtk` / `frechet_audio_distance`)."""
+
+    @staticmethod
+    def _backend() -> str | None:
+        return next((m for m in ("fadtk", "frechet_audio_distance") if importlib.util.find_spec(m) is not None), None)
+
+    @property
+    def available(self) -> bool:
+        return self._backend() is not None
+
+    def score_directories(self, ref_dir: str | Path, dec_dir: str | Path, model_name: str = "clap-laion-audio") -> dict[str, Any]:
+        backend = self._backend()
+        if backend is None:
+            return {"fad_available": False, "fad_backend": None, "fad_score": None}
+        try:
+            if backend == "fadtk":
+                from fadtk import FrechetAudioDistance, MODEL_LOADER_TYPES
+                score = float(FrechetAudioDistance(MODEL_LOADER_TYPES[model_name](), audio_load_worker=2).score(str(ref_dir), str(dec_dir)))
+                return {"fad_available": True, "fad_backend": f"fadtk:{model_name}", "fad_score": round(score, 4)}
+            from frechet_audio_distance import FrechetAudioDistance as FADClassic
+            score = float(FADClassic(model_name="vggish", sample_rate=16000, use_pca=False, use_activation=False).score(str(ref_dir), str(dec_dir)))
+            return {"fad_available": True, "fad_backend": "frechet_audio_distance:vggish", "fad_score": round(score, 4)}
+        except Exception:
+            return {"fad_available": True, "fad_backend": backend, "fad_score": None}
 
 
 class HumanJudges2026:
-    """Unified lazy facade over active 2025-2026 human perceptual judges for Image, Audio, and Video."""
+    """Unified lazy facade over active 2025-2026 perceptual & objective judges for Image, Audio, and Video."""
 
     def __init__(self, device: str | torch.device | None = None, enable_heavy_vlm: bool = False) -> None:
         _ = enable_heavy_vlm
         self.device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
-        self.cvvdp = ColorVideoVDPJudge(device=self.device)
-        self.topiq = TOPIQPIPALJudge(device=self.device)
-        self.audiobox = AudioboxAestheticsJudge(device=self.device)
-        self.odaq = ODAQMushraCalibrator()
+        self.cvvdp, self.topiq, self.audiobox = ColorVideoVDPJudge(device=self.device), TOPIQPIPALJudge(device=self.device), AudioboxAestheticsJudge(device=self.device)
+        self.audio_objective, self.visqol, self.fad = ObjectiveAudioMetricsJudge(), OptionalViSQOLJudge(), OptionalFADJudge()
 
     def evaluate_image(self, ref_img: Image.Image, dec_img: Image.Image) -> dict[str, Any]:
         return {**self.cvvdp.score_image(ref_img, dec_img), **self.topiq.score_image(ref_img, dec_img)}
@@ -306,11 +399,16 @@ class HumanJudges2026:
         self, ref_wav: np.ndarray, dec_wav: np.ndarray, sample_rate: int,
         log_spec_l1: float | None = None, stereo_side_corr: float | None = None,
     ) -> dict[str, Any]:
+        """Evaluate audio via Meta Audiobox Aesthetics, standard objective metrics (SI-SDR, M/S stereo corr,
+        multi-res STFT log-mag L1), and optional ViSQOL. Never emits uncalibrated synthetic MUSHRA scores."""
         out = self.audiobox.score_pair(ref_wav, dec_wav, sample_rate)
-        out.update(self.odaq.estimate_mushra_proxy(
-            audiobox_delta_pq=out.get("audiobox_delta_pq"), audiobox_delta_ce=out.get("audiobox_delta_ce"),
-            log_spec_l1=log_spec_l1, stereo_side_corr=stereo_side_corr,
-        ))
+        obj = self.audio_objective.score_pair(ref_wav, dec_wav, sample_rate)
+        if log_spec_l1 is not None:
+            obj["log_spec_l1"] = round(float(log_spec_l1), 5)
+        if stereo_side_corr is not None:
+            obj["stereo_side_corr"] = round(float(stereo_side_corr), 4)
+        out.update(obj)
+        out.update(self.visqol.score_pair(ref_wav, dec_wav, sample_rate))
         return out
 
     def evaluate_video(self, ref_frames: list[Image.Image] | list[np.ndarray], dec_frames: list[Image.Image] | list[np.ndarray], fps: float = 30.0) -> dict[str, Any]:
@@ -318,10 +416,9 @@ class HumanJudges2026:
 
     def availability_report(self) -> dict[str, bool]:
         return {
-            "colorvideovdp": self.cvvdp.available,
-            "topiq_fr_pipal": self.topiq.available,
-            "audiobox_aesthetics": self.audiobox.available,
-            "odaq_mushra_calibrator": True,
+            "colorvideovdp": self.cvvdp.available, "topiq_fr_pipal": self.topiq.available,
+            "audiobox_aesthetics": self.audiobox.available, "objective_audio_metrics": True,
+            "visqol": self.visqol.available, "fad": self.fad.available,
         }
 
 

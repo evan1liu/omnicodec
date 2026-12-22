@@ -14,7 +14,7 @@ on unseen 1080p `TOPIQ-FR-PIPAL` BD-Rate & real bitrate vs Stock MS `DCVC-UF HT-
                           2-chunk unroll with exact Microsoft `bpp_chunk` / `lambda_ms` calibration,
                           `weight_decay=0.0`, and explicit `rate_mult` bitrate squeeze!
 Both arms use the exact V5.4 teacher stack (0 category hacks, 0 face/OCR detectors):
-  MIT DinoDiscriminator + Dense DINOv2-S/14 Worst-Patch & Surprise + 30 fps ColorVideoVDP
+  PULSE DinoDiscriminator + Dense DINOv2-S/14 Worst-Patch & Surprise + 30 fps ColorVideoVDP
   + Global & 128px Peak-Sampled LPIPS + RGB Color/Contrast/High-Pass Lock + Temporal Anti-Boil Lock.
 """
 from __future__ import annotations

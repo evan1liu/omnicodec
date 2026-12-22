@@ -265,9 +265,9 @@ def encode_photo_image(
             extra={
                 "engine": "omni-image-v5",
                 "actual_engine": (
-                    f"OmniImage-{e2e_tag.upper()} (End-to-End Unfrozen PULSE-L + Human JND & DINOv2 Surprise)"
+                    f"OmniImage-{e2e_tag.upper()} (End-to-End Unfrozen Microsoft PULSE-L + Human JND & DINOv2 Surprise, C++ MLCodec rANS)"
                     if is_e2e
-                    else "OmniImage-V5 (Frozen MIT PULSE-L + Band-Separated Human-JND Post-Enhancer)"
+                    else "OmniImage-V5 (Frozen Microsoft PULSE-L + Band-Separated Human-JND Post-Enhancer, C++ MLCodec rANS)"
                 ),
                 "pure_neural_v4": True, "model_sha8": v5_sha8, "pulse_qp": pqp, **v5_meta, "edge_flags": ef,
             },

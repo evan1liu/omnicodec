@@ -5,7 +5,7 @@ Original Architecture & Pretrained Weights:
   "Ultra-Fast Neural Video Compression" (Li et al., CVPR 2026, microsoft/DCVC)
 
 OmniCodec Integration & Bit-Exact Pure-PyTorch + Rust rANS Adaptations:
-  - Loads official pretrained MIT `cvpr2026_video_hts.pth.tar` (81.16M, -31.6% vs H.266/VVC,
+  - Loads official pretrained Microsoft Research Asia `cvpr2026_video_hts.pth.tar` (MIT license; 81.16M, -31.6% vs H.266/VVC,
     -58.8% on conferencing, 8-frame joint spatiotemporal chunk) or `cvpr2026_video_ld.pth.tar`
     (9.65M low-delay) with `strict=True` key parity.
   - Accepts OmniImage-V3 keyframes directly as initial reference (`pixel_unshuffle(kf_ycbcr, 8)`),

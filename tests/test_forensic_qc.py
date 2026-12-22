@@ -150,3 +150,29 @@ def test_forensic_100plus_suite_336_criteria_and_defect_detection() -> None:
     rv_boil = score_video_100plus(frames, boil_frames, fps=30.0, use_lpips=False)
     assert not rv_boil["passed"] and rv_boil["metrics"]["static_bg_boil_255"] > 2.5
 
+
+def test_human_judges_audio_uses_genuine_objective_metrics_not_fake_mushra() -> None:
+    """Verify benchmarks/human_judges_2026 emits honest SI-SDR / M-S corr / MR-STFT and zero synthetic MUSHRA."""
+    import benchmarks.human_judges_2026 as hj
+
+    assert not hasattr(hj, "ODAQMushraCalibrator") and not hasattr(hj, "ODAQ_MUSHRA_BANDS")
+    judge = hj.ObjectiveAudioMetricsJudge()
+    sr = 48000
+    t = np.arange(sr, dtype=np.float32) / sr
+    ch_l = 0.25 * np.sin(2 * np.pi * 440 * t) + 0.15 * np.sin(2 * np.pi * 1320 * t)
+    ch_r = 0.25 * np.sin(2 * np.pi * 440 * t) - 0.15 * np.sin(2 * np.pi * 1320 * t)
+    stereo = np.stack([ch_l, ch_r], axis=0)
+
+    clean = judge.score_pair(stereo, stereo, sr)
+    assert clean["si_sdr_db"] > 60.0 and clean["mr_stft_log_mag_l1"] == 0.0 and clean["ms_stereo_corr"] == 1.0
+    assert all("mushra" not in k and "odaq" not in k for k in clean)
+
+    mono = np.stack([0.5 * (ch_l + ch_r)] * 2, axis=0)
+    collapsed = judge.score_pair(stereo, mono, sr)
+    assert collapsed["stereo_side_corr"] == 0.0 and collapsed["mr_stft_log_mag_l1"] > 0.01
+
+    noisy = stereo + np.random.default_rng(0).normal(0, 0.05, stereo.shape).astype(np.float32)
+    degraded = judge.score_pair(stereo, noisy, sr)
+    assert degraded["si_sdr_db"] < 15.0 and degraded["mr_stft_log_mag_l1"] > 0.05
+
+

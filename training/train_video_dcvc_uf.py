@@ -22,7 +22,7 @@ HF_WEIGHTS_REPO = "evan1liu/omnicodec-weights"
 
 
 def ensure_pretrained_dcvc_uf(model_structure: str = "htl") -> Path:
-    """Locate or download official MIT Microsoft CVPR 2026 DCVC-UF HT-L (120.54M flagship) weights."""
+    """Locate or download official Microsoft Research Asia CVPR 2026 DCVC-UF HT-L (120.54M, MIT license) weights."""
     if model_structure != "htl":
         raise ValueError(f"OmniVideo-V4 supports strictly 'htl' (120.54M flagship); got {model_structure!r}")
     fn = "cvpr2026_video_htl.pth.tar"
@@ -40,13 +40,13 @@ def ensure_pretrained_dcvc_uf(model_structure: str = "htl") -> Path:
     try:
         from huggingface_hub import hf_hub_download
 
-        print(f">>> Downloading official MIT Microsoft DCVC-UF HT-L (120.54M, 482 MB) from {HF_WEIGHTS_REPO}...", flush=True)
+        print(f">>> Downloading official Microsoft Research Asia DCVC-UF HT-L (120.54M, 482 MB) from {HF_WEIGHTS_REPO}...", flush=True)
         src = hf_hub_download(HF_WEIGHTS_REPO, f"base_weights/{fn}")
         return Path(src)
     except Exception:
         dst = Path.home() / ".cache" / "omnicodec" / fn
         dst.parent.mkdir(parents=True, exist_ok=True)
-        print(f">>> Downloading official MIT DCVC-UF HT-L (120.54M) from DCVC-family mirror -> {dst}...", flush=True)
+        print(f">>> Downloading official Microsoft Research Asia DCVC-UF HT-L (120.54M, MIT license) from DCVC-family mirror -> {dst}...", flush=True)
         tmp = dst.with_suffix(".tmp")
         urllib.request.urlretrieve(HF_DCVC_UF_HTL_URL, tmp)
         tmp.replace(dst)

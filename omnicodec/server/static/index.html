@@ -51,7 +51,7 @@ body.embed .top:has(#newBtn.hidden){display:none!important}
           <button type="button" data-tier="balanced" data-q="32">Balanced</button>
           <button type="button" data-tier="highest_quality" data-q="55">Highest Quality</button>
         </div>
-        <span class="qhint" data-qhint>Smallest file — stays inside the indistinguishable envelope</span>
+        <span class="qhint" data-qhint>Smallest file — aggressive compression for everyday viewing &amp; listening</span>
       </div>
     </div>
   </section>
@@ -232,7 +232,7 @@ const DEV_DASHBOARD = 'http://127.0.0.1:8080';
 const S = { run: 0, file: null, source: null, isOmni: false, jobId: null, decUrl: null, decScale: 1, retry: null };
 
 /* ================= Quality ================= */
-const Q_HINT = { max_compression: 'Smallest file — stays inside the indistinguishable envelope', balanced: 'Best balance of tiny files and crystal-clear fidelity', highest_quality: 'Maximum studio headroom for fine detail' };
+const Q_HINT = { max_compression: 'Smallest file — aggressive compression for everyday viewing & listening', balanced: 'Best balance of tiny files and crystal-clear fidelity', highest_quality: 'Maximum studio headroom for critical 4× inspection & fine detail' };
 const Q_TIER_BY_NUM = { 16: 'max_compression', 32: 'balanced', 55: 'highest_quality' };
 let quality = 16;
 let presetTier = 'max_compression';

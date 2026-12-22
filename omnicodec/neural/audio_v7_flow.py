@@ -1,6 +1,6 @@
 """OmniAudio-V7 48 kHz True-Stereo 2-Step Rectified Conditional Flow Refiner.
 
-Takes fast 44.1 kHz MIT DAC decoded stereo (resampled cleanly to 48 kHz) and
+Takes fast 44.1 kHz Descript DAC (MIT license) decoded stereo (resampled cleanly to 48 kHz) and
 recovers native 48 kHz studio-master stereo via a 2-step deterministic Rectified
 Flow model operating jointly on Mid+Side complex STFT spectrograms:
   - Joint 4-channel (Re/Im Mid + Re/Im Side) processing locks stereo imaging (panMax < 0.35 dB)

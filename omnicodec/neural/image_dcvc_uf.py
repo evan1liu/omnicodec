@@ -3,7 +3,7 @@
 Architecture (ONE generalized neural image codec for ALL real-world images — zero category routers):
   - System 2 (Encoder-Only Frozen Brain, NEVER loaded on decode):
       Dec-2026 Alibaba Qwen4-35B-A3B Standalone Vision Tower (446.6M, 27 layers, 1152-dim, ~14 ms).
-  - System 1A (Fast Spatially-Adaptive Base Codec, MIT Microsoft CVPR 2026 DMCI, 42.18M total / ~21 MB 8-bit decoder):
+  - System 1A (Fast Spatially-Adaptive Base Codec, Microsoft CVPR 2026 DMCI, MIT license, 42.18M total / ~21 MB 8-bit decoder):
       Exact `cvpr2026_image.pth.tar` backbone with native 64-level continuous QP dial (`qp = 0..63`),
       modulated per 16x16 patch by Qwen4-guided `SpatialImportanceController` (`gain in [0.60..3.60]`,
       initialized at exact `1.00` so Pass 0 starts at 100% exact pretrained CVPR 2026 quality!).
@@ -88,7 +88,7 @@ def quality_to_dcvc_intra_qp(quality: int) -> int:
 
     Calibrated anchors:
       - quality=16 (Maximum Compression): qp=28 (~0.11-0.18 bpp, ultra-compact)
-      - quality=32 (Balanced):            qp=38 (~0.18-0.28 bpp, 99% indistinguishable sweet spot)
+      - quality=32 (Balanced):            qp=38 (~0.18-0.28 bpp, balanced everyday fidelity)
       - quality=55 (Highest Quality):     qp=50 (~0.30-0.48 bpp, crisp 1:1 zoomed inspection)
       - quality=100:                      qp=63 (near-lossless maximum fidelity)
     """

@@ -1,6 +1,6 @@
 """OmniAudio-V7 Bidirectional Hierarchical RVQ Stereo Entropy Prior + Rust rANS.
 
-8-pass parallel bidirectional entropy model over MIT DAC-44k Mid/Side RVQ codes:
+8-pass parallel bidirectional entropy model over Descript DAC-44k (MIT license) Mid/Side RVQ codes:
   Pass 0: Mid Q0 (even t)                 Pass 4: Mid Q6..8 (all t, given Mid Q0..5)
   Pass 1: Mid Q0 (odd t, given even Q0)   Pass 5: Side Q0..1 (all t, given all Mid Q0..8)
   Pass 2: Mid Q1..2 (given Mid Q0)        Pass 6: Side Q2..4 (given Mid + Side Q0..1)

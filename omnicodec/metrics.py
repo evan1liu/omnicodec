@@ -67,7 +67,7 @@ def _pil_to_lpips_tensor(img: Image.Image, device: torch.device) -> torch.Tensor
 
 @torch.no_grad()
 def compute_lpips(img_a: Image.Image, img_b: Image.Image, max_side: int = 1024) -> float:
-    """Compute AlexNet LPIPS perceptual distance (lower is better; <0.08 is near-indistinguishable)."""
+    """Compute AlexNet LPIPS perceptual distance (lower is better)."""
     model, device = _get_lpips_model()
     a = img_a.convert("RGB")
     b = img_b.convert("RGB")

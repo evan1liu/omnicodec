@@ -48,7 +48,7 @@ def quality_to_moss_nq(quality: int) -> int:
     Calibrated on real piano, acoustic guitar, birds, and human speech:
       - quality=16 (Maximum Compression): n_q=20 (2.50 kbps raw -> ~1.5 kbps coded)
       - quality=32 (Balanced):            n_q=28 (3.50 kbps raw -> ~2.1 kbps coded)
-      - quality=55+ (Highest Quality):    n_q=32 (4.00 kbps raw -> ~2.4 kbps coded, 100% indistinguishable)
+      - quality=55+ (Highest Quality):    n_q=32 (4.00 kbps raw -> ~2.4 kbps coded, legacy experimental tier)
     """
     q = max(0, min(100, int(quality)))
     if q <= 16:

@@ -166,7 +166,7 @@ def encode_audio_array(
     prior_p, _ = find_audio_v7_checkpoints()
     model_sha8 = hashlib.sha256(prior_p.read_bytes()).hexdigest()[:8] if prior_p else "v7"
     model_id, codec_name = "omni-audio-v7-bihier-flow-rans", "omni_audio_v7_flow"
-    eng = "OmniAudio-V7 (MIT DAC + 8-Pass BiHier Rust rANS + 48 kHz Stereo Rectified Flow)"
+    eng = "OmniAudio-V7 (Descript DAC-44k + 8-Pass BiHier Rust rANS + 48 kHz Stereo Rectified Flow)"
     _emit_audio_progress(95.0, "Finalizing .omni audio container…")
 
     header = OmniHeader(

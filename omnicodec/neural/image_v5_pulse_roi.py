@@ -1,11 +1,9 @@
-"""OmniImage-V5 (ROI-PULSE): MIT PULSE-L + Spatial Semantic ROI Quantization + Color/UI Lock.
+"""OmniImage-V5 (PULSE-L Wrapper): Microsoft Research Asia PULSE-L (MIT License) + C++ MLCodec Entropy Coder.
 
-Adds a lightweight 16x16 Spatial Semantic ROI Gain Network (~0.4M params, <1ms encode,
-0ms semantic overhead on decode) on top of MIT PULSE-L Perceptual:
-  - Smooth sky/bokeh blocks get g < 1.0 (shrinks into deadzone -> massive bpp drop)
-  - Tiny text/UI/edge/face blocks get g > 1.0 (1.5x finer quantization -> razor-sharp glyphs)
-  - 2-bit per-block map zlib-compresses to ~100 bytes (<0.0005 bpp) in the .omni header
-  - Supports `use_roi=False` vs `use_roi=True` for controlled A/B ablations on all 110 criteria.
+Wraps Microsoft Research Asia PULSE-L Perceptual (`arXiv:2609.18602`, MIT license,
+C++ `MLCodec_extensions_cpp` integer-CDF rANS) for end-to-end fine-tuned production
+`OmniImage-V5.4` (`refiner=None`, `use_roi=False`), while retaining optional
+`SpatialROIGainNet` / `OmniImageRefinerV5` hooks strictly for controlled A/B ablations.
 """
 
 from __future__ import annotations
@@ -144,7 +142,7 @@ def pad_to_64(img: torch.Tensor) -> tuple[torch.Tensor, int, int]:
 
 
 class OmniImageV5PulseROI(nn.Module):
-    """Frozen bit-exact MIT PULSE-L Perceptual wrapped with optional zero-bit `OmniImageRefinerV5`."""
+    """Microsoft Research Asia PULSE-L Perceptual wrapper (`refiner=None` in production V5.4)."""
 
     def __init__(
         self,
@@ -164,7 +162,7 @@ class OmniImageV5PulseROI(nn.Module):
         bsz, _, h, w = img01.shape
         qp_idx = self.pulse._qp_index(qp, bsz, img01.device)
         q_scale = self.pulse._encoder_q_scale(qp_idx)
-        # Official MIT PULSE contract: encoder consumes [0, 1], decoder outputs [-1, 1]
+        # Official Microsoft PULSE contract: encoder consumes [0, 1], decoder outputs [-1, 1]
         y = self.pulse.encoder(img01, q_scale)
         if use_roi:
             g_map, _, _ = self.roi_net(img01 * 2.0 - 1.0)
@@ -179,7 +177,7 @@ class OmniImageV5PulseROI(nn.Module):
         """Encode uint8 `[H, W, 3]` RGB image -> `.omni` V5 image payload."""
         self.eval()
         dev = next(self.pulse.parameters()).device
-        # Official MIT PULSE contract: encoder consumes [0, 1] RGB
+        # Official Microsoft PULSE contract: encoder consumes [0, 1] RGB
         x01 = torch.from_numpy(rgb_u8.astype(np.float32) / 255.0).permute(2, 0, 1).unsqueeze(0).to(dev)
         x_pad, orig_h, orig_w = pad_to_64(x01)
         qp_idx = self.pulse._qp_index(int(qp), 1, dev)

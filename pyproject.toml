@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "omnicodec"
 version = "1.0.0"
-description = "Unified end-to-end neural media codec (.omni) for 99% human-indistinguishable compression of images, audio, and video."
+description = "Unified .omni container and end-to-end neural media codec suite across images, 48 kHz stereo audio, and video."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
