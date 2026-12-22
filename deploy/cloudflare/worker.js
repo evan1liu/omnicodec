@@ -130,6 +130,41 @@ export default {
       );
     }
 
+    // 3b. Client-side Offline WebGPU Player assets (decoder ONNX from HF Weights + canonical JS modules from GitHub main)
+    if (url.pathname.startsWith("/api/player/models/")) {
+      const rel = url.pathname.slice("/api/player/models/".length).replace(/^\/+/, "");
+      if (rel.includes("..")) return new Response("Invalid path", { status: 400 });
+      const weightsBase = (env.OMNI_WEIGHTS_BASE_URL || "https://huggingface.co/evan1liu/omnicodec-weights/resolve/main/exported_decoders").replace(/\/+$/, "");
+      const resp = await fetch(`${weightsBase}/${rel}`, { method: request.method, headers: { "User-Agent": "OmniCodecEdge/1.0" }, redirect: "follow" });
+      const outHeaders = new Headers();
+      for (const h of ["content-type", "content-length", "etag", "last-modified"]) {
+        const v = resp.headers.get(h);
+        if (v) outHeaders.set(h, v);
+      }
+      if (!outHeaders.has("content-type")) outHeaders.set("Content-Type", "application/octet-stream");
+      outHeaders.set("Cache-Control", "public, max-age=604800");
+      outHeaders.set("Access-Control-Allow-Origin", "*");
+      outHeaders.set("Cross-Origin-Resource-Policy", "same-origin");
+      return new Response(request.method === "HEAD" ? null : resp.body, { status: resp.status, headers: outHeaders });
+    }
+    const PLAYER_JS_MAP = {
+      "/player/omni_decoder.js": "https://raw.githubusercontent.com/evan1liu/omnicodec/main/web_player/omni_decoder.js",
+      "/player/omni_parser.js": "https://raw.githubusercontent.com/evan1liu/omnicodec/main/web_player/omni_parser.js",
+      "/player/pulse_rans.js": "https://raw.githubusercontent.com/evan1liu/omnicodec/main/web_player/pulse_rans.js",
+      "/adapters/webgpu_player/zstd_msgpack.js": "https://raw.githubusercontent.com/evan1liu/omnicodec/main/adapters/webgpu_player/zstd_msgpack.js",
+    };
+    if (PLAYER_JS_MAP[url.pathname]) {
+      const resp = await fetch(PLAYER_JS_MAP[url.pathname], { headers: { "User-Agent": "OmniCodecEdge/1.0" } });
+      return new Response(resp.body, {
+        status: resp.status,
+        headers: {
+          "Content-Type": "text/javascript; charset=utf-8",
+          "Cache-Control": "public, max-age=3600",
+          "Cross-Origin-Resource-Policy": "same-origin",
+        },
+      });
+    }
+
     // 4. API routes -> proxy to configured GPU inference backend (HF ZeroGPU Space)
     if (url.pathname.startsWith("/api/")) {
       if (url.pathname === "/api/models_status") {
@@ -175,6 +210,13 @@ export default {
     }
     if (url.pathname === "/mushra" || url.pathname === "/mushra/") {
       return env.ASSETS.fetch(new Request(new URL("/mushra", url.origin), request));
+    }
+    if (url.pathname === "/player" || url.pathname === "/player/") {
+      const resp = await env.ASSETS.fetch(new Request(new URL("/player", url.origin), request));
+      const h = new Headers(resp.headers);
+      h.set("Cross-Origin-Opener-Policy", "same-origin");
+      h.set("Cross-Origin-Embedder-Policy", "credentialless");
+      return new Response(resp.body, { status: resp.status, statusText: resp.statusText, headers: h });
     }
     if (url.pathname.startsWith("/static/")) {
       return env.ASSETS.fetch(new Request(new URL(url.pathname.slice("/static".length), url.origin), request));

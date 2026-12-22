@@ -1,0 +1,141 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>OmniCodec Offline WebGPU Player (.omni)</title>
+  <style>
+    :root { --bg:#09090b; --surface:#111217; --border:#232630; --text:#f4f4f5; --muted:#9ca3af; --accent:#6d8dff; --ok:#34d399; }
+    * { box-sizing:border-box; }
+    body { margin:0; min-height:100vh; background:var(--bg); color:var(--text); font-family:-apple-system,BlinkMacSystemFont,"Inter","SF Pro Text",sans-serif; display:flex; flex-direction:column; }
+    header { height:56px; padding:0 24px; border-bottom:1px solid var(--border); display:flex; align-items:center; justify-content:space-between; gap:16px; }
+    .brand { display:flex; align-items:center; gap:10px; font-weight:600; font-size:15px; letter-spacing:-0.01em; color:var(--text); text-decoration:none; }
+    .dot { width:8px; height:8px; border-radius:50%; background:var(--accent); }
+    .toolbar { display:flex; align-items:center; gap:10px; font-size:13px; color:var(--muted); font-variant-numeric:tabular-nums; }
+    .btn { background:var(--accent); color:#09090b; border:0; border-radius:8px; padding:7px 14px; font-weight:600; font-size:13px; cursor:pointer; text-decoration:none; display:inline-flex; align-items:center; }
+    .btn.ghost { background:transparent; color:var(--text); border:1px solid var(--border); }
+    main { flex:1; display:grid; grid-template-rows:1fr auto; min-height:0; padding:20px 24px; gap:16px; max-width:1320px; width:100%; margin:0 auto; }
+    .stage { position:relative; background:var(--surface); border:1px solid var(--border); border-radius:14px; display:flex; align-items:center; justify-content:center; min-height:68vh; overflow:hidden; padding:20px; }
+    .stage.drag { border-color:var(--accent); background:#141826; }
+    .empty { text-align:center; max-width:480px; }
+    .empty h1 { font-size:20px; font-weight:600; margin:0 0 10px; letter-spacing:-0.02em; }
+    .empty p { font-size:13px; color:var(--muted); margin:0 0 18px; line-height:1.5; }
+    .cta-row { display:flex; gap:10px; justify-content:center; flex-wrap:wrap; }
+    canvas { max-width:100%; max-height:70vh; border-radius:8px; display:none; box-shadow:0 16px 48px rgba(0,0,0,0.45); }
+    .info-bar { display:grid; grid-template-columns:0.9fr 1.25fr 0.85fr 1.4fr 0.8fr 1.35fr; gap:12px; background:var(--surface); border:1px solid var(--border); border-radius:12px; padding:12px 16px; font-variant-numeric:tabular-nums; }
+    .stat .k { font-size:11px; color:var(--muted); text-transform:uppercase; letter-spacing:0.04em; }
+    .stat .v { font-size:14px; font-weight:600; margin-top:3px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+    .stat .v.ok { color:var(--ok); }
+    .hidden { display:none !important; }
+    input[type="file"] { display:none; }
+    @media (max-width:860px) { .info-bar { grid-template-columns:repeat(3, minmax(0,1fr)); } }
+  </style>
+  <script crossorigin="anonymous" src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.21.0/dist/ort.webgpu.min.js"></script>
+</head>
+<body>
+  <header>
+    <a class="brand" href="/"><span class="dot"></span><span>.omni Offline Player</span></a>
+    <div class="toolbar">
+      <span id="runtime-status">Initializing WebGPU…</span>
+      <button id="sample-btn" class="btn ghost" type="button">Try Sample .omni</button>
+      <button id="open-btn" class="btn ghost" type="button">Open .omni</button>
+      <a id="download-btn" class="btn hidden" download="decoded.png">Download PNG</a>
+      <input id="file-input" type="file" accept=".omni,application/vnd.omnicodec.omni" />
+    </div>
+  </header>
+  <main>
+    <section id="stage" class="stage">
+      <div id="empty-state" class="empty">
+        <h1>Drop an <code>.omni</code> file</h1>
+        <p>100% client-side WebGPU &amp; pure-JS rANS decode · Zero server calls during decode · Decoder weights (~20 MB) cached locally in IndexedDB.</p>
+        <div class="cta-row">
+          <button id="pick-cta" class="btn" type="button">Open .omni File</button>
+          <button id="sample-cta" class="btn ghost" type="button">Try Sample Landscape (32 KB)</button>
+        </div>
+      </div>
+      <canvas id="canvas"></canvas>
+      <div id="audio-card" class="empty hidden"><h1 id="audio-title">OmniAudio-V7 Stream</h1><p id="audio-meta"></p></div>
+    </section>
+    <section class="info-bar" aria-label="Container Verification">
+      <div class="stat"><div class="k">CRC-32</div><div id="s-crc" class="v">—</div></div>
+      <div class="stat"><div class="k">Codec</div><div id="s-codec" class="v">—</div></div>
+      <div class="stat"><div class="k">Dimensions / Rate</div><div id="s-dims" class="v">—</div></div>
+      <div class="stat"><div class="k">Original -> .omni</div><div id="s-size" class="v">—</div></div>
+      <div class="stat"><div class="k">Decode Time</div><div id="s-time" class="v">—</div></div>
+      <div class="stat"><div class="k">Backend</div><div id="s-ep" class="v">Client Offline</div></div>
+    </section>
+  </main>
+  <script type="module">
+    import { OmniOfflineDecoder } from "/player/omni_decoder.js";
+    const $ = (id) => document.getElementById(id);
+    const stage = $("stage"), canvas = $("canvas"), empty = $("empty-state"), audioCard = $("audio-card");
+    const dlBtn = $("download-btn"), statusEl = $("runtime-status"), fileIn = $("file-input");
+    const params = new URLSearchParams(location.search);
+    const modelsUrl = params.get("models") || "/api/player/models";
+    const decoder = new OmniOfflineDecoder(modelsUrl, params.get("precision") || "fp32");
+    const fmtBytes = (n) => !n ? "—" : n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1048576).toFixed(2)} MB`;
+
+    async function handleBytes(u8, fileName = "decoded.omni") {
+      try {
+        statusEl.textContent = "Verifying CRC-32 & parsing…";
+        const res = await decoder.decodeOmniBuffer(u8, (msg) => { statusEl.textContent = msg; });
+        const { parsed } = res;
+        $("s-crc").textContent = `OK · ${parsed.crc32Hex}`; $("s-crc").className = "v ok";
+        const mid = parsed.header.model_id || parsed.header.routeName;
+        $("s-codec").textContent = mid.includes("v5.4") ? "OmniImage-V5.4 (PULSE-L)" : mid.includes("v7") ? "OmniAudio-V7" : mid.includes("v5.3") ? "OmniVideo-V5.3" : mid;
+        const orig = Number(parsed.header.original_size_bytes || 0);
+        const ratio = parsed.compressionRatio ? ` (${parsed.compressionRatio.toFixed(1)}×)` : "";
+        $("s-size").textContent = `${fmtBytes(orig)} -> ${fmtBytes(parsed.fileBytes)}${ratio}`;
+        $("s-ep").textContent = `${decoder.provider.toUpperCase()} · 0 Server Calls`;
+        empty.classList.add("hidden"); audioCard.classList.add("hidden"); canvas.style.display = "none"; dlBtn.classList.add("hidden");
+
+        const img = res.image || res.keyframe;
+        if (img) {
+          canvas.width = img.width; canvas.height = img.height;
+          const ctx = canvas.getContext("2d", { colorSpace: "display-p3" }) || canvas.getContext("2d");
+          ctx.putImageData(new ImageData(img.rgba, img.width, img.height), 0, 0);
+          canvas.style.display = "block";
+          $("s-dims").textContent = res.kind === "video" ? `${img.width}×${img.height} · ${parsed.videoSummary.gopCount} GOPs` : `${img.width}×${img.height}`;
+          $("s-time").textContent = `${img.decodeMs.toFixed(0)} ms`;
+          canvas.toBlob((blob) => {
+            if (!blob) return;
+            dlBtn.href = URL.createObjectURL(blob);
+            dlBtn.download = fileName.replace(/\.omni$/i, "") + ".png";
+            dlBtn.textContent = res.kind === "video" ? "Download Keyframe PNG" : "Download PNG";
+            dlBtn.classList.remove("hidden");
+          }, "image/png");
+          statusEl.textContent = res.kind === "video" ? "Decoded GOP-0 Keyframe Offline" : "Decoded Offline";
+        } else if (res.kind === "audio") {
+          const a = parsed.audioOav7;
+          $("s-dims").textContent = `${(a.sampleRate / 1000).toFixed(0)} kHz · Stereo · ${a.durationSec.toFixed(2)}s`;
+          $("s-time").textContent = "<1 ms parse";
+          $("audio-title").textContent = fileName;
+          $("audio-meta").textContent = `OAV7 · 48 kHz Stereo · ${a.usesPrior ? "BiHierPrior rANS" : "10-bit"} · Use omni-play CLI for full native WAV decode.`;
+          audioCard.classList.remove("hidden"); statusEl.textContent = "Verified OAV7 Container Offline";
+        }
+      } catch (err) {
+        $("s-crc").textContent = "FAILED"; $("s-crc").className = "v";
+        statusEl.textContent = err.message || String(err);
+      }
+    }
+
+    async function loadSample() {
+      statusEl.textContent = "Loading sample_landscape.omni (32 KB)…";
+      const r = await fetch(`${modelsUrl}/sample_landscape.omni`);
+      if (!r.ok) { statusEl.textContent = `Sample fetch failed (HTTP ${r.status})`; return; }
+      await handleBytes(new Uint8Array(await r.arrayBuffer()), "sample_landscape.omni");
+    }
+
+    const triggerPick = () => fileIn.click();
+    $("open-btn").onclick = triggerPick; $("pick-cta").onclick = triggerPick;
+    $("sample-btn").onclick = loadSample; $("sample-cta").onclick = loadSample;
+    fileIn.onchange = async () => { const f = fileIn.files?.[0]; if (f) await handleBytes(new Uint8Array(await f.arrayBuffer()), f.name); };
+    stage.ondragover = (e) => { e.preventDefault(); stage.classList.add("drag"); };
+    stage.ondragleave = () => stage.classList.remove("drag");
+    stage.ondrop = async (e) => { e.preventDefault(); stage.classList.remove("drag"); const f = e.dataTransfer?.files?.[0]; if (f) await handleBytes(new Uint8Array(await f.arrayBuffer()), f.name); };
+
+    await decoder.init((msg) => { statusEl.textContent = msg; });
+    if (params.get("sample") === "1") await loadSample();
+  </script>
+</body>
+</html>

@@ -253,13 +253,9 @@ def test_image_photo_unified_neural(tmp_path: Path) -> None:
     assert info["route"] == "IMAGE_PHOTO"
 
 
-@pytest.mark.skipif(not _hf_reachable(), reason="Requires HuggingFace Hub access for MOSS-Audio-Tokenizer-v2 weights")
-def test_audio_unified_studio_moss_v4(tmp_path: Path) -> None:
-    pytest.skip("Full 2.1B MOSS-v2 weights run on cloud Blackwell / HF Space; unit-tested in test_audio_v4_moss.py")
-
-
-def test_unified_audio_v4_predictor_and_video_routing(tmp_path: Path) -> None:
-    from omnicodec.neural.audio_moss_v4 import OmniAudioPredictorV4
+def test_unified_audio_v7_prior_and_video_routing(tmp_path: Path) -> None:
+    import torch
+    from omnicodec.neural.audio_v7_prior import BiHierAudioPriorV7, TOTAL_BOOKS, VOCAB_SIZE
     from omnicodec.router import route_audio
 
     # 1. Ambient / Animal / SFX audio router check (48 kHz studio stereo)
@@ -269,15 +265,17 @@ def test_unified_audio_v4_predictor_and_video_routing(tmp_path: Path) -> None:
     dec_rain = route_audio(rain, sr)
     assert dec_rain.route == OmniRoute.AUDIO_MUSIC
 
-    # 2. OmniAudioPredictorV4 bit-exact zero-drift Rust rANS roundtrip
-    prior = OmniAudioPredictorV4(
-        n_q=4, vocab_size=32, d_temp=32, n_temp_layers=1, n_temp_heads=2,
-        d_depth=32, n_depth_layers=1, n_depth_heads=2, max_ctx_frames=32,
-    ).eval()
-    codes = rng.integers(0, 32, size=(4, 12), dtype=np.int32)
-    blob = prior.encode_codes_rans(codes, window_frames=8)
-    decoded_codes = prior.decode_codes_rans(blob, nq=4, t_tot=12, window_frames=8)
-    assert np.array_equal(codes, decoded_codes)
+    # 2. BiHierAudioPriorV7 bit-exact zero-drift Rust rANS roundtrip
+    prior = BiHierAudioPriorV7(d_model=64, n_layers=1, n_heads=2).eval()
+    t_len = 12
+    codes = rng.integers(0, VOCAB_SIZE, size=(TOTAL_BOOKS, t_len), dtype=np.int64)
+    nq_m = np.full(t_len, 4, dtype=np.int64)
+    nq_s = np.full(t_len, 2, dtype=np.int64)
+    blob = prior.compress_codes(codes, nq_m, nq_s, torch.device("cpu"))
+    decoded_codes, dec_m, dec_s = prior.decompress_codes(blob, torch.device("cpu"))
+    mask = prior.build_active_mask(nq_m, nq_s)
+    assert np.array_equal(dec_m, nq_m) and np.array_equal(dec_s, nq_s)
+    assert np.array_equal(codes[mask], decoded_codes[mask])
 
     # 3. VIDEO_STATIC_CAM end-to-end (static background + tiny moving object, silent)
     vw, vh, fps = 640, 360, 15

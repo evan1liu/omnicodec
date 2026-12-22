@@ -83,15 +83,19 @@ def test_omni_image_v4_zero_vlm_decode_and_quality_knob(tmp_path: Path) -> None:
     assert enc.controller.head[-1].weight.grad is not None
 
 
-def test_omni_audio_v4_causal_predictor_and_moss_spec() -> None:
-    from omnicodec.neural.audio_moss_v4 import AUDIO_V4_CHANNELS, AUDIO_V4_SAMPLE_RATE, OmniAudioPredictorV4
+def test_omni_audio_v7_prior_and_48k_stereo_spec() -> None:
+    from omnicodec.neural.audio_v7_codec import OUT_SR
+    from omnicodec.neural.audio_v7_prior import BiHierAudioPriorV7, TOTAL_BOOKS, VOCAB_SIZE
 
-    assert AUDIO_V4_SAMPLE_RATE == 48000
-    assert AUDIO_V4_CHANNELS == 2
-    pred = OmniAudioPredictorV4(
-        n_q=4, vocab_size=32, d_temp=32, n_temp_layers=1, n_temp_heads=2,
-        d_depth=32, n_depth_layers=1, n_depth_heads=2, max_ctx_frames=16,
-    ).eval()
-    codes = np.random.default_rng(7).integers(0, 32, size=(4, 10), dtype=np.int32)
-    blob = pred.encode_codes_rans(codes, window_frames=8)
-    assert np.array_equal(codes, pred.decode_codes_rans(blob, nq=4, t_tot=10, window_frames=8))
+    assert OUT_SR == 48000
+    assert TOTAL_BOOKS == 18 and VOCAB_SIZE == 1024
+    pred = BiHierAudioPriorV7(d_model=64, n_layers=1, n_heads=2).eval()
+    t_len = 12
+    codes = np.random.default_rng(7).integers(0, VOCAB_SIZE, size=(TOTAL_BOOKS, t_len), dtype=np.int64)
+    nq_m = np.full(t_len, 4, dtype=np.int64)
+    nq_s = np.full(t_len, 2, dtype=np.int64)
+    blob = pred.compress_codes(codes, nq_m, nq_s, torch.device("cpu"))
+    dec_codes, dec_m, dec_s = pred.decompress_codes(blob, torch.device("cpu"))
+    mask = pred.build_active_mask(nq_m, nq_s)
+    assert np.array_equal(dec_m, nq_m) and np.array_equal(dec_s, nq_s)
+    assert np.array_equal(codes[mask], dec_codes[mask])
