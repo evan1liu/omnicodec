@@ -252,6 +252,14 @@ def public_blind_eval_page() -> HTMLResponse:
     return HTMLResponse(p.read_text(encoding="utf-8"), headers={"Cache-Control": "no-store"})
 
 
+@app.get("/mushra", response_class=HTMLResponse)
+def public_mushra_page() -> HTMLResponse:
+    p = STATIC_DIR / "mushra.html"
+    if not p.is_file():
+        raise HTTPException(status_code=404, detail="MUSHRA page missing")
+    return HTMLResponse(p.read_text(encoding="utf-8"), headers={"Cache-Control": "no-store"})
+
+
 @app.get("/api/eval/suites")
 def public_blind_eval_suites() -> JSONResponse:
     global _EVAL_MANIFEST_CACHE
@@ -302,6 +310,35 @@ async def public_blind_eval_submit(request: Request) -> JSONResponse:
         return JSONResponse({"ok": True, "saved": len(hist)})
     except Exception:
         return JSONResponse({"ok": True, "saved": 0})
+
+
+@app.get("/api/eval/results")
+def public_blind_eval_results() -> JSONResponse:
+    rp = EVAL_SUITES_DIR / "results.json"
+    hist = json.loads(rp.read_text(encoding="utf-8")) if rp.exists() else []
+    m_all: dict[str, list[float]] = {}
+    m_val: dict[str, list[float]] = {}
+    m_tot = m_ok = 0
+    for r in hist:
+        if r.get("mode") != "mushra":
+            continue
+        m_tot += 1
+        ok = r.get("mushra_screened_pass") is not False
+        m_ok += int(ok)
+        for tr in r.get("trials") or []:
+            for sys_id, sc in (tr.get("scores") or {}).items():
+                m_all.setdefault(sys_id, []).append(float(sc))
+                if ok:
+                    m_val.setdefault(sys_id, []).append(float(sc))
+    def _agg(d: dict[str, list[float]]) -> dict[str, dict[str, float | int]]:
+        out = {}
+        for k, arr in d.items():
+            n = len(arr)
+            mean = sum(arr) / n
+            sd = (sum((x - mean) ** 2 for x in arr) / (n - 1)) ** 0.5 if n > 1 else 0.0
+            out[k] = {"n": n, "mean": round(mean, 2), "sd": round(sd, 2), "ci95": round(1.96 * sd / (n ** 0.5), 2)}
+        return out
+    return JSONResponse({"ok": True, "total_submissions": len(hist), "mushra": {"listeners": m_tot, "screened": m_ok, "systems_screened": _agg(m_val), "systems_all": _agg(m_all)}})
 
 @app.get("/api/health")
 async def health() -> dict[str, Any]:
