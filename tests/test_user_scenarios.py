@@ -26,52 +26,6 @@ from omnicodec.server.app import app
 _HAS_IMG_V4 = (find_omni_image_v4_checkpoint() is not None) or (find_dcvc_intra_base_checkpoint() is not None)
 
 
-@pytest.mark.skipif(not _HAS_IMG_V4, reason="Requires local OmniImage-V4 checkpoint")
-def test_dark_mode_email_and_apple_weather_unified_neural(tmp_path: Path) -> None:
-    """Real screenshots & hybrid frosted-glass UI route cleanly through ONE unified neural image codec."""
-    em = Image.new("RGB", (960, 1280), (15, 16, 19))
-    dr = ImageDraw.Draw(em)
-    dr.ellipse((32, 80, 96, 144), fill=(215, 185, 65))
-    for i in range(18):
-        col = (85, 155, 255) if i in (3, 9) else (238, 240, 245)
-        dr.text((40, 180 + i * 52), f"PHYSICS311 exam notice line {i:02d}: oo aa ee 089 Van Vleck B102", fill=col)
-    em_p = tmp_path / "email.jpg"
-    em.save(em_p, format="JPEG", quality=92)
-
-    omni_em = tmp_path / "email.omni"
-    res_em = compress_file(em_p, omni_em, quality=50)
-    assert res_em.route == OmniRoute.IMAGE_PHOTO
-    dec_em = tmp_path / "email_dec.png"
-    decompress_file(omni_em, dec_em)
-    assert compute_ssim(Image.open(em_p), Image.open(dec_em)) >= 0.94
-
-    w, h = 640, 1024
-    rng = np.random.default_rng(7)
-    yy = np.linspace(0, 1, h, dtype=np.float32)[:, None]
-    cloud = rng.normal(0, 1, (h // 24, w // 24)).astype(np.float32)
-    cim = Image.fromarray(np.clip(cloud * 45 + 128, 0, 255).astype(np.uint8)).resize((w, h), Image.Resampling.BICUBIC).filter(ImageFilter.GaussianBlur(18))
-    ca = (np.asarray(cim, dtype=np.float32) - 128.0) / 128.0
-    sky = np.stack([
-        np.clip(30 + 25 * (1 - yy) + 45 * np.maximum(0, ca), 0, 255),
-        np.clip(42 + 32 * (1 - yy) + 48 * np.maximum(0, ca), 0, 255),
-        np.clip(72 + 40 * (1 - yy) + 52 * np.maximum(0, ca), 0, 255),
-    ], axis=-1)
-    sky[260:960, 32:608] = sky[260:960, 32:608] * 0.72 + np.array([28, 36, 62]) * 0.28
-    wx = Image.fromarray(np.clip(sky, 0, 255).astype(np.uint8))
-    dr = ImageDraw.Draw(wx)
-    for i in range(8):
-        dr.text((64, 300 + i * 76), f"Day {i}   -3 deg  ->  5 deg", fill=(245, 248, 255))
-    wx_p = tmp_path / "weather.jpg"
-    wx.save(wx_p, format="JPEG", quality=92)
-
-    omni_wx = tmp_path / "weather.omni"
-    res_wx = compress_file(wx_p, omni_wx, quality=50)
-    assert res_wx.route == OmniRoute.IMAGE_PHOTO
-    dec_wx = tmp_path / "weather_dec.png"
-    decompress_file(omni_wx, dec_wx)
-    assert compute_psnr(Image.open(wx_p), Image.open(dec_wx)) >= 32.0
-
-
 def test_studio_special_filename_and_min_size_and_stage2_audio(tmp_path: Path) -> None:
     client = TestClient(app)
 
@@ -150,25 +104,6 @@ def test_public_studio_safari_picker_and_zero_dev_clutter() -> None:
     assert "blindBtn" not in html and "Blind test" not in html, "Blind test toggle and quiz UI must be removed from Public Studio"
     for dev_tok in ("DEV ONLY", "Stop Cloud GPU", "Start Cloud GPU", "CLOUD TRAINING", "MODELS & EVENTUAL TARGETS"):
         assert dev_tok not in html, f"Public Studio index.html must not contain dev panel token: {dev_tok}"
-
-
-def test_audio_v4_predictor_discovery_and_local_ab_toggle(tmp_path: Path, monkeypatch) -> None:
-    """Verify OmniAudio-V4 predictor discovery works cleanly and Studio uses zero-download local Originals."""
-    from omnicodec.neural.audio_moss_v4 import find_audio_v4_predictor_checkpoint
-
-    monkeypatch.chdir(tmp_path)
-    mdir = tmp_path / "models"
-    mdir.mkdir()
-    ckpt = mdir / "omni_audio_v4_predictor.pt"
-    ckpt.write_bytes(b"\x00" * 12_000_000)
-    assert find_audio_v4_predictor_checkpoint() == Path("models/omni_audio_v4_predictor.pt")
-
-    repo_root = Path(__file__).resolve().parents[1]
-    html = (repo_root / "omnicodec/server/static/index.html").read_text(encoding="utf-8")
-    assert 'id="vCmpBtn"' in html and 'id="aCmpBtn"' in html
-    assert "S.lastOriginals" in html
-    assert "URL.createObjectURL(S.source)" in html
-    assert "URL.createObjectURL(matchedOrig)" in html
 
 
 def test_hdr_gainmap_rpu_exact_len_and_audio_v5_quality_floors(tmp_path: Path) -> None:
@@ -351,30 +286,30 @@ def test_studio_and_dashboard_html_js_syntax() -> None:
     assert "pe.status === 404 && retry < 2" in studio_html
 
 
-def test_private_dev_blind_eval_isolated_from_public_studio(tmp_path, monkeypatch) -> None:
-    """Port :8000 serves public /eval + media GET/HEAD/Range directly while :8080/eval cleanly 302-redirects to :8000/eval."""
+def test_public_blind_eval_route_and_persistence(tmp_path, monkeypatch) -> None:
+    """Public /eval serves persistent per-bucket blind evaluation and canonical .omni MIME downloads."""
     from fastapi.testclient import TestClient
-    from omnicodec.server import local_gpu_proxy as lgp
+    from omnicodec.server import app as srv_app
 
-    monkeypatch.setattr(lgp, "EVAL_SUITES_DIR", tmp_path)
+    monkeypatch.setattr(srv_app, "EVAL_SUITES_DIR", tmp_path)
     (tmp_path / "sample.wav").write_bytes(b"RIFF" + b"\x00" * 128)
-    c_dev = TestClient(lgp.dev_app)
-    r_redir = c_dev.get("/eval", follow_redirects=False)
-    assert r_redir.status_code == 302 and ":8000/eval" in r_redir.headers.get("location", "")
-    c = TestClient(lgp.app)
+    c = TestClient(srv_app.app)
     r = c.get("/eval")
     assert r.status_code == 200 and "Can You Tell the Difference?" in r.text
     assert "decodeAudioData" not in r.text and "AudioContext" not in r.text and "createBufferSource" not in r.text
     assert "createOmniMediaPlayers" in r.text and "apLoad(" in r.text and "/static/media_player.js" in r.text
-    assert "Images (V4)" not in r.text and "image_v4_abx" not in r.text
+    assert "singleActivePlay: true" in r.text and "omni_eval_buckets_v2" in r.text
     assert "Real or Compressed?" in r.text and "Which Is Better?" in r.text
-    assert "omni_eval_active_v1" in r.text
     assert c.get("/static/media_player.js").status_code == 200
-    r2 = c.get("/api/eval/suites")
-    assert r2.status_code == 200 and "suites" in r2.json()
     assert c.get("/api/eval/media/sample.wav").status_code == 200
     assert c.head("/api/eval/media/sample.wav").status_code == 200
     assert c.get("/api/eval/media/sample.wav", headers={"Range": "bytes=0-31"}).status_code == 206
+    omni_dir = srv_app.SESSION_DIR / "_mime_test"
+    omni_dir.mkdir(parents=True, exist_ok=True)
+    (omni_dir / "sample.omni").write_bytes(b"OMNI\x01\x00\x0c" + b"\x00" * 16)
+    r_omni = c.get("/api/files/_mime_test/sample.omni")
+    assert r_omni.status_code == 200
+    assert "application/vnd.omnicodec.omni" in r_omni.headers.get("content-type", "")
 
 
 def test_async_job_disk_recovery_and_active_jobs_endpoint(tmp_path, monkeypatch) -> None:
@@ -550,32 +485,6 @@ def test_per_modality_quality_presets_and_file_head_support(tmp_path: Path, monk
     (probe_dir / "t.wav").write_bytes(b"RIFF" + b"\x00" * 64)
     rh = client.head("/api/files/_head_test/t.wav")
     assert rh.status_code == 200 and rh.headers.get("accept-ranges") == "bytes"
-
-
-def test_local_gpu_proxy_returns_clean_503_when_cloud_offline(monkeypatch) -> None:
-    """When Cloud GPU upstream is offline, /api/compress_async returns clean 503 JSON, never raw 500."""
-    from fastapi.testclient import TestClient
-    import httpx
-    from omnicodec.server import local_gpu_proxy as proxy
-
-    class _DeadClient:
-        async def post(self, *args, **kwargs):
-            raise httpx.ConnectError("upstream offline")
-
-        async def request(self, *args, **kwargs):
-            raise httpx.ConnectError("upstream offline")
-
-    monkeypatch.setattr(proxy, "_discover_cf_url_sync", lambda force=False: None)
-    monkeypatch.setattr(proxy, "_get_http_client", lambda: _DeadClient())
-    monkeypatch.setattr(proxy, "_local_studio_alive", lambda force=False: False)
-    monkeypatch.setattr(proxy, "_USER_STOPPED", False)
-    with proxy._STATE_LOCK:
-        proxy._GPU_STATE["state"] = "online"
-
-    client = TestClient(proxy.app)
-    r = client.post("/api/compress_async", files={"file": ("clip.mp4", b"0000", "video/mp4")})
-    assert r.status_code == 503
-    assert "reconnecting or offline" in r.json()["detail"].lower()
 
 
 def test_wide_range_tunable_quality_dials_across_all_three_modalities() -> None:

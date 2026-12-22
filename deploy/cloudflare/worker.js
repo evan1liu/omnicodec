@@ -40,7 +40,19 @@ export default {
     if (url.pathname.startsWith("/api/eval/media/")) {
       const rel = url.pathname.slice("/api/eval/media/".length).replace(/^\/+/, "");
       if (rel.includes("..")) return new Response("Invalid path", { status: 400 });
-      return Response.redirect(`${evalBase}/${rel}`, 307);
+      const reqHeaders = new Headers({ "User-Agent": "OmniCodecEdge/1.0" });
+      const range = request.headers.get("Range");
+      if (range) reqHeaders.set("Range", range);
+      const resp = await fetch(`${evalBase}/${rel}`, { method: request.method, headers: reqHeaders, redirect: "follow" });
+      const outHeaders = new Headers();
+      for (const h of ["content-type", "content-length", "content-range", "accept-ranges", "etag", "last-modified"]) {
+        const v = resp.headers.get(h);
+        if (v) outHeaders.set(h, v);
+      }
+      if (!outHeaders.has("accept-ranges")) outHeaders.set("Accept-Ranges", "bytes");
+      outHeaders.set("Cache-Control", "public, max-age=86400");
+      outHeaders.set("Access-Control-Allow-Origin", "*");
+      return new Response(request.method === "HEAD" ? null : resp.body, { status: resp.status, headers: outHeaders });
     }
     if (url.pathname === "/api/eval/submit" && request.method === "POST") {
       return Response.json({ ok: true, saved: 0 });

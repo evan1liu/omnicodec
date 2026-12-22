@@ -1,5 +1,5 @@
 /* Zero-cutoff (<4 ms) MediaElement + GainNode Audio & GPU-composited Video A/B player for .omni Studio */
-window.createOmniMediaPlayers = function createOmniMediaPlayers({ $, esc, fmtB, fmtT, segPick, ICON_PLAY, ICON_PAUSE, eagerCount = 2, loopOnEnd = false, onVidSwitch = null, onAudSwitch = null }) {
+window.createOmniMediaPlayers = function createOmniMediaPlayers({ $, esc, fmtB, fmtT, segPick, ICON_PLAY, ICON_PAUSE, eagerCount = 2, loopOnEnd = false, singleActivePlay = false, onVidSwitch = null, onAudSwitch = null }) {
   const wave = $('wave'), audEls = $('audEls'), vBox = $('vBox');
   const IS_SAFARI = typeof navigator !== 'undefined' && /safari/i.test(navigator.userAgent || '') && !/chrome|chromium|crios|edg|android/i.test(navigator.userAgent || '');
   let sharedCtx = null;
@@ -104,12 +104,16 @@ window.createOmniMediaPlayers = function createOmniMediaPlayers({ $, esc, fmtB, 
   function apPlay() {
     const m = aMaster(); if (!m) return;
     unlockWebAudio(AP);
-    const live = apLiveEls();
+    const live = singleActivePlay ? [m] : apLiveEls();
     if (m.ended || (m.duration && m.currentTime >= m.duration - 0.05)) live.forEach(a => { try { a.currentTime = 0; } catch {} });
     AP.playing = true; apUI(); const t0 = AP.seekTarget != null ? AP.seekTarget : m.currentTime;
+    if (singleActivePlay) AP.els.forEach(a => { if (a !== m) { a.pause(); setAudible(AP, a, false); } });
     live.forEach(a => { a.playbackRate = 1; if (a !== m && Math.abs(a.currentTime - t0) > 0.04) { try { a.currentTime = t0; } catch {} } setAudible(AP, a, a === m); });
     if (AP.graphReady) fadeGains(AP.gains, AP.active);
-    Promise.allSettled(live.map(a => a.play())); cancelAnimationFrame(AP.raf); AP.raf = requestAnimationFrame(apTick);
+    const pm = m.play();
+    if (pm && pm.catch) pm.catch(() => { if (m === aMaster()) { AP.playing = false; apUI(); } });
+    live.forEach(a => { if (a !== m) { const p = a.play(); if (p && p.catch) p.catch(() => {}); } });
+    cancelAnimationFrame(AP.raf); AP.raf = requestAnimationFrame(apTick);
   }
   function apPause() {
     const m = aMaster(), t = AP.seekTarget != null ? AP.seekTarget : (m ? m.currentTime : 0);
@@ -121,7 +125,7 @@ window.createOmniMediaPlayers = function createOmniMediaPlayers({ $, esc, fmtB, 
   function apTick() {
     const m = aMaster();
     if (AP.seekTarget != null && m && !m.seeking && Math.abs(m.currentTime - AP.seekTarget) < 0.35) AP.seekTarget = null;
-    if (m && AP.playing && !m.seeking) {
+    if (m && AP.playing && !m.seeking && !singleActivePlay) {
       if (m.playbackRate !== 1) m.playbackRate = 1;
       const clk = m.currentTime;
       apLiveEls().forEach(a => {
@@ -223,12 +227,16 @@ window.createOmniMediaPlayers = function createOmniMediaPlayers({ $, esc, fmtB, 
   function vpPlay() {
     const m = vMaster(); if (!m) return;
     unlockWebAudio(VP);
-    const live = vpLiveEls();
+    const live = singleActivePlay ? [m] : vpLiveEls();
     if (m.ended || (m.duration && m.currentTime >= m.duration - 0.05)) live.forEach(v => { try { v.currentTime = 0; } catch {} });
     VP.playing = true; vpUI(); const t0 = VP.seekTarget != null ? VP.seekTarget : m.currentTime;
+    if (singleActivePlay) VP.els.forEach(v => { if (v !== m) { v.pause(); setAudible(VP, v, false); } });
     live.forEach(v => { v.playbackRate = 1; if (v !== m && Math.abs(v.currentTime - t0) > 0.04) { try { v.currentTime = t0; } catch {} } setAudible(VP, v, v === m); });
     if (VP.graphReady) fadeGains(VP.gains, VP.active);
-    Promise.allSettled(live.map(v => v.play())); cancelAnimationFrame(VP.raf); VP.raf = requestAnimationFrame(vpTick);
+    const pm = m.play();
+    if (pm && pm.catch) pm.catch(() => { if (m === vMaster()) { VP.playing = false; vpUI(); } });
+    live.forEach(v => { if (v !== m) { const p = v.play(); if (p && p.catch) p.catch(() => {}); } });
+    cancelAnimationFrame(VP.raf); VP.raf = requestAnimationFrame(vpTick);
   }
   function vpPause() {
     const m = vMaster(), t = VP.seekTarget != null ? VP.seekTarget : (m ? m.currentTime : 0);
@@ -241,7 +249,7 @@ window.createOmniMediaPlayers = function createOmniMediaPlayers({ $, esc, fmtB, 
     const m = vMaster(), dur = m && isFinite(m.duration) ? m.duration : 0;
     if (VP.seekTarget != null && m && !m.seeking && Math.abs(m.currentTime - VP.seekTarget) < 0.35) VP.seekTarget = null;
     const clk = m ? m.currentTime : 0, cur = VP.scrub != null ? VP.scrub : (VP.seekTarget != null && m && m.seeking ? VP.seekTarget : clk);
-    if (m && VP.playing && !m.seeking) {
+    if (m && VP.playing && !m.seeking && !singleActivePlay) {
       if (m.playbackRate !== 1) m.playbackRate = 1;
       vpLiveEls().forEach(v => {
         if (v === m || v.seeking) return;

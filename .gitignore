@@ -27,3 +27,17 @@ x_demo_videos/
 .vscode/
 .idea/
 eval_blind_suites/
+
+# Private local dev, Colab watchdog, Hive workspace & marketing video scripts (kept local only)
+AGENTS.md
+X_LAUNCH_THREAD.md
+benchmarks/render_x_thread_videos.py
+benchmarks/render_3b1b_explainer.py
+benchmarks/stress_audit_1000_colab.py
+benchmarks/qwen3vl_critic.py
+training/cu_watchdog.py
+omnicodec/server/hive_workspace.py
+omnicodec/server/local_gpu_proxy.py
+omnicodec/server/static/hive_workspace.html
+omnicodec/server/static/dashboard.html
+tests/test_local_gpu_proxy.py

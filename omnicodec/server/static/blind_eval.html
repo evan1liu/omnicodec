@@ -132,11 +132,19 @@
     if (vidTimer) { clearTimeout(vidTimer); vidTimer = null; } vidResume = false; $('vidMask').classList.remove('on');
     if (imgTimer) { clearTimeout(imgTimer); imgTimer = null; } $('imgMask').classList.remove('on');
   }
+  function primeEl(el) {
+    if (!el || el.dataset.primed) return;
+    el.dataset.primed = '1';
+    el.muted = false;
+    try { el.volume = 0; } catch {}
+    try { const p = el.play(); if (p && p.then) p.then(() => { el.pause(); try { el.volume = 1; } catch {} }).catch(() => { el.muted = true; try { el.volume = 1; } catch {} }); } catch {}
+  }
   function switchAud(i) {
     if (!AP.els[i] || (!audTimer && i === AP.active)) return;
     const wasP = AP.playing || audResume;
     if (audTimer) { clearTimeout(audTimer); audTimer = null; }
     audResume = wasP; if (AP.playing) apPause();
+    primeEl(AP.els[i]);
     segPick($('aSeg'), $('aSeg').querySelector(`[data-i="${i}"]`));
     $('audMask').classList.add('on');
     apSetActive(i);
@@ -147,9 +155,7 @@
     const wasP = VP.playing || vidResume;
     if (vidTimer) { clearTimeout(vidTimer); vidTimer = null; }
     vidResume = wasP; if (VP.playing) vpPause();
-    // Unlock newly selected video audio inside the click gesture so Safari plays sound cleanly after the 5s pause
-    const nxt = VP.els[i];
-    if (nxt && !nxt.dataset.primed) { nxt.dataset.primed = '1'; nxt.muted = true; try { const p = nxt.play(); if (p && p.then) p.then(() => nxt.pause()).catch(() => {}); } catch {} }
+    primeEl(VP.els[i]);
     segPick($('vSeg'), $('vSeg').querySelector(`[data-i="${i}"]`));
     $('vidMask').classList.add('on');
     vpSetActive(i);
@@ -157,7 +163,7 @@
   }
 
   const { AP, VP, apLoad, apUnload, apPlay, apPause, apDraw, apSetActive, vpLoad, vpUnload, vpPlay, vpPause, vpSetActive } =
-    window.createOmniMediaPlayers({ $, esc, fmtB: () => '', fmtT, segPick, ICON_PLAY: '&#9654;', ICON_PAUSE: '&#10074;&#10074;', eagerCount: 2, loopOnEnd: true, onAudSwitch: switchAud, onVidSwitch: switchVid });
+    window.createOmniMediaPlayers({ $, esc, fmtB: () => '', fmtT, segPick, ICON_PLAY: '&#9654;', ICON_PAUSE: '&#10074;&#10074;', eagerCount: 2, loopOnEnd: true, singleActivePlay: true, onAudSwitch: switchAud, onVidSwitch: switchVid });
 
   const peaksCache = {};
   let audLoadSeq = 0;
@@ -314,19 +320,26 @@
   if (location.port === '8080' && $('studioBack')) {
     $('studioBack').href = `${location.protocol}//${location.hostname}:8000/`;
   }
-  const STATE_KEY = 'omni_eval_active_v1';
+  const STATE_KEY = 'omni_eval_buckets_v2';
+  const bucketKey = (m = curMod, mode = curMode) => `${m}_${mode}`;
+  let savedBuckets = { v: '', curMod: 'image', curMode: 'turing', buckets: {} };
+  function loadEvalStore() {
+    try {
+      const raw = JSON.parse(localStorage.getItem(STATE_KEY) || 'null');
+      if (raw && typeof raw === 'object' && raw.buckets && typeof raw.buckets === 'object') return raw;
+    } catch (_) {}
+    return { v: '', curMod: 'image', curMode: 'turing', buckets: {} };
+  }
   function saveEvalState() {
-    try { localStorage.setItem(STATE_KEY, JSON.stringify({ v: manifestVer, curMod, curMode, trials, idx })); } catch (_) {}
+    savedBuckets.v = manifestVer;
+    savedBuckets.curMod = curMod;
+    savedBuckets.curMode = curMode;
+    savedBuckets.buckets[bucketKey()] = { trials, idx };
+    try { localStorage.setItem(STATE_KEY, JSON.stringify(savedBuckets)); } catch (_) {}
   }
-  function loadEvalState() {
-    try { return JSON.parse(localStorage.getItem(STATE_KEY) || 'null'); } catch (_) { return null; }
-  }
-
-  async function recordVote(choice) {
+  function renderResults(submitRemote = false) {
     clearMasks(); apUnload(); vpUnload();
-    trials[idx].choice = choice; idx++;
-    saveEvalState();
-    if (idx < trials.length) return showTrial();
+    $('progPill').textContent = `${trials.length} / ${trials.length}`;
     $('trialCard').classList.add('hidden'); $('resCard').classList.remove('hidden');
     let wins = 0, origWins = 0, dec = 0, omniTotal = 0, omniFooled = 0;
     $('resRows').innerHTML = trials.map((t, i) => {
@@ -354,18 +367,38 @@
       $('resHead').textContent = `${wins} / ${dec} correct (${pct}%)`;
       const fooledTxt = omniTotal > 0 ? ` · .omni passed as Original on ${omniFooled}/${omniTotal} compressed clips` : '';
       $('resSummary').textContent = pval > 0.05
-        ? `Same as guessing (p = ${pval.toFixed(3)}) — indistinguishable!${fooledTxt}`
+        ? `Same as guessing (p = ${pval.toFixed(3)})${fooledTxt}`
         : `Spotted difference (p = ${pval.toFixed(3)})${fooledTxt}`;
     } else {
       $('resHead').textContent = `Original ${origWins} · OmniCodec ${wins}`;
       $('resSummary').textContent = origWins <= wins || pval > 0.05
-        ? `No clear preference for Original over .omni (p = ${pval.toFixed(3)}) — indistinguishable quality!`
+        ? `No clear preference for Original over .omni (p = ${pval.toFixed(3)})`
         : `Original preferred over .omni (${origWins}/${dec}, p = ${pval.toFixed(3)})`;
     }
-    await fetch('/api/eval/submit', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ suite_id: `${curMod}_${curMode}`, mode: curMode, modality: curMod, wins, decided: dec, omni_fooled: omniFooled, omni_total: omniTotal, p_value: pval, trials })
-    }).catch(() => {});
+    if (submitRemote) {
+      fetch('/api/eval/submit', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ suite_id: bucketKey(), mode: curMode, modality: curMod, wins, decided: dec, omni_fooled: omniFooled, omni_total: omniTotal, p_value: pval, trials })
+      }).catch(() => {});
+    }
+  }
+  function openBucket(forceNew = false) {
+    const b = !forceNew && savedBuckets.v === manifestVer ? savedBuckets.buckets[bucketKey()] : null;
+    if (b && Array.isArray(b.trials) && b.trials.length && typeof b.idx === 'number') {
+      trials = b.trials; idx = b.idx; zoom = 1;
+      saveEvalState();
+      if (idx >= trials.length) return renderResults(false);
+      $('resCard').classList.add('hidden'); $('trialCard').classList.remove('hidden'); return showTrial();
+    }
+    startBatch();
+  }
+
+  async function recordVote(choice) {
+    clearMasks(); apUnload(); vpUnload();
+    trials[idx].choice = choice; idx++;
+    saveEvalState();
+    if (idx < trials.length) return showTrial();
+    renderResults(true);
   }
 
   window.addEventListener('keydown', e => {
@@ -428,12 +461,12 @@
     $('resCard').classList.add('hidden'); $('trialCard').classList.remove('hidden'); showTrial();
   }
 
-  $('freshBtn').onclick = startBatch;
-  $('againBtn').onclick = startBatch;
+  $('freshBtn').onclick = () => openBucket(true);
+  $('againBtn').onclick = () => openBucket(true);
   $('modeBar').querySelectorAll('button[data-m]').forEach(b => b.onclick = () => {
     curMode = b.dataset.m;
     $('modeBar').querySelectorAll('button').forEach(x => x.classList.toggle('on', x === b));
-    startBatch();
+    openBucket(false);
   });
 
   fetch('/api/eval/suites').then(r => r.json()).then(d => {
@@ -443,22 +476,18 @@
     MODS.forEach(m => { if (byId[m.suiteId]) suitesByMod[m.id] = byId[m.suiteId]; });
     const avail = MODS.filter(m => suitesByMod[m.id]);
     if (!avail.length) return;
-    const saved = loadEvalState();
-    curMod = (saved && suitesByMod[saved.curMod]) ? saved.curMod : (suitesByMod.image ? 'image' : avail[0].id);
-    curMode = (saved && (saved.curMode === 'turing' || saved.curMode === 'pref')) ? saved.curMode : 'turing';
+    savedBuckets = loadEvalStore();
+    if (savedBuckets.v !== manifestVer) savedBuckets = { v: manifestVer, curMod: 'image', curMode: 'turing', buckets: {} };
+    curMod = suitesByMod[savedBuckets.curMod] ? savedBuckets.curMod : (suitesByMod.image ? 'image' : avail[0].id);
+    curMode = (savedBuckets.curMode === 'turing' || savedBuckets.curMode === 'pref') ? savedBuckets.curMode : 'turing';
     $('modeBar').querySelectorAll('button[data-m]').forEach(x => x.classList.toggle('on', x.dataset.m === curMode));
     $('modBar').innerHTML = avail.map(m => `<button type="button" data-mod="${m.id}" class="${m.id===curMod?'on':''}">${m.label}</button>`).join('');
     $('modBar').querySelectorAll('button').forEach(b => b.onclick = () => {
       curMod = b.dataset.mod;
       $('modBar').querySelectorAll('button').forEach(x => x.classList.toggle('on', x === b));
-      startBatch();
+      openBucket(false);
     });
-    if (saved && saved.v === manifestVer && Array.isArray(saved.trials) && saved.trials.length && typeof saved.idx === 'number' && saved.idx < saved.trials.length) {
-      trials = saved.trials; idx = saved.idx; zoom = 1;
-      $('resCard').classList.add('hidden'); $('trialCard').classList.remove('hidden'); showTrial();
-    } else {
-      startBatch();
-    }
+    openBucket(false);
   });
 })();
 </script>

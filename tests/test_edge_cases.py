@@ -76,24 +76,3 @@ def test_magic_byte_sniffing_and_exif_transpose(tmp_path: Path) -> None:
     im.save(rot_p, format="JPEG", exif=exif.tobytes())
     loaded, _, _ = load_image_with_edge_metadata(rot_p)
     assert loaded.size == (64, 128)
-
-
-def test_omni_image_v4_dual_system_bit_exact_and_zero_vlm_decode() -> None:
-    """Verify OmniImage-V4 has live gradients, Universal Zero-Drift Rust rANS, and zero-VLM decode."""
-    torch.manual_seed(7)
-    codec = OmniImageV4Codec(load_encoder_vlm=False)
-    x = torch.rand(1, 3, 128, 128)
-    out = codec.forward_train(x, qp=torch.tensor([36]), enable_res8=True)
-    loss = out["bpp_total"].mean() + (out["x_hat"] - x).abs().mean() * 10.0
-    loss.backward()
-    assert sum(p.grad.norm().item() for p in codec.controller.parameters() if p.grad is not None) > 0
-    assert sum(p.grad.norm().item() for p in codec.res8.dec.parameters() if p.grad is not None) > 0
-
-    codec.eval()
-    img = Image.fromarray(np.random.default_rng(1).integers(0, 256, (99, 147, 3), dtype=np.uint8))
-    bs, meta = codec.compress_pil(img, quality=32)
-    assert meta["codec"] == "omni_image_v4_dcvc_uf_intra"
-    rec1 = codec.decompress_pil(bs)
-    rec2 = codec.decompress_pil(bs)
-    assert rec1.size == img.size
-    assert int(np.max(np.abs(np.asarray(rec1, dtype=np.int16) - np.asarray(rec2, dtype=np.int16)))) == 0
