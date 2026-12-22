@@ -562,12 +562,28 @@ Evaluated via `benchmarks/standard_rd_benchmarks.py --mode audio_local` across `
 - **PCHIP BD-Rate (`OmniAudio-V7`, `N=30`):** **`-69.89%`** vs `Opus` (`MR-STFT L1`), **`-40.71%`** vs `Raw DAC-44k` (`MR-STFT L1`), and **`-42.86%`** vs `Raw DAC-44k` (`SI-SDR`). *(Category transparency: on clean mono speech, Opus SILK achieves lower `MR-STFT L1` (`0.72` vs `1.11`), while `OmniAudio-V7` dominates stereo music (`1.20` @ `14.0 kbps` vs Opus `3.35` @ `17.6 kbps`) and ambient soundscapes (`0.62` @ `5.7 kbps` vs Opus `2.30` @ `12.3 kbps`).)*
 - **Live Public ITU-R BS.1534 MUSHRA Study (`https://omnicodec.org/mushra`):** Deployed with `60` sample-aligned, RMS-matched 48 kHz stereo WAVs (`10` items: 6 stereo music + 4 clean voice × 6 blind conditions: Hidden Reference, `OmniAudio-V7` `5.2–10.5 kbps`, matched-rate `Opus` `5.5–10.3 kbps`, Apple `HE-AAC v2` `20.4–21.8 kbps`, Raw `DAC-44k` `15.5 kbps`, zero-phase `3.5 kHz` anchor) persisted to Cloudflare KV with automated ITU-R BS.1534 listener post-screening (`Ref >= 90` on `>= 85%` of items) and 95% CIs (`GET /api/eval/results`). On the 6 stereo music MUSHRA items, `OmniAudio-V7` (`10.08 kbps`) achieves `MR-STFT L1 0.097` / `M/S corr 0.843` / `SI-SDR 8.62 dB`, outperforming matched `Opus` (`9.60 kbps`: `0.153` / `0.448` / `6.44 dB`), `Raw DAC-44k` (`15.50 kbps`: `0.121` / `0.858`), and `HE-AAC v2` (`21.13 kbps`: `0.105` / `0.617`). Multi-listener (`N >= 15`) human MUSHRA scores are accumulating live on `/mushra`; `xHE-AAC (exhale)` + `Audiobox PQ` + `CLAP-FAD` + learned VBR (`OmniAudioV7VBRRouter`) await the Phase 2 GPU run.
 
-#### Table 5.7C: Standard 1080p Video RD Benchmarks (`UVG`, `MCL-JCV`, `HEVC Class B`)
-| Codec | Dataset | Bitrate Range (`kbps`) | `PSNR` BD-Rate ↓ | `30 fps ColorVideoVDP` BD-Rate ↓ | Unseen `TOPIQ` BD-Rate ↓ | `VMAF` BD-Rate ↓ | Decode FPS (1080p) |
+#### Table 5.7C: Standard 1080p Video RD Benchmarks (`UVG`, `MCL-JCV`) & Bet B `1/2/3-Chunk` Gradient-Norm Proof
+
+**Empirical Mechanism Proof (`benchmarks/results_standard_2026/video_grad_probe_local.json`):** Exact per-module L2 gradient norms on Stock Microsoft `DCVC-UF HT-L` (`120.54M` params, `N=4` real 25-frame HD clips, `192×192`, `qp=18`):
+
+| `DCVC-UF HT-L` Module | Params (`M`) | 1-Chunk (`9f`) Grad L2 (`% nz`) | 2-Chunk (`17f`) Grad L2 (`% nz`) | 3-Chunk (`25f`) Grad L2 (`% nz`) |
+| :--- | :---: | :---: | :---: | :---: |
+| **`feature_adaptor_m`** | **`18.962` (`15.7%`)** | **`0.000000` (`0.0%`)** | **`0.486624` (`100.0%`)** | **`0.780913` (`100.0%`)** |
+| `feature_adaptor_i` | `5.630` | `0.702286` (`100.0%`) | `0.375573` (`100.0%`) | `0.261820` (`100.0%`) |
+| `decoder` | `25.526` | `1.305277` (`100.0%`) | `0.911951` (`100.0%`) | `0.854876` (`100.0%`) |
+| `recon_head` | `19.970` | `1.040982` (`100.0%`) | `0.710665` (`100.0%`) | `0.614780` (`100.0%`) |
+| `encoder` | `15.135` | `1.820189` (`100.0%`) | `1.008245` (`100.0%`) | `0.749899` (`100.0%`) |
+| `y_prior_fusion` / `y_spatial_prior` | `13.016` / `12.310` | `1.364` / `0.933` | `0.776` / `0.606` | `0.631` / `0.478` |
+| `temporal_prior_encoder` | `2.893` | `0.768110` (`100.0%`) | `0.483730` (`100.0%`) | `0.415956` (`100.0%`) |
+| Compute (`sec/clip` CPU) | — | `1.38 s` (`1.00×`) | `2.84 s` (`2.06×`) | `4.52 s` (`3.28×`) |
+
+Under standard 1-chunk (`9f`) unrolling, `feature_adaptor_m` (`18.962M`, `15.7%` of the entire model) receives identically **`0.000000` gradient (`0.0%` nonzero)** while `decoder` (`1.305`) and `encoder` (`1.820`) drift, causing multi-chunk latent-memory mismatch and `+50–73%` bitrate bloat. Unrolling 2 chunks (`17f`) immediately unlocks `100.0%` of `feature_adaptor_m` (`0.4866`, balanced vs `feature_adaptor_i = 0.3756`), and 3 chunks (`25f`) shifts gradient share further toward temporal memory (`0.7809` vs `0.2618`) at `3.28×` compute.
+
+| Codec | Dataset | Bitrate Range (`kbps`) | `PSNR` BD-Rate ↓ | `30 fps ColorVideoVDP` BD-Rate ↓ | Unseen `TOPIQ` BD-Rate ↓ | `LPIPS` / `SSIM` BD-Rate ↓ | Decode FPS (1080p) |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| Stock Microsoft `DCVC-UF HT-L` (Anchor) | `UVG` / `MCL-JCV` / `HEVC B` | Matched | `0.00%` | `0.00%` | `0.00%` | `0.00%` | *TBD* |
-| **`OmniVideo-V5.3` (+ `RefinerV5.2`)** | `UVG` / `MCL-JCV` / `HEVC B` | Matched | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* |
-| `VTM-17.0 LD` / `SVT-AV1` / `x265` / `x264` | `UVG` / `MCL-JCV` / `HEVC B` | Matched | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* |
+| Stock Microsoft `DCVC-UF HT-L` (Anchor) | `UVG 7×1080p` / `MCL-JCV` | Matched | `0.00%` | `0.00%` | `0.00%` | `0.00%` | *Running* |
+| **`OmniVideo-V5.3` (+ `RefinerV5.2`)** | `UVG 7×1080p` / `MCL-JCV` | Matched | *Running* | *Queued H100* | *Queued H100* | *Running* | *Running* |
+| `SVT-AV1 (preset 6)` / `x265 (medium)` | `UVG 7×1080p` / `MCL-JCV` | Matched | *Running* | *Queued H100* | *Queued H100* | *Running* | *Running* |
 
 ---
 
