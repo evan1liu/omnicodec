@@ -150,7 +150,8 @@ class OmniAudioV7Codec:
         self.prior: BiHierAudioPriorV7 | None = None
         if prior_ckpt and Path(prior_ckpt).exists():
             ck = torch.load(prior_ckpt, map_location="cpu", weights_only=False)
-            self.prior = BiHierAudioPriorV7(**ck.get("cfg", {})).to(self.device).eval()
+            # Keep entropy prior on canonical CPU float32 for deterministic rANS & zero GPU VRAM overhead
+            self.prior = BiHierAudioPriorV7(**ck.get("cfg", {})).to(device="cpu", dtype=torch.float32).eval()
             self.prior.load_state_dict(ck["state_dict"])
 
         self.flow: OmniStereoFlowV7 | None = None

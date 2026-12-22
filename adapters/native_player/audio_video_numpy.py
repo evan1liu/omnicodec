@@ -31,6 +31,18 @@ def _logits_to_det_pmfs_np(logits_2d: np.ndarray) -> np.ndarray:
     return np.ascontiguousarray(p, dtype=np.float64)
 
 
+def _logits_to_pg_pmfs_np(logits_2d: np.ndarray, group_phases: np.ndarray) -> np.ndarray:
+    x = logits_2d.astype(np.float64)
+    z = np.exp(x - x.max(axis=-1, keepdims=True))
+    p = z / z.sum(axis=-1, keepdims=True)
+    row_phi = np.repeat(group_phases.astype(np.float64) / 256.0, 4)[: p.shape[0], None]
+    q = np.floor(p * 256.0 + row_phi + 0.5).astype(np.int64)
+    q = np.where(q >= 2, q, 0)
+    n_tail = np.maximum(1, (q == 0).sum(axis=-1, keepdims=True))
+    rem2 = np.maximum(1, 2 * (256 - q.sum(axis=-1, keepdims=True)))
+    return np.ascontiguousarray(np.where(q >= 2, 2 * q * n_tail, rem2).astype(np.float64), dtype=np.float64)
+
+
 def _stft_torch_exact(x_1d: np.ndarray) -> np.ndarray:
     """Exact match to `torch.stft(x, 2048, 512, window=hann_window(2048), center=True, return_complex=True)`."""
     pad = N_FFT // 2
@@ -83,8 +95,14 @@ def decode_audio_v7_ort(payload: bytes, prior_sess: Any | None, dac_sess: Any, f
         t_pad = n_chunks * CHUNK_FRAMES
         m_t = np.pad(mask_full, ((0, 0), (0, t_pad - t_total)), constant_values=False).reshape(TOTAL_BOOKS, n_chunks, CHUNK_FRAMES).transpose(1, 0, 2)
         c_t = np.full((n_chunks, TOTAL_BOOKS, CHUNK_FRAMES), VOCAB_SIZE, dtype=np.int64)
-        dec = constriction.stream.stack.AnsCoder(np.frombuffer(body[12 + d_len : 12 + d_len + third], dtype=np.uint32).copy())
+        tail_off = 12 + d_len + third
+        phases_all: np.ndarray | None = None
+        if len(body) >= tail_off + 8 and body[tail_off : tail_off + 4] == b"PG01":
+            (p_len,) = struct.unpack("<I", body[tail_off + 4 : tail_off + 8])
+            phases_all = np.frombuffer(zlib.decompress(body[tail_off + 8 : tail_off + 8 + p_len]), dtype=np.uint8).copy()
+        dec = constriction.stream.stack.AnsCoder(np.frombuffer(body[12 + d_len : tail_off], dtype=np.uint32).copy())
         fam = constriction.stream.model.Categorical(perfect=False)
+        ph_off = 0
         for p_idx, (books, parity) in enumerate(PASS_SCHEDULE):
             sl = slice(0, None, 2) if parity == "even" else (slice(1, None, 2) if parity == "odd" else slice(None))
             b_arr = np.asarray(books, dtype=np.int64)
@@ -94,7 +112,14 @@ def decode_audio_v7_ort(payload: bytes, prior_sess: Any | None, dac_sess: Any, f
             for bi, b in enumerate(books):
                 msk = m_t[:, b, sl]
                 if np.any(msk):
-                    syms = dec.decode(fam, _logits_to_det_pmfs_np(lg_all[:, bi, sl][msk]))
+                    lg_sel = lg_all[:, bi, sl][msk]
+                    if phases_all is not None:
+                        n_grp = (int(lg_sel.shape[0]) + 3) // 4
+                        pmfs = _logits_to_pg_pmfs_np(lg_sel, phases_all[ph_off : ph_off + n_grp])
+                        ph_off += n_grp
+                    else:
+                        pmfs = _logits_to_det_pmfs_np(lg_sel)
+                    syms = dec.decode(fam, pmfs)
                     c_sl = c_t[:, b, sl]; c_sl[msk] = syms.astype(np.int64)
         codes_18 = c_t.transpose(1, 0, 2).reshape(TOTAL_BOOKS, t_pad)[:, :t_total]
     else:
