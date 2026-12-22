@@ -85,10 +85,11 @@ Every architectural claim is gated by our **Three-Method Non-Circular Verificati
 | Modality | Standard Benchmark / Protocol | Matched-Rate Anchors | Status |
 | :--- | :--- | :--- | :--- |
 | **Images** | `Kodak24` + `CLIC2020/24` BD-Rate (`PSNR`, `JOD`, unseen `TOPIQ`, `LPIPS`) | Stock Microsoft `PULSE-L`, `AVIF`, `JPEG XL`, `VTM-17.0 Intra`, `MLIC++` | Kodak24 vs Stock `PULSE-L` complete (`-5.14%` TOPIQ); CLIC & classical BD-Rate pending |
-| **Audio** | `10–24 kbps` Matched-Rate Objective (`Audiobox`, `SI-SDR`, `MR-STFT`, `ViSQOL`/`CLAP-FAD`) + **`N >= 15` Multi-Listener ITU-R BS.1534 MUSHRA** | `Opus 1.5/1.6`, `xHE-AAC`, `Descript DAC-44k`, `Meta EnCodec`, `Meta FlowDec` | In progress (slot ready in §5.7) |
+| **Audio** | `5.3–29.2 kbps` Matched-Rate Objective (`N=30` clips: `SI-SDR`, `M/S`, `MR-STFT`, `Mel-FD`) + **Live ITU-R BS.1534 MUSHRA (`/mushra`)** | `Opus 10–24k`, Apple `HE-AAC v2 20–24k`, Raw `DAC-44k 6–9b` | **30-clip RD done:** **`-69.89%`** BD-Rate vs Opus (`MR-STFT`), **`-40.71%` / `-42.86%`** vs Raw DAC; live `/mushra` collecting `N >= 15` (`xHE-AAC`/VBR queued) |
 | **Video** | `UVG 1080p` + `MCL-JCV` + `HEVC Class B` BD-Rate (`PSNR`, `30 fps JOD`, unseen `TOPIQ`, `VMAF`) | Stock Microsoft `DCVC-UF HT-L`, `VTM-17.0 LD`, `SVT-AV1`, `x265`, `x264` | Internal 8-clip 1080p complete (`-21.39%` TOPIQ); UVG/MCL-JCV/classical anchors pending |
 
-- **Website & Live Studio:** [omnicodec.org](https://omnicodec.org) · [Live Studio](https://omnicodec.org/studio) · [Blind Test (`/eval`)](https://omnicodec.org/eval) · [ZeroGPU Space](https://huggingface.co/spaces/evan1liu/omnicodec-studio)
+- **Website, Offline WebGPU Player & Live Studies:** [omnicodec.org](https://omnicodec.org) · [Offline WebGPU Player (`/player`)](https://omnicodec.org/player) · [Live Studio (`/studio`)](https://omnicodec.org/studio) · [Blind Test (`/eval`)](https://omnicodec.org/eval) · [MUSHRA Study (`/mushra`)](https://omnicodec.org/mushra) · [IANA #1499931 Spec (`/spec`)](https://omnicodec.org/spec)
+- **Zero-PyTorch Offline CLI:** `adapters/native_player/omni-play decode photo.omni -o restored.png` (`95.05 dB` Image / `89.92 dB` Video / `93.33 dB` Audio ONNX FP32; `11.66 MB` FP16 & `11.69 MB` CoreML `.mlpackage` Image decoder)
 - **Research Paper (including honest negative-results audit):** [`paper/OMNICODEC_PAPER.md`](paper/OMNICODEC_PAPER.md) · [omnicodec.org/paper](https://omnicodec.org/paper)
 - **Trained Weights & Public Eval Datasets:** [`evan1liu/omnicodec-weights`](https://huggingface.co/evan1liu/omnicodec-weights) · [`evan1liu/omnicodec-eval-public`](https://huggingface.co/datasets/evan1liu/omnicodec-eval-public)
 - **Automated Test Suite:** `OMNI_DISABLE_VLM=1 uv run pytest -v`
