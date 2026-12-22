@@ -135,7 +135,7 @@ def _load_or_build_train(target: int = 1200) -> np.ndarray:
     arr = np.stack(buf, 0); np.save(np_p, arr); return arr
 
 
-def train_router(codec: OmniAudioV7Codec, wavs: np.ndarray, dev: torch.device, epochs: int = 12, bs: int = 12, lr: float = 5e-4) -> OmniAudioV7VBRRouter:
+def train_router(codec: OmniAudioV7Codec, wavs: np.ndarray, dev: torch.device, epochs: int = 12, bs: int = 8, lr: float = 5e-4) -> OmniAudioV7VBRRouter:
     _seed_all(42); router = OmniAudioV7VBRRouter().to(dev)
     bb = torch.tensor([5.2, 6.2, 7.0, 7.6, 8.0, 8.3, 8.6, 8.9, 9.1, 4.8, 5.8, 6.6, 7.3, 7.8, 8.2, 8.5, 8.8, 9.0], device=dev).view(1, 18, 1)
     d44, mel, wins = torchaudio.transforms.Resample(OUT_SR, DAC_SR).to(dev), torchaudio.transforms.MelSpectrogram(DAC_SR, n_fft=2048, hop_length=512, n_mels=128).to(dev), {n: torch.hann_window(n, device=dev) for n in (512, 1024, 2048)}
@@ -236,7 +236,7 @@ def main() -> None:
     bdr = {"learned_vbr_vs_cbr": _pbd(curves["omni_v7_cbr"], curves["omni_v7_learned_vbr"]), "learned_vbr_vs_heuristic": _pbd(curves["omni_v7_heuristic"], curves["omni_v7_learned_vbr"]), "learned_vbr_vs_opus": _pbd(curves["opus"], curves["omni_v7_learned_vbr"]), "heuristic_vs_cbr": _pbd(curves["omni_v7_cbr"], curves["omni_v7_heuristic"]), "heuristic_vs_opus": _pbd(curves["opus"], curves["omni_v7_heuristic"]), "heuristic_vs_raw_dac": _pbd(curves["raw_dac_44k"], curves["omni_v7_heuristic"])}
     vc = bdr["learned_vbr_vs_cbr"]; dom = bool((vc.get("mr_stft_log_l1") or 0) < -2.0 and ((vc.get("audiobox_pq") or -1) < 0.0 or (vc.get("clap_fad") or 0) < 0.0))
     if dom: torch.save({"cfg": {"latent_dim": 1024, "hidden_dim": 128, "n_blocks": 3}, "state_dict": {k: v.cpu() for k, v in router.state_dict().items()}, "bd_rate": bdr}, OUT_CKPT); print(f">>> SAVED VERIFIED VBR CHECKPOINT -> {OUT_CKPT}", flush=True)
-    OUT_JSON.parent.mkdir(parents=True, exist_ok=True); OUT_JSON.write_text(json.dumps({"benchmark": "bet_a_audio_v7_vbr_flowdec", "n_clips": len(clips), "vbr_params": sum(p.numel() for p in router.parameters()), "vbr_dominates_cbr": dom, "curves": curves, "bd_rate_pct": bdr}, indent=2))
+    OUT_JSON.parent.mkdir(parents=True, exist_ok=True); OUT_JSON.write_text(json.dumps({"benchmark": "bet_a_audio_v7_vbr_flowdec", "n_clips": len(clips), "vbr_params": sum(p.numel() for p in router.parameters()), "vbr_dominates_cbr": dom, "curves": curves, "bd_rate_pct": bdr}, separators=(",", ":")))
     print(f">>> SAVED {OUT_JSON}\n{json.dumps(bdr, indent=2)}", flush=True)
 
 

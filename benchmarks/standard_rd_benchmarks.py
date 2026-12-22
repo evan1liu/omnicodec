@@ -205,15 +205,23 @@ def run_image_benchmark(*, use_gpu_judges: bool, max_clic: int = 41) -> Path:
     if len(list((img_root / "clic2021_valid").glob("*.png")) if (img_root / "clic2021_valid").exists() else []) < 30:
         snapshot_download("SCU-VIP-Lab/compression-eval-datasets", repo_type="dataset", local_dir=str(img_root), allow_patterns=["kodak/*.png", "clic2021_valid/*.png"])
     if not (stock_dir / "model.pt").exists(): snapshot_download("zhaoyangjia/PULSE", repo_type="model", local_dir=str(CACHE_ROOT / "stock_pulse"), allow_patterns=["pulse-l-perceptual/*"])
-    topiq = cvvdp = None
+    topiq = cvvdp = dists_m = None
     if use_gpu_judges:
         from benchmarks.human_judges_2026 import ColorVideoVDPJudge, TOPIQPIPALJudge
         topiq, cvvdp = TOPIQPIPALJudge(device=dev), ColorVideoVDPJudge(device=dev)
+        try:
+            import pyiqa
+            dists_m = pyiqa.create_metric("dists", device=dev, as_loss=False)
+        except Exception: pass
     has_jxl = shutil.which("cjxl") is not None and shutil.which("djxl") is not None
     stock_m, v54_m = OmniImageV5PulseROI(load_model(stock_dir, device=dev, entropy=True)).to(dev).eval(), OmniImageV5PulseROI(load_model(ensure_omni_v54_bundle_dir(), device=dev, entropy=True)).to(dev).eval()
-    mspec = [("psnr_db", False), ("ssim", False), ("lpips", True)] + ([("topiq_fr_pipal", False), ("cvvdp_jod_std", False), ("cvvdp_jod_zoom", False)] if use_gpu_judges else [])
+    mspec = [("psnr_db", False), ("ssim", False), ("lpips", True)] + ([("dists", True), ("topiq_fr_pipal", False), ("cvvdp_jod_std", False), ("cvvdp_jod_zoom", False)] if use_gpu_judges else [])
     def _sc(orig: Image.Image, dec: Image.Image, bpp: float) -> dict[str, float]:
         r = {"bpp": bpp, "psnr_db": float(compute_psnr(orig, dec)), "ssim": float(compute_ssim(orig, dec, max_side=1024)), "lpips": float(compute_lpips(orig, dec, max_side=1024))}
+        if dists_m is not None:
+            o_t = torch.from_numpy(np.asarray(orig, np.float32) / 255.0).permute(2, 0, 1).unsqueeze(0).to(dev)
+            d_t = torch.from_numpy(np.asarray(dec, np.float32) / 255.0).permute(2, 0, 1).unsqueeze(0).to(dev)
+            with torch.no_grad(): r["dists"] = float(dists_m(d_t, o_t).mean().item())
         if topiq is not None and (t := topiq.score_image(orig, dec).get("topiq_pipal")) is not None: r["topiq_fr_pipal"] = float(t)
         if cvvdp is not None:
             c = cvvdp.score_image(orig, dec)
@@ -238,7 +246,8 @@ def run_image_benchmark(*, use_gpu_judges: bool, max_clic: int = 41) -> Path:
                 curves[cn].append(pt); print(f"  [{dn} {cn:14s} qp={qp}] bpp={pt['bpp']:.4f} PSNR={pt['psnr_db']:.2f} LPIPS={pt['lpips']:.4f} TOPIQ={pt.get('topiq_fr_pipal','-')} JOD={pt.get('cvvdp_jod_std','-')}", flush=True)
         bdr = {f"omni_v54_vs_{rn}": {mk: bd_rate_pchip([x["bpp"] for x in curves[rn]], [x[mk] for x in curves[rn]], [x["bpp"] for x in curves["omni_image_v54"]], [x[mk] for x in curves["omni_image_v54"]], lower_is_better=lib) for mk, lib in mspec if mk in curves[rn][0]} for rn in curves if rn != "omni_image_v54"}
         out["datasets"][dn] = {"n_images": len(paths), "curves": curves, "bd_rate_pct": bdr}
-    OUT_DIR.mkdir(parents=True, exist_ok=True); out_p = OUT_DIR / "image_matched_rate.json"; out_p.write_text(json.dumps(out, indent=2)); print(f">>> SAVED {out_p}", flush=True); return out_p
+    OUT_DIR.mkdir(parents=True, exist_ok=True); out_p = OUT_DIR / "image_matched_rate.json"
+    out_p.write_text(json.dumps(out, separators=(",", ":")), encoding="utf-8"); print(f">>> SAVED {out_p}", flush=True); return out_p
 
 
 if __name__ == "__main__":
