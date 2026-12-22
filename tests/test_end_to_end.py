@@ -364,3 +364,23 @@ def test_web_api_health_and_compress(tmp_path: Path, monkeypatch: pytest.MonkeyP
     if has_weights:
         assert body["compression_ratio"] > 1.5
     assert body["decoded_url"] and body["original_url"]
+
+
+def test_mushra_page_and_screening_aggregation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import omnicodec.server.app as srv
+
+    monkeypatch.setattr(srv, "EVAL_SUITES_DIR", tmp_path)
+    client = TestClient(app)
+    assert client.get("/mushra").status_code == 200
+    assert client.post("/api/eval/submit", json={
+        "mode": "mushra", "modality": "audio", "mushra_screened_pass": True,
+        "trials": [{"id": "music_01", "scores": {"ref": 100, "omni_v7": 86, "opus_matched": 52}}],
+    }).status_code == 200
+    assert client.post("/api/eval/submit", json={
+        "mode": "mushra", "modality": "audio", "mushra_screened_pass": False,
+        "trials": [{"id": "music_01", "scores": {"ref": 40, "omni_v7": 10, "opus_matched": 90}}],
+    }).status_code == 200
+    agg = client.get("/api/eval/results").json()["mushra"]
+    assert agg["listeners"] == 2 and agg["screened"] == 1
+    assert agg["systems_screened"]["omni_v7"]["mean"] == 86.0
+    assert agg["systems_all"]["omni_v7"]["mean"] == 48.0
