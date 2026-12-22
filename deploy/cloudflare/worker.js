@@ -49,6 +49,11 @@ export default {
         const v = resp.headers.get(h);
         if (v) outHeaders.set(h, v);
       }
+      if (!outHeaders.has("content-type")) {
+        if (rel.endsWith(".mp4")) outHeaders.set("Content-Type", "video/mp4");
+        else if (rel.endsWith(".wav")) outHeaders.set("Content-Type", "audio/wav");
+        else if (rel.endsWith(".png")) outHeaders.set("Content-Type", "image/png");
+      }
       if (!outHeaders.has("accept-ranges")) outHeaders.set("Accept-Ranges", "bytes");
       outHeaders.set("Cache-Control", "public, max-age=86400");
       outHeaders.set("Access-Control-Allow-Origin", "*");
