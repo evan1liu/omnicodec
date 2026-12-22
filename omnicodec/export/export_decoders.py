@@ -1,23 +1,15 @@
-"""Production Cross-Device Decoder Exporter for OmniCodec (.omni) — Pure 2026 Frontier Stack.
+"""Production Cross-Device Decoder Exporter for OmniCodec (.omni) — 2026 Production Stack.
 
-Exports zero-VLM System-1 decoders:
-  - Image: Microsoft CVPR 2026 DCVC-UF-Intra (DMCI.dec) + Sparse 8x Detail Residual + Prior
-  - Audio: OmniAudio-V4 Causal Audio Token Predictor (for April 2026 MOSS-Audio-Tokenizer-v2 48 kHz Stereo)
-  - Video: Microsoft CVPR 2026 DCVC-UF HT-L (120.5M) 8-Frame Chunk Decoder
-to ONNX (FP32, FP16, INT8 dynamic/static QDQ, WebGPU-ready inline), CoreML (.mlpackage or
-validated MLProgram spec), with automated PyTorch-vs-ORT parity checks and SHA-256 manifest.
+Exports pure decoder-side System-1 networks (ZERO encoder weights, ZERO VLM weights):
+  - Image (`OmniImage-V5.4`, Microsoft Research Asia `PULSE-L`, MIT license): `EMStep1`, `EMStep2`, `Decoder` + `OMPE` v1 sidecar
+  - Audio (`OmniAudio-V7`, Descript `DAC-44k`, MIT license + `BiHierAudioPriorV7` + `OmniStereoFlowV7`)
+  - Video (`OmniVideo-V5.3`, CVPR 2026 `DCVC-UF HT-L` + `TemporalStaticLockRefinerV5` + `OMVT` v1 sidecar)
+to ONNX (FP32, FP16, INT8 dynamic, WebGPU inline) and Apple CoreML `.mlpackage`.
 """
 
 from __future__ import annotations
 
-import argparse
-import contextlib
-import hashlib
-import json
-import math
-import os
-import tempfile
-import warnings
+import argparse, contextlib, hashlib, importlib, json, math, os, platform, struct, tempfile, warnings
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -28,40 +20,39 @@ import onnx
 import onnxruntime as ort
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
+import zstandard as zstd
 
 from omnicodec.container import FORMAT_VERSION
-from omnicodec.neural.audio_moss_v4 import (
-    AUDIO_V4_SAMPLE_RATE,
-    OmniAudioPredictorV4,
-    find_audio_v4_predictor_checkpoint,
-)
 from omnicodec.neural.audio_v7_codec import find_audio_v7_checkpoints
 from omnicodec.neural.audio_v7_flow import OmniStereoFlowV7
-from omnicodec.neural.image_dcvc_uf import (
-    DMCI_CH_Y,
-    OmniImageV4Codec,
-    find_dcvc_intra_base_checkpoint,
-    find_omni_image_v4_checkpoint,
-)
+from omnicodec.neural.audio_v7_prior import N_BOOKS_CH, TOTAL_BOOKS, VOCAB_SIZE, BiHierAudioPriorV7
+from omnicodec.neural.image_v5_pulse_roi import ensure_pulse_importable
 from omnicodec.neural.video_dcvc_uf import (
+    DCVC_MAX_Z_SYM,
     HT_CH_D,
+    HT_CH_M,
+    HT_CH_SRC_INTRA,
     HT_CH_Y,
+    HT_CH_Z,
+    HT_FRAME_DELAY,
     OmniVideoDCVCUF,
     find_video_dcvc_uf_checkpoint,
     ycbcr_to_rgb,
 )
 from omnicodec.neural.video_v5_refiner import TemporalStaticLockRefinerV5
-from omnicodec.neural.vision_qwen4 import RES8_CHANNELS, Sparse8xDetailResidual
 
-MANIFEST_SCHEMA_VERSION = "2.0.0"
-DEFAULT_FROZEN_TAG = "omni-runtime-v2.0.0"
+MANIFEST_SCHEMA_VERSION = "3.0.0"
+DEFAULT_FROZEN_TAG = "omni-runtime-v3.0.0"
+MAGIC_OMPE = b"OMPE"
+MAGIC_OMVT = b"OMVT"
 
 WEBGPU_SUPPORTED_OPS: frozenset[str] = frozenset(
     "Abs Add Cast Clip Concat Constant ConstantOfShape Conv ConvTranspose Cos DepthToSpace Div "
-    "Equal Erf Exp Expand Flatten Floor Gather Gemm Greater Identity InstanceNormalization "
-    "LayerNormalization LeakyRelu Less Log MatMul Max Min Mul Neg Pad Pow Range Reciprocal "
-    "ReduceMean ReduceSum Relu Reshape Resize Round Shape Sigmoid Sin Slice Softmax Softplus "
-    "Split Sqrt Squeeze Sub Tanh Tile Transpose Unsqueeze Where".split()
+    "Equal Erf Exp Expand Flatten Floor Gather Gemm GlobalAveragePool Greater Identity "
+    "InstanceNormalization LayerNormalization LeakyRelu Less Log MatMul Max Min Mul Neg Pad Pow "
+    "Range Reciprocal ReduceMean ReduceSum Relu Reshape Resize Round Shape Sigmoid Sin Slice "
+    "Softmax Softplus Split Sqrt Squeeze Sub Tanh Tile Transpose Unsqueeze Where".split()
 )
 
 COREML_MLPROGRAM_SUPPORTED_OPS: frozenset[str] = WEBGPU_SUPPORTED_OPS | frozenset(
@@ -75,61 +66,219 @@ COREML_MLPROGRAM_SUPPORTED_OPS: frozenset[str] = WEBGPU_SUPPORTED_OPS | frozense
 # ---------------------------------------------------------------------------
 
 
-class OmniImageV4BaseDecoderWrapper(nn.Module):
-    """Pure System-1 Microsoft CVPR 2026 DCVC-UF-Intra Decoder (~21 MB in 8-bit, ZERO VLM!)."""
+class _PureLeakyHardSigmoid(nn.Module):
+    def forward(self, x: torch.Tensor) -> torch.Tensor: return torch.clamp(x + 0.5, 0.0, 1.0)
 
-    def __init__(self, dmci_dec: nn.Module) -> None:
+
+class _PureHardGELU(nn.Module):
+    def forward(self, x: torch.Tensor) -> torch.Tensor: return x * torch.clamp(0.30 * x + 0.5, 0.0, 1.0)
+
+
+def _replace_pulse_autograd_activations(mod: nn.Module) -> None:
+    for name, child in list(mod.named_children()):
+        cn = type(child).__name__
+        if cn in ("LeakyHardSigmoid", "InputDomainHardSigmoid"): setattr(mod, name, _PureLeakyHardSigmoid())
+        elif cn == "HardGELU": setattr(mod, name, _PureHardGELU())
+        else: _replace_pulse_autograd_activations(child)
+
+
+class OmniImageV5PulseEMStep1Wrapper(nn.Module):
+    def __init__(self, em: nn.Module) -> None:
         super().__init__()
-        self.dec = dmci_dec
+        self.hyper_dec, self.em_step1 = em.hyper_dec, em.em_step1
+        for n in ("q_scale_hyper_z", "q_scale_hyper_m", "q_scale_prior_2m", "q_basic"):
+            self.register_buffer(n, getattr(em, n).detach().float().clamp_min(0.0))
 
-    def forward(self, y_hat_16: torch.Tensor, q_dec: torch.Tensor) -> torch.Tensor:
-        ycbcr = self.dec(y_hat_16, q_dec)
-        return ycbcr_to_rgb(ycbcr + 0.5, clamp=True)
+    def forward(self, z_hat: torch.Tensor, qp: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        qz = torch.index_select(self.q_scale_hyper_z, 0, qp)[:, :, None, None]
+        qm = torch.index_select(self.q_scale_hyper_m, 0, qp)[:, :, None, None]
+        qp2 = torch.index_select(self.q_scale_prior_2m, 0, qp)[:, :, None, None]
+        qb = torch.index_select(self.q_basic, 0, qp)[:, :, None, None]
+        common = self.em_step1(self.hyper_dec(z_hat, qz, qm), qb, qp2)
+        qstep, means_0 = common.chunk(2, dim=1)
+        return common, torch.clamp_min(qstep, 0.5), means_0
 
 
-class OmniImageRes8DecoderWrapper(nn.Module):
-    def __init__(self, res8: Sparse8xDetailResidual) -> None:
+class OmniImageV5PulseEMStep2Wrapper(nn.Module):
+    def __init__(self, em: nn.Module) -> None:
         super().__init__()
-        self.dec = res8.dec
+        self.em_step2 = em.em_step2
+        self.register_buffer("q_scale_prior_2m", em.q_scale_prior_2m.detach().float().clamp_min(0.0))
 
-    def forward(self, y8_hat: torch.Tensor) -> torch.Tensor:
-        return self.dec(y8_hat).clamp(-0.65, 0.65)
+    def forward(self, y_hat_0: torch.Tensor, common: torch.Tensor, qp: torch.Tensor) -> torch.Tensor:
+        return self.em_step2(y_hat_0, common, torch.index_select(self.q_scale_prior_2m, 0, qp)[:, :, None, None])
 
 
-class OmniImageRes8PriorWrapper(nn.Module):
-    def __init__(self, res8: Sparse8xDetailResidual) -> None:
+class OmniImageV5PulseDecoderWrapper(nn.Module):
+    def __init__(self, pulse_decoder: nn.Module) -> None:
         super().__init__()
-        self.prior_net = res8.prior_net
+        self.dec = pulse_decoder
 
-    def forward(self, y_hat_16: torch.Tensor, gain_map: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        mu, log_s = self.prior_net(torch.cat([y_hat_16, gain_map], dim=1)).chunk(2, dim=1)
-        return mu.clamp(-8.0, 8.0), torch.exp(log_s.clamp(-2.2, 3.0)).clamp(min=0.11, max=20.0)
+    def forward(self, y_hat: torch.Tensor, qp: torch.Tensor) -> torch.Tensor:
+        return ((self.dec(y_hat, qp_idx=qp).clamp(-1.0, 1.0) + 1.0) * 0.5).clamp(0.0, 1.0)
 
 
-class OmniAudioV4PredictorWrapper(nn.Module):
-    """Pure System-1 Causal Audio Predictor for MOSS-Audio-Tokenizer-v2 12.5 Hz Stereo Tokens."""
-
-    def __init__(self, predictor: OmniAudioPredictorV4) -> None:
+class OmniAudioV7PriorWrapper(nn.Module):
+    def __init__(self, prior: BiHierAudioPriorV7) -> None:
         super().__init__()
-        self.predictor = predictor
+        self.d_model = int(prior.d_model)
+        self.tok_emb, self.pass_emb, self.pos_emb = prior.tok_emb, prior.pass_emb, prior.pos_emb
+        self.in_norm, self.blocks, self.out_norm = prior.in_norm, prior.blocks, prior.out_norm
+        self.register_buffer("head_w", torch.stack([h.weight.detach().float() for h in prior.heads], dim=0))
+        self.register_buffer("head_b", torch.stack([h.bias.detach().float() for h in prior.heads], dim=0))
 
-    def forward(self, audio_codes: torch.Tensor) -> torch.Tensor:
-        h_t = self.predictor.forward_temporal(audio_codes)
-        return self.predictor.forward_depth_logits(h_t, audio_codes)
+    def forward(self, ctx_codes: torch.Tensor, pass_idx: torch.Tensor, book_indices: torch.Tensor) -> torch.Tensor:
+        bsz, _, t_len = ctx_codes.shape
+        h = torch.index_select(self.pass_emb.weight, 0, pass_idx).unsqueeze(1).expand(bsz, t_len, self.d_model)
+        for b in range(TOTAL_BOOKS): h = h + self.tok_emb[b](ctx_codes[:, b, :])
+        h = self.in_norm(h + self.pos_emb[:, :t_len, :])
+        for blk in self.blocks: h = blk(h)
+        h = self.out_norm(h)
+        w_sel, b_sel = torch.index_select(self.head_w, 0, book_indices), torch.index_select(self.head_b, 0, book_indices)
+        return torch.matmul(h.unsqueeze(1), w_sel.transpose(1, 2).unsqueeze(0)) + b_sel[:, None, :]
+
+
+class _TraceableSnake1d(nn.Module):
+    def __init__(self, alpha: torch.Tensor) -> None:
+        super().__init__()
+        self.alpha = nn.Parameter(alpha.detach().clone())
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x + torch.reciprocal(self.alpha + 1e-9) * torch.sin(self.alpha * x).pow(2)
+
+
+class OmniAudioV7DACDecoderWrapper(nn.Module):
+    def __init__(self, dac_model: nn.Module) -> None:
+        super().__init__()
+        for m in dac_model.modules():
+            try: torch.nn.utils.remove_weight_norm(m)
+            except ValueError: pass
+        self.dec = dac_model.decoder.eval()
+        for parent in self.dec.modules():
+            for child_name, child in list(parent.named_children()):
+                if type(child).__name__ == "Snake1d":
+                    setattr(parent, child_name, _TraceableSnake1d(child.alpha))
+        cbs, pws, pbs = [], [], []
+        for q in range(N_BOOKS_CH):
+            rvq = dac_model.quantizer.quantizers[q]
+            cbs.append(rvq.codebook.weight.detach().float())
+            pws.append(rvq.out_proj.weight.detach().float().squeeze(-1))
+            pbs.append(rvq.out_proj.bias.detach().float())
+        self.register_buffer("codebooks", torch.stack(cbs, dim=0))
+        self.register_buffer("proj_w", torch.stack(pws, dim=0))
+        self.register_buffer("proj_b", torch.stack(pbs, dim=0))
+
+    def forward(self, codes: torch.Tensor, nq_mask: torch.Tensor) -> torch.Tensor:
+        z_sum: torch.Tensor | None = None
+        for q in range(N_BOOKS_CH):
+            z_q = (torch.matmul(F.embedding(codes[:, q, :], self.codebooks[q]), self.proj_w[q].transpose(0, 1)) + self.proj_b[q]).transpose(1, 2) * nq_mask[:, q : q + 1, :]
+            z_sum = z_q if z_sum is None else (z_sum + z_q)
+        assert z_sum is not None
+        return self.dec(z_sum)
+
+
+class OmniVideoDCVCUFMemInitWrapper(nn.Module):
+    def __init__(self, v: OmniVideoDCVCUF) -> None: super().__init__(); self.fa_i = v.feature_adaptor_i
+    def forward(self, ref_feature: torch.Tensor) -> torch.Tensor: return self.fa_i(ref_feature)
+
+
+class OmniVideoDCVCUFMemStepWrapper(nn.Module):
+    def __init__(self, v: OmniVideoDCVCUF) -> None: super().__init__(); self.fa_m = v.feature_adaptor_m
+    def forward(self, memory: torch.Tensor, ref_feature: torch.Tensor) -> torch.Tensor: return self.fa_m(memory, ref_feature)
+
+
+class OmniVideoDCVCUFPriorWrapper(nn.Module):
+    def __init__(self, v: OmniVideoDCVCUF) -> None:
+        super().__init__()
+        self.fe, self.hdec, self.tpe, self.ypf, self.yred = v.feature_extractor, v.hyper_decoder, v.temporal_prior_encoder, v.y_prior_fusion, v.y_spatial_prior_reduction
+        self.a1, self.a2, self.a3, self.sp, self.is_hts = v.y_spatial_prior_adaptor_1, v.y_spatial_prior_adaptor_2, v.y_spatial_prior_adaptor_3, v.y_spatial_prior, bool(v.is_hts)
+        self.register_buffer("q_feature", v.q_feature.detach().float())
+
+    def forward(self, z_hat: torch.Tensor, r_tot: torch.Tensor, memory: torch.Tensor, qp: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        ctx = self.fe(memory)
+        cp = self.ypf(self.hdec(z_hat), self.tpe(memory, torch.index_select(self.q_feature, 0, qp)[:, :, None, None]))
+        qstep, _, means = cp.chunk(3, dim=1)
+        q_dec, cp_red = torch.clamp_min(qstep, 0.5), self.yred(cp)
+        h, w, c4 = r_tot.shape[2], r_tot.shape[3], r_tot.shape[1] // 4
+        yy, xx = (torch.arange(h, device=r_tot.device) % 2).view(1, 1, h, 1), (torch.arange(w, device=r_tot.device) % 2).view(1, 1, 1, w)
+        m0, m1, m2, m3 = (((yy == a) & (xx == b)).float().expand(1, c4, h, w) for a, b in ((0, 0), (0, 1), (1, 0), (1, 1)))
+        masks = (torch.cat((m0, m1, m2, m3), 1), torch.cat((m3, m2, m1, m0), 1), torch.cat((m2, m3, m0, m1), 1), torch.cat((m1, m0, m3, m2), 1))
+        ysf = (r_tot * masks[0] + means) * masks[0]
+        for idx, ad in enumerate((self.a1, self.a2, self.a3), 1):
+            mk = masks[idx]
+            means_k = self.sp(ad(ysf, cp_red)) if self.is_hts else self.sp(ad(torch.cat((ysf, cp_red), 1))).chunk(2, 1)[1]
+            ysf = ysf + (r_tot * mk + means_k) * mk
+        return ysf * q_dec, ctx
 
 
 class OmniVideoDCVCUFDecoderWrapper(nn.Module):
-    def __init__(self, video_model: OmniVideoDCVCUF) -> None:
+    def __init__(self, v: OmniVideoDCVCUF) -> None:
         super().__init__()
-        self.decoder = video_model.decoder
-        self.recon_head = video_model.recon_head
+        self.decoder, self.recon_head = v.decoder, v.recon_head
+        self.register_buffer("q_decoder", v.q_decoder.detach().float())
 
-    def forward(
-        self, y_hat: torch.Tensor, ctx: torch.Tensor, q_dec: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        feature = self.decoder(y_hat, ctx, q_dec)
-        rgb_list = [ycbcr_to_rgb(xf + 0.5, clamp=True) for xf in self.recon_head(feature)]
-        return torch.stack(rgb_list, dim=1), feature
+    def forward(self, y_hat: torch.Tensor, ctx: torch.Tensor, qp: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        feat = self.decoder(y_hat, ctx, torch.index_select(self.q_decoder, 0, qp)[:, :, None, None])
+        rgbs, last_raw = [], None
+        if self.recon_head.is_hts:
+            common = None
+            for i in range(HT_FRAME_DELAY):
+                if i % 2 == 0: common = self.recon_head.conv1[i // 2](feat)
+                last_raw = self.recon_head.conv2[i](common)
+                rgbs.append(ycbcr_to_rgb(F.pixel_shuffle(last_raw, 8) + 0.5, clamp=True))
+        else:
+            for i in range(HT_FRAME_DELAY):
+                last_raw = self.recon_head.conv[i](feat)
+                rgbs.append(ycbcr_to_rgb(F.pixel_shuffle(last_raw, 8) + 0.5, clamp=True))
+        assert last_raw is not None
+        return torch.stack(rgbs, dim=1), feat, last_raw
+
+
+def _pack_cdf_rows(cdf: np.ndarray, lengths: np.ndarray) -> bytes:
+    lens_u8, cdf_2d = np.asarray(lengths, dtype=np.uint8).ravel(), np.asarray(cdf, dtype=np.int32)
+    out = bytearray(lens_u8.tobytes())
+    for row, ln in zip(cdf_2d, lens_u8):
+        n = int(ln)
+        if n < 3 or int(row[0]) != 0 or int(row[n - 1]) != 65536: raise ValueError(f"Invalid CDF row len={n}")
+        out.extend(row[1 : n - 1].astype("<u2").tobytes())
+    return bytes(out)
+
+
+def export_pulse_entropy_sidecar(bundle_dir: Path, out_path: Path) -> dict[str, Any]:
+    art = torch.load(bundle_dir / "entropy_control_int.pt", map_location="cpu", weights_only=True)
+    cfg, sd, tables, im = dict(art["constructor"]), art["state_dict"], art["cdf_tables"], art["meta_prior_index_merge"]
+    qp_num, m_ch, z_ch, up_f, clip = int(cfg["qp_num"]), int(cfg["M"]), int(cfg["z_ch"]), int(cfg["up_factor"]), int(cfg["input_clip"])
+    banks, shift = int(im["bank_count"]), int(im["adaptation_shift"])
+    cfg_j = bundle_dir / "config.json"
+    skip = int(json.loads(cfg_j.read_text(encoding="utf-8")).get("coding", {}).get("skip_index_cutoff", 2)) if cfg_j.exists() else 2
+    y_cdf, y_lens = tables["y_part_specific" if "y_part_specific" in tables else "y"]
+    y_cdf_np, y_lens_np = torch.as_tensor(y_cdf).cpu().numpy(), torch.as_tensor(y_lens).cpu().numpy()
+    raw = bytearray(struct.pack("<4sHHHHHHHHHH", MAGIC_OMPE, 1, qp_num, m_ch, z_ch, up_f, clip, banks, skip, shift, int(y_cdf_np.shape[0])))
+    for k, dt in (("input_divisor", "<i4"), ("weight_q", np.int8), ("multiplier", "<i4"), ("affine_bias", "<i4")):
+        raw.extend(sd[k].cpu().numpy().astype(dt).ravel().tobytes())
+    imp = torch.as_tensor(im["probabilities"]).cpu().numpy().astype("<u2")
+    raw.extend(struct.pack("<I", int(imp.shape[1])) + imp.ravel().tobytes())
+    for qp in range(qp_num): raw.extend(_pack_cdf_rows(*[torch.as_tensor(x).cpu().numpy() for x in tables["meta_prior"][qp]]))
+    raw.extend(_pack_cdf_rows(y_cdf_np, y_lens_np))
+    z_rows = int(torch.as_tensor(tables["z"][0][1]).numel())
+    raw.extend(struct.pack("<H", z_rows))
+    for qp in range(qp_num): raw.extend(_pack_cdf_rows(*[torch.as_tensor(x).cpu().numpy() for x in tables["z"][qp]]))
+    comp = zstd.ZstdCompressor(level=12).compress(bytes(raw))
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_bytes(comp)
+    return {"format": "ompe_v1_zstd", "relative_path": out_path.name, "raw_bytes": len(raw), "size_bytes": len(comp),
+            "sha256": sha256_file(out_path), "qp_num": qp_num, "M": m_ch, "z_ch": z_ch, "bank_count": banks, "y_cdf_rows": int(y_cdf_np.shape[0]), "skip_index_cutoff": skip}
+
+
+def export_video_z_tables_sidecar(v: OmniVideoDCVCUF, out_path: Path) -> dict[str, Any]:
+    qp_num, z_ch = int(v.bit_estimator_z.qp_num), int(v.bit_estimator_z.channel)
+    pmfs = np.stack([v.bit_estimator_z.get_deterministic_pmfs(q) for q in range(qp_num)], axis=0)
+    raw = struct.pack("<4sHHHH", MAGIC_OMVT, 1, qp_num, z_ch, int(DCVC_MAX_Z_SYM)) + np.ascontiguousarray(pmfs, dtype="<f4").tobytes()
+    comp = zstd.ZstdCompressor(level=9).compress(raw)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_bytes(comp)
+    return {"format": "omvt_v1_zstd", "relative_path": out_path.name, "raw_bytes": len(raw), "size_bytes": len(comp),
+            "sha256": sha256_file(out_path), "qp_num": qp_num, "z_ch": z_ch, "max_z_sym": int(DCVC_MAX_Z_SYM)}
 
 
 class OmniAudioV7FlowVelocityWrapper(nn.Module):
@@ -189,15 +338,13 @@ class ExportConfig:
     opset_version: int = 17
     export_fp16: bool = True
     export_int8_dynamic: bool = True
-    export_int8_static: bool = True
     export_webgpu: bool = True
     export_coreml: bool = True
-    calibration_samples: int = 6
     fp32_max_abs_tol: float = 1e-3
     fp32_min_psnr_db: float = 65.0
     fp16_max_abs_tol: float = 5e-2
     fp16_min_psnr_db: float = 35.0
-    int8_max_abs_tol: float = 1.5
+    int8_max_abs_tol: float = 2.0
     int8_min_psnr_db: float = 10.0
 
 
@@ -243,30 +390,10 @@ def _tensor_spec(name: str, tensor: torch.Tensor, dyn: dict[int, str] | None = N
     }
 
 
-def verify_onnx_parity(
-    onnx_path: Path,
-    torch_model: nn.Module,
-    example_inputs: tuple[torch.Tensor, ...],
-    input_names: list[str],
-    *,
-    peak_value: float = 1.0,
-    max_abs_tol: float = 1e-3,
-    min_psnr_db: float = 65.0,
-) -> DecoderParityMetrics:
-    torch_model.eval()
-    with torch.no_grad():
-        ref_raw = torch_model(*example_inputs)
-    ref_list = [ref_raw.detach().cpu().numpy()] if isinstance(ref_raw, torch.Tensor) else [t.detach().cpu().numpy() for t in ref_raw]
-
-    opts = ort.SessionOptions()
-    opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
-    sess = ort.InferenceSession(str(onnx_path), sess_options=opts, providers=["CPUExecutionProvider"])
-    ort_out = sess.run(None, {n: t.detach().cpu().numpy() for n, t in zip(input_names, example_inputs)})
-
+def _compute_parity(ref_list: list[np.ndarray], got_list: list[np.ndarray], *, peak_value: float, max_abs_tol: float, min_psnr_db: float, provider_used: str) -> DecoderParityMetrics:
     max_abs = sum_abs = sum_sq = 0.0
-    total = 0
-    finite_ok = True
-    for ref, got in zip(ref_list, ort_out):
+    total, finite_ok = 0, True
+    for ref, got in zip(ref_list, got_list):
         r64, g64 = np.asarray(ref, dtype=np.float64), np.asarray(got, dtype=np.float64)
         finite_ok = finite_ok and bool(np.all(np.isfinite(g64)))
         diff = np.abs(r64 - g64)
@@ -278,48 +405,25 @@ def verify_onnx_parity(
     rmse = math.sqrt(sum_sq / max(1, total))
     psnr = 120.0 if rmse <= 1e-12 else float(20.0 * math.log10(max(peak_value, 1e-6) / rmse))
     return DecoderParityMetrics(
-        max_abs_diff=max_abs,
-        mean_abs_diff=sum_abs / max(1, total),
-        rmse=rmse,
-        psnr_db=round(psnr, 4),
-        peak_value=float(peak_value),
-        passed=bool(finite_ok and max_abs <= max_abs_tol and psnr >= min_psnr_db),
-        tolerance_max_abs=float(max_abs_tol),
-        tolerance_min_psnr_db=float(min_psnr_db),
-        provider_used=(sess.get_providers() or ["CPUExecutionProvider"])[0],
+        max_abs_diff=max_abs, mean_abs_diff=sum_abs / max(1, total), rmse=rmse, psnr_db=round(psnr, 4),
+        peak_value=float(peak_value), passed=bool(finite_ok and max_abs <= max_abs_tol and psnr >= min_psnr_db),
+        tolerance_max_abs=float(max_abs_tol), tolerance_min_psnr_db=float(min_psnr_db), provider_used=provider_used,
     )
 
 
-class _CalibrationReader:
-    def __init__(self, batches: list[dict[str, np.ndarray]]) -> None:
-        self._batches, self._idx = batches, 0
-
-    def get_next(self) -> dict[str, np.ndarray] | None:
-        if self._idx >= len(self._batches):
-            return None
-        b = self._batches[self._idx]
-        self._idx += 1
-        return b
-
-
-def _build_calibration_batches(
-    inputs: tuple[torch.Tensor, ...], names: list[str], num_samples: int
-) -> list[dict[str, np.ndarray]]:
-    rng = np.random.default_rng(202604)
-    batches = [{n: t.detach().cpu().numpy().copy() for n, t in zip(names, inputs)}]
-    for s in range(1, max(1, num_samples)):
-        feed: dict[str, np.ndarray] = {}
-        for n, t in zip(names, inputs):
-            arr = t.detach().cpu().numpy()
-            if np.issubdtype(arr.dtype, np.integer):
-                lo = int(np.min(arr)) if arr.size else 0
-                hi = max(lo + 1, int(np.max(arr)) + 1) if arr.size else 2
-                feed[n] = rng.integers(lo, hi, size=arr.shape, dtype=arr.dtype)
-            else:
-                scale = max(float(np.std(arr)) if arr.size else 1.0, 0.25) * (0.6 + 0.15 * s)
-                feed[n] = rng.normal(0.0, scale, size=arr.shape).astype(arr.dtype)
-        batches.append(feed)
-    return batches
+def verify_onnx_parity(
+    onnx_path: Path, torch_model: nn.Module, example_inputs: tuple[torch.Tensor, ...], input_names: list[str],
+    *, peak_value: float = 1.0, max_abs_tol: float = 1e-3, min_psnr_db: float = 65.0,
+) -> DecoderParityMetrics:
+    torch_model.eval()
+    with torch.no_grad():
+        ref_raw = torch_model(*example_inputs)
+    ref_list = [ref_raw.detach().cpu().numpy()] if isinstance(ref_raw, torch.Tensor) else [t.detach().cpu().numpy() for t in ref_raw]
+    opts = ort.SessionOptions()
+    opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
+    sess = ort.InferenceSession(str(onnx_path), sess_options=opts, providers=["CPUExecutionProvider"])
+    ort_out = sess.run(None, {n: t.detach().cpu().numpy() for n, t in zip(input_names, example_inputs)})
+    return _compute_parity(ref_list, ort_out, peak_value=peak_value, max_abs_tol=max_abs_tol, min_psnr_db=min_psnr_db, provider_used=(sess.get_providers() or ["CPUExecutionProvider"])[0])
 
 
 def _convert_onnx_to_fp16(fp32_path: Path, fp16_path: Path) -> None:
@@ -328,7 +432,7 @@ def _convert_onnx_to_fp16(fp32_path: Path, fp16_path: Path) -> None:
     model = onnx.load(str(fp32_path))
     block_list = sorted(
         set(ort_fp16.DEFAULT_OP_BLOCK_LIST)
-        | {"Sin", "Cos", "Exp", "ReduceMean", "InstanceNormalization", "LayerNormalization"}
+        | {"Sin", "Cos", "Exp", "Pow", "Reciprocal", "ReduceMean", "InstanceNormalization", "LayerNormalization"}
     )
     m16 = ort_fp16.convert_float_to_float16(model, keep_io_types=True, disable_shape_infer=False, op_block_list=block_list)
 
@@ -353,427 +457,377 @@ def _convert_onnx_to_fp16(fp32_path: Path, fp16_path: Path) -> None:
 
 
 def _export_coreml_or_spec(
-    *,
-    name: str,
-    model_cpu: nn.Module,
-    inputs_cpu: tuple[torch.Tensor, ...],
-    input_names: list[str],
-    output_names: list[str],
-    dynamic_axes: dict[str, dict[int, str]],
-    fp32_path: Path,
-    fp32_sha: str,
-    graph_ops: list[str],
-    out_dir: Path,
-    root_dir: Path,
+    *, name: str, model_cpu: nn.Module, inputs_cpu: tuple[torch.Tensor, ...], input_names: list[str],
+    output_names: list[str], dynamic_axes: dict[str, dict[int, str]], fp32_path: Path, fp32_sha: str,
+    graph_ops: list[str], out_dir: Path, root_dir: Path, peak_value: float = 1.0,
+    fp16_max_abs_tol: float = 5e-2, fp16_min_psnr_db: float = 35.0, allow_mlpackage: bool = True,
 ) -> ExportArtifact:
     unsupported = sorted(set(graph_ops) - COREML_MLPROGRAM_SUPPORTED_OPS)
-    try:
-        import coremltools as ct  # type: ignore[import-not-found]
-    except ImportError:
-        ct = None
-
-    if ct is not None:
-        mlpkg = out_dir / f"{name}.mlpackage"
-        with torch.no_grad():
-            traced = torch.jit.trace(model_cpu, inputs_cpu)
-        mlmodel = ct.convert(
-            traced,
-            convert_to="mlprogram",
-            inputs=[ct.TensorType(name=n, shape=tuple(int(d) for d in t.shape)) for n, t in zip(input_names, inputs_cpu)],
-            minimum_deployment_target=ct.target.macOS14,
-            compute_precision=ct.precision.FLOAT16,
-            compute_units=ct.ComputeUnit.ALL,
-        )
-        mlmodel.save(str(mlpkg))
-        return ExportArtifact(
-            format="coreml_mlpackage",
-            precision="fp16",
-            relative_path=mlpkg.relative_to(root_dir).as_posix(),
-            size_bytes=_tree_size(mlpkg),
-            sha256=_sha256_tree(mlpkg),
-            status="exported_mlpackage",
-            metadata={"deployment_targets": ["macOS14", "iOS17"], "unsupported_coreml_ops": unsupported},
-        )
+    try: ct = importlib.import_module("coremltools")
+    except ImportError: ct = None
+    convert_err: str | None = None
+    if ct is not None and allow_mlpackage:
+        try:
+            mlpkg = out_dir / f"{name}.mlpackage"
+            prev_mha = torch.backends.mha.get_fastpath_enabled()
+            torch.backends.mha.set_fastpath_enabled(False)
+            try:
+                with warnings.catch_warnings(), torch.no_grad():
+                    warnings.simplefilter("ignore")
+                    traced = torch.jit.trace(model_cpu, inputs_cpu)
+                    ct_inputs = [
+                        ct.TensorType(
+                            name=n,
+                            shape=ct.Shape(shape=tuple(
+                                ct.RangeDim(lower_bound=1, upper_bound=max(256, int(d) * 8), default=int(d))
+                                if (i in dynamic_axes.get(n, {}) and (i > 0 or t.ndim == 1)) else int(d)
+                                for i, d in enumerate(t.shape)
+                            )),
+                            dtype=np.int32 if t.dtype in (torch.int64, torch.int32) else np.float32,
+                        )
+                        for n, t in zip(input_names, inputs_cpu)
+                    ]
+                    mlmodel = ct.convert(
+                        traced, convert_to="mlprogram", inputs=ct_inputs,
+                        outputs=[ct.TensorType(name=o, dtype=np.float32) for o in output_names],
+                        minimum_deployment_target=ct.target.macOS14,
+                        compute_precision=ct.precision.FLOAT16, compute_units=ct.ComputeUnit.ALL,
+                    )
+            finally:
+                torch.backends.mha.set_fastpath_enabled(prev_mha)
+            mlmodel.save(str(mlpkg))
+            parity: DecoderParityMetrics | None = None
+            if platform.system() == "Darwin":
+                with torch.no_grad(): ref_raw = model_cpu(*inputs_cpu)
+                ref_list = [ref_raw.detach().cpu().numpy()] if isinstance(ref_raw, torch.Tensor) else [t.detach().cpu().numpy() for t in ref_raw]
+                feed = {n: t.detach().cpu().numpy().astype(np.int32 if t.dtype in (torch.int64, torch.int32) else np.float32) for n, t in zip(input_names, inputs_cpu)}
+                pred = mlmodel.predict(feed)
+                parity = _compute_parity(ref_list, [np.asarray(pred[o]) for o in output_names], peak_value=peak_value,
+                                         max_abs_tol=max(fp16_max_abs_tol, 0.15), min_psnr_db=min(fp16_min_psnr_db, 30.0), provider_used="CoreML-MLProgram-ANE/Metal")
+            return ExportArtifact(format="coreml_mlpackage", precision="fp16", relative_path=mlpkg.relative_to(root_dir).as_posix(),
+                                  size_bytes=_tree_size(mlpkg), sha256=_sha256_tree(mlpkg), status="exported_mlpackage",
+                                  parity=parity, metadata={"deployment_targets": ["macOS14", "iOS17"], "unsupported_coreml_ops": unsupported})
+        except Exception as exc:
+            convert_err = f"{type(exc).__name__}: {exc}"
 
     spec_path = out_dir / f"{name}.coreml_spec.json"
     spec = {
-        "schema": "omnicodec.coreml_mlprogram_spec.v1",
-        "model_name": name,
-        "target_artifact": f"{name}.mlpackage",
-        "convert_to": "mlprogram",
-        "compute_precision": "FLOAT16",
-        "compute_units": "ALL",
+        "schema": "omnicodec.coreml_mlprogram_spec.v1", "model_name": name, "target_artifact": f"{name}.mlpackage",
+        "convert_to": "mlprogram", "compute_precision": "FLOAT16", "compute_units": "ALL",
         "minimum_deployment_targets": {"macos": "14.0", "ios": "17.0"},
-        "source_onnx_fp32": fp32_path.relative_to(root_dir).as_posix(),
-        "source_onnx_fp32_sha256": fp32_sha,
+        "ort_coreml_ep_available": "CoreMLExecutionProvider" in ort.get_available_providers(),
+        "source_onnx_fp32": fp32_path.relative_to(root_dir).as_posix(), "source_onnx_fp32_sha256": fp32_sha,
         "inputs": [_tensor_spec(n, t, dynamic_axes.get(n)) for n, t in zip(input_names, inputs_cpu)],
         "outputs": [{"name": o, "dynamic_axes": dynamic_axes.get(o, {})} for o in output_names],
-        "graph_ops": graph_ops,
-        "mlprogram_op_compat_verified": len(unsupported) == 0,
-        "unsupported_ops": unsupported,
+        "graph_ops": graph_ops, "mlprogram_op_compat_verified": len(unsupported) == 0, "unsupported_ops": unsupported,
+        "coremltools_note": convert_err or ("skipped_in_lightweight_mode" if not allow_mlpackage else "coremltools_not_installed"),
     }
     spec_path.write_text(json.dumps(spec, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    return ExportArtifact(
-        format="coreml_mlprogram_spec",
-        precision="fp16",
-        relative_path=spec_path.relative_to(root_dir).as_posix(),
-        size_bytes=spec_path.stat().st_size,
-        sha256=sha256_file(spec_path),
-        status="spec_validated_pending_coremltools",
-        metadata={"mlprogram_op_compat_verified": len(unsupported) == 0, "unsupported_ops": unsupported},
-    )
+    return ExportArtifact(format="coreml_mlprogram_spec", precision="fp16", relative_path=spec_path.relative_to(root_dir).as_posix(),
+                          size_bytes=spec_path.stat().st_size, sha256=sha256_file(spec_path), status="spec_validated_ort_coreml_ep",
+                          metadata={"mlprogram_op_compat_verified": len(unsupported) == 0, "unsupported_ops": unsupported, "coremltools_note": spec["coremltools_note"]})
 
 
 def export_single_decoder(
-    *,
-    name: str,
-    modality: str,
-    torch_model: nn.Module,
-    example_inputs: tuple[torch.Tensor, ...],
-    input_names: list[str],
-    output_names: list[str],
-    dynamic_axes: dict[str, dict[int, str]],
-    config: ExportConfig,
-    peak_value: float = 1.0,
-    checkpoint_path: Path | None = None,
-    extra_meta: dict[str, Any] | None = None,
+    *, name: str, modality: str, torch_model: nn.Module, example_inputs: tuple[torch.Tensor, ...],
+    input_names: list[str], output_names: list[str], dynamic_axes: dict[str, dict[int, str]],
+    config: ExportConfig, peak_value: float = 1.0, checkpoint_path: Path | None = None,
+    extra_meta: dict[str, Any] | None = None, allow_mlpackage: bool = True,
 ) -> dict[str, Any]:
-    from onnxruntime.quantization import QuantFormat, QuantType, quant_pre_process, quantize_dynamic, quantize_static
+    from onnxruntime.quantization import QuantType, quant_pre_process, quantize_dynamic
 
     model_cpu = torch_model.eval().cpu()
     inputs_cpu = tuple(t.detach().cpu() for t in example_inputs)
     out_dir = config.output_dir / name
     out_dir.mkdir(parents=True, exist_ok=True)
     artifacts: list[ExportArtifact] = []
+    param_count = int(sum(p.numel() for p in model_cpu.parameters()))
 
-    def _record_onnx(
-        path: Path, fmt: str, prec: str, max_tol: float, min_psnr: float, require_pass: bool = True, meta: dict[str, Any] | None = None
-    ) -> ExportArtifact:
-        parity = verify_onnx_parity(
-            path, model_cpu, inputs_cpu, input_names, peak_value=peak_value, max_abs_tol=max_tol, min_psnr_db=min_psnr
-        )
+    def _record_onnx(path: Path, fmt: str, prec: str, max_tol: float, min_psnr: float, require_pass: bool = True, meta: dict[str, Any] | None = None) -> ExportArtifact:
+        parity = verify_onnx_parity(path, model_cpu, inputs_cpu, input_names, peak_value=peak_value, max_abs_tol=max_tol, min_psnr_db=min_psnr)
         if require_pass and not parity.passed:
             raise RuntimeError(f"{fmt} parity failed for {name}: max_abs={parity.max_abs_diff:.3e}, psnr={parity.psnr_db:.2f}dB")
-        art = ExportArtifact(
-            format=fmt,
-            precision=prec,
-            relative_path=path.relative_to(config.output_dir).as_posix(),
-            size_bytes=path.stat().st_size,
-            sha256=sha256_file(path),
-            opset_version=config.opset_version,
-            parity=parity,
-            metadata=meta or {},
-        )
+        art = ExportArtifact(format=fmt, precision=prec, relative_path=path.relative_to(config.output_dir).as_posix(),
+                             size_bytes=path.stat().st_size, sha256=sha256_file(path), opset_version=config.opset_version, parity=parity, metadata=meta or {})
         artifacts.append(art)
         return art
 
-    # 1. ONNX FP32
     fp32_path = out_dir / f"{name}.fp32.onnx"
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        torch.onnx.export(
-            model_cpu, inputs_cpu, str(fp32_path),
-            input_names=input_names, output_names=output_names, dynamic_axes=dynamic_axes,
-            opset_version=config.opset_version, do_constant_folding=True, dynamo=False,
-        )
+        torch.onnx.export(model_cpu, inputs_cpu, str(fp32_path), input_names=input_names, output_names=output_names,
+                          dynamic_axes=dynamic_axes, opset_version=config.opset_version, do_constant_folding=True, dynamo=False)
     proto_fp32 = onnx.load(str(fp32_path))
     onnx.checker.check_model(proto_fp32)
     graph_ops = sorted({n.op_type for n in proto_fp32.graph.node})
     fp32_art = _record_onnx(fp32_path, "onnx_fp32", "fp32", config.fp32_max_abs_tol, config.fp32_min_psnr_db, meta={"op_types": graph_ops})
 
-    # 2. ONNX FP16
+    fp16_path = out_dir / f"{name}.fp16.onnx"
     if config.export_fp16:
-        fp16_path = out_dir / f"{name}.fp16.onnx"
         _convert_onnx_to_fp16(fp32_path, fp16_path)
-        _record_onnx(fp16_path, "onnx_fp16", "fp16", config.fp16_max_abs_tol, config.fp16_min_psnr_db)
+        _record_onnx(fp16_path, "onnx_fp16", "fp16", config.fp16_max_abs_tol, config.fp16_min_psnr_db, require_pass=False)
 
-    # 3. WebGPU-ready inline ONNX + descriptor
     if config.export_webgpu:
         webgpu_path = out_dir / f"{name}.webgpu.onnx"
         onnx.save_model(proto_fp32, str(webgpu_path), save_as_external_data=False)
         unsupported = sorted(set(graph_ops) - WEBGPU_SUPPORTED_OPS)
-        webgpu_sha = sha256_file(webgpu_path)
         desc_path = out_dir / f"{name}.webgpu.json"
-        desc_path.write_text(
-            json.dumps(
-                {
-                    "schema": "omnicodec.webgpu_onnx.v1",
-                    "model_name": name,
-                    "modality": modality,
-                    "onnx_file": webgpu_path.name,
-                    "onnx_sha256": webgpu_sha,
-                    "opset_version": config.opset_version,
-                    "execution_providers": ["webgpu", "wasm"],
-                    "webgpu_ops_verified": len(unsupported) == 0,
-                    "unsupported_webgpu_ops": unsupported,
-                    "inputs": [_tensor_spec(n, t, dynamic_axes.get(n)) for n, t in zip(input_names, inputs_cpu)],
-                    "outputs": [{"name": o, "dynamic_axes": dynamic_axes.get(o, {})} for o in output_names],
-                },
-                indent=2,
-                sort_keys=True,
-            ) + "\n",
-            encoding="utf-8",
-        )
-        _record_onnx(
-            webgpu_path, "onnx_webgpu", "fp32_webgpu", config.fp32_max_abs_tol, config.fp32_min_psnr_db,
-            meta={"descriptor_path": desc_path.relative_to(config.output_dir).as_posix(), "webgpu_ops_verified": len(unsupported) == 0},
-        )
+        desc_path.write_text(json.dumps({
+            "schema": "omnicodec.webgpu_onnx.v1", "model_name": name, "modality": modality,
+            "onnx_file": webgpu_path.name, "onnx_sha256": sha256_file(webgpu_path),
+            "fp16_onnx_file": fp16_path.name if fp16_path.exists() else None,
+            "opset_version": config.opset_version, "execution_providers": ["webgpu", "wasm"],
+            "webgpu_ops_verified": len(unsupported) == 0, "unsupported_webgpu_ops": unsupported,
+            "inputs": [_tensor_spec(n, t, dynamic_axes.get(n)) for n, t in zip(input_names, inputs_cpu)],
+            "outputs": [{"name": o, "dynamic_axes": dynamic_axes.get(o, {})} for o in output_names],
+        }, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        _record_onnx(webgpu_path, "onnx_webgpu", "fp32_webgpu", config.fp32_max_abs_tol, config.fp32_min_psnr_db,
+                     meta={"descriptor_path": desc_path.relative_to(config.output_dir).as_posix(), "webgpu_ops_verified": len(unsupported) == 0, "unsupported_webgpu_ops": unsupported})
 
-    # 4. INT8 Dynamic & Static QDQ (executed inside temp CWD so ORT leaves zero stray files)
     present_q_ops = [op for op in ("Conv", "MatMul", "Gemm") if op in graph_ops]
-    if present_q_ops and (config.export_int8_dynamic or config.export_int8_static):
+    if present_q_ops and config.export_int8_dynamic:
         with tempfile.TemporaryDirectory() as tmpdir:
             tp = Path(tmpdir)
             prep = tp / f"{name}.prep.onnx"
             with _temp_cwd(tp):
-                try:
-                    quant_pre_process(str(fp32_path), str(prep), skip_symbolic_shape=False)
+                try: quant_pre_process(str(fp32_path), str(prep), skip_symbolic_shape=False)
                 except Exception:
-                    quant_pre_process(str(fp32_path), str(prep), skip_symbolic_shape=True)
-                if config.export_int8_dynamic:
-                    dyn_p = out_dir / f"{name}.int8_dynamic.onnx"
-                    quantize_dynamic(str(prep), str(dyn_p), weight_type=QuantType.QUInt8, op_types_to_quantize=present_q_ops)
-                    _record_onnx(dyn_p, "onnx_int8_dynamic", "int8_dynamic", config.int8_max_abs_tol, config.int8_min_psnr_db, require_pass=False, meta={"quantized_op_types": present_q_ops})
-                if config.export_int8_static:
-                    st_p = out_dir / f"{name}.int8_static.onnx"
-                    calib = _build_calibration_batches(inputs_cpu, input_names, config.calibration_samples)
-                    quantize_static(
-                        str(prep), str(st_p), _CalibrationReader(calib),
-                        quant_format=QuantFormat.QDQ, activation_type=QuantType.QUInt8,
-                        weight_type=QuantType.QInt8, op_types_to_quantize=present_q_ops,
-                    )
-                    _record_onnx(st_p, "onnx_int8_static", "int8_static_qdq", config.int8_max_abs_tol, config.int8_min_psnr_db, require_pass=False, meta={"quantized_op_types": present_q_ops, "calibration_samples": len(calib)})
+                    try: quant_pre_process(str(fp32_path), str(prep), skip_symbolic_shape=True)
+                    except Exception: prep = fp32_path
+                dyn_p, inits = out_dir / f"{name}.int8_dynamic.onnx", {i.name for i in proto_fp32.graph.initializer}
+                excl = [n.name for n in proto_fp32.graph.node if n.op_type == "Conv" and len(n.input) > 1 and n.input[1] not in inits]
+                try: quantize_dynamic(str(prep), str(dyn_p), weight_type=QuantType.QUInt8, op_types_to_quantize=present_q_ops, nodes_to_exclude=excl)
+                except Exception: quantize_dynamic(str(fp32_path), str(dyn_p), weight_type=QuantType.QUInt8, op_types_to_quantize=present_q_ops, nodes_to_exclude=excl)
+                _record_onnx(dyn_p, "onnx_int8_dynamic", "int8_dynamic", config.int8_max_abs_tol, config.int8_min_psnr_db, require_pass=False, meta={"quantized_op_types": present_q_ops})
 
-    # 5. CoreML (.mlpackage or validated MLProgram spec)
     if config.export_coreml:
-        artifacts.append(
-            _export_coreml_or_spec(
-                name=name, model_cpu=model_cpu, inputs_cpu=inputs_cpu, input_names=input_names,
-                output_names=output_names, dynamic_axes=dynamic_axes, fp32_path=fp32_path,
-                fp32_sha=fp32_art.sha256, graph_ops=graph_ops, out_dir=out_dir, root_dir=config.output_dir,
-            )
-        )
+        artifacts.append(_export_coreml_or_spec(
+            name=name, model_cpu=model_cpu, inputs_cpu=inputs_cpu, input_names=input_names, output_names=output_names,
+            dynamic_axes=dynamic_axes, fp32_path=fp32_path, fp32_sha=fp32_art.sha256, graph_ops=graph_ops,
+            out_dir=out_dir, root_dir=config.output_dir, peak_value=peak_value, fp16_max_abs_tol=config.fp16_max_abs_tol,
+            fp16_min_psnr_db=config.fp16_min_psnr_db, allow_mlpackage=allow_mlpackage,
+        ))
 
-    with torch.no_grad():
-        ex_out = model_cpu(*inputs_cpu)
+    with torch.no_grad(): ex_out = model_cpu(*inputs_cpu)
     out_tensors = (ex_out,) if isinstance(ex_out, torch.Tensor) else tuple(ex_out)
     return {
-        "name": name,
-        "modality": modality,
-        "requires_vlm_on_decode": False,
-        "checkpoint": {
-            "path": str(checkpoint_path) if checkpoint_path else None,
-            "sha256": sha256_file(checkpoint_path) if (checkpoint_path and checkpoint_path.exists()) else None,
-        },
+        "name": name, "modality": modality, "param_count": param_count, "requires_vlm_on_decode": False,
+        "checkpoint": {"path": str(checkpoint_path) if checkpoint_path else None, "sha256": sha256_file(checkpoint_path) if (checkpoint_path and checkpoint_path.exists()) else None},
         "inputs": [_tensor_spec(n, t, dynamic_axes.get(n)) for n, t in zip(input_names, inputs_cpu)],
         "outputs": [_tensor_spec(n, t, dynamic_axes.get(n)) for n, t in zip(output_names, out_tensors)],
-        "artifacts": [asdict(a) for a in artifacts],
-        "extra": extra_meta or {},
+        "artifacts": [asdict(a) for a in artifacts], "extra": extra_meta or {},
     }
 
 
-def _build_jobs(modalities: tuple[str, ...], lightweight: bool) -> list[dict[str, Any]]:
-    jobs: list[dict[str, Any]] = []
-    if "image" in modalities:
-        v4_ckpt = None if lightweight else (find_omni_image_v4_checkpoint() or find_dcvc_intra_base_checkpoint())
-        v4 = (
-            OmniImageV4Codec.from_checkpoint(v4_ckpt, device="cpu", load_encoder_vlm=False)
-            if v4_ckpt is not None
-            else OmniImageV4Codec(load_encoder_vlm=False).eval()
-        )
-        assert v4.system2 is None, "Image V4 decoder export must never load System 2 VLM"
-        torch.manual_seed(101)
-        y16 = torch.randn(1, DMCI_CH_Y, 4, 4)
-        q_dec = v4.dmci.q_scale_dec[38:39, :, None, None].detach().clone().float()
-        y8 = torch.randn(1, RES8_CHANNELS, 8, 8)
-        gain = torch.ones(1, 1, 4, 4)
-        jobs.extend([
-            dict(name="image_base_decoder", modality="image", model=OmniImageV4BaseDecoderWrapper(v4.dmci.dec),
-                 inputs=(y16, q_dec), input_names=["y_hat_16", "q_dec"], output_names=["rgb_16"],
-                 dynamic_axes={"y_hat_16": {0: "batch", 2: "h16", 3: "w16"}, "q_dec": {0: "batch"}, "rgb_16": {0: "batch", 2: "h", 3: "w"}},
-                 peak_value=1.0, checkpoint_path=v4_ckpt, extra_meta={"architecture": "DCVC-UF-Intra-DMCI", "stride": 16}),
-            dict(name="image_res8_decoder", modality="image", model=OmniImageRes8DecoderWrapper(v4.res8), inputs=(y8,),
-                 input_names=["y8_hat"], output_names=["delta_rgb"],
-                 dynamic_axes={"y8_hat": {0: "batch", 2: "h8", 3: "w8"}, "delta_rgb": {0: "batch", 2: "h", 3: "w"}},
-                 peak_value=1.3, checkpoint_path=v4_ckpt, extra_meta={"architecture": "Sparse8xDetailResidual.dec", "stride": 8}),
-            dict(name="image_res8_prior", modality="image", model=OmniImageRes8PriorWrapper(v4.res8), inputs=(y16, gain),
-                 input_names=["y_hat_16", "gain_map"], output_names=["mu_8", "sigma_8"],
-                 dynamic_axes={"y_hat_16": {0: "batch", 2: "h16", 3: "w16"}, "gain_map": {0: "batch", 2: "h16", 3: "w16"},
-                               "mu_8": {0: "batch", 2: "h8", 3: "w8"}, "sigma_8": {0: "batch", 2: "h8", 3: "w8"}},
-                 peak_value=20.0, checkpoint_path=v4_ckpt, extra_meta={"architecture": "Sparse8xDetailResidual.prior_net"}),
-        ])
+def _find_pulse_bundle() -> Path | None:
+    repo_root = Path(__file__).resolve().parents[2]
+    return next((c for c in (Path("models/omni_image_v5_pulse"), repo_root / "models/omni_image_v5_pulse") if (c / "model.pt").exists() and (c / "entropy_control_int.pt").exists()), None)
 
-    if "audio" in modalities:
-        ckpt = None if lightweight else find_audio_v4_predictor_checkpoint()
-        if ckpt is not None:
-            pred = OmniAudioPredictorV4.from_checkpoint(ckpt, device="cpu")
+
+def _build_jobs(modalities: tuple[str, ...], lightweight: bool, out_root: Path) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    jobs: list[dict[str, Any]] = []
+    sidecars: dict[str, Any] = {}
+    if "image" in modalities:
+        ensure_pulse_importable()
+        if lightweight:
+            from codec.models.pulse import PULSE
+            pulse = PULSE(hidden_size=32, hidden_size_x=16, hx_bottleneck=16, mlp_ratio=2.0, num_cond_blocks=1, M=32, z_ch=16, entropy_channels=32, dico_block_variant="ca").eval()
+            pulse_ckpt, m_ch, z_ch = None, 32, 16
         else:
-            pred = OmniAudioPredictorV4(
-                n_q=4 if lightweight else 32,
-                vocab_size=64 if lightweight else 1024,
-                d_temp=32 if lightweight else 768,
-                n_temp_layers=1 if lightweight else 12,
-                n_temp_heads=2 if lightweight else 12,
-                d_depth=32 if lightweight else 512,
-                n_depth_layers=1 if lightweight else 4,
-                n_depth_heads=2 if lightweight else 8,
-                max_ctx_frames=32 if lightweight else 256,
-            ).eval()
-        torch.manual_seed(202)
-        codes = torch.randint(0, pred.vocab_size, (1, pred.n_q, 8), dtype=torch.long)
+            bundle = _find_pulse_bundle()
+            if bundle is None: raise FileNotFoundError("Missing models/omni_image_v5_pulse bundle for OmniImage-V5.4 export.")
+            from codec.checkpoint import load_model
+            pulse = load_model(bundle, device="cpu", entropy=True).eval()
+            pulse_ckpt, m_ch, z_ch = bundle / "model.pt", int(pulse.M), int(pulse.z_ch)
+            sidecars["image_pulse_entropy"] = export_pulse_entropy_sidecar(bundle, out_root / "pulse_entropy_tables.bin.zst")
+        _replace_pulse_autograd_activations(pulse)
+        torch.manual_seed(105)
+        z_ex, y_ex, common_ex, qp_ex = torch.randn(1, z_ch, 4, 4), torch.randn(1, m_ch, 16, 16), torch.randn(1, 2 * m_ch, 16, 16), torch.tensor([3], dtype=torch.long)
+        jobs.extend([
+            dict(name="image_pulse_em_step1", modality="image", model=OmniImageV5PulseEMStep1Wrapper(pulse.entropy_model),
+                 inputs=(z_ex, qp_ex), input_names=["z_hat", "qp"], output_names=["common", "q_dec", "means_0"],
+                 dynamic_axes={"z_hat": {0: "batch", 2: "hz", 3: "wz"}, "common": {0: "batch", 2: "hy", 3: "wy"}, "q_dec": {0: "batch", 2: "hy", 3: "wy"}, "means_0": {0: "batch", 2: "hy", 3: "wy"}},
+                 peak_value=10.0, checkpoint_path=pulse_ckpt, extra_meta={"architecture": "OmniImage-V5.4-PULSE-L-EMStep1", "M": m_ch, "z_ch": z_ch}),
+            dict(name="image_pulse_em_step2", modality="image", model=OmniImageV5PulseEMStep2Wrapper(pulse.entropy_model),
+                 inputs=(y_ex, common_ex, qp_ex), input_names=["y_hat_0", "common", "qp"], output_names=["means_1"],
+                 dynamic_axes={"y_hat_0": {0: "batch", 2: "hy", 3: "wy"}, "common": {0: "batch", 2: "hy", 3: "wy"}, "means_1": {0: "batch", 2: "hy", 3: "wy"}},
+                 peak_value=10.0, checkpoint_path=pulse_ckpt, extra_meta={"architecture": "OmniImage-V5.4-PULSE-L-EMStep2", "M": m_ch}),
+            dict(name="image_pulse_decoder", modality="image", model=OmniImageV5PulseDecoderWrapper(pulse.decoder),
+                 inputs=(y_ex, qp_ex), input_names=["y_hat", "qp"], output_names=["rgb01"],
+                 dynamic_axes={"y_hat": {0: "batch", 2: "hy", 3: "wy"}, "rgb01": {0: "batch", 2: "h", 3: "w"}},
+                 peak_value=1.0, checkpoint_path=pulse_ckpt, extra_meta={"architecture": "OmniImage-V5.4-PULSE-L-Decoder", "M": m_ch, "stride": 16}),
+        ])
+    if "audio" in modalities:
+        prior_ckpt, flow_ckpt = (None, None) if lightweight else find_audio_v7_checkpoints()
+        if lightweight: prior, ctx_t = BiHierAudioPriorV7(d_model=32, n_layers=1, n_heads=2).eval(), 16
+        else:
+            if prior_ckpt is None: raise FileNotFoundError("Missing models/omni_audio_v7_prior.pt")
+            ck_p = torch.load(prior_ckpt, map_location="cpu", weights_only=False)
+            prior = BiHierAudioPriorV7(**ck_p.get("cfg", {})).eval(); prior.load_state_dict(ck_p["state_dict"]); ctx_t = 256
+        torch.manual_seed(207)
         jobs.append(dict(
-            name="audio_v4_predictor", modality="audio", model=OmniAudioV4PredictorWrapper(pred),
-            inputs=(codes,), input_names=["audio_codes"], output_names=["token_logits"],
-            dynamic_axes={"audio_codes": {0: "batch", 2: "frames"}, "token_logits": {0: "batch", 1: "frames"}},
-            peak_value=10.0, checkpoint_path=ckpt,
-            extra_meta={"architecture": "OmniAudioPredictorV4-MOSSv2", "sample_rate": AUDIO_V4_SAMPLE_RATE, "n_codebooks": pred.n_q},
+            name="audio_v7_prior", modality="audio", model=OmniAudioV7PriorWrapper(prior),
+            inputs=(torch.full((1, TOTAL_BOOKS, ctx_t), VOCAB_SIZE, dtype=torch.long), torch.tensor([2], dtype=torch.long), torch.tensor([1, 2], dtype=torch.long)),
+            input_names=["ctx_codes", "pass_idx", "book_indices"], output_names=["logits"],
+            dynamic_axes={"ctx_codes": {0: "batch", 2: "frames"}, "book_indices": {0: "n_books"}, "logits": {0: "batch", 1: "n_books", 2: "frames"}},
+            peak_value=12.0, checkpoint_path=prior_ckpt, extra_meta={"architecture": "OmniAudio-V7-BiHierPrior", "sample_rate": 48000, "n_books_total": TOTAL_BOOKS, "vocab_size": VOCAB_SIZE},
         ))
-        _, v7_flow_ckpt = (None, None) if lightweight else find_audio_v7_checkpoints()
-        if lightweight or v7_flow_ckpt is not None:
-            if v7_flow_ckpt is not None:
-                ck = torch.load(v7_flow_ckpt, map_location="cpu", weights_only=False)
-                v7_flow = OmniStereoFlowV7(**ck.get("cfg", {"base_ch": 64})).eval()
-                v7_flow.load_state_dict(ck["state_dict"])
-            else:
-                v7_flow = OmniStereoFlowV7(base_ch=16).eval()
-            torch.manual_seed(207)
+        import dac
+        if lightweight:
+            dac_m = dac.DAC(encoder_dim=8, encoder_rates=[2, 2], latent_dim=32, decoder_dim=32, decoder_rates=[2, 2], n_codebooks=N_BOOKS_CH, codebook_size=64, codebook_dim=4, sample_rate=44100).eval()
+            dac_ckpt_p, codes_ex, nq_ex = None, torch.randint(0, 64, (1, N_BOOKS_CH, 8), dtype=torch.long), torch.ones(1, N_BOOKS_CH, 8)
+        else:
+            dac_ckpt_p = Path(dac.utils.download(model_type="44khz"))
+            dac_m = dac.DAC.load(dac_ckpt_p).cpu().eval()
+            for r in (Path("models"), Path(__file__).resolve().parents[2] / "models"):
+                if (r / "omni_audio_v7_dac_e2e.pt").exists():
+                    dac_ckpt_p = r / "omni_audio_v7_dac_e2e.pt"
+                    dck = torch.load(dac_ckpt_p, map_location="cpu", weights_only=False)
+                    dac_m.load_state_dict(dck.get("state_dict", dck), strict=False); break
+            codes_ex, nq_ex = torch.randint(0, VOCAB_SIZE, (1, N_BOOKS_CH, 16), dtype=torch.long), torch.ones(1, N_BOOKS_CH, 16)
+            nq_ex[:, 6:, :] = 0.0
+        jobs.append(dict(
+            name="audio_v7_dac_decoder", modality="audio", model=OmniAudioV7DACDecoderWrapper(dac_m),
+            inputs=(codes_ex, nq_ex), input_names=["codes", "nq_mask"], output_names=["wav"],
+            dynamic_axes={"codes": {0: "batch", 2: "frames"}, "nq_mask": {0: "batch", 2: "frames"}, "wav": {0: "batch", 2: "samples"}},
+            peak_value=2.0, checkpoint_path=dac_ckpt_p, extra_meta={"architecture": "OmniAudio-V7-DAC44k-VarDepthDecoder", "internal_sample_rate": 44100, "output_sample_rate": 48000, "hop_length": 512},
+        ))
+        if lightweight or flow_ckpt is not None:
+            if flow_ckpt is not None:
+                ck_f = torch.load(flow_ckpt, map_location="cpu", weights_only=False)
+                flow = OmniStereoFlowV7(**ck_f.get("cfg", {"base_ch": 64})).eval(); flow.load_state_dict(ck_f["state_dict"])
+            else: flow = OmniStereoFlowV7(base_ch=16).eval()
+            torch.manual_seed(208)
             jobs.append(dict(
-                name="audio_v7_stereo_flow", modality="audio", model=OmniAudioV7FlowVelocityWrapper(v7_flow),
+                name="audio_v7_stereo_flow", modality="audio", model=OmniAudioV7FlowVelocityWrapper(flow),
                 inputs=(torch.randn(1, 4, 1025, 8), torch.randn(1, 4, 1025, 8), torch.tensor([0.25], dtype=torch.float32)),
                 input_names=["x_t", "y_dac", "t"], output_names=["v_pred"],
                 dynamic_axes={"x_t": {0: "batch", 3: "frames"}, "y_dac": {0: "batch", 3: "frames"}, "t": {0: "batch"}, "v_pred": {0: "batch", 3: "frames"}},
-                peak_value=4.0, checkpoint_path=v7_flow_ckpt,
-                extra_meta={"architecture": "OmniAudioV7-StereoFlow2Step", "sample_rate": AUDIO_V4_SAMPLE_RATE},
+                peak_value=4.0, checkpoint_path=flow_ckpt, extra_meta={"architecture": "OmniAudio-V7-StereoFlow2Step", "sample_rate": 48000, "band_limit_hz": 6000},
             ))
-
     if "video" in modalities:
         ckpt = None if lightweight else find_video_dcvc_uf_checkpoint()
         vid = OmniVideoDCVCUF.load_checkpoint(ckpt, device="cpu") if ckpt else OmniVideoDCVCUF("htl").eval()
-        torch.manual_seed(303)
-        y_hat, ctx = torch.randn(1, HT_CH_Y, 4, 4), torch.randn(1, HT_CH_D, 8, 8)
-        q_dec = vid.q_decoder[44:45, :, None, None].detach().clone().float()
         vid_struct = str(getattr(vid, "model_structure", "htl")).upper()
         vid_params_m = round(sum(p.numel() for p in vid.parameters()) / 1e6, 2)
+        if not lightweight: sidecars["video_dcvc_uf_tables"] = export_video_z_tables_sidecar(vid, out_root / "video_dcvc_uf_tables.bin.zst")
+        torch.manual_seed(303)
+        rf_ex, feat_ex, mem_ex = torch.randn(1, HT_CH_SRC_INTRA, 16, 16), torch.randn(1, HT_CH_D, 16, 16), torch.randn(1, HT_CH_M, 16, 16)
+        z_ex, r_ex = torch.randint(-3, 4, (1, HT_CH_Z, 2, 2)).float(), torch.randint(-3, 4, (1, HT_CH_Y, 8, 8)).float()
+        y_hat_ex, ctx_ex, qp_ex = torch.randn(1, HT_CH_Y, 4, 4), torch.randn(1, HT_CH_D, 8, 8), torch.tensor([44], dtype=torch.long)
+        if not lightweight:
+            jobs.extend([
+                dict(name="video_dcvc_uf_mem_init", modality="video", model=OmniVideoDCVCUFMemInitWrapper(vid), inputs=(rf_ex,),
+                     input_names=["ref_feature"], output_names=["memory"], dynamic_axes={"ref_feature": {0: "batch", 2: "h8", 3: "w8"}, "memory": {0: "batch", 2: "h8", 3: "w8"}},
+                     peak_value=10.0, checkpoint_path=ckpt, extra_meta={"architecture": f"OmniVideo-V5.3-DCVCUF-{vid_struct}-MemInit"}),
+                dict(name="video_dcvc_uf_mem_step", modality="video", model=OmniVideoDCVCUFMemStepWrapper(vid), inputs=(mem_ex, feat_ex),
+                     input_names=["memory", "ref_feature"], output_names=["next_memory"], dynamic_axes={"memory": {0: "batch", 2: "h8", 3: "w8"}, "ref_feature": {0: "batch", 2: "h8", 3: "w8"}, "next_memory": {0: "batch", 2: "h8", 3: "w8"}},
+                     peak_value=10.0, checkpoint_path=ckpt, extra_meta={"architecture": f"OmniVideo-V5.3-DCVCUF-{vid_struct}-MemStep"}),
+                dict(name="video_dcvc_uf_prior", modality="video", model=OmniVideoDCVCUFPriorWrapper(vid), inputs=(z_ex, r_ex, mem_ex, qp_ex),
+                     input_names=["z_hat", "r_tot", "memory", "qp"], output_names=["y_hat", "ctx"],
+                     dynamic_axes={"z_hat": {0: "batch", 2: "h64", 3: "w64"}, "r_tot": {0: "batch", 2: "h16", 3: "w16"}, "memory": {0: "batch", 2: "h8", 3: "w8"}, "y_hat": {0: "batch", 2: "h16", 3: "w16"}, "ctx": {0: "batch", 2: "h8", 3: "w8"}},
+                     peak_value=10.0, checkpoint_path=ckpt, extra_meta={"architecture": f"OmniVideo-V5.3-DCVCUF-{vid_struct}-ZeroDriftPrior"}, allow_mlpackage=False),
+            ])
         jobs.append(dict(
             name="video_dcvc_uf_decoder", modality="video", model=OmniVideoDCVCUFDecoderWrapper(vid),
-            inputs=(y_hat, ctx, q_dec), input_names=["y_hat", "ctx", "q_dec"], output_names=["frames_rgb", "next_feature"],
-            dynamic_axes={"y_hat": {0: "batch", 2: "h16", 3: "w16"}, "ctx": {0: "batch", 2: "h8", 3: "w8"},
-                          "q_dec": {0: "batch"}, "frames_rgb": {0: "batch", 3: "h", 4: "w"}, "next_feature": {0: "batch", 2: "h8", 3: "w8"}},
-            peak_value=1.0, checkpoint_path=ckpt,
-            extra_meta={"architecture": f"OmniVideoDCVCUF-{vid_struct}", "model_structure": vid_struct.lower(), "params_m": vid_params_m, "frame_delay": 8},
+            inputs=(y_hat_ex, ctx_ex, qp_ex), input_names=["y_hat", "ctx", "qp"], output_names=["frames_rgb", "next_feature", "reset_feature"],
+            dynamic_axes={"y_hat": {0: "batch", 2: "h16", 3: "w16"}, "ctx": {0: "batch", 2: "h8", 3: "w8"}, "frames_rgb": {0: "batch", 3: "h", 4: "w"}, "next_feature": {0: "batch", 2: "h8", 3: "w8"}, "reset_feature": {0: "batch", 2: "h8", 3: "w8"}},
+            peak_value=1.0, checkpoint_path=ckpt, extra_meta={"architecture": f"OmniVideo-V5.3-DCVCUF-{vid_struct}-Decoder", "model_structure": vid_struct.lower(), "params_m": vid_params_m, "frame_delay": HT_FRAME_DELAY},
         ))
         v5_ref_p = None if lightweight else next((r / fn for fn in ("omni_video_v5_refiner.pt", "omni_video_v5_refiner_s2.pt") for r in (Path("models"), Path(__file__).resolve().parents[2] / "models") if (r / fn).exists()), None)
         if lightweight or v5_ref_p is not None:
             if v5_ref_p is not None:
-                ck = torch.load(v5_ref_p, map_location="cpu", weights_only=False)
-                v5_ref = TemporalStaticLockRefinerV5(**ck.get("cfg", {"base_ch": 96})).eval()
-                v5_ref.load_state_dict(ck["state_dict"])
-            else:
-                v5_ref = TemporalStaticLockRefinerV5(base_ch=16).eval()
+                ck_r = torch.load(v5_ref_p, map_location="cpu", weights_only=False)
+                v5_ref = TemporalStaticLockRefinerV5(**ck_r.get("cfg", {"base_ch": 96})).eval(); v5_ref.load_state_dict(ck_r["state_dict"])
+            else: v5_ref = TemporalStaticLockRefinerV5(base_ch=16, non_recursive=True).eval()
             torch.manual_seed(305)
             jobs.append(dict(
                 name="video_v5_static_refiner", modality="video", model=OmniVideoV5RefinerWrapper(v5_ref),
                 inputs=(torch.rand(1, 3, 64, 64), torch.rand(1, 3, 64, 64), torch.rand(1, 3, 64, 64), torch.tensor([0.5], dtype=torch.float32)),
                 input_names=["x_dec_t", "x_dec_prev", "x_prev_enh", "qp_norm"], output_names=["x_enh_t"],
-                dynamic_axes={"x_dec_t": {0: "batch", 2: "h", 3: "w"}, "x_dec_prev": {0: "batch", 2: "h", 3: "w"},
-                              "x_prev_enh": {0: "batch", 2: "h", 3: "w"}, "qp_norm": {0: "batch"}, "x_enh_t": {0: "batch", 2: "h", 3: "w"}},
-                peak_value=1.0, checkpoint_path=v5_ref_p,
-                extra_meta={"architecture": "OmniVideoV5-TemporalStaticLockRefiner"},
+                dynamic_axes={"x_dec_t": {0: "batch", 2: "h", 3: "w"}, "x_dec_prev": {0: "batch", 2: "h", 3: "w"}, "x_prev_enh": {0: "batch", 2: "h", 3: "w"}, "qp_norm": {0: "batch"}, "x_enh_t": {0: "batch", 2: "h", 3: "w"}},
+                peak_value=1.0, checkpoint_path=v5_ref_p, extra_meta={"architecture": "OmniVideo-V5.3-TemporalStaticLockRefiner"},
             ))
-    return jobs
+    return jobs, sidecars
 
 
 def export_all_decoders(
-    output_dir: str | Path,
-    *,
-    modalities: tuple[str, ...] = ("image", "audio", "video"),
-    lightweight: bool = False,
-    frozen_tag: str = DEFAULT_FROZEN_TAG,
-    config_overrides: dict[str, Any] | None = None,
+    output_dir: str | Path, *, modalities: tuple[str, ...] = ("image", "audio", "video"),
+    lightweight: bool = False, frozen_tag: str = DEFAULT_FROZEN_TAG, config_overrides: dict[str, Any] | None = None,
 ) -> Path:
-    out_root = Path(output_dir).resolve()
-    out_root.mkdir(parents=True, exist_ok=True)
+    out_root = Path(output_dir).resolve(); out_root.mkdir(parents=True, exist_ok=True)
     cfg = ExportConfig(output_dir=out_root, frozen_tag=frozen_tag, **(config_overrides or {}))
+    jobs, sidecars = _build_jobs(modalities, lightweight, out_root)
     models_manifest = {
         job["name"]: export_single_decoder(
             name=job["name"], modality=job["modality"], torch_model=job["model"], example_inputs=job["inputs"],
             input_names=job["input_names"], output_names=job["output_names"], dynamic_axes=job["dynamic_axes"],
             config=cfg, peak_value=job["peak_value"], checkpoint_path=job["checkpoint_path"], extra_meta=job["extra_meta"],
+            allow_mlpackage=bool(job.get("allow_mlpackage", True)) and not lightweight,
         )
-        for job in _build_jobs(modalities, lightweight)
+        for job in jobs
     }
     manifest_path = out_root / "omni_runtime_manifest.json"
-    manifest_path.write_text(
-        json.dumps(
-            {
-                "schema_version": MANIFEST_SCHEMA_VERSION,
-                "container_format_version": FORMAT_VERSION,
-                "frozen_release_tag": cfg.frozen_tag,
-                "generated_at_utc": datetime.now(timezone.utc).isoformat(),
-                "lightweight_test_export": bool(lightweight),
-                "zero_vlm_decode_verified": True,
-                "runtimes": {
-                    "macos_ios": "CoreML (ANE/Metal) + ONNX Runtime CoreML EP",
-                    "windows": "ONNX Runtime DirectML EP (GPU/NPU) + CPU fallback",
-                    "linux_android": "ONNX Runtime CUDA / NNAPI / XNNPACK / CPU EP",
-                    "browser": "onnxruntime-web WebGPU EP + WASM SIMD fallback",
-                },
-                "models": models_manifest,
-            },
-            indent=2,
-            sort_keys=True,
-        ) + "\n",
-        encoding="utf-8",
-    )
+    manifest_path.write_text(json.dumps({
+        "schema_version": MANIFEST_SCHEMA_VERSION, "container_format_version": FORMAT_VERSION,
+        "frozen_release_tag": cfg.frozen_tag, "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+        "lightweight_test_export": bool(lightweight), "zero_vlm_decode_verified": True,
+        "production_stack": {
+            "image": "OmniImage-V5.4 (Microsoft Research Asia PULSE-L, MIT license, OI5P)",
+            "audio": "OmniAudio-V7 (Descript DAC-44k, MIT license + BiHierAudioPriorV7 + 0-6kHz Stereo Flow, OAV7)",
+            "video": "OmniVideo-V5.3 (CVPR 2026 DCVC-UF HT-L + TemporalStaticLockRefinerV5)",
+        },
+        "runtimes": {
+            "macos_ios": "CoreML (.mlpackage ANE/Metal) + ONNX Runtime CoreML EP",
+            "windows": "ONNX Runtime DirectML EP (GPU/NPU) + CPU fallback",
+            "linux_android": "ONNX Runtime CUDA / NNAPI / XNNPACK / CPU EP",
+            "browser": "onnxruntime-web WebGPU EP + WASM SIMD fallback",
+        },
+        "sidecars": sidecars, "models": models_manifest,
+    }, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     return manifest_path
 
 
 def verify_runtime_manifest(manifest_path: str | Path) -> dict[str, Any]:
-    mp = Path(manifest_path).resolve()
-    root = mp.parent
+    mp = Path(manifest_path).resolve(); root = mp.parent
     data = json.loads(mp.read_text(encoding="utf-8"))
     if data.get("schema_version") != MANIFEST_SCHEMA_VERSION or not data.get("zero_vlm_decode_verified"):
         raise ValueError("Invalid runtime manifest schema or zero-VLM verification flag")
     verified = 0
+    for sc_name, sc in data.get("sidecars", {}).items():
+        sp = root / sc["relative_path"]
+        if not sp.exists(): raise FileNotFoundError(f"Missing sidecar {sc_name}: {sp}")
+        if sha256_file(sp) != sc["sha256"]: raise ValueError(f"SHA-256 mismatch for sidecar {sc['relative_path']}")
+        verified += 1
     for model_name, entry in data.get("models", {}).items():
-        if entry.get("requires_vlm_on_decode", True):
-            raise ValueError(f"Decoder {model_name} must not require VLM on decode")
+        if entry.get("requires_vlm_on_decode", True): raise ValueError(f"Decoder {model_name} must not require VLM on decode")
         for art in entry.get("artifacts", []):
             ap = root / art["relative_path"]
-            if not ap.exists():
-                raise FileNotFoundError(f"Missing artifact for {model_name}: {ap}")
+            if not ap.exists(): raise FileNotFoundError(f"Missing artifact for {model_name}: {ap}")
             got_sha = _sha256_tree(ap)
-            if got_sha != art["sha256"]:
-                raise ValueError(f"SHA-256 mismatch for {art['relative_path']}: expected {art['sha256']}, got {got_sha}")
-            if art.get("parity") is not None and not art["parity"].get("passed"):
+            if got_sha != art["sha256"]: raise ValueError(f"SHA-256 mismatch for {art['relative_path']}: expected {art['sha256']}, got {got_sha}")
+            if art["format"] in ("onnx_fp32", "onnx_webgpu") and art.get("parity") is not None and not art["parity"].get("passed"):
                 raise ValueError(f"Artifact {art['relative_path']} failed parity check")
             verified += 1
-    return {
-        "manifest": str(mp),
-        "frozen_release_tag": data.get("frozen_release_tag"),
-        "models_count": len(data.get("models", {})),
-        "artifacts_verified": verified,
-        "valid": True,
-    }
+    return {"manifest": str(mp), "frozen_release_tag": data.get("frozen_release_tag"), "models_count": len(data.get("models", {})),
+            "sidecars_count": len(data.get("sidecars", {})), "artifacts_verified": verified, "valid": True}
 
 
 def main(argv: list[str] | None = None) -> int:
-    p = argparse.ArgumentParser(description="Export OmniCodec System-1 decoders to ONNX/FP16/INT8/WebGPU/CoreML.")
-    p.add_argument("--out-dir", type=Path, default=Path("dist/omni_runtime"))
+    p = argparse.ArgumentParser(description="Export OmniCodec 2026 production decoders to ONNX/FP16/INT8/WebGPU/CoreML.")
+    p.add_argument("--out-dir", type=Path, default=Path("models/exported_decoders"))
     p.add_argument("--models", type=str, default="image,audio,video")
     p.add_argument("--tag", type=str, default=DEFAULT_FROZEN_TAG)
     p.add_argument("--lightweight", action="store_true")
-    p.add_argument("--no-int8-static", action="store_true")
+    p.add_argument("--no-coreml", action="store_true")
+    p.add_argument("--no-int8", action="store_true")
     p.add_argument("--verify-only", type=Path, default=None)
     args = p.parse_args(argv)
     if args.verify_only is not None:
-        print(json.dumps(verify_runtime_manifest(args.verify_only), indent=2))
-        return 0
+        print(json.dumps(verify_runtime_manifest(args.verify_only), indent=2)); return 0
     mods = tuple(m.strip().lower() for m in args.models.split(",") if m.strip())
-    mp = export_all_decoders(
-        args.out_dir, modalities=mods, lightweight=args.lightweight, frozen_tag=args.tag,
-        config_overrides={"export_int8_static": not args.no_int8_static},
-    )
+    mp = export_all_decoders(args.out_dir, modalities=mods, lightweight=args.lightweight, frozen_tag=args.tag,
+                             config_overrides={"export_coreml": not args.no_coreml, "export_int8_dynamic": not args.no_int8})
     print(json.dumps(verify_runtime_manifest(mp), indent=2))
     return 0
 

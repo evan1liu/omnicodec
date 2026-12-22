@@ -1,17 +1,19 @@
 #!/usr/bin/env bash
-# Build and install the native macOS QuickLook Preview & Thumbnail Extension for Pure 2026 V4 `.omni` files.
+# Build and install the native macOS QuickLook Preview & Thumbnail Extension for 2026 `.omni` files.
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 RUST_DIR="${REPO_ROOT}/runtime/rust_decoder"
+NATIVE_PLAYER="${REPO_ROOT}/adapters/native_player/omni-play"
+EXPORTED_DIR="${REPO_ROOT}/models/exported_decoders"
 APP_DIR="${HOME}/Applications/OmniQuickLookHost.app"
 PREVIEW_APPEX="${APP_DIR}/Contents/PlugIns/OmniQuickLookPreview.appex"
 THUMB_APPEX="${APP_DIR}/Contents/PlugIns/OmniQuickLookThumbnail.appex"
 SIGN_IDENTITY="${OMNI_CODESIGN_IDENTITY:--}"
 
-echo "==> [1/5] Building native Rust V4 omni_runtime & omni_decode (release)"
+echo "==> [1/5] Building native Rust omni_decode (release)"
 (cd "${RUST_DIR}" && cargo build --release)
 OMNI_DECODE_BIN="${RUST_DIR}/target/release/omni_decode"
 OMNI_DYLIB="${RUST_DIR}/target/release/libomni_runtime.dylib"
@@ -33,7 +35,7 @@ cat > "${APP_DIR}/Contents/Info.plist" <<'PLIST'
   <key>CFBundleIdentifier</key><string>dev.omnicodec.quicklook.host</string>
   <key>CFBundleName</key><string>OmniQuickLookHost</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>0.4.0</string>
+  <key>CFBundleShortVersionString</key><string>0.5.4</string>
   <key>LSUIElement</key><true/>
 </dict></plist>
 PLIST
@@ -46,7 +48,13 @@ compile_appex() {
   sed "s/\$(EXECUTABLE_NAME)/${mod_name}/g; s/\$(PRODUCT_MODULE_NAME)/${mod_name}/g" "${src_plist}" > "${appex_dir}/Contents/Info.plist"
   cp "${OMNI_DECODE_BIN}" "${appex_dir}/Contents/Resources/omni_decode"
   chmod +x "${appex_dir}/Contents/Resources/omni_decode"
+  [[ -x "${NATIVE_PLAYER}" ]] && cp "${NATIVE_PLAYER}" "${appex_dir}/Contents/Resources/omni-play"
   [[ -f "${OMNI_DYLIB}" ]] && cp "${OMNI_DYLIB}" "${appex_dir}/Contents/Resources/libomni_runtime.dylib"
+  if [[ -d "${EXPORTED_DIR}" ]]; then
+    for pkg in "${EXPORTED_DIR}"/*/*.mlpackage; do
+      [[ -d "${pkg}" ]] && xcrun coremlcompiler compile "${pkg}" "${appex_dir}/Contents/Resources/" || true
+    done
+  fi
   swiftc -O -target "${TARGET}" -sdk "${SDK_PATH}" -module-name "${mod_name}" -application-extension \
     -framework AppKit -framework CoreGraphics -framework CoreML -framework ImageIO -framework QuickLookUI \
     -framework QuickLookThumbnailing -framework UniformTypeIdentifiers \
@@ -69,4 +77,4 @@ pluginkit -a "${PREVIEW_APPEX}" || true
 pluginkit -a "${THUMB_APPEX}" || true
 qlmanage -r || true
 qlmanage -r cache || true
-echo "SUCCESS: OmniCodec V4 QuickLook installed at ${APP_DIR} (test: qlmanage -p sample.omni)"
+echo "SUCCESS: OmniCodec 2026 QuickLook installed at ${APP_DIR} (test: qlmanage -p sample.omni)"
