@@ -9,7 +9,7 @@
 const CANONICAL_HOST = "omnicodec.org";
 const REDIRECT_HOSTS = new Set(["omnicodec.com", "www.omnicodec.com", "www.omnicodec.org"]);
 const SHORT_REDIRECTS = {
-  "/paper": "https://github.com/evan1liu/omnicodec/blob/v1.0.0/paper/OMNICODEC_PAPER.md",
+  "/paper": "https://github.com/evan1liu/omnicodec/blob/main/paper/OMNICODEC_PAPER.md",
   "/spec": "https://github.com/evan1liu/omnicodec/blob/main/docs/OMNI_FORMAT_SPEC.md",
   "/github": "https://github.com/evan1liu/omnicodec",
   "/release": "https://github.com/evan1liu/omnicodec/releases/tag/v1.0.0",
