@@ -1,0 +1,40 @@
+{
+  "benchmark": "standard_image_matched_rate",
+  "device": "mps",
+  "gpu_judges": false,
+  "jxl_enabled": true,
+  "datasets": {
+    "kodak24": {
+      "n_images": 24,
+      "curves": {
+        "avif": [{"target_bpp": 0.15, "bpp": 0.1505, "psnr_db": 28.0756, "ssim": 0.7633, "lpips": 0.3267}, {"target_bpp": 0.25, "bpp": 0.2484, "psnr_db": 29.7946, "ssim": 0.8226, "lpips": 0.236}, {"target_bpp": 0.35, "bpp": 0.35, "psnr_db": 31.1263, "ssim": 0.8597, "lpips": 0.1759}, {"target_bpp": 0.5, "bpp": 0.5024, "psnr_db": 32.6902, "ssim": 0.8941, "lpips": 0.1191}],
+        "webp": [{"target_bpp": 0.15, "bpp": 0.1807, "psnr_db": 27.7078, "ssim": 0.7421, "lpips": 0.3318}, {"target_bpp": 0.25, "bpp": 0.258, "psnr_db": 29.1297, "ssim": 0.7891, "lpips": 0.2589}, {"target_bpp": 0.35, "bpp": 0.3497, "psnr_db": 30.3362, "ssim": 0.8278, "lpips": 0.2023}, {"target_bpp": 0.5, "bpp": 0.501, "psnr_db": 31.8948, "ssim": 0.8704, "lpips": 0.1436}],
+        "jxl": [{"target_bpp": 0.15, "bpp": 0.2382, "psnr_db": 26.9589, "ssim": 0.7527, "lpips": 0.3856}, {"target_bpp": 0.25, "bpp": 0.2798, "psnr_db": 28.0109, "ssim": 0.7759, "lpips": 0.3402}, {"target_bpp": 0.35, "bpp": 0.3569, "psnr_db": 29.3856, "ssim": 0.8122, "lpips": 0.2696}, {"target_bpp": 0.5, "bpp": 0.4994, "psnr_db": 31.2179, "ssim": 0.8607, "lpips": 0.1741}],
+        "stock_pulse_l": [{"qp": 0, "bpp": 0.2018, "psnr_db": 28.6494, "ssim": 0.7883, "lpips": 0.064}, {"qp": 1, "bpp": 0.2537, "psnr_db": 29.4819, "ssim": 0.8174, "lpips": 0.0533}, {"qp": 2, "bpp": 0.3156, "psnr_db": 30.3203, "ssim": 0.8445, "lpips": 0.0438}, {"qp": 3, "bpp": 0.392, "psnr_db": 31.221, "ssim": 0.8697, "lpips": 0.0358}, {"qp": 4, "bpp": 0.4713, "psnr_db": 32.038, "ssim": 0.8886, "lpips": 0.0296}, {"qp": 5, "bpp": 0.574, "psnr_db": 32.9257, "ssim": 0.9067, "lpips": 0.024}, {"qp": 6, "bpp": 0.6936, "psnr_db": 33.7854, "ssim": 0.9216, "lpips": 0.0197}, {"qp": 7, "bpp": 0.8185, "psnr_db": 34.539, "ssim": 0.933, "lpips": 0.0162}],
+        "omni_image_v54": [{"qp": 0, "bpp": 0.1795, "psnr_db": 27.8745, "ssim": 0.7615, "lpips": 0.0693}, {"qp": 1, "bpp": 0.2007, "psnr_db": 28.3803, "ssim": 0.7799, "lpips": 0.0636}, {"qp": 2, "bpp": 0.2289, "psnr_db": 28.9844, "ssim": 0.8007, "lpips": 0.0576}, {"qp": 3, "bpp": 0.2736, "psnr_db": 29.7708, "ssim": 0.8267, "lpips": 0.0497}, {"qp": 4, "bpp": 0.3626, "psnr_db": 30.9991, "ssim": 0.8621, "lpips": 0.039}, {"qp": 5, "bpp": 0.4978, "psnr_db": 32.4301, "ssim": 0.8957, "lpips": 0.0286}, {"qp": 6, "bpp": 0.6783, "psnr_db": 33.8523, "ssim": 0.922, "lpips": 0.0207}, {"qp": 7, "bpp": 0.8836, "psnr_db": 35.0233, "ssim": 0.9394, "lpips": 0.0152}]
+      },
+      "bd_rate_pct": {
+        "omni_v54_vs_avif": {"psnr_db": 10.357, "ssim": 6.877, "lpips": null},
+        "omni_v54_vs_webp": {"psnr_db": -9.417, "ssim": -19.589, "lpips": null},
+        "omni_v54_vs_jxl": {"psnr_db": -29.157, "ssim": -30.124, "lpips": null},
+        "omni_v54_vs_stock_pulse_l": {"psnr_db": -1.895, "ssim": -0.543, "lpips": 0.843}
+      }
+    },
+    "clic2021_valid": {
+      "n_images": 41,
+      "curves": {
+        "avif": [{"target_bpp": 0.15, "bpp": 0.1524, "psnr_db": 30.7299, "ssim": 0.8785, "lpips": 0.1525}, {"target_bpp": 0.25, "bpp": 0.2504, "psnr_db": 32.4946, "ssim": 0.914, "lpips": 0.087}, {"target_bpp": 0.35, "bpp": 0.3515, "psnr_db": 33.7072, "ssim": 0.9326, "lpips": 0.0569}, {"target_bpp": 0.5, "bpp": 0.4989, "psnr_db": 34.9983, "ssim": 0.9483, "lpips": 0.0358}],
+        "webp": [{"target_bpp": 0.15, "bpp": 0.165, "psnr_db": 30.1767, "ssim": 0.8608, "lpips": 0.1782}, {"target_bpp": 0.25, "bpp": 0.2512, "psnr_db": 31.7222, "ssim": 0.8924, "lpips": 0.1211}, {"target_bpp": 0.35, "bpp": 0.3511, "psnr_db": 32.914, "ssim": 0.9143, "lpips": 0.0862}, {"target_bpp": 0.5, "bpp": 0.4986, "psnr_db": 34.2281, "ssim": 0.9338, "lpips": 0.0564}],
+        "jxl": [{"target_bpp": 0.15, "bpp": 0.1884, "psnr_db": 30.1745, "ssim": 0.8756, "lpips": 0.1644}, {"target_bpp": 0.25, "bpp": 0.2599, "psnr_db": 31.5819, "ssim": 0.8963, "lpips": 0.1205}, {"target_bpp": 0.35, "bpp": 0.3503, "psnr_db": 32.8135, "ssim": 0.9171, "lpips": 0.0818}, {"target_bpp": 0.5, "bpp": 0.4999, "psnr_db": 34.3006, "ssim": 0.9379, "lpips": 0.0473}],
+        "stock_pulse_l": [{"qp": 0, "bpp": 0.1582, "psnr_db": 30.6113, "ssim": 0.891, "lpips": 0.04}, {"qp": 1, "bpp": 0.1978, "psnr_db": 31.3635, "ssim": 0.9074, "lpips": 0.0318}, {"qp": 2, "bpp": 0.2463, "psnr_db": 32.1112, "ssim": 0.9214, "lpips": 0.0254}, {"qp": 3, "bpp": 0.3068, "psnr_db": 32.8942, "ssim": 0.9349, "lpips": 0.0201}, {"qp": 4, "bpp": 0.3705, "psnr_db": 33.5879, "ssim": 0.944, "lpips": 0.0162}, {"qp": 5, "bpp": 0.4567, "psnr_db": 34.3723, "ssim": 0.9541, "lpips": 0.0126}, {"qp": 6, "bpp": 0.5634, "psnr_db": 35.1518, "ssim": 0.9626, "lpips": 0.0097}, {"qp": 7, "bpp": 0.6762, "psnr_db": 35.8341, "ssim": 0.9685, "lpips": 0.0077}],
+        "omni_image_v54": [{"qp": 0, "bpp": 0.152, "psnr_db": 30.1724, "ssim": 0.8845, "lpips": 0.0399}, {"qp": 1, "bpp": 0.1693, "psnr_db": 30.6408, "ssim": 0.8942, "lpips": 0.036}, {"qp": 2, "bpp": 0.1928, "psnr_db": 31.1905, "ssim": 0.9052, "lpips": 0.032}, {"qp": 3, "bpp": 0.2301, "psnr_db": 31.9206, "ssim": 0.9188, "lpips": 0.0274}, {"qp": 4, "bpp": 0.3042, "psnr_db": 32.9961, "ssim": 0.936, "lpips": 0.0209}, {"qp": 5, "bpp": 0.4162, "psnr_db": 34.1937, "ssim": 0.9516, "lpips": 0.015}, {"qp": 6, "bpp": 0.5717, "psnr_db": 35.3806, "ssim": 0.9643, "lpips": 0.0098}, {"qp": 7, "bpp": 0.7488, "psnr_db": 36.3375, "ssim": 0.9722, "lpips": 0.0069}]
+      },
+      "bd_rate_pct": {
+        "omni_v54_vs_avif": {"psnr_db": 6.453, "ssim": -14.627, "lpips": -66.551},
+        "omni_v54_vs_webp": {"psnr_db": -13.238, "ssim": -37.269, "lpips": null},
+        "omni_v54_vs_jxl": {"psnr_db": -17.558, "ssim": -34.829, "lpips": null},
+        "omni_v54_vs_stock_pulse_l": {"psnr_db": -2.397, "ssim": -2.014, "lpips": 0.956}
+      }
+    }
+  }
+}

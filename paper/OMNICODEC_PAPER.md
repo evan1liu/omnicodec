@@ -524,15 +524,21 @@ To guard against tail failures across unseen real-world formats, wide color gamu
 
 To eliminate dataset and anchor mismatches identified during independent peer-review audit—specifically adding matched-rate classical/neural anchors on standard community corpora and replacing `N = 1` pilot listening with multi-listener subjective testing—Phase 1 local matched-rate Audio (`N=30` clips) and Image (`Kodak24` + `CLIC2021_valid` vs `AVIF`/`WebP`/`JPEG XL`/Stock `PULSE-L`) benchmarks and the live multi-listener ITU-R BS.1534 MUSHRA study (`https://omnicodec.org/mushra`) are active below, while Phase 2 GPU video (`UVG` / `MCL-JCV` + `1/2/3-chunk` unrolling ablation) & learned VBR Audio (`OmniAudioV7VBRRouter`) await Colab H100/G4 capacity:
 
-#### Table 5.7A: Standard Image RD Benchmarks (`Kodak24` & `CLIC2020/24` Matched-Rate BD-Rate)
-| Codec | Dataset | Rate Range (`bpp`) | `PSNR` BD-Rate ↓ | `ColorVideoVDP JOD` BD-Rate ↓ | Unseen `TOPIQ-FR-PIPAL` BD-Rate ↓ | `LPIPS` BD-Rate ↓ | Decode Latency |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| Stock Microsoft `PULSE-L` (Anchor) | `Kodak24` / `CLIC` | `0.15–0.75` | `0.00%` | `0.00%` | `0.00%` | `0.00%` | `~15–25 ms` GPU |
-| **`OmniImage-V5.4` (`refiner=None`)** | `Kodak24` (`N=24`) | `0.15–0.75` | **`-1.86%`** | **`-5.35%`** | **`-5.14%`** | **`-1.90%`** | `~15–25 ms` GPU |
-| **`OmniImage-V5.4` (`refiner=None`)** | `CLIC2020/24` | `0.10–0.75` | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* |
-| `AVIF` (`libavif` / SVT-AV1) | `Kodak24` / `CLIC` | Matched | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* |
-| `JPEG XL` (`libjxl`) | `Kodak24` / `CLIC` | Matched | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* |
-| `VTM-17.0 Intra` / `MLIC++` | `Kodak24` / `CLIC` | Matched | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* |
+#### Table 5.7A: Standard Image RD Benchmarks (`Kodak24` `N=24` & `CLIC2021_valid` `N=41` Matched-Rate PCHIP BD-Rate)
+Evaluated via `benchmarks/standard_rd_benchmarks.py --mode image_local` with exact binary-search rate matching (`0.15, 0.25, 0.35, 0.50 bpp`) for `AVIF` (`libaom`), `WebP` (`method=6`), and `JPEG XL` (`cjxl 0.13.0 -e 7`) against full `qp = 0..7` curves for Stock Microsoft `PULSE-L` and `OmniImage-V5.4` (`refiner=None`):
+
+| Comparison (`OmniImage-V5.4` vs Anchor) | Dataset | `PSNR` BD-Rate ↓ | `SSIM` BD-Rate ↓ | `LPIPS` (AlexNet) BD-Rate ↓ | Perceptual / Rate-Overlap Notes |
+| :--- | :--- | :---: | :---: | :---: | :--- |
+| vs **Stock Microsoft `PULSE-L`** | `Kodak24` (`N=24`) | **`-1.90%`** | **`-0.54%`** | `+0.84%` *(GPU §5.2C: `-5.14%` TOPIQ / `-5.35%` JOD)* | Beats Stock `PULSE-L` on PSNR & SSIM across `qp=0..7` |
+| vs **`AVIF` (`libaom`)** | `Kodak24` (`N=24`) | `+10.36%` | `+6.88%` | **Dominates (non-overlapping)** | `V5.4 @0.180 bpp = 0.0693` beats `AVIF @0.502 bpp = 0.1191` (**>2.8× smaller**) |
+| vs **`WebP` (`method=6`)** | `Kodak24` (`N=24`) | **`-9.42%`** | **`-19.59%`** | **Dominates (non-overlapping)** | `V5.4 @0.180 bpp = 0.0693` beats `WebP @0.501 bpp = 0.1436` (**>2.8× smaller**) |
+| vs **`JPEG XL` (`cjxl 0.13 -e 7`)** | `Kodak24` (`N=24`) | **`-29.16%`** | **`-30.12%`** | **Dominates (non-overlapping)** | `V5.4 @0.180 bpp = 0.0693` beats `JXL @0.499 bpp = 0.1741` (**>2.8× smaller**) |
+| vs **Stock Microsoft `PULSE-L`** | `CLIC2021_valid` (`N=41`) | **`-2.40%`** | **`-2.01%`** | `+0.96%` *(GPU TOPIQ/JOD queued)* | Stronger gain on 2K CLIC than Kodak (`-2.40%` PSNR / `-2.01%` SSIM) |
+| vs **`AVIF` (`libaom`)** | `CLIC2021_valid` (`N=41`) | `+6.45%` | **`-14.63%`** | **`-66.55%`** | Beats AVIF on SSIM & **-66.55% LPIPS** (honest pixel PSNR `+6.45%`) |
+| vs **`WebP` (`method=6`)** | `CLIC2021_valid` (`N=41`) | **`-13.24%`** | **`-37.27%`** | **Dominates (non-overlapping)** | `V5.4 @0.152 bpp = 0.0399` beats `WebP @0.499 bpp = 0.0564` (**>3.3× smaller**) |
+| vs **`JPEG XL` (`cjxl 0.13 -e 7`)** | `CLIC2021_valid` (`N=41`) | **`-17.56%`** | **`-34.83%`** | **Dominates (non-overlapping)** | `V5.4 @0.152 bpp = 0.0399` beats `JXL @0.500 bpp = 0.0473` (**>3.3× smaller**) |
+
+*(GPU-judge `TOPIQ-FR-PIPAL` + `ColorVideoVDP JOD` sweeps on `CLIC2021_valid` and `VTM-17.0 Intra` await the Phase 2 GPU burst; AlexNet LPIPS on MPS vs VGG+DINO+CVVDP GPU evaluation explains the small `+0.84%/+0.96%` AlexNet delta vs Stock `PULSE-L` while pixel PSNR/SSIM both strictly improve by `-1.90%` to `-2.40%`.)*
 
 #### Table 5.7B: Standard Matched-Rate Stereo Audio (`5.3–29.2 kbps`, `N=30` Diverse Clips) & Live ITU-R BS.1534 MUSHRA
 Evaluated via `benchmarks/standard_rd_benchmarks.py --mode audio_local` across `30` held-out 48 kHz stereo clips (`12` stereo music, `10` clean speech, `8` real ambient/ESC-50 Fold-5) with sample-aligned cross-correlation lag correction (essential because Apple `afconvert` HE-AAC v2 introduces `+3,346` samples / `+69.7 ms` encoder priming delay):

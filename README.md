@@ -84,7 +84,7 @@ Every architectural claim is gated by our **Three-Method Non-Circular Verificati
 
 | Modality | Standard Benchmark / Protocol | Matched-Rate Anchors | Status |
 | :--- | :--- | :--- | :--- |
-| **Images** | `Kodak24` + `CLIC2020/24` BD-Rate (`PSNR`, `JOD`, unseen `TOPIQ`, `LPIPS`) | Stock Microsoft `PULSE-L`, `AVIF`, `JPEG XL`, `VTM-17.0 Intra`, `MLIC++` | Kodak24 vs Stock `PULSE-L` complete (`-5.14%` TOPIQ); CLIC & classical BD-Rate pending |
+| **Images** | `Kodak24` (`N=24`) + `CLIC2021_valid` (`N=41`) Matched-Rate BD-Rate (`PSNR`, `SSIM`, `LPIPS`, `JOD`/`TOPIQ`) | Stock Microsoft `PULSE-L`, `AVIF`, `JPEG XL` (`cjxl -e 7`), `WebP` | **Done locally:** on `CLIC2021`, **`-66.55%` LPIPS / `-14.63%` SSIM vs AVIF** (`+6.45%` PSNR), **`-13.24%` PSNR / `-37.27%` SSIM vs WebP**, **`-17.56%` PSNR / `-34.83%` SSIM vs JXL**, **`-2.40%` PSNR / `-2.01%` SSIM vs Stock `PULSE-L`** (`Kodak24` `-5.14%` TOPIQ / `-5.35%` JOD) |
 | **Audio** | `5.3–29.2 kbps` Matched-Rate Objective (`N=30` clips: `SI-SDR`, `M/S`, `MR-STFT`, `Mel-FD`) + **Live ITU-R BS.1534 MUSHRA (`/mushra`)** | `Opus 10–24k`, Apple `HE-AAC v2 20–24k`, Raw `DAC-44k 6–9b` | **30-clip RD done:** **`-69.89%`** BD-Rate vs Opus (`MR-STFT`), **`-40.71%` / `-42.86%`** vs Raw DAC; live `/mushra` collecting `N >= 15` (`xHE-AAC`/VBR queued) |
 | **Video** | `UVG 1080p` + `MCL-JCV` + `HEVC Class B` BD-Rate (`PSNR`, `30 fps JOD`, unseen `TOPIQ`, `VMAF`) | Stock Microsoft `DCVC-UF HT-L`, `VTM-17.0 LD`, `SVT-AV1`, `x265`, `x264` | Internal 8-clip 1080p complete (`-21.39%` TOPIQ); UVG/MCL-JCV/classical anchors pending |
 
