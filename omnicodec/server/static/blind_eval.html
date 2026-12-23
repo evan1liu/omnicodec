@@ -33,9 +33,11 @@
   .vscrub{flex:1;height:8px;background:#262b3b;border-radius:99px;position:relative;cursor:pointer;touch-action:none}
   .vfill{height:100%;width:0;background:var(--acc);border-radius:99px}
   .vthumb{position:absolute;top:50%;width:12px;height:12px;border-radius:999px;background:#fff;transform:translate(-50%,-50%)}
-  .vis{position:relative;margin-bottom:12px;width:100%;max-height:480px;overflow:hidden;border-radius:10px;background:#0e1016;user-select:none;touch-action:none;display:flex;align-items:center;justify-content:center}
-  .vis.zoomed{cursor:grab} .vis.panning{cursor:grabbing} .vis.hotspot-ready:not(.zoomed){cursor:crosshair}
-  .vis img{display:block;width:100%;max-height:480px;object-fit:contain;transform-origin:0 0;pointer-events:none;will-change:transform}
+  .vis{position:relative;margin-bottom:12px;width:100%;max-height:480px;overflow:hidden;border-radius:10px;background:#0e1016;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none;touch-action:none;display:flex;align-items:center;justify-content:center}
+  .vis.zoomed,.vis.zoomed *{cursor:-webkit-grab;cursor:grab} .vis.panning,.vis.panning *{cursor:-webkit-grabbing!important;cursor:grabbing!important} .vis.hotspot-ready:not(.zoomed){cursor:crosshair}
+  html.omni-panning,html.omni-panning *{cursor:-webkit-grabbing!important;cursor:grabbing!important;-webkit-user-select:none!important;user-select:none!important}
+  .vis img{display:block;width:100%;max-height:480px;object-fit:contain;transform-origin:0 0;pointer-events:none;will-change:transform;-webkit-user-drag:none;transition:opacity .08s ease}
+  .vis img.loading{opacity:0;transition:none}
   .vis.pix img{image-rendering:pixelated}
   .vis .zind{position:absolute;bottom:10px;left:50%;transform:translateX(-50%);z-index:3;background:rgba(11,12,16,.82);color:var(--txt);border:1px solid var(--line);border-radius:99px;padding:3px 10px;font-size:12px;pointer-events:none}
   .hotspot-ring{position:absolute;z-index:3;width:30px;height:30px;border-radius:999px;border:2px solid var(--warn);background:rgba(251,191,36,.14);box-shadow:0 0 0 2px rgba(11,12,16,.75),0 0 14px rgba(251,191,36,.35);transform:translate(-50%,-50%);pointer-events:none}
@@ -82,7 +84,7 @@
       <button type="button" data-m="turing" class="on">Real or Compressed?</button>
       <button type="button" data-m="pref">Which Is Better?</button>
     </div>
-    <div class="topr"><span class="mut" id="progPill"></span><a class="sbtn" href="/mushra">MUSHRA</a><button type="button" class="sbtn" id="freshBtn">New batch</button></div>
+    <div class="topr"><span class="mut" id="progPill"></span><button type="button" class="sbtn" id="freshBtn">New batch</button></div>
   </div>
 
   <div class="card hidden" id="trialCard">
@@ -355,7 +357,7 @@
     if (e.button) return;
     if (zoom > 1) {
       e.preventDefault(); imgDrag = { x: e.clientX, y: e.clientY, px: panX, py: panY, moved: false, panning: true };
-      visVp.classList.add('panning'); visVp.setPointerCapture(e.pointerId);
+      visVp.classList.add('panning'); document.documentElement.classList.add('omni-panning'); visVp.setPointerCapture(e.pointerId);
     } else if (trialRevealed && isImageCatch(trials[idx])) {
       imgDrag = { x: e.clientX, y: e.clientY, px: panX, py: panY, moved: false, panning: false };
     }
@@ -369,30 +371,39 @@
   const endImgDrag = e => {
     if (!imgDrag) return;
     const { moved, panning } = imgDrag; imgDrag = null;
-    if (panning) { visVp.classList.remove('panning'); try { visVp.releasePointerCapture(e.pointerId); } catch {} }
+    if (panning) { visVp.classList.remove('panning'); document.documentElement.classList.remove('omni-panning'); try { visVp.releasePointerCapture(e.pointerId); } catch {} }
     if (!moved && e.type === 'pointerup' && trialRevealed && isImageCatch(trials[idx])) placeHotspot(e);
   };
   visVp.addEventListener('pointerup', endImgDrag); visVp.addEventListener('pointercancel', endImgDrag);
   visVp.addEventListener('dblclick', e => { if (trialRevealed && isImageCatch(trials[idx])) return; e.preventDefault(); setImgZoom(zoom === 1 ? 2 : 1); });
   window.addEventListener('resize', () => { if (!$('imgView').classList.contains('hidden')) applyImgView(); });
 
+  let imgLoadSeq = 0;
   function renderImg(k, instant = false) {
     if (imgTimer) { clearTimeout(imgTimer); imgTimer = null; }
     const changed = k !== imgKey;
     if (changed && !instant && !trialRevealed) trialAbSwitches++;
     imgKey = k;
     $('iSeg').querySelectorAll('button').forEach(b => b.classList.toggle('on', b.dataset.k === k));
-    const im = $('evalImg'), mask = $('imgMask'), url = withVer(trials[idx].urls[k]);
+    const im = $('evalImg'), mask = $('imgMask'), url = withVer(trials[idx].urls[k]), seq = ++imgLoadSeq;
+    const swapUrl = () => {
+      if (im.dataset.loadedUrl === url && im.complete && im.naturalWidth > 0) {
+        im.classList.remove('loading'); applyImgView(); return;
+      }
+      im.classList.add('loading');
+      const done = () => { if (seq !== imgLoadSeq) return; im.dataset.loadedUrl = url; im.classList.remove('loading'); applyImgView(); };
+      im.onload = () => (im.decode ? im.decode().then(done, done) : done());
+      im.onerror = done;
+      im.src = url;
+      if (im.complete && im.naturalWidth > 0) (im.decode ? im.decode().then(done, done) : done());
+    };
     if (!instant && changed && !trialRevealed) {
       mask.classList.add('on');
-      im.src = url;
-      applyImgView();
+      swapUrl();
       imgTimer = setTimeout(() => { imgTimer = null; mask.classList.remove('on'); applyImgView(); }, SWITCH_PAUSE_MS);
     } else {
       mask.classList.remove('on');
-      im.onload = () => applyImgView();
-      im.src = url;
-      applyImgView();
+      swapUrl();
     }
   }
 
@@ -491,8 +502,10 @@
     } else if (t.modality === 'video') {
       vpLoad(keys.map(k => ({ label: labels[k], url: withVer(t.urls[k], k) })));
     } else {
-      zoom = 1; panX = 0; panY = 0;
+      zoom = 1; panX = 0; panY = 0; imgKey = '';
       Object.values(t.urls).forEach(u => { const im = new Image(); im.src = withVer(u); });
+      const nxt = trials[idx + 1];
+      if (nxt && nxt.modality === 'image' && nxt.urls) Object.values(nxt.urls).forEach(u => { const im = new Image(); im.src = withVer(u); });
       if (t.mode === 'turing') {
         $('iSeg').classList.add('hidden');
         $('iSeg').innerHTML = '';

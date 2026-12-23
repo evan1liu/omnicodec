@@ -11,6 +11,8 @@ body.embed .top{border-bottom:0;background:transparent;backdrop-filter:none;-web
 body.embed .top .mark,body.embed #evalLink{display:none!important}
 body.embed .top-in{justify-content:flex-end;height:40px;padding-top:6px}
 body.embed .top:has(#newBtn.hidden){display:none!important}
+.vp.zoomed,.vp.zoomed *{cursor:-webkit-grab;cursor:grab}.vp.panning,.vp.panning *{cursor:-webkit-grabbing!important;cursor:grabbing!important}
+html.omni-panning,html.omni-panning *{cursor:-webkit-grabbing!important;cursor:grabbing!important;-webkit-user-select:none!important;user-select:none!important}
 </style>
 </head>
 <body>
@@ -1241,7 +1243,7 @@ vp.addEventListener('pointerdown', e => {
   e.preventDefault(); vp.focus({ preventScroll: true });
   const onKnob = e.target.closest('.knob');
   drag = (V.zoom > 1 && !onKnob) ? { pan: true, x: e.clientX, y: e.clientY, px: V.px, py: V.py } : { pan: false };
-  if (drag.pan) vp.classList.add('panning'); else moveSplit(e);
+  if (drag.pan) { vp.classList.add('panning'); document.documentElement.classList.add('omni-panning'); } else moveSplit(e);
   vp.setPointerCapture(e.pointerId);
 });
 vp.addEventListener('pointermove', e => {
@@ -1249,7 +1251,7 @@ vp.addEventListener('pointermove', e => {
   if (drag.pan) { V.px = drag.px + e.clientX - drag.x; V.py = drag.py + e.clientY - drag.y; applyView(); }
   else moveSplit(e);
 });
-const endDrag = e => { if (!drag) return; drag = null; vp.classList.remove('panning'); try { vp.releasePointerCapture(e.pointerId); } catch {} };
+const endDrag = e => { if (!drag) return; drag = null; vp.classList.remove('panning'); document.documentElement.classList.remove('omni-panning'); try { vp.releasePointerCapture(e.pointerId); } catch {} };
 vp.addEventListener('pointerup', endDrag); vp.addEventListener('pointercancel', endDrag);
 function moveSplit(e) {
   const r = vp.getBoundingClientRect();
