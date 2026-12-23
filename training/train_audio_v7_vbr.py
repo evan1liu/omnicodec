@@ -56,7 +56,9 @@ class OmniAudioV7VBRRouter(nn.Module):
         h = self.in_fuse(torch.cat([F.gelu(self.proj_m(zm)), F.gelu(self.proj_s(zs)), F.gelu(self.proj_ac(ac))], 1)); cond = self.rate_mlp(rl.view(-1, 1).float())
         for blk in self.blocks: h = blk(h, cond)
         raw, rb = self.head(F.silu(self.out_norm(h))), (rl.view(-1, 1, 1).float() - 0.5) * 3.0
-        dm, ds = 9.0 * torch.sigmoid(raw[:, 0:1] + rb), 9.0 * torch.sigmoid(raw[:, 1:2] + rb) * (ac[:, 1:2] >= -0.13).float()
+        mid_act, side_ok = (ac[:, 0:1] > 0.10).float(), ((ac[:, 1:2] >= 0.30) & (ac[:, 2:3] >= 0.133)).float()
+        dm = torch.where(mid_act > 0.5, 2.0 + 7.0 * torch.sigmoid(raw[:, 0:1] + rb), 9.0 * torch.sigmoid(raw[:, 0:1] + rb))
+        ds = 9.0 * torch.sigmoid(raw[:, 1:2] + rb) * side_ok
         qi = torch.arange(N_BOOKS_CH, device=zm.device, dtype=zm.dtype).view(1, N_BOOKS_CH, 1)
         sm, ss = torch.sigmoid(temp * (dm - (qi + 0.5))), torch.sigmoid(temp * (ds - (qi + 0.5)))
         nm, ns = torch.round(dm).clamp(0, N_BOOKS_CH), torch.round(ds).clamp(0, N_BOOKS_CH)
@@ -71,9 +73,12 @@ class OmniAudioV7VBRRouter(nn.Module):
             return codec.dac.encoder(xp.to(dev))
         zm, zs = _ez(mid44), _ez(side44)
         mp, sp = F.pad(mid44.unsqueeze(0).float(), (EDGE_PAD_44K, EDGE_PAD_44K), mode="replicate")[0, 0].unsqueeze(0).to(dev), F.pad(side44.unsqueeze(0).float(), (EDGE_PAD_44K, EDGE_PAD_44K), mode="replicate")[0, 0].unsqueeze(0).to(dev)
-        ac = self.acoustic_features(mp, sp, int(zm.shape[-1])); o = self.forward(zm, zs, ac, torch.tensor([float(rl)], device=dev))
+        ac = self.acoustic_features(mp, sp, int(zm.shape[-1])); o = self.forward(zm, zs, ac, torch.tensor([float(rl)], device=dev), temp=5.0)
         nqm, nqs = o["nq_m"][0].cpu().numpy().astype(np.uint8), o["nq_s"][0].cpu().numpy().astype(np.uint8)
-        return np.where(ac[0, 0].cpu().numpy() > -0.10, np.maximum(nqm, 1), nqm).astype(np.uint8), nqs
+        a_np = ac[0].cpu().numpy()
+        nqm = np.where(a_np[0] > 0.10, np.maximum(nqm, 2), nqm).astype(np.uint8)
+        nqs = np.where((a_np[1] >= 0.30) & (a_np[2] >= 0.133), nqs, 0).astype(np.uint8)
+        return nqm, nqs
 
 
 def _load_or_build_eval30() -> list[dict[str, Any]]:
@@ -139,7 +144,7 @@ def train_router(codec: OmniAudioV7Codec, wavs: np.ndarray, dev: torch.device, e
     _seed_all(42); router = OmniAudioV7VBRRouter().to(dev)
     vram_gb = (torch.cuda.get_device_properties(dev).total_memory / (1 << 30)) if dev.type == "cuda" else 24.0
     amp_dt = torch.bfloat16 if (dev.type == "cuda" and torch.cuda.get_device_capability(dev)[0] >= 8) else torch.float16
-    ga = 4 if vram_gb < 20.0 else 1; bs_m = max(1, bs // ga); seg_tr = (SEG_44K // 2 // DAC_HOP) * DAC_HOP if vram_gb < 20.0 else SEG_44K
+    ga = 4 if vram_gb < 20.0 else 1; bs_m = max(1, bs // ga); seg_tr = (DAC_SR // DAC_HOP) * DAC_HOP if vram_gb < 20.0 else SEG_44K
     scaler = torch.amp.GradScaler("cuda", enabled=(dev.type == "cuda" and amp_dt == torch.float16))
     bb = torch.tensor([5.2, 6.2, 7.0, 7.6, 8.0, 8.3, 8.6, 8.9, 9.1, 4.8, 5.8, 6.6, 7.3, 7.8, 8.2, 8.5, 8.8, 9.0], device=dev).view(1, 18, 1)
     d44, mel, wins = torchaudio.transforms.Resample(OUT_SR, DAC_SR).to(dev), torchaudio.transforms.MelSpectrogram(DAC_SR, n_fft=2048, hop_length=512, n_mels=128).to(dev), {n: torch.hann_window(n, device=dev) for n in (512, 1024, 2048)}
@@ -160,17 +165,18 @@ def train_router(codec: OmniAudioV7Codec, wavs: np.ndarray, dev: torch.device, e
                     ze = dac_m.encoder(torch.cat([m44.unsqueeze(1), s44.unsqueeze(1)], 0)); _, codes, _, _, _ = dac_m.quantizer(ze)
                     zqs = torch.stack([dac_m.quantizer.quantizers[q].out_proj(dac_m.quantizer.quantizers[q].decode_code(codes[:, q])) for q in range(N_BOOKS_CH)], 1)
                 ac = router.acoustic_features(m44, s44, ze.shape[-1])
-            rl = torch.rand(b, device=dev) * 0.93 + 0.05; lam = torch.exp(math.log(0.14) * (1.0 - rl) + math.log(0.008) * rl)
+            rl = torch.rand(b, device=dev) * 0.93 + 0.05; lam = torch.exp(math.log(0.11) * (1.0 - rl) + math.log(0.005) * rl); t_ep = 2.5 + 2.5 * (ep - 1) / max(1, epochs - 1)
             with torch.amp.autocast("cuda", dtype=amp_dt, enabled=(dev.type == "cuda")):
-                o = router(ze[:b].float(), ze[b:].float(), ac, rl); sm_ms = torch.cat([o["ste_mask"][:, :9], o["ste_mask"][:, 9:]], 0).unsqueeze(2)
+                o = router(ze[:b].float(), ze[b:].float(), ac, rl, temp=t_ep); sm_ms = torch.cat([o["ste_mask"][:, :9], o["ste_mask"][:, 9:]], 0).unsqueeze(2)
                 dec = dac_m.decode((zqs * sm_ms).sum(1))[:, 0, :seg_tr] * F.interpolate(sm_ms[:, 0], size=seg_tr, mode="linear", align_corners=False)[:, 0]
                 dlr = torch.stack([dec[:b] + dec[b:], dec[:b] - dec[b:]], 1)
             with torch.amp.autocast("cuda", enabled=False):
                 pms, tms = torch.stack([0.5 * (dlr[:, 0] + dlr[:, 1]), 0.5 * (dlr[:, 0] - dlr[:, 1])], 1).float(), torch.stack([m44, s44], 1).float()
-                dl_v = 0.85 * (torch.log(mel(dlr.float()).clamp(1e-6)) - torch.log(mel(w44.float()).clamp(1e-6))).abs().mean() + 0.40 * (pms[:, 1] - tms[:, 1]).abs().mean()
+                dl_v = 0.65 * (torch.log(mel(dlr.float()).clamp(1e-6)) - torch.log(mel(w44.float()).clamp(1e-6))).abs().mean() + 0.30 * (dlr.float() - w44.float()).abs().mean() + 0.35 * (pms[:, 1] - tms[:, 1]).abs().mean()
                 for nf, win in wins.items():
                     ps, ts = torch.stft(pms.reshape(-1, seg_tr), nf, nf // 4, window=win, return_complex=True).abs(), torch.stft(tms.reshape(-1, seg_tr), nf, nf // 4, window=win, return_complex=True).abs()
-                    dl_v = dl_v + 0.35 * ((ps - ts).abs().mean() / (ts.mean() + 1e-4) + (torch.log(ps + 1e-5) - torch.log(ts + 1e-5)).abs().mean())
+                    pl, tl_s = torch.stft(dlr.float().reshape(-1, seg_tr), nf, nf // 4, window=win, return_complex=True).abs(), torch.stft(w44.float().reshape(-1, seg_tr), nf, nf // 4, window=win, return_complex=True).abs()
+                    dl_v = dl_v + 0.25 * ((ps - ts).abs().mean() / (ts.mean() + 1e-4)) + 0.35 * (torch.log(ps + 1e-5) - torch.log(ts + 1e-5)).abs().mean() + 0.60 * (torch.log(pl + 1e-5) - torch.log(tl_s + 1e-5)).abs().mean()
                 ekbps = (o["soft_mask"].float() * bb).sum(1).mean(1) * (DAC_SR / DAC_HOP / 1000.0); loss = (dl_v + (lam * ekbps).mean()) / float(ga)
             scaler.scale(loss).backward(); tl += float(loss.item()) * ga; td += float(dl_v.item()); tr += float(ekbps.mean().item()); ni += 1
             if step_i % ga == 0: scaler.unscale_(opt); torch.nn.utils.clip_grad_norm_(router.parameters(), 1.0); scaler.step(opt); scaler.update(); sched.step(); opt.zero_grad(set_to_none=True)
@@ -235,7 +241,7 @@ def main() -> None:
         "raw_dac_44k": [_eval(f"raw_dac_2x{n}", lambda w, nb=n: encode_decode_raw_dac_stereo(codec, w, nb)) for n in (6, 7, 9)],
         "omni_v7_cbr": [_eval(f"cbr_m{m}s{s}", lambda w, nm=m, ns=s: (lambda pl, dec: (dec, len(pl)))(*_enc_v7_depths(codec, w, np.full(2048, nm, np.uint8), np.full(2048, ns, np.uint8)))) for m, s in ((4, 2), (6, 3), (8, 4), (9, 6), (9, 9))],
         "omni_v7_heuristic": [_eval(f"heur_q{q}", lambda w, qv=q: (lambda bl: (codec.decode(bl)[0], len(bl)))(codec.encode(w, sr=OUT_SR, quality=qv)[0])) for q in (12, 16, 32, 55)],
-        "omni_v7_learned_vbr": [_eval(f"vbr_r{int(r*100):02d}", lambda w, rl=r: (lambda x44: (lambda nqm, nqs: (lambda pl, dec: (dec, len(pl)))(*_enc_v7_depths(codec, w, nqm, nqs)))(*router.predict_depths(codec, 0.5 * (x44[0:1] + x44[1:2]), 0.5 * (x44[0:1] - x44[1:2]), rl)))(_resample_audio(torch.from_numpy(w), OUT_SR, DAC_SR))) for r in (0.12, 0.30, 0.50, 0.72, 0.90)],
+        "omni_v7_learned_vbr": [_eval(f"vbr_r{int(r*100):02d}", lambda w, rl=r: (lambda x44: (lambda nqm, nqs: (lambda pl, dec: (dec, len(pl)))(*_enc_v7_depths(codec, w, nqm, nqs)))(*router.predict_depths(codec, 0.5 * (x44[0:1] + x44[1:2]), 0.5 * (x44[0:1] - x44[1:2]), rl)))(_resample_audio(torch.from_numpy(w), OUT_SR, DAC_SR))) for r in (0.12, 0.32, 0.52, 0.72, 0.92)],
     }
     _pbd = lambda rc, tc: {m: bd_rate_pchip([x["measured_kbps"] for x in rc], [x[m] for x in rc], [x["measured_kbps"] for x in tc], [x[m] for x in tc], lower_is_better=lib) for m, lib in [("audiobox_pq", False), ("clap_fad", True), ("si_sdr_lr_db", False), ("mr_stft_log_l1", True)] if rc[0].get(m) is not None and tc[0].get(m) is not None}
     bdr = {"learned_vbr_vs_cbr": _pbd(curves["omni_v7_cbr"], curves["omni_v7_learned_vbr"]), "learned_vbr_vs_heuristic": _pbd(curves["omni_v7_heuristic"], curves["omni_v7_learned_vbr"]), "learned_vbr_vs_opus": _pbd(curves["opus"], curves["omni_v7_learned_vbr"]), "heuristic_vs_cbr": _pbd(curves["omni_v7_cbr"], curves["omni_v7_heuristic"]), "heuristic_vs_opus": _pbd(curves["opus"], curves["omni_v7_heuristic"]), "heuristic_vs_raw_dac": _pbd(curves["raw_dac_44k"], curves["omni_v7_heuristic"])}

@@ -146,17 +146,22 @@ class Video25FrameDS(Dataset):
         return torch.zeros((25, 3, self.crop, self.crop), dtype=torch.float32)
 
 
-def run_unrolling_ablation(base_ckpt: Path, uvg_rgb: list[tuple[str, np.ndarray]], kf_c: OmniImageV5PulseROI, topiq: TOPIQPIPALJudge, cvvdp: ColorVideoVDPJudge, stock_uvg: list[dict], dev: torch.device, steps: int) -> tuple[dict, dict]:
+def run_unrolling_ablation(base_ckpt: Path, uvg_paths: list[tuple[str, Path]], n_frames: int, kf_c: OmniImageV5PulseROI, topiq: TOPIQPIPALJudge, cvvdp: ColorVideoVDPJudge, stock_uvg: list[dict], dev: torch.device, steps: int) -> tuple[dict, dict]:
     v25_dir = VIDEO_CACHE_DIR / "ablation_25f"; clips = sorted(v25_dir.rglob("*.npz")) if v25_dir.exists() else []
     if len(clips) < 120:
         v25_dir.mkdir(parents=True, exist_ok=True)
         clips = _extract_7frame_clips_from_hf_video_tars("zengxianyu/open-sora-pexels-subset", ["videos/5000_0_shard_0016.tar", "videos/5000_0_shard_0017.tar"], v25_dir / "pexels", target_clips=240, seq_len=25, crop_min=288)
     vram_gb = (torch.cuda.get_device_properties(dev).total_memory / (1 << 30)) if dev.type == "cuda" else 24.0
-    crop_sz, bs_micro, ga = (192, 1, 2) if vram_gb < 32.0 else (256, 2, 1)
+    crop_sz, bs_micro, ga = (128, 1, 2) if vram_gb < 20.0 else ((192, 1, 2) if vram_gb < 32.0 else (256, 2, 1))
+    amp_dt = torch.bfloat16 if (dev.type == "cuda" and torch.cuda.get_device_capability(dev)[0] >= 8) else torch.float16
+    amp_ok = (dev.type == "cuda")
     ds = Video25FrameDS(clips, crop=crop_sz, n=max(800, steps * bs_micro * ga * 2))
-    fixed_b = [b for i, b in enumerate(DataLoader(ds, batch_size=bs_micro, shuffle=False, num_workers=2)) if i < 8]
+    fixed_b = [b for i, b in enumerate(DataLoader(ds, batch_size=bs_micro, shuffle=False, num_workers=0)) if i < 8]
     lp_a, lp_v, dino, lams = lpips.LPIPS(net="alex").to(dev).eval().requires_grad_(False), lpips.LPIPS(net="vgg").to(dev).eval().requires_grad_(False), DenseDinoSemanticLoss(dev, img_size=280), torch.exp(torch.linspace(math.log(10.0), math.log(2048.0), 64, device=dev))
-    grp = lambda n: (t := n.split(".")[0]) if t in ("feature_adaptor_i", "feature_adaptor_m", "encoder", "decoder", "recon_head", "hyper_encoder", "hyper_decoder", "temporal_prior_encoder", "y_prior_fusion") else ("y_spatial_prior" if t.startswith("y_spatial_prior") else "other")
+    def grp(n: str) -> str:
+        t = n.split(".")[0]
+        if t in ("feature_adaptor_i", "feature_adaptor_m", "encoder", "decoder", "recon_head", "hyper_encoder", "hyper_decoder", "temporal_prior_encoder", "y_prior_fusion"): return t
+        return "y_spatial_prior" if t.startswith("y_spatial_prior") else "other"
     probe, abl = {}, {}
     for nc in (1, 2, 3):
         _seed_all(42); m = OmniVideoDCVCUF("htl").to(dev); m.load_pretrained_microsoft(base_ckpt); m.train()
@@ -164,7 +169,7 @@ def run_unrolling_ablation(base_ckpt: Path, uvg_rgb: list[tuple[str, np.ndarray]
         norms, nzs, cnts = {}, {}, {}; torch.cuda.reset_peak_memory_stats(dev); t0 = time.perf_counter()
         for seq in fixed_b:
             m.zero_grad(set_to_none=True); seq = seq.to(dev)
-            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(amp_ok and amp_dt == torch.bfloat16)):
                 m.set_keyframe_rgb(seq[:, 0]); bt = mt = lt = seq.new_tensor(0.0)
                 for c in range(nc):
                     ch = [seq[:, 1 + c * 8 + k] for k in range(8)]; o = m.forward_chunk_train(ch, qp=18, reset_feature_memory=False)
@@ -181,14 +186,15 @@ def run_unrolling_ablation(base_ckpt: Path, uvg_rgb: list[tuple[str, np.ndarray]
         w0_m = {k: v.detach().cpu().clone() for k, v in m.feature_adaptor_m.state_dict().items()}
         w0_i = {k: v.detach().cpu().clone() for k, v in m.feature_adaptor_i.state_dict().items()}
         opt = torch.optim.AdamW(m.parameters(), lr=5e-5, weight_decay=0.0, betas=(0.9, 0.98))
-        dl = DataLoader(ds, batch_size=bs_micro, shuffle=True, num_workers=2, drop_last=True, generator=torch.Generator().manual_seed(42)); torch.cuda.reset_peak_memory_stats(dev); t1, step, micro = time.perf_counter(), 0, 0
+        scaler = torch.amp.GradScaler("cuda", enabled=(amp_ok and amp_dt == torch.float16))
+        dl = DataLoader(ds, batch_size=bs_micro, shuffle=True, num_workers=0, drop_last=True, generator=torch.Generator().manual_seed(42)); torch.cuda.reset_peak_memory_stats(dev); t1, step, micro = time.perf_counter(), 0, 0
         opt.zero_grad(set_to_none=True)
         for seq in dl:
             if step >= steps: break
             micro += 1; seq = seq.to(dev, non_blocking=True); b = seq.shape[0]
             opt.param_groups[0]["lr"] = 5e-5 * (0.15 + 0.85 * 0.5 * (1 + math.cos(math.pi * step / max(1, steps))))
             qpi = random.randint(4, 38) if random.random() < 0.75 else random.randint(0, 56)
-            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            with torch.amp.autocast("cuda", dtype=amp_dt, enabled=amp_ok):
                 m.set_keyframe_rgb(seq[:, 0]); ba = ma = mwa = seq.new_tensor(0.0); pairs = []
                 for c in range(nc):
                     ch = [seq[:, 1 + c * 8 + k] for k in range(8)]; o = m.forward_chunk_train(ch, qp=qpi, reset_feature_memory=False)
@@ -201,15 +207,17 @@ def run_unrolling_ablation(base_ckpt: Path, uvg_rgb: list[tuple[str, np.ndarray]
                     lpt = lpt + (0.35 * lp_v(r1, t1t).flatten(1).mean(1) + 0.175 * lp_a(r1, t1t).flatten(1).mean(1) + 0.30 * lp_v(rc, tc).flatten(1).mean(1)) / len(pairs)
                     dnt, cft, w32t = dnt + di / len(pairs), cft + _color_and_contrast_lock(r0, t0t) / len(pairs), w32t + _worst32(r0, t0t) / len(pairs)
                 loss = (1.55 * ba + float(lams[qpi].item()) * (0.25 * ma + 0.15 * mwa) + (0.16 + 0.30 * qpi / 63.0) * (lpt + 0.55 * dnt + 0.45 * cft + 0.35 * w32t)).mean() / float(ga)
-            if torch.isfinite(loss): loss.backward()
+            if torch.isfinite(loss): scaler.scale(loss).backward()
             if micro % ga == 0:
-                torch.nn.utils.clip_grad_norm_(m.parameters(), 1.0); opt.step(); opt.zero_grad(set_to_none=True); step += 1
+                scaler.unscale_(opt); torch.nn.utils.clip_grad_norm_(m.parameters(), 1.0); scaler.step(opt); scaler.update(); opt.zero_grad(set_to_none=True); step += 1
         dw_m = math.sqrt(sum(float((m.feature_adaptor_m.state_dict()[k].detach().cpu().float() - w0_m[k].float()).pow(2).sum().item()) for k in w0_m))
         dw_i = math.sqrt(sum(float((m.feature_adaptor_i.state_dict()[k].detach().cpu().float() - w0_i[k].float()).pow(2).sum().item()) for k in w0_i))
         tr_s, pk_gb = time.perf_counter() - t1, torch.cuda.max_memory_allocated(dev) / (1 << 30); m.eval(); curve = []
         for qp in (24, 36, 48, 60):
             rows, c0s, crs = [], [], []
-            for _, fr in uvg_rgb: dec, tb, cs = eval_dcvc_seq(m, kf_c, fr, qp, dev); rows.append(score_vid(fr, dec, tb, topiq, cvvdp)); c0s.append(cs["ch0_bpp"]); crs.append(cs["ch_rest_mean_bpp"])
+            for _, yp in uvg_paths:
+                fr = read_yuv420_rgb(yp, 1920, 1080, n_frames)
+                dec, tb, cs = eval_dcvc_seq(m, kf_c, fr, qp, dev); rows.append(score_vid(fr, dec, tb, topiq, cvvdp)); c0s.append(cs["ch0_bpp"]); crs.append(cs["ch_rest_mean_bpp"]); del fr, dec
             curve.append({"qp": qp, **{k: round(float(np.mean([r[k] for r in rows])), 4) for k in rows[0]}, "ch0_bpp": round(float(np.mean(c0s)), 5), "ch_rest_mean_bpp": round(float(np.mean(crs)), 5)})
         st_q = {x["qp"]: x for x in stock_uvg}
         bdr = {mk: bd_rate_pchip([x["bpp"] for x in stock_uvg], [x[mk] for x in stock_uvg], [x["bpp"] for x in curve], [x[mk] for x in curve], lower_is_better=lib) for mk, lib in (("psnr_db", False), ("ssim", False), ("lpips", True), ("topiq_fr_pipal", False), ("cvvdp_video_jod_30fps", False), ("cvvdp_paused_jod_mean", False))}
@@ -222,7 +230,7 @@ def run_unrolling_ablation(base_ckpt: Path, uvg_rgb: list[tuple[str, np.ndarray]
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(); ap.add_argument("--n-frames", type=int, default=96); ap.add_argument("--mcl-seqs", type=int, default=6); ap.add_argument("--ablation-steps", type=int, default=120); a = ap.parse_args()
+    ap = argparse.ArgumentParser(); ap.add_argument("--n-frames", type=int, default=96); ap.add_argument("--mcl-seqs", type=int, default=6); ap.add_argument("--ablation-steps", type=int, default=120); ap.add_argument("--ablation-only", action="store_true"); a = ap.parse_args()
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu"); torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
     ensure_pulse_importable(); from codec.checkpoint import load_model; from huggingface_hub import hf_hub_download
     kf_c, base_p, v53_p = OmniImageV5PulseROI(load_model(ensure_omni_v54_bundle_dir(), device=dev, entropy=True)).to(dev).eval(), ensure_pretrained_dcvc_uf("htl"), REPO_ROOT / "models" / "omni_video_dcvc_uf.pt"
@@ -236,33 +244,39 @@ def main() -> None:
         ck = torch.load(ref_p, map_location="cpu", weights_only=False)
         if ck.get("cfg", {}).get("non_recursive"): ref_m = TemporalStaticLockRefinerV5(**ck["cfg"]).to(dev).eval(); ref_m.load_state_dict(ck["state_dict"])
     topiq, cvvdp = TOPIQPIPALJudge(device=dev), ColorVideoVDPJudge(device=dev)
-    uvg_p, mcl_p = ensure_uvg(a.n_frames), ensure_mcl_jcv(a.mcl_seqs, a.n_frames)
-    uvg_r, mcl_r = [(n, read_yuv420_rgb(p, 1920, 1080, a.n_frames)) for n, p in uvg_p], [(n, read_yuv420_rgb(p, 1920, 1080, a.n_frames)) for n, p in mcl_p]
-    stock_m, v53_m = OmniVideoDCVCUF("htl").to(dev).eval(), OmniVideoDCVCUF.load_checkpoint(v53_p, device=dev); stock_m.load_pretrained_microsoft(base_p)
-    res: dict[str, Any] = {"benchmark": "bet_b_video_uvg_mcl_ablation", "device": torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu", "n_frames": a.n_frames, "datasets": {}}
-    for dn, yp, rp in [("uvg_7x1080p", uvg_p, uvg_r), ("mcl_jcv_1080p", mcl_p, mcl_r)]:
-        if not rp: continue
-        curves: dict[str, list[dict[str, Any]]] = {}
-        for cn, m, rm in [("stock_dcvc_uf_htl", stock_m, None), ("omni_video_v53", v53_m, None)] + ([("omni_video_v53_refiner", v53_m, ref_m)] if ref_m is not None else []):
-            curves[cn] = []
-            for qp in (24, 36, 48, 60):
-                rows, c0s, crs = [], [], []
-                for _, fr in rp: dec, tb, cs = eval_dcvc_seq(m, kf_c, fr, qp, dev, rm); rows.append(score_vid(fr, dec, tb, topiq, cvvdp)); c0s.append(cs["ch0_bpp"]); crs.append(cs["ch_rest_mean_bpp"])
-                pt = {"qp": qp, **{k: round(float(np.mean([r[k] for r in rows])), 4) for k in rows[0]}, "ch0_bpp": round(float(np.mean(c0s)), 5), "ch_rest_mean_bpp": round(float(np.mean(crs)), 5)}
-                curves[cn].append(pt); print(f"  [{dn} {cn:22s} qp={qp}] bpp={pt['bpp']:.4f} PSNR={pt['psnr_db']:.2f} TOPIQ={pt['topiq_fr_pipal']:.4f} JOD30={pt['cvvdp_video_jod_30fps']:.3f} Paused={pt['cvvdp_paused_jod_mean']:.3f}", flush=True)
-        for cn, crfs in [("svt_av1", (60, 52, 44, 36)), ("x265", (38, 33, 28, 23))]:
-            curves[cn] = []
-            for crf in crfs:
-                rows = [score_vid(fr, *eval_ffmpeg_seq(y, "svtav1" if cn == "svt_av1" else "x265", crf, a.n_frames), topiq, cvvdp) for (_, y), (_, fr) in zip(yp, rp)]
-                pt = {"crf": crf, **{k: round(float(np.mean([r[k] for r in rows])), 4) for k in rows[0]}}
-                curves[cn].append(pt); print(f"  [{dn} {cn:22s} crf={crf}] bpp={pt['bpp']:.4f} PSNR={pt['psnr_db']:.2f} TOPIQ={pt['topiq_fr_pipal']:.4f} JOD30={pt['cvvdp_video_jod_30fps']:.3f} Paused={pt['cvvdp_paused_jod_mean']:.3f}", flush=True)
-        bdr = {f"{tn}_vs_{rn}": {mk: bd_rate_pchip([x["bpp"] for x in curves[rn]], [x[mk] for x in curves[rn]], [x["bpp"] for x in curves[tn]], [x[mk] for x in curves[tn]], lower_is_better=lib) for mk, lib in (("psnr_db", False), ("ssim", False), ("lpips", True), ("topiq_fr_pipal", False), ("cvvdp_video_jod_30fps", False), ("cvvdp_paused_jod_mean", False))}
-               for tn in [k for k in ("omni_video_v53", "omni_video_v53_refiner") if k in curves] for rn in ("stock_dcvc_uf_htl", "svt_av1", "x265")}
-        res["datasets"][dn] = {"sequences": [n for n, _ in rp], "curves": curves, "bd_rate_pct": bdr}
-    OUT_PATH.parent.mkdir(parents=True, exist_ok=True); OUT_PATH.write_text(json.dumps(res, separators=(",", ":")))
-    del stock_m, v53_m; gc.collect(); torch.cuda.empty_cache()
+    uvg_p = ensure_uvg(a.n_frames)
+    if a.ablation_only and OUT_PATH.exists():
+        res = json.loads(OUT_PATH.read_text(encoding="utf-8"))
+    else:
+        mcl_p = ensure_mcl_jcv(a.mcl_seqs, a.n_frames)
+        stock_m, v53_m = OmniVideoDCVCUF("htl").to(dev).eval(), OmniVideoDCVCUF.load_checkpoint(v53_p, device=dev); stock_m.load_pretrained_microsoft(base_p)
+        res = {"benchmark": "bet_b_video_uvg_mcl_ablation", "device": torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu", "n_frames": a.n_frames, "datasets": {}}
+        for dn, yp in [("uvg_7x1080p", uvg_p), ("mcl_jcv_1080p", mcl_p)]:
+            if not yp: continue
+            curves: dict[str, list[dict[str, Any]]] = {}
+            for cn, m, rm in [("stock_dcvc_uf_htl", stock_m, None), ("omni_video_v53", v53_m, None)] + ([("omni_video_v53_refiner", v53_m, ref_m)] if ref_m is not None else []):
+                curves[cn] = []
+                for qp in (24, 36, 48, 60):
+                    rows, c0s, crs = [], [], []
+                    for _, p in yp:
+                        fr = read_yuv420_rgb(p, 1920, 1080, a.n_frames); dec, tb, cs = eval_dcvc_seq(m, kf_c, fr, qp, dev, rm); rows.append(score_vid(fr, dec, tb, topiq, cvvdp)); c0s.append(cs["ch0_bpp"]); crs.append(cs["ch_rest_mean_bpp"]); del fr, dec
+                    pt = {"qp": qp, **{k: round(float(np.mean([r[k] for r in rows])), 4) for k in rows[0]}, "ch0_bpp": round(float(np.mean(c0s)), 5), "ch_rest_mean_bpp": round(float(np.mean(crs)), 5)}
+                    curves[cn].append(pt); print(f"  [{dn} {cn:22s} qp={qp}] bpp={pt['bpp']:.4f} PSNR={pt['psnr_db']:.2f} TOPIQ={pt['topiq_fr_pipal']:.4f} JOD30={pt['cvvdp_video_jod_30fps']:.3f} Paused={pt['cvvdp_paused_jod_mean']:.3f}", flush=True)
+            for cn, crfs in [("svt_av1", (60, 52, 44, 36)), ("x265", (38, 33, 28, 23))]:
+                curves[cn] = []
+                for crf in crfs:
+                    rows = []
+                    for _, y in yp:
+                        fr = read_yuv420_rgb(y, 1920, 1080, a.n_frames); dec, tb = eval_ffmpeg_seq(y, "svtav1" if cn == "svt_av1" else "x265", crf, a.n_frames); rows.append(score_vid(fr, dec, tb, topiq, cvvdp)); del fr, dec
+                    pt = {"crf": crf, **{k: round(float(np.mean([r[k] for r in rows])), 4) for k in rows[0]}}
+                    curves[cn].append(pt); print(f"  [{dn} {cn:22s} crf={crf}] bpp={pt['bpp']:.4f} PSNR={pt['psnr_db']:.2f} TOPIQ={pt['topiq_fr_pipal']:.4f} JOD30={pt['cvvdp_video_jod_30fps']:.3f} Paused={pt['cvvdp_paused_jod_mean']:.3f}", flush=True)
+            bdr = {f"{tn}_vs_{rn}": {mk: bd_rate_pchip([x["bpp"] for x in curves[rn]], [x[mk] for x in curves[rn]], [x["bpp"] for x in curves[tn]], [x[mk] for x in curves[tn]], lower_is_better=lib) for mk, lib in (("psnr_db", False), ("ssim", False), ("lpips", True), ("topiq_fr_pipal", False), ("cvvdp_video_jod_30fps", False), ("cvvdp_paused_jod_mean", False))}
+                   for tn in [k for k in ("omni_video_v53", "omni_video_v53_refiner") if k in curves] for rn in ("stock_dcvc_uf_htl", "svt_av1", "x265")}
+            res["datasets"][dn] = {"sequences": [n for n, _ in yp], "curves": curves, "bd_rate_pct": bdr}
+        OUT_PATH.parent.mkdir(parents=True, exist_ok=True); OUT_PATH.write_text(json.dumps(res, separators=(",", ":")))
+        del stock_m, v53_m; gc.collect(); torch.cuda.empty_cache()
     if not BudgetGuard(max_hours=2.5, name="bet_b").should_stop()[0]:
-        res["gradient_norm_probe"], res["unrolling_ablation"] = run_unrolling_ablation(base_p, uvg_r, kf_c, topiq, cvvdp, res["datasets"]["uvg_7x1080p"]["curves"]["stock_dcvc_uf_htl"], dev, a.ablation_steps)
+        res["gradient_norm_probe"], res["unrolling_ablation"] = run_unrolling_ablation(base_p, uvg_p, a.n_frames, kf_c, topiq, cvvdp, res["datasets"]["uvg_7x1080p"]["curves"]["stock_dcvc_uf_htl"], dev, a.ablation_steps)
     OUT_PATH.parent.mkdir(parents=True, exist_ok=True); OUT_PATH.write_text(json.dumps(res, separators=(",", ":"))); print(f">>> SAVED {OUT_PATH}", flush=True)
 
 
