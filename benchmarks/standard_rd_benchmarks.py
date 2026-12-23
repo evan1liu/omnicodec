@@ -18,21 +18,64 @@ OUT_DIR = REPO_ROOT / "benchmarks" / "results_standard_2026"
 CACHE_ROOT = Path.home() / ".cache" / "omnicodec" / "standard_benchmarks"
 
 
-def bd_rate_pchip(r_ref: list[float], q_ref: list[float], r_test: list[float], q_test: list[float], *, lower_is_better: bool = False) -> float | None:
-    if len(r_ref) < 3 or len(r_test) < 3: return None
+def bd_rate_pchip_checked(
+    r_ref: list[float],
+    q_ref: list[float],
+    r_test: list[float],
+    q_test: list[float],
+    *,
+    lower_is_better: bool = False,
+    min_overlap_frac: float = 0.10,
+) -> tuple[float | None, float, float]:
+    """Pareto-pruned PCHIP BD-Rate with explicit overlap span & reference-span fraction guard."""
+    if len(r_ref) < 3 or len(r_test) < 3:
+        return None, 0.0, 0.0
     s = -1.0 if lower_is_better else 1.0
-    def _prep(rs: list[float], qs: list[float]) -> tuple[np.ndarray, np.ndarray]:
-        oq, olr = [], []
-        for qv, rv in sorted((s * float(q), float(r)) for r, q in zip(rs, qs) if r > 0 and math.isfinite(q)):
-            if oq and qv <= oq[-1] + 1e-7: olr[-1] = min(olr[-1], math.log(rv))
-            else: oq.append(qv); olr.append(math.log(rv))
+
+    def _pareto(rs: list[float], qs: list[float]) -> tuple[np.ndarray, np.ndarray]:
+        pts = sorted(
+            (float(r), -s * float(q))
+            for r, q in zip(rs, qs)
+            if r > 0 and math.isfinite(r) and math.isfinite(q)
+        )
+        oq: list[float] = []
+        olr: list[float] = []
+        for rv, neg_qv in pts:
+            qv = -neg_qv
+            if not oq or qv > oq[-1] + 1e-7:
+                oq.append(qv)
+                olr.append(math.log(rv))
         return np.asarray(oq, float), np.asarray(olr, float)
-    q1, lr1 = _prep(r_ref, q_ref); q2, lr2 = _prep(r_test, q_test)
-    if len(q1) < 3 or len(q2) < 3: return None
+
+    q1, lr1 = _pareto(r_ref, q_ref)
+    q2, lr2 = _pareto(r_test, q_test)
+    if len(q1) < 2 or len(q2) < 2:
+        return None, 0.0, 0.0
+    ref_span = float(q1[-1] - q1[0])
     lo, hi = max(float(q1[0]), float(q2[0])), min(float(q1[-1]), float(q2[-1]))
-    if hi <= lo + 1e-6: return None
-    d = (float(PchipInterpolator(q2, lr2).integrate(lo, hi)) - float(PchipInterpolator(q1, lr1).integrate(lo, hi))) / (hi - lo)
-    return round(float((math.exp(d) - 1.0) * 100.0), 3)
+    ov_span = max(0.0, hi - lo)
+    ov_frac = (ov_span / ref_span) if ref_span > 1e-12 else 0.0
+    if len(q1) < 3 or len(q2) < 3 or ov_span <= 1e-6 or ov_frac < float(min_overlap_frac):
+        return None, round(ov_span, 6), round(ov_frac, 4)
+    d = (
+        float(PchipInterpolator(q2, lr2).integrate(lo, hi))
+        - float(PchipInterpolator(q1, lr1).integrate(lo, hi))
+    ) / (hi - lo)
+    return round(float((math.exp(d) - 1.0) * 100.0), 3), round(ov_span, 6), round(ov_frac, 4)
+
+
+def bd_rate_pchip(
+    r_ref: list[float],
+    q_ref: list[float],
+    r_test: list[float],
+    q_test: list[float],
+    *,
+    lower_is_better: bool = False,
+    min_overlap_frac: float = 0.0,
+) -> float | None:
+    return bd_rate_pchip_checked(
+        r_ref, q_ref, r_test, q_test, lower_is_better=lower_is_better, min_overlap_frac=min_overlap_frac
+    )[0]
 
 
 def to_stereo_48k(wav: np.ndarray, sr: int, max_sec: float = 8.0) -> np.ndarray:

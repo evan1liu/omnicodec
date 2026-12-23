@@ -1,0 +1,37 @@
+[package]
+name = "omni-player"
+version = "0.1.0"
+description = "OmniPlayer — Lightweight native offline .omni media player for macOS and Windows"
+authors = ["OmniCodec"]
+edition = "2024"
+rust-version = "1.91"
+
+[lib]
+name = "omni_player_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "~2.7.6", features = [] }
+
+[dependencies]
+tauri = { version = "~2.12.7", features = [] }
+tauri-plugin-dialog = "~2.8.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["fs", "io-util"] }
+futures-util = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
+
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+tauri-plugin-single-instance = "2"
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+opt-level = "s"
+panic = "abort"
+strip = "symbols"
+
+[profile.release.build-override]
+opt-level = 0
+strip = "none"

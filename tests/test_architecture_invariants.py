@@ -2,10 +2,10 @@
 
 Verifies permanently that:
   1. Zero non-generalizable short-fix detectors/routers exist in `omnicodec/`.
-  2. Zero legacy model files or references (MS-ILLM, SigLIP-2, Descript DAC, Kyutai Mimi, video_n1) exist.
-  3. Training code contains zero cherry-picked language or synthetic edge-case patches (Rule R188).
-  4. All 2026 Dual-System neural modules (`OmniImageV4Codec`, `OmniAudioPredictorV4`, `OmniVideoDCVCUF HT-L`)
-     propagate finite gradients, decode with ZERO VLM loaded, and pass Universal Zero-Drift Rust rANS!
+  2. Zero legacy V4 neural files or silent classical AV1 / V4 fallbacks remain (`R168`).
+  3. Training code contains zero cherry-picked language or synthetic edge-case patches (`R188`).
+  4. Active 2026 frontier modules (`OmniImage-V5.5`, `OmniAudio-V7`, `OmniVideo-V5.4`) satisfy
+     zero-drift Rust rANS and default `refiner=None` invariants.
 """
 
 from __future__ import annotations
@@ -13,6 +13,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import numpy as np
+import pytest
 import torch
 from PIL import Image
 
@@ -28,11 +29,12 @@ def test_zero_short_fix_guards_in_codec_source() -> None:
         "detect_geometric_vector_image",
         "detect_tonal_or_transient_guard",
         "_detect_video_chaos_or_illusion",
+        "_encode_av1_stream",
     ]
     for py_path in (REPO / "omnicodec").rglob("*.py"):
         src = py_path.read_text(encoding="utf-8", errors="ignore")
         for sym in forbidden:
-            assert sym not in src, f"Forbidden short-fix symbol '{sym}' found in {py_path}"
+            assert sym not in src, f"Forbidden symbol '{sym}' found in {py_path}"
 
 
 def test_open_world_training_has_no_cherry_picked_patches() -> None:
@@ -44,43 +46,26 @@ def test_open_world_training_has_no_cherry_picked_patches() -> None:
     assert "edge_hard_crops" not in combined
 
 
-def test_omni_image_v4_zero_vlm_decode_and_quality_knob(tmp_path: Path) -> None:
-    """Verify OmniImage-V4 (Microsoft 2026 DCVC-UF-Intra + Qwen4) compresses non-64-multiple shapes,
-    saves atomically, adjusts bitrate cleanly via the post-training quality dial, and decodes bit-exact
-    with ZERO VLM loaded on the decoder (`system2 is None`)."""
-    from omnicodec.neural.image_dcvc_uf import MAGIC_V4, OmniImageV4Codec
+def test_zero_legacy_v4_files_and_no_silent_fallbacks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify legacy V4 neural files are deleted and missing weights raise explicit errors (no silent fallbacks)."""
+    for dead in ("image_dcvc_uf.py", "vision_qwen4.py", "entropy.py"):
+        assert not (REPO / "omnicodec" / "neural" / dead).exists(), f"Dead legacy file {dead} must stay removed"
 
-    torch.manual_seed(42)
-    enc = OmniImageV4Codec(load_encoder_vlm=False).eval()
-    ckpt = tmp_path / "test_v4.pt"
-    enc.save_checkpoint(ckpt, extra_meta={"test": True})
-    assert ckpt.exists() and not ckpt.with_suffix(".pt.tmp").exists()
+    import omnicodec.codecs.image_photo as ip_mod
+    import omnicodec.codecs.video as vid_mod
 
-    dec = OmniImageV4Codec.from_checkpoint(ckpt, device="cpu", load_encoder_vlm=False)
-    assert dec.system2 is None, "Decoder MUST NEVER load System 2 Qwen4 Vision!"
+    monkeypatch.setattr(ip_mod, "_load_v5_image_codec", lambda: (None, ""))
+    with pytest.raises(RuntimeError, match="omni_image_v5_pulse"):
+        ip_mod.encode_photo_image(Image.new("RGB", (64, 64), (10, 20, 30)))
 
-    rng = np.random.default_rng(42)
-    img = Image.fromarray(rng.integers(0, 255, size=(113, 67, 3), dtype=np.uint8), mode="RGB")
-    bs, meta = enc.compress_pil(img, quality=32)
-    assert bs[:4] == MAGIC_V4
-    assert meta["codec"] == "omni_image_v4_dcvc_uf_intra"
+    monkeypatch.setattr(vid_mod, "_get_video_dcvc_uf_model", lambda target_sha8=None: (None, ""))
+    fake_mp4 = tmp_path / "dummy.mp4"
+    fake_mp4.write_bytes(b"")
+    with pytest.raises(RuntimeError, match="omni_video_dcvc_uf"):
+        vid_mod.encode_video_file(fake_mp4)
 
-    rec1 = enc.decompress_pil(bs)
-    rec2 = dec.decompress_pil(bs)
-    rec3 = OmniImageV4Codec.from_checkpoint(ckpt, device="cpu", load_encoder_vlm=False).decompress_pil(bs)
-    assert rec1.size == (67, 113) and rec2.size == (67, 113)
-    # Zero rANS entropy drift across FP32 -> FP16 checkpoint roundtrip (only tiny <=3/255 conv weight rounding)
-    assert np.max(np.abs(np.asarray(rec1, dtype=np.int16) - np.asarray(rec2, dtype=np.int16))) <= 3
-    assert np.array_equal(np.asarray(rec2), np.asarray(rec3))
-
-    # Verify live gradients on Sparse8xDetailResidual + SpatialImportanceController + DMCI
-    enc.train()
-    x = torch.rand(1, 3, 128, 128)
-    out = enc.forward_train(x, qp=torch.tensor([36]), enable_res8=True)
-    loss = out["bpp_total"].mean() + (out["x_hat"] - x).abs().mean() * 10.0
-    loss.backward()
-    assert enc.res8.enc_latent.weight.grad is not None and enc.res8.enc_latent.weight.grad.norm().item() > 0.0
-    assert enc.controller.head[-1].weight.grad is not None
+    monkeypatch.delenv("OMNI_VIDEO_REFINER", raising=False)
+    assert vid_mod._get_video_v5_refiner() is None, "Video refiner MUST be disabled by default to match benchmarked V5.4"
 
 
 def test_omni_audio_v7_prior_and_48k_stereo_spec() -> None:

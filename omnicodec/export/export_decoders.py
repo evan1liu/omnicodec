@@ -1,9 +1,9 @@
 """Production Cross-Device Decoder Exporter for OmniCodec (.omni) — 2026 Production Stack.
 
 Exports pure decoder-side System-1 networks (ZERO encoder weights, ZERO VLM weights):
-  - Image (`OmniImage-V5.4`, Microsoft Research Asia `PULSE-L`, MIT license): `EMStep1`, `EMStep2`, `Decoder` + `OMPE` v1 sidecar
+  - Image (`OmniImage-V5.5`, Microsoft Research Asia `PULSE-L`, MIT license): `EMStep1`, `EMStep2`, `Decoder` + `OMPE` v1 sidecar
   - Audio (`OmniAudio-V7`, Descript `DAC-44k`, MIT license + `BiHierAudioPriorV7` + `OmniStereoFlowV7`)
-  - Video (`OmniVideo-V5.3`, CVPR 2026 `DCVC-UF HT-L` + `TemporalStaticLockRefinerV5` + `OMVT` v1 sidecar)
+  - Video (`OmniVideo-V5.4`, CVPR 2026 `DCVC-UF HT-L` + optional `TemporalStaticLockRefinerV5` + `OMVT` v1 sidecar)
 to ONNX (FP32, FP16, INT8 dynamic, WebGPU inline) and Apple CoreML `.mlpackage`.
 """
 
@@ -659,7 +659,7 @@ def _build_jobs(modalities: tuple[str, ...], lightweight: bool, out_root: Path) 
             pulse_ckpt, m_ch, z_ch = None, 32, 16
         else:
             bundle = _find_pulse_bundle()
-            if bundle is None: raise FileNotFoundError("Missing models/omni_image_v5_pulse bundle for OmniImage-V5.4 export.")
+            if bundle is None: raise FileNotFoundError("Missing models/omni_image_v5_pulse bundle for OmniImage-V5.5 export.")
             from codec.checkpoint import load_model
             pulse = load_model(bundle, device="cpu", entropy=True).eval()
             pulse_ckpt, m_ch, z_ch = bundle / "model.pt", int(pulse.M), int(pulse.z_ch)
@@ -673,21 +673,21 @@ def _build_jobs(modalities: tuple[str, ...], lightweight: bool, out_root: Path) 
                 dict(name="image_pulse_em_step1", modality="image", model=OmniImageV5PulseEMStep1Wrapper(pulse.entropy_model),
                      inputs=(z_ex, qp_ex), input_names=["z_hat", "qp"], output_names=["common", "q_dec", "means_0"],
                      dynamic_axes={"z_hat": {0: "batch", 2: "hz", 3: "wz"}, "common": {0: "batch", 2: "hy", 3: "wy"}, "q_dec": {0: "batch", 2: "hy", 3: "wy"}, "means_0": {0: "batch", 2: "hy", 3: "wy"}},
-                     peak_value=10.0, checkpoint_path=pulse_ckpt, extra_meta={"architecture": "OmniImage-V5.4-PULSE-L-EMStep1", "M": m_ch, "z_ch": z_ch}),
+                     peak_value=10.0, checkpoint_path=pulse_ckpt, extra_meta={"architecture": "OmniImage-V5.5-PULSE-L-EMStep1", "M": m_ch, "z_ch": z_ch}),
                 dict(name="image_pulse_em_step2", modality="image", model=OmniImageV5PulseEMStep2Wrapper(pulse.entropy_model),
                      inputs=(y_ex, common_ex, qp_ex), input_names=["y_hat_0", "common", "qp"], output_names=["means_1"],
                      dynamic_axes={"y_hat_0": {0: "batch", 2: "hy", 3: "wy"}, "common": {0: "batch", 2: "hy", 3: "wy"}, "means_1": {0: "batch", 2: "hy", 3: "wy"}},
-                     peak_value=10.0, checkpoint_path=pulse_ckpt, extra_meta={"architecture": "OmniImage-V5.4-PULSE-L-EMStep2", "M": m_ch}),
+                     peak_value=10.0, checkpoint_path=pulse_ckpt, extra_meta={"architecture": "OmniImage-V5.5-PULSE-L-EMStep2", "M": m_ch}),
                 dict(name="image_pulse_decoder", modality="image", model=OmniImageV5PulseDecoderWrapper(pulse.decoder),
                      inputs=(y_ex, qp_ex), input_names=["y_hat", "qp"], output_names=["rgb01"],
                      dynamic_axes={"y_hat": {0: "batch", 2: "hy", 3: "wy"}, "rgb01": {0: "batch", 2: "h", 3: "w"}},
-                     peak_value=1.0, checkpoint_path=pulse_ckpt, extra_meta={"architecture": "OmniImage-V5.4-PULSE-L-Decoder", "M": m_ch, "stride": 16}),
+                     peak_value=1.0, checkpoint_path=pulse_ckpt, extra_meta={"architecture": "OmniImage-V5.5-PULSE-L-Decoder", "M": m_ch, "stride": 16}),
             ])
         if "image_encoder" in modalities:
             jobs.append(dict(name="image_pulse_encoder", modality="image", model=OmniImageV5PulseEncoderWrapper(pulse),
                              inputs=(torch.rand(1, 3, 256, 256), qp_ex), input_names=["rgb01", "qp"], output_names=["y", "z_hat"],
                              dynamic_axes={"rgb01": {0: "batch", 2: "h", 3: "w"}, "y": {0: "batch", 2: "hy", 3: "wy"}, "z_hat": {0: "batch", 2: "hz", 3: "wz"}},
-                             peak_value=20.0, checkpoint_path=pulse_ckpt, allow_mlpackage=False, extra_meta={"architecture": "OmniImage-V5.4-PULSE-L-Encoder", "M": m_ch, "z_ch": z_ch, "pad_mult": 64}))
+                             peak_value=20.0, checkpoint_path=pulse_ckpt, allow_mlpackage=False, extra_meta={"architecture": "OmniImage-V5.5-PULSE-L-Encoder", "M": m_ch, "z_ch": z_ch, "pad_mult": 64}))
     if "audio" in modalities:
         prior_ckpt, flow_ckpt = (None, None) if lightweight else find_audio_v7_checkpoints()
         if lightweight: prior, ctx_t = BiHierAudioPriorV7(d_model=32, n_layers=1, n_heads=2).eval(), 16
@@ -750,20 +750,20 @@ def _build_jobs(modalities: tuple[str, ...], lightweight: bool, out_root: Path) 
             jobs.extend([
                 dict(name="video_dcvc_uf_mem_init", modality="video", model=OmniVideoDCVCUFMemInitWrapper(vid), inputs=(rf_ex,),
                      input_names=["ref_feature"], output_names=["memory"], dynamic_axes={"ref_feature": {0: "batch", 2: "h8", 3: "w8"}, "memory": {0: "batch", 2: "h8", 3: "w8"}},
-                     peak_value=10.0, checkpoint_path=ckpt, extra_meta={"architecture": f"OmniVideo-V5.3-DCVCUF-{vid_struct}-MemInit"}),
+                     peak_value=10.0, checkpoint_path=ckpt, extra_meta={"architecture": f"OmniVideo-V5.4-DCVCUF-{vid_struct}-MemInit"}),
                 dict(name="video_dcvc_uf_mem_step", modality="video", model=OmniVideoDCVCUFMemStepWrapper(vid), inputs=(mem_ex, feat_ex),
                      input_names=["memory", "ref_feature"], output_names=["next_memory"], dynamic_axes={"memory": {0: "batch", 2: "h8", 3: "w8"}, "ref_feature": {0: "batch", 2: "h8", 3: "w8"}, "next_memory": {0: "batch", 2: "h8", 3: "w8"}},
-                     peak_value=10.0, checkpoint_path=ckpt, extra_meta={"architecture": f"OmniVideo-V5.3-DCVCUF-{vid_struct}-MemStep"}),
+                     peak_value=10.0, checkpoint_path=ckpt, extra_meta={"architecture": f"OmniVideo-V5.4-DCVCUF-{vid_struct}-MemStep"}),
                 dict(name="video_dcvc_uf_prior", modality="video", model=OmniVideoDCVCUFPriorWrapper(vid), inputs=(z_ex, r_ex, mem_ex, qp_ex),
                      input_names=["z_hat", "r_tot", "memory", "qp"], output_names=["y_hat", "ctx"],
                      dynamic_axes={"z_hat": {0: "batch", 2: "h64", 3: "w64"}, "r_tot": {0: "batch", 2: "h16", 3: "w16"}, "memory": {0: "batch", 2: "h8", 3: "w8"}, "y_hat": {0: "batch", 2: "h16", 3: "w16"}, "ctx": {0: "batch", 2: "h8", 3: "w8"}},
-                     peak_value=10.0, checkpoint_path=ckpt, extra_meta={"architecture": f"OmniVideo-V5.3-DCVCUF-{vid_struct}-ZeroDriftPrior"}, allow_mlpackage=False),
+                     peak_value=10.0, checkpoint_path=ckpt, extra_meta={"architecture": f"OmniVideo-V5.4-DCVCUF-{vid_struct}-ZeroDriftPrior"}, allow_mlpackage=False),
             ])
         jobs.append(dict(
             name="video_dcvc_uf_decoder", modality="video", model=OmniVideoDCVCUFDecoderWrapper(vid),
             inputs=(y_hat_ex, ctx_ex, qp_ex), input_names=["y_hat", "ctx", "qp"], output_names=["frames_rgb", "next_feature", "reset_feature"],
             dynamic_axes={"y_hat": {0: "batch", 2: "h16", 3: "w16"}, "ctx": {0: "batch", 2: "h8", 3: "w8"}, "frames_rgb": {0: "batch", 3: "h", 4: "w"}, "next_feature": {0: "batch", 2: "h8", 3: "w8"}, "reset_feature": {0: "batch", 2: "h8", 3: "w8"}},
-            peak_value=1.0, checkpoint_path=ckpt, extra_meta={"architecture": f"OmniVideo-V5.3-DCVCUF-{vid_struct}-Decoder", "model_structure": vid_struct.lower(), "params_m": vid_params_m, "frame_delay": HT_FRAME_DELAY},
+            peak_value=1.0, checkpoint_path=ckpt, extra_meta={"architecture": f"OmniVideo-V5.4-DCVCUF-{vid_struct}-Decoder", "model_structure": vid_struct.lower(), "params_m": vid_params_m, "frame_delay": HT_FRAME_DELAY},
         ))
         v5_ref_p = None if lightweight else next((r / fn for fn in ("omni_video_v5_refiner.pt", "omni_video_v5_refiner_s2.pt") for r in (Path("models"), Path(__file__).resolve().parents[2] / "models") if (r / fn).exists()), None)
         if lightweight or v5_ref_p is not None:
@@ -777,7 +777,7 @@ def _build_jobs(modalities: tuple[str, ...], lightweight: bool, out_root: Path) 
                 inputs=(torch.rand(1, 3, 64, 64), torch.rand(1, 3, 64, 64), torch.rand(1, 3, 64, 64), torch.tensor([0.5], dtype=torch.float32)),
                 input_names=["x_dec_t", "x_dec_prev", "x_prev_enh", "qp_norm"], output_names=["x_enh_t"],
                 dynamic_axes={"x_dec_t": {0: "batch", 2: "h", 3: "w"}, "x_dec_prev": {0: "batch", 2: "h", 3: "w"}, "x_prev_enh": {0: "batch", 2: "h", 3: "w"}, "qp_norm": {0: "batch"}, "x_enh_t": {0: "batch", 2: "h", 3: "w"}},
-                peak_value=1.0, checkpoint_path=v5_ref_p, extra_meta={"architecture": "OmniVideo-V5.3-TemporalStaticLockRefiner"},
+                peak_value=1.0, checkpoint_path=v5_ref_p, extra_meta={"architecture": "OmniVideo-V5.4-TemporalStaticLockRefiner"},
             ))
     return jobs, sidecars
 
@@ -804,9 +804,9 @@ def export_all_decoders(
         "frozen_release_tag": cfg.frozen_tag, "generated_at_utc": datetime.now(timezone.utc).isoformat(),
         "lightweight_test_export": bool(lightweight), "zero_vlm_decode_verified": True,
         "production_stack": {
-            "image": "OmniImage-V5.4 (Microsoft Research Asia PULSE-L, MIT license, OI5P)",
+            "image": "OmniImage-V5.5 (Microsoft Research Asia PULSE-L, MIT license, OI5P)",
             "audio": "OmniAudio-V7 (Descript DAC-44k, MIT license + BiHierAudioPriorV7 + 0-6kHz Stereo Flow, OAV7)",
-            "video": "OmniVideo-V5.3 (CVPR 2026 DCVC-UF HT-L + TemporalStaticLockRefinerV5)",
+            "video": "OmniVideo-V5.4 (CVPR 2026 DCVC-UF HT-L, optional TemporalStaticLockRefinerV5)",
         },
         "runtimes": {
             "macos_ios": "CoreML (.mlpackage ANE/Metal) + ONNX Runtime CoreML EP",

@@ -2,9 +2,9 @@
 
 ZERO hand-coded content classifiers or subcategory splitters!
 Dispatches strictly by physical media modality (Image / Audio / Video):
-  - All Images -> ONE Generalized Dual-System Neural Image Codec (`OmniImage-V4`: Microsoft 2026 DCVC-UF-Intra + Dec-2026 Qwen4 Vision)
-  - All Audio  -> ONE Generalized 48 kHz Stereo Neural Audio Codec (`OmniAudio-V4`: April 2026 OpenMOSS MOSS-Audio-Tokenizer-v2 + Pretrained Causal Predictor)
-  - All Video  -> ONE Generalized Neural Video Codec (`OmniVideo-V4`: Microsoft 2026 DCVC-UF HT-L + Equal Paused-Frame Fix + Dec-2026 Qwen4 3D Vision)
+  - All Images -> ONE Generalized Neural Image Codec (`OmniImage-V5.5`: Microsoft PULSE-L + 64-Bank MetaPrior rANS)
+  - All Audio  -> ONE Generalized 48 kHz Stereo Neural Audio Codec (`OmniAudio-V7`: Descript DAC-44k + BiHierAudioPriorV7 + Stereo Flow)
+  - All Video  -> ONE Generalized Neural Video Codec (`OmniVideo-V5.4`: Microsoft CVPR 2026 DCVC-UF HT-L + OmniImage-V5.5 keyframes + OmniAudio-V7)
 """
 
 from __future__ import annotations
@@ -56,7 +56,7 @@ def route_image(
     return RouteDecision(
         route=OmniRoute.IMAGE_PHOTO,
         confidence=1.0,
-        reason="Unified Dual-System Neural Image Codec",
+        reason="Unified Neural Image Codec (OmniImage-V5.5)",
     )
 
 
@@ -72,7 +72,7 @@ def route_audio(
     return RouteDecision(
         route=OmniRoute.AUDIO_MUSIC,
         confidence=1.0,
-        reason="Unified 48 kHz Stereo Neural Audio Codec (OmniAudio-V4)",
+        reason="Unified 48 kHz Stereo Neural Audio Codec (OmniAudio-V7)",
     )
 
 
@@ -103,5 +103,5 @@ def route_video(
     return RouteDecision(
         route=OmniRoute.VIDEO_GENERAL,
         confidence=1.0,
-        reason="Unified Dual-System Neural Video Codec (OmniVideo-V4 HT-L)",
+        reason="Unified Neural Video Codec (OmniVideo-V5.4 HT-L)",
     )

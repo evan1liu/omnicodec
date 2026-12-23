@@ -2,9 +2,9 @@
 """Standalone Zero-PyTorch `.omni` CLI Decoder (ONNX Runtime + CoreML EP + NumPy).
 
 Decodes real 2026 production `.omni` files with ZERO `torch` dependency:
-  - Images (`OI5P` OmniImage-V5.4 PULSE-L) -> PNG (preserving ICC Profile)
+  - Images (`OI5P` OmniImage-V5.5 PULSE-L) -> PNG (preserving ICC Profile)
   - Audio  (`OAV7` OmniAudio-V7 DAC-44k + BiHierPrior + 0-6kHz Stereo Flow) -> 48 kHz Stereo WAV
-  - Video  (`omni_video_dcvc_uf` OmniVideo-V5.3 DCVC-UF HT-L + StaticLockRefiner) -> PNG frames / MP4
+  - Video  (`omni_video_dcvc_uf` OmniVideo-V5.4 DCVC-UF HT-L, opt-in StaticLockRefiner) -> PNG frames / MP4
 """
 
 from __future__ import annotations
@@ -143,7 +143,7 @@ def write_wav_stereo_16bit(path: Path, wav_2xN: np.ndarray, sr: int) -> None:
         wf.setnchannels(2); wf.setsampwidth(2); wf.setframerate(sr); wf.writeframes(pcm.tobytes())
 
 
-def decode_video_standalone(parsed: dict[str, Any], rt: StandaloneORT, out_path: Path | None, frames_dir: Path | None, use_refiner: bool = True) -> dict[str, Any]:
+def decode_video_standalone(parsed: dict[str, Any], rt: StandaloneORT, out_path: Path | None, frames_dir: Path | None, use_refiner: bool = False) -> dict[str, Any]:
     rec = msgpack.unpackb(parsed["chunks"][6], raw=False)
     ew, eh = int(rec["ew"]), int(rec["eh"])
     fps = float(parsed["header"].get("fps") or 30.0)
@@ -215,7 +215,7 @@ def main(argv: list[str] | None = None) -> int:
     p_dec.add_argument("--models-dir", type=Path, default=_THIS_DIR.parents[1] / "models" / "exported_decoders")
     p_dec.add_argument("--precision", choices=("fp32", "fp16", "int8"), default="fp32")
     p_dec.add_argument("--provider", choices=("auto", "coreml", "cpu"), default="auto")
-    p_dec.add_argument("--frames-dir", type=Path, default=None); p_dec.add_argument("--no-refiner", action="store_true")
+    p_dec.add_argument("--frames-dir", type=Path, default=None); p_dec.add_argument("--use-refiner", action="store_true"); p_dec.add_argument("--no-refiner", action="store_true")
     args = ap.parse_args(argv)
     parsed = parse_omni_bytes(args.input.read_bytes())
     if args.cmd == "inspect":
@@ -237,7 +237,7 @@ def main(argv: list[str] | None = None) -> int:
         args.output.parent.mkdir(parents=True, exist_ok=True); write_wav_stereo_16bit(args.output, wav, sr)
         info = {"sample_rate": sr, "channels": 2, "samples": int(wav.shape[1]), "duration_sec": round(wav.shape[1] / sr, 3)}
     else:
-        info = decode_video_standalone(parsed, rt, args.output, args.frames_dir, use_refiner=not args.no_refiner)
+        info = decode_video_standalone(parsed, rt, args.output, args.frames_dir, use_refiner=bool(args.use_refiner and not args.no_refiner))
     ms = (time.perf_counter() - t0) * 1000.0
     print(json.dumps({"ok": True, "media_type": media, "output": str(args.output), "precision": args.precision, "providers": rt.providers, "torch_imported": "torch" in sys.modules, "decode_ms": round(ms, 2), **info}, indent=2))
     return 0

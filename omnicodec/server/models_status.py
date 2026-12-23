@@ -81,39 +81,27 @@ def build_models_status() -> dict[str, Any]:
     img_v5_p = mdir / "omni_image_v5_pulse" / "model.pt"
     img_v5_flag_p = mdir / "omni_image_v5_pulse" / "e2e_human.flag"
     img_v5_e2e = img_v5_flag_p.exists()
-    img_v4 = _ckpt_meta(mdir / "omni_image_v4_dcvc.pt", default_mb=170.0)
     if img_v5_e2e and img_v5_p.exists():
         sz = round(img_v5_p.stat().st_size / (1024 * 1024), 1)
+        raw_flag = img_v5_flag_p.read_text(encoding="utf-8", errors="ignore")
         fmeta = {}
         try:
-            fmeta = json.loads(img_v5_flag_p.read_text(encoding="utf-8"))
+            fmeta = json.loads(raw_flag)
         except Exception:
             pass
-        is_v54 = "v54" in str(fmeta.get("ckpt", "")).lower() or str(fmeta.get("version", "")).lower() == "v5.4"
-        ver = "OmniImage-V5.4" if is_v54 else "OmniImage-V5.3"
+        fl_low = (raw_flag + " " + str(fmeta.get("ckpt", "")) + " " + str(fmeta.get("version", ""))).lower()
+        ver = "OmniImage-V5.5" if ("v5.5" in fl_low or "v55" in fl_low) else ("OmniImage-V5.4" if ("v5.4" in fl_low or "v54" in fl_low) else "OmniImage-V5.3")
         img_active = {
-            "name": f"{ver} (End-to-End Unfrozen PULSE-L)", "serving_now": f"{ver} · End-to-End Unfrozen Encoder + Entropy + Decoder (Systemic Fix + 518px DINOv2 + Human JND)" if is_v54 else f"{ver} · End-to-End Unfrozen Encoder + Entropy + Decoder (Human JND + DINOv2 Surprise)",
-            "status_badge": _badge(("V5-IMG", "V4-IMG")), "active_summary": "All 17.74M Microsoft PULSE-L params unfrozen end-to-end (refiner=None, C++ MLCodec rANS) with unscaled DinoDiscriminator, 518px DINOv2, self-supervised 128px ROI LPIPS, zoomed ColorVideoVDP, color/edge lock & 64-Bank MetaPrior.",
+            "name": f"{ver} (End-to-End Unfrozen PULSE-L)", "serving_now": f"{ver} · End-to-End Unfrozen Encoder + Entropy + Decoder (64-Bank MetaPrior, refiner=None)",
+            "status_badge": _badge(("V5-IMG",)), "active_summary": "All 17.74M Microsoft PULSE-L params unfrozen end-to-end (refiner=None, C++ MLCodec rANS) with DISTS + LPIPS + ColorVideoVDP + DeepGazeIII + 518px DINOv2 & 64-Bank MetaPrior.",
             "current_size": f"{sz} MB bundle", "final_size": "~28 MB viewer", "training_data": image_data,
-            "current_score": str(fmeta.get("score_summary") or ("0.08–0.35 bpp (beats Stock Microsoft PULSE-L on UNSEEN TOPIQ, JOD, LPIPS & 110 forensic criteria) · 15–25 ms decode" if is_v54 else "0.05–0.25 bpp (2.4–5.1 KB · -12.9% JOD, -2.0% TOPIQ vs Stock) · 15–25 ms decode")), "eventual_target": image_target,
+            "current_score": str(fmeta.get("score_summary") or "14/14 BD-Rate sweep vs Stock Microsoft PULSE-L on Kodak24 + CLIC2021 (UNSEEN TOPIQ -17.8% / -11.0%) · 15–25 ms decode"), "eventual_target": image_target,
             "updated_sec_ago": max(0, int(now - img_v5_p.stat().st_mtime)), "is_custom": True,
-        }
-    elif img_v4:
-        m = img_v4["metrics"]
-        k24, u24 = m.get("kodak24") or {}, m.get("ui_docs") or {}
-        sp = ([f"Photos {k24['rans_bpp']:.3f} bits per pixel"] if "rans_bpp" in k24 else []) + ([f"Zoom quality {k24['cvvdp_jod_zoom']:.2f}/10"] if "cvvdp_jod_zoom" in k24 else []) + ([f"Screens {u24['rans_bpp']:.3f} bits per pixel"] if "rans_bpp" in u24 else [])
-        ep_lbl = f"Pass {m['epoch']}/{_total_passes(('V4-IMG', 'R2-IMG'), 54)}" if m.get("epoch") is not None else "Pass 0 (2026 Base)"
-        img_active = {
-            "name": "2026 Image Engine", "serving_now": f"2026 Image Engine · {ep_lbl} (omni_image_v4_dcvc.pt)",
-            "status_badge": _badge(("V5-IMG", "V4-IMG")), "active_summary": "Upgrading to OmniImage-V5.4 (Microsoft PULSE-L end-to-end fine-tuned).",
-            "current_size": f"{img_v4['size_mb']} MB", "final_size": "~28 MB viewer", "training_data": image_data,
-            "current_score": " · ".join(sp) if sp else "Pass 54 active · V5 ROI-PULSE queued",
-            "eventual_target": image_target, "updated_sec_ago": img_v4["updated_sec_ago"], "is_custom": True,
         }
     else:
         img_active = {
-            "name": "OmniImage-V5 (ROI-PULSE)", "serving_now": "OmniImage-V5 · Queued on Blackwell",
-            "status_badge": _badge(("V5-IMG", "V4-IMG")), "active_summary": "Microsoft PULSE-L Perceptual end-to-end fine-tuned.",
+            "name": "OmniImage-V5.5 (PULSE-L)", "serving_now": "OmniImage-V5.5 · Weights not staged",
+            "status_badge": _badge(("V5-IMG",)), "active_summary": "Microsoft PULSE-L Perceptual end-to-end fine-tuned.",
             "current_size": "Pending", "final_size": "~28 MB viewer", "training_data": image_data,
             "current_score": "0.087–0.19 bpp verified base", "eventual_target": image_target, "updated_sec_ago": None, "is_custom": True,
         }
@@ -138,27 +126,26 @@ def build_models_status() -> dict[str, Any]:
             "current_score": "Stage A Done: 8.35 kbps M9S5", "eventual_target": audio_target, "updated_sec_ago": None, "is_custom": True,
         }
 
-    vid_v5_ref = _ckpt_meta(mdir / "omni_video_v5_refiner_s2.pt", default_mb=12.0) or _ckpt_meta(mdir / "omni_video_v5_refiner.pt", default_mb=12.0)
     vid_uf = _ckpt_meta(mdir / "omni_video_dcvc_uf.pt", default_mb=241.4)
     if vid_uf:
         m = vid_uf["metrics"]
-        vid_ver = str(m.get("version") or m.get("model") or ("OmniVideo-V5.2" if vid_v5_ref else "OmniVideo-V5"))
-        ep_lbl = "2-Chunk Unfrozen E2E + Static-Lock Active" if "5.3" in vid_ver else ("Drift-Free Static-Lock V5.2 Active" if vid_v5_ref else "Stock MS HT-L")
+        vid_ver = str(m.get("version") or m.get("model") or "OmniVideo-V5.4")
+        ep_lbl = "3-Chunk Unfrozen E2E (refiner=None)" if "5.4" in vid_ver else "Unfrozen E2E DCVC-UF HT-L"
         sp = ([f"Motion frames {m['val_bpp']:.4f} bpp"] if "val_bpp" in m else []) + ([f"PSNR {m['val_psnr_db']:.1f} dB"] if "val_psnr_db" in m else [])
         vid_active = {
-            "name": f"{vid_ver} (DCVC-UF HT-L + Static-Lock)" if vid_v5_ref else f"{vid_ver} (DCVC-UF HT-L)",
-            "serving_now": f"{vid_ver} · {ep_lbl}", "status_badge": _badge(("V5-VID", "V4-VID")),
-            "active_summary": "Unfrozen 120.54M 2-chunk DCVC-UF HT-L (-21.4% to -31.3% unseen TOPIQ, -22.9% 30fps JOD) + Drift-Free Static-Lock Refiner.",
+            "name": f"{vid_ver} (DCVC-UF HT-L)",
+            "serving_now": f"{vid_ver} · {ep_lbl}", "status_badge": _badge(("V5-VID",)),
+            "active_summary": "Unfrozen 120.54M 3-chunk DCVC-UF HT-L (refiner=None default; -18.4% UNSEEN TOPIQ, -21.5% 30fps JOD vs Stock MS; 6/6 sweep vs VVC-LD).",
             "current_size": f"{vid_uf['size_mb']} MB", "final_size": "~120 MB viewer", "training_data": video_data,
-            "current_score": str(m.get("score_summary") or (" · ".join(sp) if sp else "-31.3% unseen TOPIQ · -22.9% 30fps JOD · -11% to -28% smaller")),
+            "current_score": str(m.get("score_summary") or (" · ".join(sp) if sp else "-18.4% UNSEEN TOPIQ · -21.5% 30fps JOD · 6/6 vs VVC-LD")),
             "eventual_target": video_target, "updated_sec_ago": vid_uf["updated_sec_ago"], "is_custom": True,
         }
     else:
         vid_active = {
-            "name": "OmniVideo-V5 (DCVC-UF + Static-Lock)", "serving_now": "DCVC-UF Pass 72 · V5 Refiner Queued",
-            "status_badge": _badge(("V5-VID", "V4-VID")), "active_summary": "CVPR 2026 DCVC-UF HT-L + Motion-Gated Static-Lock Temporal Refiner.",
+            "name": "OmniVideo-V5.4 (DCVC-UF HT-L)", "serving_now": "OmniVideo-V5.4 · Weights not staged",
+            "status_badge": _badge(("V5-VID",)), "active_summary": "CVPR 2026 DCVC-UF HT-L (120.54M, 3-chunk E2E, refiner=None).",
             "current_size": "~241 MB", "final_size": "~120 MB viewer", "training_data": video_data,
-            "current_score": "1.7×–2.4× smaller than AV1", "eventual_target": video_target, "updated_sec_ago": None, "is_custom": True,
+            "current_score": "6/6 BD-Rate sweep vs VVC-LD", "eventual_target": video_target, "updated_sec_ago": None, "is_custom": True,
         }
 
     return {

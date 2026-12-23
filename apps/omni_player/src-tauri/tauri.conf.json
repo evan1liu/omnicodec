@@ -1,0 +1,74 @@
+{
+  "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
+  "productName": "OmniPlayer",
+  "version": "0.1.0",
+  "identifier": "org.omnicodec.player",
+  "build": {
+    "beforeDevCommand": "npm run sync",
+    "beforeBuildCommand": "npm run sync",
+    "frontendDist": "../dist-web"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "label": "main",
+        "title": "OmniPlayer",
+        "width": 1180,
+        "height": 780,
+        "minWidth": 760,
+        "minHeight": 540,
+        "resizable": true,
+        "center": true,
+        "backgroundColor": "#09090b",
+        "dragDropEnabled": true
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self' tauri: asset: https://asset.localhost; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; media-src 'self' blob:; connect-src 'self' ipc: http://ipc.localhost tauri: blob: data: https://huggingface.co https://*.hf.co; worker-src 'self' blob:"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "publisher": "OmniCodec",
+    "homepage": "https://github.com/evan1liu/omnicodec",
+    "shortDescription": "Offline neural media player for .omni images, audio, and video",
+    "longDescription": "OmniPlayer plays .omni Images, 48 kHz Stereo Audio, and Video (+ soundtrack) completely offline on macOS and Windows.",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "fileAssociations": [
+      {
+        "ext": ["omni"],
+        "name": "OmniCodec Media",
+        "description": "OmniCodec Neural Media Container (.omni)",
+        "mimeType": "application/vnd.omnicodec",
+        "role": "Viewer",
+        "rank": "Owner",
+        "exportedType": {
+          "identifier": "org.omnicodec.omni",
+          "conformsTo": ["public.data", "public.content"]
+        }
+      }
+    ],
+    "macOS": {
+      "minimumSystemVersion": "12.0",
+      "dmg": {
+        "windowSize": {
+          "width": 660,
+          "height": 400
+        }
+      }
+    },
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser"
+      }
+    }
+  }
+}

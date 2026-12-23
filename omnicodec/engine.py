@@ -121,7 +121,7 @@ def compress_file(
 
         _emit_audio_progress(5.0, "Decoding audio stream to 48 kHz studio stereo…")
         wav, sr = load_audio_file(in_p, target_sr=48000, preserve_stereo=True)
-        _emit_audio_progress(12.0, "Running OmniAudio-V4 (MOSS-v2 48 kHz stereo)…")
+        _emit_audio_progress(12.0, "Running OmniAudio-V7 (48 kHz stereo neural codec)…")
         container, decision = encode_audio_array(
             wav,
             sr,

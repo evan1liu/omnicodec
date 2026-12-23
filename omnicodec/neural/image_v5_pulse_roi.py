@@ -1,4 +1,4 @@
-"""OmniImage-V5.4 Production Wrapper: Unfrozen Microsoft Research Asia PULSE-L + C++ MLCodec rANS."""
+"""OmniImage-V5.5 Production Wrapper: Unfrozen Microsoft Research Asia PULSE-L + C++ MLCodec rANS."""
 
 from __future__ import annotations
 

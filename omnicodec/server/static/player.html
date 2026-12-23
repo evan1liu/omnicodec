@@ -183,8 +183,10 @@
         clearProgress();
         const { parsed } = res;
         $("s-crc").textContent = `OK · ${parsed.crc32Hex}`; $("s-crc").className = "v ok";
-        const mid = parsed.header.model_id || parsed.header.routeName;
-        $("s-codec").textContent = res.kind === "image" ? "OmniImage-V5.4" : res.kind === "audio" ? "OmniAudio-V7" : res.kind === "video" ? "OmniVideo-V5.3" : mid;
+        const mid = String(parsed.header.model_id || parsed.header.routeName || "");
+        const imgLbl = /v5\.4/i.test(mid) ? "OmniImage-V5.4" : /v5\.3/i.test(mid) ? "OmniImage-V5.3" : "OmniImage-V5.5";
+        const vidLbl = /v5\.3/i.test(mid) ? "OmniVideo-V5.3" : "OmniVideo-V5.4";
+        $("s-codec").textContent = res.kind === "image" ? imgLbl : res.kind === "audio" ? "OmniAudio-V7" : res.kind === "video" ? vidLbl : mid;
         const orig = Number(parsed.header.original_size_bytes || 0);
         const ratio = parsed.compressionRatio ? ` (${parsed.compressionRatio.toFixed(1)}×)` : "";
         $("s-size").textContent = `${fmtBytes(orig)} → ${fmtBytes(parsed.fileBytes)}${ratio}`;

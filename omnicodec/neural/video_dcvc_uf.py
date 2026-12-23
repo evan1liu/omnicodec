@@ -614,7 +614,7 @@ class _HTTemporalPriorEncoder(CkptModule):
 class OmniVideoDCVCUF(nn.Module):
     """Pretrained Microsoft DCVC-UF (HT-L 120.5M, CVPR 2026) with pure-PyTorch + bit-exact Rust rANS.
 
-    Encodes/decodes 8-frame chunks conditioned on any keyframe (OmniImage-V4!) or
+    Encodes/decodes 8-frame chunks conditioned on any keyframe (OmniImage-V5.5) or
     previous chunk memory with 64 continuous QP levels (`qp=0..63`).
     """
 

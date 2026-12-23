@@ -163,7 +163,7 @@ export class OmniOfflineDecoder {
       const s = (sy * width + (x < width ? x : width - 1)) * 4, d = y * padW + x;
       rgb[d] = rgba[s] / 255; rgb[pl + d] = rgba[s + 1] / 255; rgb[2 * pl + d] = rgba[s + 2] / 255;
     }
-    onStatus("Encoding with OmniImage-V5.4 (Local)…", 35);
+    onStatus("Encoding with OmniImage-V5.5 (Local)…", 35);
     const qpT = new ort.Tensor("int64", BigInt64Array.from([BigInt(qp)]), [1]);
     const encOut = await sEnc.run({ rgb01: new ort.Tensor("float32", rgb, [1, 3, padH, padW]), qp: qpT });
     const [, cy, yh, yw] = encOut.y.dims, [, cz, zh, zw] = encOut.z_hat.dims;
@@ -267,9 +267,11 @@ export class OmniOfflineDecoder {
     return { left, right, sampleRate: 48000, durationSec: oav7.nSamples48k / 48000, wavBlob: encodeStereoWav16(left, right, 48000), peaks, decodeMs: performance.now() - t0 };
   }
 
-  async decodeVideo(parsed, onStatus = () => {}, onFrame = () => {}) {
+  async decodeVideo(parsed, onStatus = () => {}, onFrame = () => {}, { useRefiner = false } = {}) {
     const ort = globalThis.ort, t0 = performance.now(), vd = parsed.videoData, omvt = await this.loadOmvt(onStatus);
-    const [sInit, sStep, sPrior, sDec, sRef] = await Promise.all(["video_dcvc_uf_mem_init", "video_dcvc_uf_mem_step", "video_dcvc_uf_prior", "video_dcvc_uf_decoder", "video_v5_static_refiner"].map((n) => this.loadSession(n, onStatus)));
+    const sessNames = ["video_dcvc_uf_mem_init", "video_dcvc_uf_mem_step", "video_dcvc_uf_prior", "video_dcvc_uf_decoder"];
+    if (useRefiner) sessNames.push("video_v5_static_refiner");
+    const [sInit, sStep, sPrior, sDec, sRef = null] = await Promise.all(sessNames.map((n) => this.loadSession(n, onStatus)));
     const frames = [], totalEst = vd.numFrames || vd.gops.reduce((s, g) => s + 1 + (g.valids || []).reduce((a, b) => a + b, 0), 0);
     const qpNormT = new ort.Tensor("float32", Float32Array.of((vd.qp ?? 32) / 63.0), [1]);
     for (let gi = 0; gi < vd.gops.length; gi++) {
@@ -279,9 +281,12 @@ export class OmniOfflineDecoder {
       const W = kfImg.width, H = kfImg.height, hw = W * H;
       frames.push(kfImg.rgba); onFrame({ index: frames.length - 1, total: totalEst, rgba: kfImg.rgba, width: W, height: H }); await yieldUI();
       if (!(gop.chunks || []).length) continue;
-      let prevDec = new Float32Array(3 * hw);
-      for (let i = 0; i < hw; i++) { prevDec[i] = kfImg.rgba[i * 4] / 255; prevDec[hw + i] = kfImg.rgba[i * 4 + 1] / 255; prevDec[2 * hw + i] = kfImg.rgba[i * 4 + 2] / 255; }
-      let prevEnh = prevDec;
+      let prevDec = null, prevEnh = null;
+      if (sRef) {
+        prevDec = new Float32Array(3 * hw);
+        for (let i = 0; i < hw; i++) { prevDec[i] = kfImg.rgba[i * 4] / 255; prevDec[hw + i] = kfImg.rgba[i * 4 + 1] / 255; prevDec[2 * hw + i] = kfImg.rgba[i * 4 + 2] / 255; }
+        prevEnh = prevDec;
+      }
       const rf = rgbToYcbcrUnshuffle8(kfImg.rgba, W, H);
       let mem = (await sInit.run({ ref_feature: new ort.Tensor("float32", rf.data, rf.dims) })).memory;
       for (let ci = 0; ci < gop.chunks.length; ci++) {
@@ -299,11 +304,14 @@ export class OmniOfflineDecoder {
         for (let fi = 0; fi < nF; fi++) {
           const cur = new Float32Array(3 * oh * ow), base = fi * 3 * fPl;
           for (let c = 0; c < 3; c++) for (let y = 0; y < oh; y++) for (let x = 0; x < ow; x++) { const v = fData[base + c * fPl + y * fW + x]; cur[c * oh * ow + y * ow + x] = v < 0 ? 0 : v > 1 ? 1 : v; }
-          const rOut = (await sRef.run({ x_dec_t: new ort.Tensor("float32", padChwEdge(cur, oh, ow, ph4, pw4), [1, 3, ph4, pw4]), x_dec_prev: new ort.Tensor("float32", padChwEdge(prevDec, oh, ow, ph4, pw4), [1, 3, ph4, pw4]), x_prev_enh: new ort.Tensor("float32", padChwEdge(prevEnh, oh, ow, ph4, pw4), [1, 3, ph4, pw4]), qp_norm: qpNormT })).x_enh_t.data;
-          const enh = new Float32Array(3 * oh * ow);
-          for (let c = 0; c < 3; c++) for (let y = 0; y < oh; y++) for (let x = 0; x < ow; x++) { const v = rOut[c * rPl + y * pw4 + x]; enh[c * oh * ow + y * ow + x] = v < 0 ? 0 : v > 1 ? 1 : v; }
-          prevDec = cur; prevEnh = enh;
-          const rgba = rgbChwToRgba(enh, ow, ow, oh, oh * ow);
+          let outRgb = cur;
+          if (sRef) {
+            const rOut = (await sRef.run({ x_dec_t: new ort.Tensor("float32", padChwEdge(cur, oh, ow, ph4, pw4), [1, 3, ph4, pw4]), x_dec_prev: new ort.Tensor("float32", padChwEdge(prevDec, oh, ow, ph4, pw4), [1, 3, ph4, pw4]), x_prev_enh: new ort.Tensor("float32", padChwEdge(prevEnh, oh, ow, ph4, pw4), [1, 3, ph4, pw4]), qp_norm: qpNormT })).x_enh_t.data;
+            const enh = new Float32Array(3 * oh * ow);
+            for (let c = 0; c < 3; c++) for (let y = 0; y < oh; y++) for (let x = 0; x < ow; x++) { const v = rOut[c * rPl + y * pw4 + x]; enh[c * oh * ow + y * ow + x] = v < 0 ? 0 : v > 1 ? 1 : v; }
+            prevDec = cur; prevEnh = enh; outRgb = enh;
+          }
+          const rgba = rgbChwToRgba(outRgb, ow, ow, oh, oh * ow);
           frames.push(rgba); onFrame({ index: frames.length - 1, total: totalEst, rgba, width: ow, height: oh });
         }
         await yieldUI();
@@ -314,11 +322,11 @@ export class OmniOfflineDecoder {
     return { width: vd.ew, height: vd.eh, fps: vd.fps, frames, audio, decodeMs: performance.now() - t0 };
   }
 
-  async decodeOmniBuffer(bytes, onStatus = () => {}, onFrame = () => {}) {
+  async decodeOmniBuffer(bytes, onStatus = () => {}, onFrame = () => {}, opts = {}) {
     const parsed = parseOmniFile(bytes);
     if (parsed.imageOi5p) return { kind: "image", parsed, image: await this.decodeOi5pToRgba(parsed.imageOi5p, onStatus) };
     if (parsed.audioOav7) return { kind: "audio", parsed, audio: await this.decodeOav7(parsed.audioOav7, onStatus) };
-    if (parsed.videoData) return { kind: "video", parsed, video: await this.decodeVideo(parsed, onStatus, onFrame) };
+    if (parsed.videoData) return { kind: "video", parsed, video: await this.decodeVideo(parsed, onStatus, onFrame, opts) };
     return { kind: "unknown", parsed };
   }
 }

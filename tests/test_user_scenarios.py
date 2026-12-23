@@ -14,16 +14,13 @@ from PIL import Image, ImageDraw, ImageFilter
 from omnicodec.container import OmniRoute
 from omnicodec.engine import compress_file, decompress_file, load_image_rgb_clean
 from omnicodec.metrics import compute_lpips, compute_psnr, compute_ssim
-from omnicodec.neural.image_dcvc_uf import (
-    find_dcvc_intra_base_checkpoint,
-    find_omni_image_v4_checkpoint,
-)
+from omnicodec.codecs.image_photo import _find_image_v5_bundle
 from omnicodec.neural.video_dcvc_uf import HT_FRAME_DELAY, OmniVideoDCVCUF
 from omnicodec.router import route_audio
 from omnicodec.server.app import app
 
 
-_HAS_IMG_V4 = (find_omni_image_v4_checkpoint() is not None) or (find_dcvc_intra_base_checkpoint() is not None)
+_HAS_IMG_V5 = _find_image_v5_bundle() is not None
 
 
 def test_studio_special_filename_and_min_size_and_stage2_audio(tmp_path: Path) -> None:
@@ -43,7 +40,7 @@ def test_studio_special_filename_and_min_size_and_stage2_audio(tmp_path: Path) -
     ImageDraw.Draw(im).rounded_rectangle((32, 32, 224, 224), radius=32, fill=(52, 211, 153))
     buf = io.BytesIO()
     im.save(buf, format="PNG")
-    if _HAS_IMG_V4:
+    if _HAS_IMG_V5:
         r1 = client.post(
             "/api/compress",
             files={"file": ("Screenshot #1 (2026) 测试.png", buf.getvalue(), "image/png")},

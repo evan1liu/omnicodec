@@ -1,4 +1,4 @@
-"""Unified Neural Audio Codec (OmniAudio-V4: April 2026 OpenMOSS MOSS-Audio-Tokenizer-v2 + Pretrained Causal Predictor).
+"""Unified Neural Audio Codec (OmniAudio-V7: Descript DAC-44k + 8-Pass BiHier Rust rANS + 48 kHz Stereo Rectified Flow).
 
 ONE generalized end-to-end 48 kHz Native Stereo neural audio codec for ALL real-world sound
 (studio music, speech, meetings, movies, ambient nature, sound effects) — ZERO legacy models,
@@ -151,7 +151,7 @@ def encode_audio_array(
     original_size_bytes: int = 0,
     original_format: str = "",
 ) -> tuple[OmniContainer, RouteDecision]:
-    """Encode any waveform into `.omni` via OmniAudio-V4 (April 2026 MOSS-Audio-Tokenizer-v2 + Causal Predictor)."""
+    """Encode any waveform into `.omni` via OmniAudio-V7 (Descript DAC-44k + BiHierAudioPriorV7 + 48 kHz Stereo Flow)."""
     decision = route_audio(waveform, sample_rate, override=route_override)
     _emit_audio_progress(15.0, "Preparing 48 kHz stereo audio stream…")
     stereo, orig_ch = _to_stereo_48k_channels_first(waveform, sample_rate)
@@ -180,7 +180,7 @@ def encode_audio_array(
 
 
 def decode_audio_container(container: OmniContainer, max_seconds: float | None = None) -> tuple[np.ndarray, int]:
-    """Decode an OmniAudio-V4 `.omni` container -> `(N, 2)` or `(N,)` float32 waveform at 48 kHz."""
+    """Decode an OmniAudio-V7 `.omni` container -> `(N, 2)` or `(N,)` float32 waveform at 48 kHz."""
     blob = container.get_chunk(ChunkType.AUDIO_TOKENS)
     if blob is None:
         raise ValueError("Missing AUDIO_TOKENS chunk in .omni container")

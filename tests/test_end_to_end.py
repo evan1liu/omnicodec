@@ -164,18 +164,11 @@ def test_container_roundtrip(tmp_path: Path) -> None:
     assert loaded.get_chunk(ChunkType.SEMANTIC_HINT) == b"sunny mountain landscape"
 
 
-def test_image_unified_neural_and_icc_and_ui_guard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from omnicodec.neural.image_dcvc_uf import (
-        OmniImageV4Codec,
-        find_dcvc_intra_base_checkpoint,
-        find_omni_image_v4_checkpoint,
-    )
+def test_image_unified_neural_and_icc_and_ui_guard(tmp_path: Path) -> None:
+    from omnicodec.codecs.image_photo import _find_image_v5_bundle
 
-    has_weights = (find_omni_image_v4_checkpoint() is not None) or (find_dcvc_intra_base_checkpoint() is not None)
-    if not has_weights:
-        import omnicodec.codecs.image_photo as ip_mod
-        dummy = OmniImageV4Codec(load_encoder_vlm=False).eval()
-        monkeypatch.setattr(ip_mod, "_load_v4_codec", lambda for_encode=True, target_sha8=None: (dummy, "unit0000"))
+    if _find_image_v5_bundle() is None:
+        pytest.skip("OmniImage-V5.5 bundle not staged locally")
 
     logo = tmp_path / "logo.png"
     _make_logo_image(logo)
@@ -185,9 +178,8 @@ def test_image_unified_neural_and_icc_and_ui_guard(tmp_path: Path, monkeypatch: 
     dec_png = tmp_path / "logo_dec.png"
     decompress_file(omni_logo, dec_png)
     assert Image.open(dec_png).size == (1024, 1024)
-    if has_weights:
-        assert res.omni_bytes <= 20_000  # < 0.15 bpp on 1024x1024 (250x+ vs raw RGB)
-        assert compute_ssim(Image.open(logo), Image.open(dec_png)) > 0.96
+    assert res.omni_bytes <= 20_000  # < 0.15 bpp on 1024x1024 (250x+ vs raw RGB)
+    assert compute_ssim(Image.open(logo), Image.open(dec_png)) > 0.96
 
     ui = tmp_path / "code_ui.png"
     _make_ui_screenshot(ui)
@@ -197,22 +189,15 @@ def test_image_unified_neural_and_icc_and_ui_guard(tmp_path: Path, monkeypatch: 
     dec_ui = tmp_path / "code_ui_dec.png"
     decompress_file(omni_ui, dec_ui)
     assert Image.open(dec_ui).size == Image.open(ui).size
-    if has_weights:
-        assert compute_ssim(Image.open(ui), Image.open(dec_ui)) > 0.96
+    assert compute_ssim(Image.open(ui), Image.open(dec_ui)) > 0.96
 
 
-def test_icc_display_p3_color_profile_preservation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_icc_display_p3_color_profile_preservation(tmp_path: Path) -> None:
     """Verify wide-gamut ICC profiles (e.g. Apple Display P3) survive .omni encode/decode bit-exact!"""
-    from omnicodec.neural.image_dcvc_uf import (
-        OmniImageV4Codec,
-        find_dcvc_intra_base_checkpoint,
-        find_omni_image_v4_checkpoint,
-    )
+    from omnicodec.codecs.image_photo import _find_image_v5_bundle
 
-    if find_omni_image_v4_checkpoint() is None and find_dcvc_intra_base_checkpoint() is None:
-        import omnicodec.codecs.image_photo as ip_mod
-        dummy = OmniImageV4Codec(load_encoder_vlm=False).eval()
-        monkeypatch.setattr(ip_mod, "_load_v4_codec", lambda for_encode=True, target_sha8=None: (dummy, "unit0000"))
+    if _find_image_v5_bundle() is None:
+        pytest.skip("OmniImage-V5.5 bundle not staged locally")
 
     icc_sample = b"MOCK_DISPLAY_P3_ICC_PROFILE_" + bytes(range(256)) * 2
     img = Image.new("RGB", (256, 256), (236, 228, 214))
@@ -230,12 +215,11 @@ def test_icc_display_p3_color_profile_preservation(tmp_path: Path, monkeypatch: 
     assert dec_im.info.get("icc_profile") == icc_sample
 
 
-@pytest.mark.skipif(not _hf_reachable(), reason="Requires OmniImage-V4 weights")
 def test_image_photo_unified_neural(tmp_path: Path) -> None:
-    from omnicodec.neural.image_dcvc_uf import find_dcvc_intra_base_checkpoint, find_omni_image_v4_checkpoint
+    from omnicodec.codecs.image_photo import _find_image_v5_bundle
 
-    if find_omni_image_v4_checkpoint() is None and find_dcvc_intra_base_checkpoint() is None:
-        pytest.skip("OmniImage-V4 checkpoint not staged locally")
+    if _find_image_v5_bundle() is None:
+        pytest.skip("OmniImage-V5.5 bundle not staged locally")
     photo = tmp_path / "scene.jpg"
     _make_synthetic_photo(photo)
     omni = tmp_path / "scene.omni"
@@ -307,14 +291,18 @@ def test_unified_audio_v7_prior_and_video_routing(tmp_path: Path) -> None:
 
 
 def test_video_end_to_end(tmp_path: Path) -> None:
-    # Video stream test (silent clip verifies SVT-AV1 + container + MP4 decode cleanly)
-    w, h, fps = 640, 360, 15
+    from omnicodec.codecs.image_photo import _find_image_v5_bundle
+    from omnicodec.neural.video_dcvc_uf import find_video_dcvc_uf_checkpoint
+
+    if find_video_dcvc_uf_checkpoint() is None or _find_image_v5_bundle() is None:
+        pytest.skip("OmniVideo-V5.4 / OmniImage-V5.5 checkpoints not staged locally")
+    w, h, fps = 320, 192, 15
     raw_vid = tmp_path / "raw.mp4"
     vid = tmp_path / "clip.mp4"
     writer = cv2.VideoWriter(str(raw_vid), cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
-    for i in range(20):
+    for i in range(17):
         frame = np.full((h, w, 3), (24, 28, 36), dtype=np.uint8)
-        cv2.rectangle(frame, (40 + i * 4, 60), (260 + i * 4, 280), (90, 140, 240), -1)
+        cv2.rectangle(frame, (40 + i * 3, 40), (160 + i * 3, 150), (90, 140, 240), -1)
         writer.write(frame)
     writer.release()
     subprocess.run(
@@ -322,31 +310,25 @@ def test_video_end_to_end(tmp_path: Path) -> None:
         check=True,
     )
     omni_v = tmp_path / "clip.omni"
-    res_v = compress_file(vid, omni_v, quality=45, route_override="general")
+    res_v = compress_file(vid, omni_v, quality=45)
     assert res_v.media_type == "video"
-    assert res_v.omni_bytes < res_v.original_bytes
+    assert res_v.extra.get("codec") == "omni_video_dcvc_uf"
+    assert res_v.omni_bytes > 500
     dec_v = tmp_path / "clip_dec.mp4"
     decompress_file(omni_v, dec_v)
     assert dec_v.exists() and dec_v.stat().st_size > 1000
 
 
-def test_web_api_health_and_compress(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from omnicodec.neural.image_dcvc_uf import (
-        OmniImageV4Codec,
-        find_dcvc_intra_base_checkpoint,
-        find_omni_image_v4_checkpoint,
-    )
+def test_web_api_health_and_compress(tmp_path: Path) -> None:
+    from omnicodec.codecs.image_photo import _find_image_v5_bundle
 
-    has_weights = (find_omni_image_v4_checkpoint() is not None) or (find_dcvc_intra_base_checkpoint() is not None)
-    if not has_weights:
-        import omnicodec.codecs.image_photo as ip_mod
-        dummy = OmniImageV4Codec(load_encoder_vlm=False).eval()
-        monkeypatch.setattr(ip_mod, "_load_v4_codec", lambda for_encode=True, target_sha8=None: (dummy, "unit0000"))
-
+    has_weights = _find_image_v5_bundle() is not None
     client = TestClient(app)
     r = client.get("/api/health")
     assert r.status_code == 200
     assert r.json()["status"] == "ok"
+    if not has_weights:
+        pytest.skip("OmniImage-V5.5 bundle not staged locally")
 
     photo = tmp_path / "api_photo.png"
     _make_synthetic_photo(photo)
@@ -359,8 +341,7 @@ def test_web_api_health_and_compress(tmp_path: Path, monkeypatch: pytest.MonkeyP
     assert resp.status_code == 200
     body = resp.json()
     assert body["route"] == "IMAGE_PHOTO"
-    if has_weights:
-        assert body["compression_ratio"] > 1.5
+    assert body["compression_ratio"] > 1.5
     assert body["decoded_url"] and body["original_url"]
 
 

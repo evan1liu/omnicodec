@@ -61,7 +61,7 @@ _run_gpu_inspect_audio: Any = None
 
 @app.on_event("startup")
 def _prewarm_gpu_models() -> None:
-    """Warm up 2026 Frontier Image V4, Audio V4 (MOSS-v2), and Video HT-L models on GPU so first drop is <1s!"""
+    """Warm up 2026 Frontier OmniImage-V5.5, OmniAudio-V7, and OmniVideo-V5.4 HT-L models on GPU so first drop is <1s!"""
     if os.environ.get("SPACE_ID") or os.environ.get("OMNI_DISABLE_PREWARM") == "1":
         return
     import threading
@@ -91,7 +91,7 @@ def _prewarm_gpu_models() -> None:
 
     threading.Thread(target=_load, daemon=True).start()
 
-    # Keep Studio automatically synced with newest 2026 Image V4, Audio V4 & Video HT-L checkpoints on HF Hub!
+    # Keep Studio automatically synced with newest 2026 OmniImage-V5.5, OmniAudio-V7 & OmniVideo-V5.4 checkpoints on HF Hub!
     if os.environ.get("OMNI_DISABLE_HF_SYNC") != "1":
         def _hf_sync_loop() -> None:
             try:

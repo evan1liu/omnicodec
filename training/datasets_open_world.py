@@ -36,8 +36,6 @@ import torch.nn.functional as F
 from PIL import Image
 from torch.utils.data import DataLoader, Dataset
 
-from omnicodec.neural.vision_qwen4 import QWEN4_VISION_DIM
-
 DATA_DIR = Path("train_cache_photo")
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 

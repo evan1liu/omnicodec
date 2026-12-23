@@ -153,3 +153,92 @@ def test_audio_stream_info_and_chunk_iteration(monkeypatch) -> None:
     assert info["streamable"] is True and info["sample_rate"] == 48000 and info["duration_sec"] == 6.0
     chunks = list(iter_decode_audio_chunks(cont, start_sec=2.0, end_sec=5.0, chunk_sec=1.0))
     assert len(chunks) == 3 and sum(len(c) for c in chunks) == sr * 3 * 4
+
+
+def test_decode_video_gop_segment_with_audio_no_unpack_error(tmp_path: Path, monkeypatch) -> None:
+    """Regression test: decode_video_gop_segment(include_audio=True) must unpack PCM16 bytes cleanly (no ValueError)."""
+    import subprocess
+    import torch
+    from PIL import Image
+    import omnicodec.codecs.audio as aud_mod
+    import omnicodec.codecs.video as vid_mod
+    from omnicodec.neural.audio_v7_codec import MAGIC_V7
+
+    ew, eh, fps = 64, 64, 30.0
+    sr = 48_000
+    orig_samples = sr * 2
+    aud_blob = struct.pack("<4sBIII", MAGIC_V7, 1, orig_samples, 44_100 * 2, 0)
+    aud_c = OmniContainer(
+        header=OmniHeader(
+            route=OmniRoute.AUDIO_MUSIC, quality=32, sample_rate=sr, channels=2, duration_ms=2000,
+            original_size_bytes=orig_samples * 4, original_format="wav",
+            model_id="omni-audio-v7-bihier-flow-rans", extra={"codec": "omni_audio_v7_flow", "orig_channels": 2},
+        )
+    )
+    aud_c.add_chunk(ChunkType.AUDIO_TOKENS, aud_blob, compress=False)
+
+    kf_c = OmniContainer(
+        header=OmniHeader(route=OmniRoute.IMAGE_PHOTO, quality=40, width=ew, height=eh, model_id="omni-image-v5.5-e2e-pulse-rans")
+    )
+    kf_c.add_chunk(ChunkType.BASE_SCAFFOLD, b"OI5Pfake", compress=False)
+
+    packed = msgpack.packb(
+        {"gops": [{"i_frame": kf_c.to_bytes(), "chunks": [b"chunk0"], "valids": [4], "resets": [False]}],
+         "ew": ew, "eh": eh, "qp": 36, "num_frames": 5},
+        use_bin_type=True,
+    )
+    vid_c = OmniContainer(
+        header=OmniHeader(
+            route=OmniRoute.VIDEO_GENERAL, quality=40, width=ew, height=eh, fps=fps, duration_ms=167,
+            model_id="omni-video-dcvc-uf-htl+omni-image-v5.5+omni-audio-v7",
+            extra={"codec": "omni_video_dcvc_uf", "num_frames": 5, "encoded_size": [ew, eh], "dcvc_qp": 36},
+        )
+    )
+    vid_c.add_chunk(ChunkType.VIDEO_BASE_STREAM, packed, compress=False)
+    vid_c.add_chunk(ChunkType.VIDEO_AUDIO_STREAM, aud_c.to_bytes(), compress=False)
+
+    class _FakeVidModel:
+        def parameters(self):
+            return iter([torch.zeros(1)])
+        def set_keyframe_rgb(self, kf):
+            pass
+        def decompress_chunk(self, blob, reset_feature_memory=False):
+            return [torch.full((1, 3, eh, ew), 0.35, dtype=torch.float32) for _ in range(4)]
+
+    class _FakeAudV7:
+        def decode(self, b: bytes):
+            t = np.linspace(0.0, 2.0, orig_samples, endpoint=False, dtype=np.float32)
+            tone = 0.2 * np.sin(2.0 * np.pi * 440.0 * t)
+            return np.stack([tone, tone], axis=0), sr
+
+    monkeypatch.delenv("OMNI_VIDEO_REFINER", raising=False)
+    monkeypatch.setattr(vid_mod, "_get_video_dcvc_uf_model", lambda target_sha8=None: (_FakeVidModel(), ""))
+    monkeypatch.setattr(vid_mod, "decode_photo_image", lambda c, **kw: (Image.new("RGB", (ew, eh), (40, 80, 120)), Image.new("RGB", (ew, eh))))
+    monkeypatch.setattr(aud_mod, "_get_audio_v7_codec", lambda: _FakeAudV7())
+
+    out_ts = tmp_path / "gop0.ts"
+    res_p = vid_mod.decode_video_gop_segment(vid_c, 0, out_ts, fmt="ts", include_audio=True)
+    assert res_p.exists() and res_p.stat().st_size > 1000
+    probe = json.loads(
+        subprocess.check_output(
+            ["ffprobe", "-v", "quiet", "-print_format", "json", "-show_streams", str(out_ts)], text=True
+        )
+    )
+    stream_types = {s.get("codec_type") for s in probe.get("streams", [])}
+    assert {"video", "audio"}.issubset(stream_types), f"Expected video+audio streams, got {stream_types}"
+
+
+def test_video_decode_refiner_disabled_by_default(monkeypatch) -> None:
+    """Verify refiner defaults to OFF across Python video.py and standalone native decoder."""
+    import inspect
+    import sys
+    import omnicodec.codecs.video as vid_mod
+
+    monkeypatch.delenv("OMNI_VIDEO_REFINER", raising=False)
+    assert vid_mod._get_video_v5_refiner() is None
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "adapters" / "native_player"))
+    import decode_standalone
+
+    sig = inspect.signature(decode_standalone.decode_video_standalone)
+    assert sig.parameters["use_refiner"].default is False

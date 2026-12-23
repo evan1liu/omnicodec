@@ -1,4 +1,4 @@
-"""Regression tests for true container metadata & bit-exact OmniImage-V4 neural coding."""
+"""Regression tests for container metadata, BD-Rate Pareto guard, and OmniImage-V5.5 versioning."""
 
 from __future__ import annotations
 
@@ -6,43 +6,64 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-import torch
 from PIL import Image
 
+from benchmarks.standard_rd_benchmarks import bd_rate_pchip, bd_rate_pchip_checked
 from omnicodec.codecs.edge_guards import (
     load_image_with_edge_metadata,
     sniff_media_type,
 )
+from omnicodec.codecs.image_photo import _detect_e2e_tag, _find_image_v5_bundle, encode_photo_image
 from omnicodec.engine import compress_file, decompress_file
-from omnicodec.neural.entropy import FactorizedPrior, GaussianConditional
-from omnicodec.neural.image_dcvc_uf import (
-    OmniImageV4Codec,
-    find_dcvc_intra_base_checkpoint,
-    find_omni_image_v4_checkpoint,
-)
 
 
-def test_deterministic_rans_bit_exact() -> None:
-    """FactorizedPrior & GaussianConditional must be 100% bit-exact with quantized scale LUT."""
-    torch.manual_seed(42)
-    fp = FactorizedPrior(32)
-    z = torch.randn(1, 32, 4, 6) * 8.0
-    zb, zh1 = fp.compress(z)
-    zh2 = fp.decompress(zb, (4, 6), torch.device("cpu"))
-    assert torch.equal(zh1, zh2)
+def test_bd_rate_pchip_pareto_pruning_and_overlap_guard() -> None:
+    """bd_rate_pchip prunes non-monotonic Pareto-dominated tails and rejects micro-sliver overlaps."""
+    # Reference curve: 4 monotonic points spanning PQ 6.18..6.24 (span = 0.06)
+    r_ref = [33.6, 40.6, 50.7, 62.4]
+    q_ref = [6.181, 6.200, 6.232, 6.241]
 
-    gc = GaussianConditional()
-    y = torch.randn(1, 64, 16, 24) * 6.0
-    mu = torch.randn(1, 64, 16, 24) * 3.0
-    sig = torch.rand(1, 64, 16, 24) * 5.0 + 0.11
-    yb, yh1 = gc.compress(y, mu, sig)
-    yh2 = gc.decompress(yb, mu, sig + 1e-6)
-    assert torch.allclose(yh1, yh2, atol=1e-5)
+    # Non-monotonic test curve with Pareto-dominated higher-rate tail (r72/r92 drop in quality)
+    r_test = [6.1, 7.9, 8.9, 9.1, 9.2]
+    q_test = [6.129, 6.197, 6.209, 6.205, 6.202]
+    bdr_ok, ov_span, ov_frac = bd_rate_pchip_checked(r_ref, q_ref, r_test, q_test, min_overlap_frac=0.10)
+    assert bdr_ok is not None and bdr_ok < -70.0
+    assert abs(ov_span - (6.209 - 6.181)) < 1e-5
+    assert ov_frac > 0.40
+
+    # Micro-sliver overlap (<5% of ref span): rejected by checked helper, available if min_overlap_frac=0
+    r_micro = [5.1, 6.9, 8.1, 8.7]
+    q_micro = [6.073, 6.176, 6.182, 6.183]  # overlaps 6.181..6.183 = 0.002 (3.3% of 0.06 span)
+    bdr_rej, m_span, m_frac = bd_rate_pchip_checked(r_ref, q_ref, r_micro, q_micro, min_overlap_frac=0.05)
+    assert bdr_rej is None
+    assert m_span > 0.0 and m_frac < 0.05
+    assert bd_rate_pchip(r_ref, q_ref, r_micro, q_micro, min_overlap_frac=0.0) is not None
+
+
+def test_image_v55_e2e_flag_tag_detection(tmp_path: Path) -> None:
+    f55 = tmp_path / "f55.flag"
+    f55.write_text("omni-image-v5.5-sweep-14of14\n", encoding="utf-8")
+    assert _detect_e2e_tag(f55) == "v5.5"
+
+    f54 = tmp_path / "f54.flag"
+    f54.write_text("v54_e2e\n", encoding="utf-8")
+    assert _detect_e2e_tag(f54) == "v5.4"
+
+    f53 = tmp_path / "f53.flag"
+    f53.write_text("legacy\n", encoding="utf-8")
+    assert _detect_e2e_tag(f53) == "v5.3"
+    assert _detect_e2e_tag(tmp_path / "missing.flag") == "v5.3"
+
+    bdir = _find_image_v5_bundle()
+    if bdir is not None and (bdir / "e2e_human.flag").exists() and _detect_e2e_tag(bdir / "e2e_human.flag") == "v5.5":
+        im = Image.new("RGB", (128, 128), (40, 110, 190))
+        cont, _ = encode_photo_image(im, quality=40)
+        assert cont.header.model_id == "omni-image-v5.5-e2e-pulse-rans"
 
 
 @pytest.mark.skipif(
-    find_omni_image_v4_checkpoint() is None and find_dcvc_intra_base_checkpoint() is None,
-    reason="Requires local OmniImage-V4 checkpoint",
+    _find_image_v5_bundle() is None,
+    reason="Requires local OmniImage-V5.5 bundle",
 )
 def test_rgba_alpha_preservation(tmp_path: Path) -> None:
     src = tmp_path / "sticker.png"

@@ -1,0 +1,23 @@
+{
+  "name": "omni-player",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "OmniPlayer — Lightweight native offline .omni media player for macOS and Windows",
+  "scripts": {
+    "sync": "node scripts/sync-assets.mjs",
+    "build:web": "node scripts/sync-assets.mjs",
+    "icons": "python3 scripts/generate-icons.py",
+    "tauri": "tauri",
+    "dev": "npm run sync && tauri dev",
+    "build": "npm run sync && tauri build"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "~2.12.0",
+    "@tauri-apps/plugin-dialog": "~2.8.0",
+    "onnxruntime-web": "1.21.0"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "~2.12.0"
+  }
+}

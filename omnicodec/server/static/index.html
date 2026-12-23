@@ -861,7 +861,7 @@ async function runDecompress(f, scale = 1) {
         const crcStat = ['CRC-32', `OK · ${parsed.crc32Hex}`, 1], engStat = ['Engine', prov, 1];
         if (res.kind === 'image') {
           const blob = await rgbaToPngBlob(res.image.rgba, res.image.width, res.image.height), url = trackUrl(URL.createObjectURL(blob));
-          await renderRestoredMedia({ f, ext: 'png', mediaUrl: url, name: `${base}.png`, kind: 'OmniImage-V5.4', restoredBytes: blob.size, sec: res.image.decodeMs / 1000, origSz, imgDim: { w: res.image.width, h: res.image.height }, crcHex: parsed.crc32Hex, statsExtra: [crcStat, engStat] });
+          await renderRestoredMedia({ f, ext: 'png', mediaUrl: url, name: `${base}.png`, kind: 'OmniImage-V5.5', restoredBytes: blob.size, sec: res.image.decodeMs / 1000, origSz, imgDim: { w: res.image.width, h: res.image.height }, crcHex: parsed.crc32Hex, statsExtra: [crcStat, engStat] });
         } else if (res.kind === 'audio') {
           const url = trackUrl(URL.createObjectURL(res.audio.wavBlob));
           await renderRestoredMedia({ f, ext: 'wav', mediaUrl: url, name: `${base}.wav`, kind: 'OmniAudio-V7', restoredBytes: res.audio.wavBlob.size, sec: res.audio.decodeMs / 1000, peaks: Array.from(res.audio.peaks), origSz, crcHex: parsed.crc32Hex, statsExtra: [['Format', `48 kHz Stereo · ${fmtT(res.audio.durationSec)}`], crcStat, engStat] });
@@ -869,7 +869,7 @@ async function runDecompress(f, scale = 1) {
           const v = res.video, dlUrl = trackUrl(URL.createObjectURL(await rgbaToPngBlob(v.frames[0], v.width, v.height))), ratio = origSz > 0 ? origSz / f.size : null, matchedOrig = S.lastOriginals && S.lastOriginals.get(stemOf(f.name));
           $('vidView').classList.remove('hidden'); ovLoad(v, f.size, matchedOrig || null);
           S.restored = { ext: 'ov', omniBytes: f.size, sec: v.decodeMs / 1000, crcHex: parsed.crc32Hex };
-          setResult(`Restored offline · CRC-32 OK (${parsed.crc32Hex})`, ratio ? ratioTxt(ratio) : 'OmniVideo-V5.3', [origSz ? ['Original', fmtB(origSz)] : null, ['.omni file', fmtB(f.size), 1], ['Decode time', fmtSec(v.decodeMs / 1000)], engStat].filter(Boolean), dlUrl, `${base}_frame.png`, 'Download Frame PNG', true);
+          setResult(`Restored offline · CRC-32 OK (${parsed.crc32Hex})`, ratio ? ratioTxt(ratio) : 'OmniVideo-V5.4', [origSz ? ['Original', fmtB(origSz)] : null, ['.omni file', fmtB(f.size), 1], ['Decode time', fmtSec(v.decodeMs / 1000)], engStat].filter(Boolean), dlUrl, `${base}_frame.png`, 'Download Frame PNG', true);
           metrics($('vidStats'), [origSz ? ['Original → .omni', `${fmtB(origSz)} → ${fmtB(f.size)}`, 1] : ['.omni file', fmtB(f.size), 1], ['Resolution', `${v.width} × ${v.height} · ${v.frames.length}f @ ${Math.round(v.fps)} fps`], ['Decode time', fmtSec(v.decodeMs / 1000)], crcStat, engStat]);
         }
         hideProg(); return;
