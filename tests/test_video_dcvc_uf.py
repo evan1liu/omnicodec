@@ -67,3 +67,194 @@ def test_sanitize_ffmpeg_color_tags_rejects_reserved() -> None:
     assert sanitize_ffmpeg_color_tags({"color_space": "reserved", "color_primaries": "reserved", "color_transfer": "reserved", "is_hdr": False}) == ("bt709", "bt709", "bt709")
     assert sanitize_ffmpeg_color_tags({"color_space": "unspecified", "color_primaries": "unknown", "color_transfer": "reserved", "is_hdr": True}) == ("bt2020nc", "bt2020", "arib-std-b67")
     assert sanitize_ffmpeg_color_tags({"color_space": "bt2020nc", "color_primaries": "bt2020", "color_transfer": "smpte2084", "is_hdr": True}) == ("bt2020nc", "bt2020", "smpte2084")
+
+
+def test_pgv5_v5_rans_zero_drift_overrides_and_js_numpy_parity() -> None:
+    """Verify PGV5 (`OVY5`) 0-mismatch zero-drift under perturbed scales, forced overrides, Python->NumPy->JS parity, and v4 backwards compat."""
+    import base64, json, math, shutil, subprocess, sys
+    from pathlib import Path
+    import constriction, numpy as np
+    from omnicodec.neural.video_dcvc_uf import DCVC_MAX_Y_SYM, DCVC_SCALE_MAX, DCVC_SCALE_MIN, HT_CH_Y
+    from omnicodec.neural.video_rans import (
+        MAGIC_OVY5, VideoV5YDecoder, decode_zd_video_y, decode_zd_video_y_v5,
+        encode_zd_video_y_v4, encode_zd_video_y_v5, is_video_y_v5, pgv5_scales_to_u,
+    )
+
+    repo = Path(__file__).resolve().parents[1]
+    if str(repo / "adapters/native_player") not in sys.path:
+        sys.path.insert(0, str(repo / "adapters/native_player"))
+    from audio_video_numpy import decode_video_v4_y, decode_video_v5_y, is_video_v5_y
+
+    rng = np.random.default_rng(202612)
+    # 1. All-zero fast path
+    z_blob = encode_zd_video_y_v5(np.zeros(1024, np.int8), np.full(1024, 0.11, np.float32))
+    assert is_video_y_v5(z_blob) and is_video_v5_y(z_blob) and len(z_blob) == 26
+    assert np.array_equal(decode_zd_video_y_v5(z_blob, np.full(1024, 0.11, np.float32)), np.zeros(1024, np.float32))
+
+    # 2. 4-step causal roundtrip + extreme +-127 tails + perturbed scales_k (±0.0005 & ±0.0019 in u_64, ±1e-5 additive in s)
+    n_step = 4096
+    scales_steps = [np.where(rng.random(n_step) < 0.65, 0.08, np.exp(rng.uniform(math.log(0.11), math.log(16.0), n_step))).astype(np.float32) for _ in range(4)]
+    syms_steps = [np.clip(np.round(rng.normal(0.0, np.clip(s, 0.11, 16.0))), -DCVC_MAX_Y_SYM, DCVC_MAX_Y_SYM).astype(np.int8) for s in scales_steps]
+    syms_steps[0][:255] = np.arange(-127, 128, dtype=np.int8)
+    blob_v5 = encode_zd_video_y_v5(syms_steps, scales_steps)
+    assert blob_v5[:4] == MAGIC_OVY5
+
+    lm, ls = math.log(DCVC_SCALE_MIN), math.log(DCVC_SCALE_MAX) - math.log(DCVC_SCALE_MIN)
+    for du_max in (0.0005, 0.0019):  # 4.2x and 16x observed CPU-vs-CUDA FP32 drift (0.000118)
+        dec = VideoV5YDecoder(blob_v5)
+        for si in range(4):
+            u = pgv5_scales_to_u(scales_steps[si])
+            u_noisy = np.clip(u + rng.uniform(-du_max, du_max, size=u.shape), 0.0, 63.0)
+            s_noisy = np.exp(lm + (u_noisy / 63.0) * ls).astype(np.float32)
+            assert np.array_equal(dec.decode_step(s_noisy).astype(np.int8), syms_steps[si])
+    # Linear additive noise (±1e-5 -> max |Δu_64| = 0.00115 at s=0.11, still 10x CPU-vs-CUDA drift!)
+    s_lin_noisy = [s + rng.uniform(-1e-5, 1e-5, size=s.shape).astype(np.float32) for s in scales_steps]
+    assert np.array_equal(decode_zd_video_y_v5(blob_v5, s_lin_noisy).astype(np.int8), np.concatenate(syms_steps))
+    assert np.array_equal(decode_video_v5_y(blob_v5, s_lin_noisy).astype(np.int8), np.concatenate(syms_steps))
+
+    # 3. Forced fallback overrides test (each 64-elem group tiles all of [0, 1) uniformly with margin=0.05 -> forces overrides!)
+    u_dense = np.tile(np.linspace(0.0, 1.0, 64, endpoint=False, dtype=np.float64), 4) + rng.integers(1, 50, size=256)
+    s_ov = np.exp(lm + (u_dense / 63.0) * ls).astype(np.float32)
+    y_ov = rng.integers(-20, 21, size=256, dtype=np.int8)
+    blob_ov = encode_zd_video_y_v5(y_ov, s_ov, group_size=64, margin=0.05)
+    assert VideoV5YDecoder(blob_ov).ov_idx.size > 0
+    assert np.array_equal(decode_zd_video_y_v5(blob_ov, s_ov).astype(np.int8), y_ov)
+    assert np.array_equal(decode_video_v5_y(blob_ov, s_ov).astype(np.int8), y_ov)
+
+    # 4. Backwards compat v4 (tag=3) in Python, NumPy, AND Pure-JS
+    r4 = np.zeros((HT_CH_Y, 12, 20), dtype=np.int8)
+    r4[:12] = rng.integers(-8, 9, size=(12, 12, 20), dtype=np.int8)
+    blob_v4 = encode_zd_video_y_v4(r4)
+    assert blob_v4[0] == 3 and not is_video_y_v5(blob_v4)
+    qg = constriction.stream.model.QuantizedGaussian(-DCVC_MAX_Y_SYM, DCVC_MAX_Y_SYM)
+    assert np.array_equal(decode_zd_video_y(blob_v4, 12, 20, qg).astype(np.int8), r4)
+    assert np.array_equal(decode_video_v4_y(blob_v4, 12, 20).astype(np.int8), r4)
+
+    # 5. Pure-JS Node.js parity (v5 4-step perturbed, v5 overrides, v4 legacy, AND buildDcvcMasks4x vs PyTorch!)
+    if shutil.which("node"):
+        m_ref = OmniVideoDCVCUF("htl").eval()._get_masks_4x(1, HT_CH_Y, 8, 12, torch.device("cpu"))
+        py_masks = [np.flatnonzero(mk[0].numpy().ravel()).astype(np.int32) for mk in m_ref]
+        rans_uri = (repo / "web_player/constriction_rans.js").resolve().as_uri()
+        payload = {
+            "v5_b": base64.b64encode(blob_v5).decode(), "v5_s": base64.b64encode(np.concatenate(s_lin_noisy).astype("<f4").tobytes()).decode(),
+            "ov_b": base64.b64encode(blob_ov).decode(), "ov_s": base64.b64encode(s_ov.astype("<f4").tobytes()).decode(),
+            "v4_b": base64.b64encode(blob_v4).decode(),
+        }
+        js = f"""
+import {{ decodeVideoV5Y, decodeVideoV4Y, buildDcvcMasks4x }} from {json.dumps(rans_uri)};
+const p = {json.dumps(payload)};
+const b64 = (s) => {{ const b = Buffer.from(s, "base64"); return new Uint8Array(b.buffer, b.byteOffset, b.byteLength); }};
+const f32 = (s) => {{ const b = Buffer.from(s, "base64"); return new Float32Array(b.buffer, b.byteOffset, b.byteLength >>> 2); }};
+const y5 = decodeVideoV5Y(b64(p.v5_b), f32(p.v5_s));
+const yov = decodeVideoV5Y(b64(p.ov_b), f32(p.ov_s));
+const y4 = decodeVideoV4Y(b64(p.v4_b), 12, 20);
+const ms = buildDcvcMasks4x(8, 12).map((a) => Buffer.from(a.buffer, a.byteOffset, a.byteLength).toString("base64"));
+process.stdout.write(JSON.stringify({{
+  y5: Buffer.from(Int8Array.from(y5).buffer).toString("base64"),
+  yov: Buffer.from(Int8Array.from(yov).buffer).toString("base64"),
+  y4: Buffer.from(Int8Array.from(y4).buffer).toString("base64"),
+  ms,
+}}));
+"""
+        out = json.loads(subprocess.check_output(["node", "--input-type=module", "-e", js], text=True))
+        assert np.array_equal(np.frombuffer(base64.b64decode(out["y5"]), np.int8), np.concatenate(syms_steps))
+        assert np.array_equal(np.frombuffer(base64.b64decode(out["yov"]), np.int8), y_ov)
+        assert np.array_equal(np.frombuffer(base64.b64decode(out["y4"]), np.int8), r4.ravel())
+        for si in range(4):
+            assert np.array_equal(np.frombuffer(base64.b64decode(out["ms"][si]), "<i4"), py_masks[si])
+
+
+def test_dcvc_uf_v5_default_v4_compat_and_real_video_bitrate_savings() -> None:
+    """Verify v5 default == v4 bit-exact pixels, mixed v5/v4 batch decode, v5 ONNX prior wrapper parity, & real >=15% P-chunk savings."""
+    import base64, json, shutil, struct, subprocess
+    from pathlib import Path
+    import numpy as np
+    from omnicodec.export.export_decoders import (
+        OmniVideoDCVCUFPriorV5AdaptorWrapper, OmniVideoDCVCUFPriorV5CommonWrapper, OmniVideoDCVCUFPriorV5SpatialWrapper,
+    )
+    from omnicodec.neural.video_dcvc_uf import HT_CH_Y, find_video_dcvc_uf_checkpoint
+    from omnicodec.neural.video_rans import VideoV5YDecoder, is_video_y_v5
+
+    # 1. Mixed v5/v4 batch + v5 ONNX prior wrapper parity on lightweight synthetic chunk
+    torch.manual_seed(17)
+    m = OmniVideoDCVCUF("htl").eval()
+    kf = torch.rand(1, 3, 64, 64)
+    frames = [torch.clamp(kf + 0.02 * i * torch.randn_like(kf), 0.0, 1.0) for i in range(1, HT_FRAME_DELAY + 1)]
+    m.set_keyframe_rgb(kf); b_v5, rec_v5 = m.compress_chunk(frames, qp=36, rans_version="v5")
+    m.set_keyframe_rgb(kf); b_v4, rec_v4 = m.compress_chunk(frames, qp=36, rans_version="v4")
+    _, _, _, zl5, yl5 = struct.unpack(">HHBII", b_v5[:13])
+    _, _, _, zl4, yl4 = struct.unpack(">HHBII", b_v4[:13])
+    assert is_video_y_v5(b_v5[13 + zl5 : 13 + zl5 + yl5]) and not is_video_y_v5(b_v4[13 + zl4 : 13 + zl4 + yl4])
+    assert max(float((a - b).abs().max()) for a, b in zip(rec_v5, rec_v4)) == 0.0
+    # Mixed batch decode [v5, v4] with prefetch!
+    m.set_keyframe_rgb(torch.cat([kf, kf], dim=0))
+    pf = m.prefetch_rans_chunk_batch([b_v5, b_v4])
+    dec_mix = m.decompress_chunk_batch([b_v5, b_v4], prefetched_zy=pf)
+    for bi, ref_r in enumerate((rec_v5, rec_v4)):
+        assert max(float((a - b).abs().max()) for a, b in zip(ref_r, dec_mix[bi])) < 1e-5
+
+    # Verify v5 ONNX prior wrappers match OmniVideoDCVCUF 4-step causal decode exactly
+    w_com = OmniVideoDCVCUFPriorV5CommonWrapper(m).eval()
+    w_ads = [OmniVideoDCVCUFPriorV5AdaptorWrapper(m, si).eval() for si in (1, 2, 3)]
+    w_sp = OmniVideoDCVCUFPriorV5SpatialWrapper(m).eval()
+    m.set_keyframe_rgb(kf)
+    with torch.no_grad():
+        mem = m.feature_adaptor_i(m.ref_feature)
+        oh, ow, qp_f, zl, yl = struct.unpack(">HHBII", b_v5[:13])
+        qp = qp_f & 0x7F
+        import constriction
+        dz = constriction.stream.stack.AnsCoder(np.frombuffer(b_v5[13 : 13 + zl], np.uint32).copy())
+        cats = m._get_cat_models(qp)
+        z_hat = torch.from_numpy(np.stack([dz.decode(cats[c], 1) - 32 for c in range(128)], 0).reshape(1, 128, 1, 1).astype(np.float32))
+        q_dec, sc0, mn0, cp_red, ctx = w_com(z_hat, mem, torch.tensor([qp], dtype=torch.long))
+        masks = m._get_masks_4x(1, HT_CH_Y, 4, 4, torch.device("cpu"))
+        v5d = VideoV5YDecoder(b_v5[13 + zl : 13 + zl + yl])
+        r0 = torch.zeros_like(sc0); r0[masks[0]] = torch.from_numpy(v5d.decode_step(sc0[masks[0]].numpy()))
+        ysf = (r0 + mn0) * masks[0]
+        for si in (1, 2, 3):
+            sc_k, mn_k = w_sp(w_ads[si - 1](ysf, cp_red))
+            rk = torch.zeros_like(sc_k); rk[masks[si]] = torch.from_numpy(v5d.decode_step(sc_k[masks[si]].numpy()))
+            ysf = ysf + (rk + mn_k) * masks[si]
+        feat = m.decoder(ysf * q_dec, ctx, m._idx_qp(m.q_decoder, qp).float())
+        wr_rgb = [ycbcr_to_rgb(xf.float() + 0.5, clamp=True)[:, :, :oh, :ow] for xf in m.recon_head(feat)]
+    assert max(float((a - b).abs().max()) for a, b in zip(rec_v5, wr_rgb)) < 1e-5
+
+    # 2. Real OmniVideo-V5.4 checkpoint + real clip (320x192, 17 frames): v5 vs v4 bitrate savings + MPS->CPU cross-hardware!
+    ckpt = find_video_dcvc_uf_checkpoint()
+    clip = Path(__file__).resolve().parents[1] / "demo_stocks/video/02_nature_action.mp4"
+    if ckpt is None or not clip.exists() or shutil.which("ffmpeg") is None:
+        return
+    raw = subprocess.check_output([
+        "ffmpeg", "-v", "error", "-i", str(clip), "-frames:v", "17", "-vf", "scale=320:192", "-pix_fmt", "rgb24", "-f", "rawvideo", "-"
+    ])
+    fr = np.frombuffer(raw, dtype=np.uint8).reshape(17, 192, 320, 3)
+    kf_t = torch.from_numpy(fr[0].astype(np.float32) / 255.0).permute(2, 0, 1).unsqueeze(0)
+    chunks_t = [[torch.from_numpy(fr[1 + ci * 8 + i].astype(np.float32) / 255.0).permute(2, 0, 1).unsqueeze(0) for i in range(8)] for ci in range(2)]
+
+    real_m = OmniVideoDCVCUF.load_checkpoint(ckpt, device="cpu")
+    real_m.set_keyframe_rgb(kf_t)
+    b5_list, r5_list = zip(*(real_m.compress_chunk(ct, qp=36, rans_version="v5") for ct in chunks_t))
+    real_m.set_keyframe_rgb(kf_t)
+    b4_list, r4_list = zip(*(real_m.compress_chunk(ct, qp=36, rans_version="v4") for ct in chunks_t))
+    tot_v5, tot_v4 = sum(len(b) for b in b5_list), sum(len(b) for b in b4_list)
+    save_pct = (1.0 - tot_v5 / float(tot_v4)) * 100.0
+    assert save_pct >= 15.0, f"Expected >=15% real P-chunk savings, got {save_pct:.2f}% (v5={tot_v5}B vs v4={tot_v4}B)"
+    # Exact 0.0 latent/pixel diff between v5 and v4 + exact decode parity
+    real_m.set_keyframe_rgb(kf_t)
+    d5_list = [real_m.decompress_chunk(b) for b in b5_list]
+    real_m.set_keyframe_rgb(kf_t)
+    d4_list = [real_m.decompress_chunk(b) for b in b4_list]
+    for ci in range(2):
+        assert max(float((a - b).abs().max()) for a, b in zip(r5_list[ci], r4_list[ci])) == 0.0
+        assert max(float((a - b).abs().max()) for a, b in zip(d5_list[ci], d4_list[ci])) == 0.0
+
+    # Cross-hardware MPS FP32 encode -> CPU FP32 decode (0 rANS mismatches!)
+    if torch.backends.mps.is_available():
+        mps_m = OmniVideoDCVCUF.load_checkpoint(ckpt, device="mps")
+        mps_m.set_keyframe_rgb(kf_t.to("mps"))
+        mps_b5, mps_r5 = zip(*(mps_m.compress_chunk([f.to("mps") for f in ct], qp=36, rans_version="v5") for ct in chunks_t))
+        real_m.set_keyframe_rgb(kf_t)
+        cpu_dec = [real_m.decompress_chunk(b) for b in mps_b5]
+        for ci in range(2):
+            drift = max(float((a.cpu() - b).abs().max()) for a, b in zip(mps_r5[ci], cpu_dec[ci]))
+            assert drift < 5e-4, f"MPS->CPU cross-hardware drift too high (possible rANS mismatch!): {drift}"

@@ -5,6 +5,8 @@ from __future__ import annotations
 import math
 import struct
 import zlib
+from collections.abc import Sequence
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -13,7 +15,12 @@ import numpy as np
 import scipy.signal as sig
 import zstandard as zstd
 
-MAGIC_OAV7, MAGIC_OMVT = b"OAV7", b"OMVT"
+MAGIC_OAV7, MAGIC_OMVT, MAGIC_OVY5 = b"OAV7", b"OMVT", b"OVY5"
+PGV5_HDR_FMT, PGV5_FLAG_ALL_ZERO = ">4sBBHHIIII", 0x10
+PGV5_HDR_SIZE = struct.calcsize(PGV5_HDR_FMT)
+PGV5_NUM_BINS, PGV5_SCALE_MIN, PGV5_SCALE_MAX, PGV5_PHASE_STEP = 64, 0.11, 16.0, 7.0 / 2048.0
+PGV5_N_SYM, PGV5_FREE_W = 255, (1 << 24) - 255
+_PGV5_LOG_MIN, _PGV5_LOG_SPAN = math.log(PGV5_SCALE_MIN), math.log(PGV5_SCALE_MAX) - math.log(PGV5_SCALE_MIN)
 DAC_SR, OUT_SR, DAC_HOP, EDGE_PAD_44K = 44_100, 48_000, 512, 2048
 N_BOOKS_CH, TOTAL_BOOKS, VOCAB_SIZE, CHUNK_FRAMES = 9, 18, 1024, 256
 N_FFT, HOP_FLOW, N_BINS = 2048, 512, 1025
@@ -263,3 +270,95 @@ def decode_video_v4_y(y_bytes: bytes, yh: int, yw: int) -> np.ndarray:
     blks = np.zeros((ca, bh, bw, 4, 4), dtype=np.float32); blks[b_nz] = act_blks
     r_full[active] = blks.transpose(0, 1, 3, 2, 4).reshape(ca, ph, pw)[:, :yh, :yw]
     return r_full
+
+
+@lru_cache(maxsize=1)
+def _pgv5_phase_lut_np() -> np.ndarray:
+    signed = np.array([0 if k == 0 else ((k + 1) // 2 if (k & 1) else -(k // 2)) for k in range(256)], dtype=np.int32)
+    return signed.astype(np.float64) * PGV5_PHASE_STEP
+
+
+@lru_cache(maxsize=8)
+def _pgv5_cat_models_np(num_bins: int = PGV5_NUM_BINS) -> tuple[Any, ...]:
+    d = float(max(1, num_bins - 1))
+    jx = (np.arange(32, dtype=np.float64) + 0.5) / 32.0 - 0.5
+    x2 = (np.abs(np.arange(-DCVC_MAX_Y_SYM, DCVC_MAX_Y_SYM + 1, dtype=np.float64))[:, None] + jx[None, :]) ** 2
+    out = []
+    for b in range(num_bins):
+        sig_b = math.exp(_PGV5_LOG_MIN + (b * _PGV5_LOG_SPAN) / d)
+        t = x2 * (0.5 / (sig_b * sig_b))
+        raw = np.where(t < 700.0, np.exp(-np.minimum(t, 700.0)), 0.0).sum(axis=1)
+        wi = np.floor((raw / float(raw.sum())) * PGV5_FREE_W + 0.5)
+        wi[DCVC_MAX_Y_SYM] += float(PGV5_FREE_W) - float(wi.sum())
+        out.append(constriction.stream.model.Categorical(wi, perfect=False))
+    return tuple(out)
+
+
+def is_video_v5_y(y_bytes: bytes | bytearray | memoryview) -> bool:
+    return len(y_bytes) >= 4 and bytes(y_bytes[:4]) == MAGIC_OVY5
+
+
+def build_dcvc_masks_4x_np(yh: int, yw: int) -> tuple[np.ndarray, ...]:
+    """Return 4 boolean spatial masks `(1, HT_CH_Y, yh, yw)` matching `OmniVideoDCVCUF._get_masks_4x`."""
+    c4 = HT_CH_Y // 4
+    yy = (np.arange(yh)[:, None] & 1)
+    xx = (np.arange(yw)[None, :] & 1)
+    pat_grid = ((yy << 1) | xx)[None, :, :]  # [1, yh, yw] in {0,1,2,3}
+    ch_grp = np.repeat(np.arange(4, dtype=np.int32), c4)[:, None, None]  # [256, 1, 1]
+    return tuple((((ch_grp ^ xor_s) == pat_grid)[None, :, :, :]) for xor_s in (0, 3, 2, 1))
+
+
+class VideoV5YDecoderNumpy:
+    """Zero-PyTorch stateful incremental decoder for `OVY5` (`v5`) PGV5 quantized-Gaussian rANS."""
+
+    def __init__(self, y_bytes: bytes | bytearray | memoryview) -> None:
+        buf = bytes(y_bytes)
+        if len(buf) < PGV5_HDR_SIZE or buf[:4] != MAGIC_OVY5: raise ValueError(f"Expected OVY5 bitstream, got {buf[:4]!r}")
+        _, nb, nsf, gs, _me6, n_el, ph_l, ov_c, ov_l = struct.unpack_from(PGV5_HDR_FMT, buf, 0)
+        self.num_bins, self.n_steps, self.all_zero = int(nb), int(nsf & 0x0F), bool(nsf & PGV5_FLAG_ALL_ZERO)
+        self.group_size, self.n_elems, self.pos = int(gs), int(n_el), 0
+        self.step_len = self.n_elems // max(1, self.n_steps)
+        if self.all_zero or self.n_elems == 0:
+            self.phases = self.ov_bins = np.empty(0, np.uint8); self.ov_idx = np.empty(0, np.uint32); self.coder, self.cats = None, (); return
+        off, zd = PGV5_HDR_SIZE, zstd.ZstdDecompressor()
+        with zd.stream_reader(buf[off : off + ph_l]) as r: self.phases = np.frombuffer(r.read(), dtype=np.uint8).copy()
+        off += ph_l
+        if ov_c > 0:
+            with zd.stream_reader(buf[off : off + ov_l]) as r: ov_raw = r.read()
+            self.ov_idx = np.cumsum(np.frombuffer(ov_raw[: ov_c * 4], dtype="<u4"), dtype=np.uint64).astype(np.uint32)
+            self.ov_bins = np.frombuffer(ov_raw[ov_c * 4 : ov_c * 5], dtype=np.uint8).copy()
+        else:
+            self.ov_idx, self.ov_bins = np.empty(0, np.uint32), np.empty(0, np.uint8)
+        self.coder = constriction.stream.stack.AnsCoder(np.frombuffer(buf[off + ov_l :], dtype=np.uint32).copy())
+        self.cats = _pgv5_cat_models_np(self.num_bins)
+
+    def decode_step(self, scales_step: np.ndarray, *, dtype: Any = np.float32) -> np.ndarray:
+        s_arr = np.asarray(scales_step); shape, n = s_arr.shape, int(s_arr.size)
+        if self.pos + n > self.n_elems: raise ValueError(f"OVY5 overflow: {self.pos}+{n} > {self.n_elems}")
+        if self.all_zero or n == 0 or self.coder is None: self.pos += n; return np.zeros(shape, dtype=dtype)
+        u = ((np.log(np.clip(s_arr.astype(np.float64).ravel(), PGV5_SCALE_MIN, PGV5_SCALE_MAX)) - _PGV5_LOG_MIN) / _PGV5_LOG_SPAN) * float(self.num_bins - 1)
+        lut, gs = _pgv5_phase_lut_np(), self.group_size
+        phi = np.repeat(lut[self.phases[self.pos // gs : self.pos // gs + (n + gs - 1) // gs]], gs)[:n] if (self.pos % gs == 0) else lut[self.phases[np.arange(self.pos, self.pos + n, dtype=np.int64) // gs]]
+        bins = np.clip(np.floor(u + phi + 0.5).astype(np.int32), 0, self.num_bins - 1).astype(np.uint8)
+        if self.ov_idx.size:
+            lo, hi = int(np.searchsorted(self.ov_idx, self.pos, side="left")), int(np.searchsorted(self.ov_idx, self.pos + n, side="left"))
+            if hi > lo: bins[self.ov_idx[lo:hi] - self.pos] = self.ov_bins[lo:hi]
+        self.pos += n
+        order, cnts, s_out, cur = np.argsort(bins, kind="stable"), np.bincount(bins, minlength=self.num_bins), np.empty(n, np.int32), 0
+        for b in range(self.num_bins):
+            c = int(cnts[b])
+            if c: s_out[cur : cur + c] = self.coder.decode(self.cats[b], c); cur += c
+        out = np.empty(n, np.int32); out[order] = s_out - DCVC_MAX_Y_SYM
+        return out.reshape(shape).astype(dtype, copy=False)
+
+
+def decode_video_v5_y(y_bytes: bytes | bytearray | memoryview, scales_k: np.ndarray | Sequence[np.ndarray], *, dtype: Any = np.float32) -> np.ndarray:
+    """Zero-PyTorch bit-exact `OVY5` (`v5`) video residual decoder."""
+    dec = VideoV5YDecoderNumpy(y_bytes)
+    if isinstance(scales_k, (list, tuple)):
+        parts = [dec.decode_step(s, dtype=dtype).ravel() for s in scales_k]
+        return np.concatenate(parts) if parts else np.empty(0, dtype=dtype)
+    s_arr = np.asarray(scales_k)
+    if dec.n_steps <= 1: return dec.decode_step(s_arr, dtype=dtype)
+    flat, c = s_arr.ravel(), dec.step_len
+    return np.concatenate([dec.decode_step(flat[i * c : (i + 1) * c], dtype=dtype) for i in range(dec.n_steps)]).reshape(s_arr.shape)

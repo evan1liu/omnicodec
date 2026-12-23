@@ -34,9 +34,13 @@ if str(_THIS_DIR) not in sys.path:
     sys.path.insert(0, str(_THIS_DIR))
 
 from audio_video_numpy import (
+    HT_CH_Y,
     HT_CH_Z,
+    VideoV5YDecoderNumpy,
+    build_dcvc_masks_4x_np,
     decode_audio_v7_ort,
     decode_video_v4_y,
+    is_video_v5_y,
     load_omvt_sidecar,
     rgb_to_ycbcr_unshuffle8,
 )
@@ -151,6 +155,12 @@ def decode_video_standalone(parsed: dict[str, Any], rt: StandaloneORT, out_path:
     cat_cache: dict[int, list[Any]] = {}
     ref_sess = rt.session("video_v5_static_refiner") if (use_refiner and (rt.root / "video_v5_static_refiner").exists()) else None
     qp_norm = np.array([float(parsed["header"].get("extra", {}).get("dcvc_qp", rec.get("qp", 32))) / 63.0], dtype=np.float32)
+    has_v5 = any(
+        is_video_v5_y(blob[13 + struct.unpack(">II", blob[5:13])[0] : 13 + struct.unpack(">II", blob[5:13])[0] + struct.unpack(">II", blob[5:13])[1]])
+        for gop in rec["gops"] for blob in (gop.get("chunks") or [])
+    )
+    v_prec = "fp32" if has_v5 else None
+    v_cpu = bool(has_v5)
     frames_u8: list[np.ndarray] = []
     for gop in rec["gops"]:
         kf_parsed = parse_omni_bytes(gop["i_frame"])
@@ -162,7 +172,7 @@ def decode_video_standalone(parsed: dict[str, Any], rt: StandaloneORT, out_path:
         prev_dec = prev_enh = kf_f.transpose(2, 0, 1)[None, :, :, :]
         chunks = gop.get("chunks") or []
         if not chunks: continue
-        mem = rt.session("video_dcvc_uf_mem_init").run(None, {"ref_feature": rgb_to_ycbcr_unshuffle8(kf_f)})[0]
+        mem = rt.session("video_dcvc_uf_mem_init", v_prec, cpu_only=v_cpu).run(None, {"ref_feature": rgb_to_ycbcr_unshuffle8(kf_f)})[0]
         for blob, reset_mem, valid in zip(chunks, gop["resets"], gop["valids"]):
             oh, ow, qp_flag, z_len, y_len = struct.unpack(">HHBII", blob[:13])
             qp = int(qp_flag & 0x7F)
@@ -174,11 +184,27 @@ def decode_video_standalone(parsed: dict[str, Any], rt: StandaloneORT, out_path:
             z_arr = np.empty((HT_CH_Z, zh * zw), dtype=np.int32)
             for c in range(HT_CH_Z): z_arr[c] = dec_z.decode(cat_cache[qp][c], zh * zw) - max_z
             z_hat = z_arr.reshape(1, HT_CH_Z, zh, zw).astype(np.float32)
-            r_tot = decode_video_v4_y(blob[13 + z_len : 13 + z_len + y_len], yh, yw)[None, :, :, :]
+            y_bytes = blob[13 + z_len : 13 + z_len + y_len]
             qp_a = np.array([qp], dtype=np.int64)
-            y_hat, ctx = rt.session("video_dcvc_uf_prior").run(None, {"z_hat": z_hat, "r_tot": r_tot, "memory": mem, "qp": qp_a})
-            fr_rgb, next_feat, reset_feat = rt.session("video_dcvc_uf_decoder").run(None, {"y_hat": y_hat, "ctx": ctx, "qp": qp_a})
-            mem = rt.session("video_dcvc_uf_mem_init").run(None, {"ref_feature": reset_feat})[0] if reset_mem else rt.session("video_dcvc_uf_mem_step").run(None, {"memory": mem, "ref_feature": next_feat})[0]
+            if is_video_v5_y(y_bytes):
+                v5_dec = VideoV5YDecoderNumpy(y_bytes)
+                masks = build_dcvc_masks_4x_np(yh, yw)
+                q_dec, sc_0, mn_0, cp_red, ctx = rt.session("video_dcvc_uf_prior_v5_common", "fp32", cpu_only=True).run(None, {"z_hat": z_hat, "memory": mem, "qp": qp_a})
+                ysf = np.zeros((1, HT_CH_Y, yh, yw), dtype=np.float32)
+                m0 = masks[0]
+                ysf[m0] = v5_dec.decode_step(sc_0[m0]) + mn_0[m0]
+                s_sp = rt.session("video_dcvc_uf_prior_v5_spatial", "fp32", cpu_only=True)
+                for si in (1, 2, 3):
+                    h = rt.session(f"video_dcvc_uf_prior_v5_adaptor_{si}", "fp32", cpu_only=True).run(None, {"y_so_far": ysf, "cp_red": cp_red})[0]
+                    sc_k, mn_k = s_sp.run(None, {"h": h})
+                    mk = masks[si]
+                    ysf[mk] = v5_dec.decode_step(sc_k[mk]) + mn_k[mk]
+                y_hat = ysf * q_dec
+            else:
+                r_tot = decode_video_v4_y(y_bytes, yh, yw)[None, :, :, :]
+                y_hat, ctx = rt.session("video_dcvc_uf_prior", "fp32", cpu_only=True).run(None, {"z_hat": z_hat, "r_tot": r_tot, "memory": mem, "qp": qp_a})
+            fr_rgb, next_feat, reset_feat = rt.session("video_dcvc_uf_decoder", v_prec, cpu_only=v_cpu).run(None, {"y_hat": y_hat, "ctx": ctx, "qp": qp_a})
+            mem = rt.session("video_dcvc_uf_mem_init", v_prec, cpu_only=v_cpu).run(None, {"ref_feature": reset_feat})[0] if reset_mem else rt.session("video_dcvc_uf_mem_step", v_prec, cpu_only=v_cpu).run(None, {"memory": mem, "ref_feature": next_feat})[0]
             for fi in range(min(int(valid), fr_rgb.shape[1])):
                 cur = np.clip(fr_rgb[:, fi, :, :oh, :ow], 0.0, 1.0).astype(np.float32)
                 if ref_sess is not None:

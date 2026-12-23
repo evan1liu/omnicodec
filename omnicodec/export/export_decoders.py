@@ -233,6 +233,45 @@ class OmniVideoDCVCUFPriorWrapper(nn.Module):
         return ysf * q_dec, ctx
 
 
+class OmniVideoDCVCUFPriorV5CommonWrapper(nn.Module):
+    """FP32-pinned v5 (`OVY5`) common temporal/hyper prior returning (q_dec, scales_0, means_0, cp_red, ctx)."""
+
+    def __init__(self, v: OmniVideoDCVCUF) -> None:
+        super().__init__()
+        self.fe, self.hdec, self.tpe, self.ypf, self.yred = v.feature_extractor, v.hyper_decoder, v.temporal_prior_encoder, v.y_prior_fusion, v.y_spatial_prior_reduction
+        self.register_buffer("q_feature", v.q_feature.detach().float())
+
+    def forward(self, z_hat: torch.Tensor, memory: torch.Tensor, qp: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        ctx = self.fe(memory)
+        cp = self.ypf(self.hdec(z_hat), self.tpe(memory, torch.index_select(self.q_feature, 0, qp)[:, :, None, None]))
+        qstep, scales_0, means_0 = cp.chunk(3, dim=1)
+        return torch.clamp_min(qstep, 0.5), scales_0, means_0, self.yred(cp), ctx
+
+
+class OmniVideoDCVCUFPriorV5AdaptorWrapper(nn.Module):
+    """FP32-pinned v5 (`OVY5`) spatial prior adaptor for causal step k in {1, 2, 3}."""
+
+    def __init__(self, v: OmniVideoDCVCUF, step_idx: int) -> None:
+        super().__init__()
+        self.ad = getattr(v, f"y_spatial_prior_adaptor_{step_idx}")
+        self.is_hts = bool(v.is_hts)
+
+    def forward(self, y_so_far: torch.Tensor, cp_red: torch.Tensor) -> torch.Tensor:
+        return self.ad(y_so_far, cp_red) if self.is_hts else self.ad(torch.cat((y_so_far, cp_red), dim=1))
+
+
+class OmniVideoDCVCUFPriorV5SpatialWrapper(nn.Module):
+    """FP32-pinned v5 (`OVY5`) shared spatial prior head returning (scales_k, means_k)."""
+
+    def __init__(self, v: OmniVideoDCVCUF) -> None:
+        super().__init__()
+        self.sp, self.is_hts = v.y_spatial_prior, bool(v.is_hts)
+
+    def forward(self, h: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        out = self.sp(h)
+        return (torch.full_like(out, 0.11), out) if self.is_hts else out.chunk(2, dim=1)
+
+
 class OmniVideoDCVCUFDecoderWrapper(nn.Module):
     def __init__(self, v: OmniVideoDCVCUF) -> None:
         super().__init__()
@@ -302,7 +341,8 @@ def export_video_z_tables_sidecar(v: OmniVideoDCVCUF, out_path: Path) -> dict[st
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_bytes(comp)
     return {"format": "omvt_v1_zstd", "relative_path": out_path.name, "raw_bytes": len(raw), "size_bytes": len(comp),
-            "sha256": sha256_file(out_path), "qp_num": qp_num, "z_ch": z_ch, "max_z_sym": int(DCVC_MAX_Z_SYM)}
+            "sha256": sha256_file(out_path), "qp_num": qp_num, "z_ch": z_ch, "max_z_sym": int(DCVC_MAX_Z_SYM),
+            "pgv5_cdf": {"magic": "OVY5", "num_bins": 64, "scale_min": 0.11, "scale_max": 16.0, "group_size": 512, "margin": 0.002, "formula": "deterministic_mp32_24bit_int"}}
 
 
 class OmniAudioV7FlowVelocityWrapper(nn.Module):
@@ -757,7 +797,19 @@ def _build_jobs(modalities: tuple[str, ...], lightweight: bool, out_root: Path) 
                 dict(name="video_dcvc_uf_prior", modality="video", model=OmniVideoDCVCUFPriorWrapper(vid), inputs=(z_ex, r_ex, mem_ex, qp_ex),
                      input_names=["z_hat", "r_tot", "memory", "qp"], output_names=["y_hat", "ctx"],
                      dynamic_axes={"z_hat": {0: "batch", 2: "h64", 3: "w64"}, "r_tot": {0: "batch", 2: "h16", 3: "w16"}, "memory": {0: "batch", 2: "h8", 3: "w8"}, "y_hat": {0: "batch", 2: "h16", 3: "w16"}, "ctx": {0: "batch", 2: "h8", 3: "w8"}},
-                     peak_value=10.0, checkpoint_path=ckpt, extra_meta={"architecture": f"OmniVideo-V5.4-DCVCUF-{vid_struct}-ZeroDriftPrior"}, allow_mlpackage=False),
+                     peak_value=10.0, checkpoint_path=ckpt, extra_meta={"architecture": f"OmniVideo-V5.4-DCVCUF-{vid_struct}-ZeroDriftPrior", "force_fp32_recommended": True}, allow_mlpackage=False),
+                dict(name="video_dcvc_uf_prior_v5_common", modality="video", model=OmniVideoDCVCUFPriorV5CommonWrapper(vid), inputs=(z_ex, mem_ex, qp_ex),
+                     input_names=["z_hat", "memory", "qp"], output_names=["q_dec", "scales_0", "means_0", "cp_red", "ctx"],
+                     dynamic_axes={k: {0: "batch", 2: s[0], 3: s[1]} for k, s in (("z_hat", ("h64", "w64")), ("memory", ("h8", "w8")), ("q_dec", ("h16", "w16")), ("scales_0", ("h16", "w16")), ("means_0", ("h16", "w16")), ("cp_red", ("h16", "w16")), ("ctx", ("h8", "w8")))},
+                     peak_value=10.0, checkpoint_path=ckpt, extra_meta={"architecture": f"OmniVideo-V5.4-DCVCUF-{vid_struct}-PGV5Common", "force_fp32_required": True}, allow_mlpackage=False),
+                *[dict(name=f"video_dcvc_uf_prior_v5_adaptor_{si}", modality="video", model=OmniVideoDCVCUFPriorV5AdaptorWrapper(vid, si), inputs=(r_ex, r_ex),
+                       input_names=["y_so_far", "cp_red"], output_names=["h"],
+                       dynamic_axes={k: {0: "batch", 2: "h16", 3: "w16"} for k in ("y_so_far", "cp_red", "h")},
+                       peak_value=10.0, checkpoint_path=ckpt, extra_meta={"architecture": f"OmniVideo-V5.4-DCVCUF-{vid_struct}-PGV5Adaptor{si}", "force_fp32_required": True}, allow_mlpackage=False) for si in (1, 2, 3)],
+                dict(name="video_dcvc_uf_prior_v5_spatial", modality="video", model=OmniVideoDCVCUFPriorV5SpatialWrapper(vid), inputs=(torch.randn(1, HT_CH_Y * 2, 8, 8),),
+                     input_names=["h"], output_names=["scales_k", "means_k"],
+                     dynamic_axes={k: {0: "batch", 2: "h16", 3: "w16"} for k in ("h", "scales_k", "means_k")},
+                     peak_value=10.0, checkpoint_path=ckpt, extra_meta={"architecture": f"OmniVideo-V5.4-DCVCUF-{vid_struct}-PGV5Spatial", "force_fp32_required": True}, allow_mlpackage=False),
             ])
         jobs.append(dict(
             name="video_dcvc_uf_decoder", modality="video", model=OmniVideoDCVCUFDecoderWrapper(vid),

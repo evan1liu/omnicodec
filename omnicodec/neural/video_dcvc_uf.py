@@ -657,27 +657,25 @@ class OmniVideoDCVCUF(nn.Module):
         self._fast_bf16 = self._fast_fp16 = self._compiled = False
         self._fp16_runners: dict[str, Any] = {}
 
+    def _pin_causal_fp32(self) -> None:
+        """Keep causal temporal-memory + entropy-prior + decoder strictly IEEE-754 FP32 for PGV5 zero-drift."""
+        for mod in (
+            self.bit_estimator_z, self.feature_adaptor_i, self.feature_adaptor_m, self.feature_extractor,
+            self.temporal_prior_encoder, self.hyper_decoder, self.y_prior_fusion, self.y_spatial_prior_reduction,
+            self.y_spatial_prior_adaptor_1, self.y_spatial_prior_adaptor_2, self.y_spatial_prior_adaptor_3,
+            self.y_spatial_prior, self.decoder, self.recon_head,
+        ):
+            mod.float()
+        self.q_decoder.data, self.q_feature.data = self.q_decoder.data.float(), self.q_feature.data.float()
+
     def enable_fast_inference(self) -> None:
-        """Enable Native FP16 (10-bit mantissa, 78.4 dB vs FP32, -0.001/255 drift) + NHWC Linear1x1 + CUDA Graphs.
-
-        Keeps `bit_estimator_z` in FP32 so rANS z PMFs stay 0-ULP bit-exact across every device.
-        """
-        from omnicodec.neural.video_fast_gpu import build_compiled_fp16_runners, replace_conv1x1_with_linear
-
+        """Enable fast CUDA inference while pinning causal temporal-prior-decoder modules to IEEE-754 FP32 for PGV5."""
         dev = next(self.parameters()).device
         if dev.type != "cuda" or self.training:
             return
-        torch.backends.cudnn.benchmark = torch.backends.cudnn.allow_tf32 = torch.backends.cuda.matmul.allow_tf32 = True
-        if not self._fast_fp16:
-            self.to(dtype=torch.float16, memory_format=torch.channels_last)
-            self.bit_estimator_z.float()
-            replace_conv1x1_with_linear(self)
-            self._fast_fp16 = True
-            self._fast_bf16 = False
-            self._masks.clear()
-        if not self._fp16_runners:
-            self._fp16_runners = build_compiled_fp16_runners(self)
-            self._compiled = bool(self._fp16_runners.get("compiled", False))
+        self._pin_causal_fp32()
+        self._fast_fp16 = self._fast_bf16 = False
+        self._masks.clear()
 
     def _get_cat_models(self, qp: int) -> list[Any]:
         q = int(qp)
@@ -920,10 +918,24 @@ class OmniVideoDCVCUF(nn.Module):
         return zd_build_video_stds(ch_idx, sp_q)
 
     @staticmethod
+    def _encode_rans_chunk_v5_cpu(
+        oh: int, ow: int, qp: int, z_np: np.ndarray, syms_steps: list[np.ndarray], scales_steps: list[np.ndarray], cat_models: list[Any],
+    ) -> bytes:
+        """Production Zero-Drift v5 (`OVY5`) PGV5 quantized per-element Gaussian `scales_k` Rust rANS encode."""
+        from omnicodec.neural.video_rans import encode_zd_video_y_v5
+
+        coder_z = constriction.stream.stack.AnsCoder()
+        for c in range(z_np.shape[0] - 1, -1, -1):
+            coder_z.encode_reverse(z_np[c].ravel(), cat_models[c])
+        z_bytes = coder_z.get_compressed().tobytes()
+        y_bytes = encode_zd_video_y_v5(syms_steps, scales_steps)
+        return struct.pack(">HHBII", oh, ow, int(qp) | 0x80, len(z_bytes), len(y_bytes)) + z_bytes + y_bytes
+
+    @staticmethod
     def _encode_rans_chunk_v2_cpu(
         oh: int, ow: int, qp: int, z_np: np.ndarray, r_i8: np.ndarray, cat_models: list[Any], qg_model: Any,
     ) -> bytes:
-        """Universal Cross-Platform Zero-Drift v4 Rust rANS encode (NVIDIA BF16 <-> Apple Silicon <-> CPU <-> WebGPU)."""
+        """Legacy Zero-Drift v4 Rust rANS encode (retained for v4 A/B parity & compatibility)."""
         from omnicodec.neural.video_rans import encode_zd_video_y_v4
 
         coder_z = constriction.stream.stack.AnsCoder()
@@ -965,318 +977,212 @@ class OmniVideoDCVCUF(nn.Module):
         hdr = struct.pack(">HHBII", oh, ow, int(qp), len(z_bytes), len(y_bytes))
         return hdr + z_bytes + y_bytes
 
+    def _encode_prior_4x_fp32(
+        self, y: torch.Tensor, z_hat_int: torch.Tensor, q_feat_p: torch.Tensor, collect_v5: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor, list[list[np.ndarray]], list[list[np.ndarray]]]:
+        """Run strict IEEE-754 FP32 4-step causal prior on encoder; return (y_hat, r_tot, per_bi_syms, per_bi_scales)."""
+        b, yc, yh, yw = y.shape
+        dev = y.device
+        cp = self._res_prior_params(z_hat_int.float(), q_feat_p.float())
+        q_enc, q_dec, scales, means = self._separate_prior_video(cp)
+        cp_red, ys, sc_f, mn_f = self.y_spatial_prior_reduction(cp), y.float() * q_enc.float(), scales.float(), means.float()
+        masks, masks_1 = self._get_masks_4x(b, yc, yh, yw, dev), self._get_masks_4x(1, yc, yh, yw, dev)
+        per_syms: list[list[np.ndarray]] = [[] for _ in range(b)]
+        per_scales: list[list[np.ndarray]] = [[] for _ in range(b)]
+        r0 = torch.round((ys - mn_f) * masks[0]).clamp(-DCVC_MAX_Y_SYM, DCVC_MAX_Y_SYM) * masks[0]
+        y_sf, r_tot = (r0 + mn_f) * masks[0], r0
+        if collect_v5:
+            m1_0 = masks_1[0]
+            for bi in range(b):
+                per_syms[bi].append(r0[bi : bi + 1][m1_0].to(torch.int8).cpu().numpy())
+                per_scales[bi].append(sc_f[bi : bi + 1][m1_0].cpu().numpy())
+        for si, ad in enumerate((self.y_spatial_prior_adaptor_1, self.y_spatial_prior_adaptor_2, self.y_spatial_prior_adaptor_3), 1):
+            mk = masks[si]
+            if self.is_hts: sc_k, mn_k = sc_f, self.y_spatial_prior(ad(y_sf, cp_red)).float()
+            else:
+                sk_t, mk_t = self.y_spatial_prior(ad(torch.cat((y_sf, cp_red), dim=1))).chunk(2, dim=1)
+                sc_k, mn_k = sk_t.float(), mk_t.float()
+            rk = torch.round((ys - mn_k) * mk).clamp(-DCVC_MAX_Y_SYM, DCVC_MAX_Y_SYM) * mk
+            y_sf, r_tot = y_sf + (rk + mn_k) * mk, r_tot + rk
+            if collect_v5:
+                m1_k = masks_1[si]
+                for bi in range(b):
+                    per_syms[bi].append(rk[bi : bi + 1][m1_k].to(torch.int8).cpu().numpy())
+                    per_scales[bi].append(sc_k[bi : bi + 1][m1_k].cpu().numpy())
+        return y_sf * q_dec.float(), r_tot, per_syms, per_scales
+
+    def _decode_prior_4x_v5_fp32(
+        self, z_hat_int: torch.Tensor, y_objs: list[Any], q_feat_p: torch.Tensor, yh: int, yw: int, r_pool: Any | None = None,
+    ) -> torch.Tensor:
+        """Run strict IEEE-754 FP32 4-step causal prior + PGV5 `OVY5` rANS decode (supports mixed v5/v4 batches)."""
+        from omnicodec.neural.video_rans import VideoV5YDecoder
+
+        b, dev = int(z_hat_int.shape[0]), z_hat_int.device
+        masks_1, masks_b = self._get_masks_4x(1, HT_CH_Y, yh, yw, dev), self._get_masks_4x(b, HT_CH_Y, yh, yw, dev)
+        cp = self._res_prior_params(z_hat_int.float(), q_feat_p.float())
+        _, q_dec, scales, means = self._separate_prior_video(cp)
+        cp_red, sc_f, mn_f = self.y_spatial_prior_reduction(cp), scales.float(), means.float()
+        has_v4 = any(not isinstance(o, VideoV5YDecoder) for o in y_objs)
+
+        def _dec_step(si: int, sc_t: torch.Tensor) -> torch.Tensor:
+            m1 = masks_1[si]
+            sc_l = [sc_t[i : i + 1][m1].cpu().numpy() if isinstance(y_objs[i], VideoV5YDecoder) else None for i in range(b)]
+            m1_c = m1[0].cpu().numpy() if has_v4 else None
+            def _one(i: int) -> np.ndarray:
+                o = y_objs[i]
+                return o.decode_step(sc_l[i], dtype=np.float32) if isinstance(o, VideoV5YDecoder) else o[m1_c].astype(np.float32, copy=False)
+            sb = list(r_pool.map(_one, range(b))) if (r_pool is not None and b > 1) else [_one(i) for i in range(b)]
+            rk = torch.zeros((b, HT_CH_Y, yh, yw), dtype=torch.float32, device=dev)
+            for i in range(b): rk[i : i + 1][m1] = torch.from_numpy(sb[i]).to(dev, non_blocking=True)
+            return rk
+
+        y_sf = (_dec_step(0, sc_f) + mn_f) * masks_b[0]
+        for si, ad in enumerate((self.y_spatial_prior_adaptor_1, self.y_spatial_prior_adaptor_2, self.y_spatial_prior_adaptor_3), 1):
+            mk = masks_b[si]
+            if self.is_hts: sc_k, mn_k = sc_f, self.y_spatial_prior(ad(y_sf, cp_red)).float()
+            else:
+                sk_t, mk_t = self.y_spatial_prior(ad(torch.cat((y_sf, cp_red), dim=1))).chunk(2, dim=1)
+                sc_k, mn_k = sk_t.float(), mk_t.float()
+            y_sf = y_sf + (_dec_step(si, sc_k) + mn_k) * mk
+        return y_sf * q_dec.float()
+
+    def _encode_ycbcr_batch_core(
+        self, ycbcr: torch.Tensor, oh: int, ow: int, qp: int, reset_feature_memory: bool,
+        rans_version: str, r_pool: Any | None = None, return_recon: bool = False,
+    ) -> tuple[list[Any], list[torch.Tensor]]:
+        if rans_version not in ("v5", "v4"): raise ValueError(f"Unsupported rans_version: {rans_version!r}")
+        dev, b = ycbcr.device, int(ycbcr.shape[0])
+        use_bf16 = self._use_bf16(dev)
+        q_enc_p, q_dec_p, q_feat_p = self._idx_qp(self.q_encoder, qp), self._idx_qp(self.q_decoder, qp).float(), self._idx_qp(self.q_feature, qp).float()
+        with self._deterministic_fp32_ctx():
+            with torch.amp.autocast("cuda", enabled=False):
+                self._apply_feature_adaptor(); assert self.ctx is not None
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+                y = self.encoder(ycbcr, self.ctx, q_enc_p); z = self.hyper_encoder(y)
+            with torch.amp.autocast("cuda", enabled=False):
+                z_hat_int = torch.round(z.float()).clamp(-DCVC_MAX_Z_SYM, DCVC_MAX_Z_SYM)
+                y_hat, r_tot, per_syms, per_scales = self._encode_prior_4x_fp32(y, z_hat_int, q_feat_p, collect_v5=(rans_version == "v5"))
+                feature = self.decoder(y_hat, self.ctx, q_dec_p)
+                self._set_ref_feature(feature, reset_feature_memory)
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+                x_hat_ycbcr_list = self.recon_head(feature) if return_recon else []
+        z_all_np = z_hat_int.to(torch.int8).cpu().numpy().astype(np.int32) + DCVC_MAX_Z_SYM
+        r_all_i8 = r_tot.to(torch.int8).cpu().numpy() if rans_version == "v4" else None
+        cat_models, out = self._get_cat_models(qp), []
+        for bi in range(b):
+            if rans_version == "v5":
+                fn, args = self._encode_rans_chunk_v5_cpu, (oh, ow, qp, z_all_np[bi], per_syms[bi], per_scales[bi], cat_models)
+            else:
+                assert r_all_i8 is not None
+                fn, args = self._encode_rans_chunk_v2_cpu, (oh, ow, qp, z_all_np[bi], r_all_i8[bi], cat_models, self._qg_model)
+            out.append(r_pool.submit(fn, *args) if r_pool is not None else fn(*args))
+        return out, [ycbcr_to_rgb(xf.float() + 0.5, clamp=True)[:, :, :oh, :ow] for xf in x_hat_ycbcr_list]
+
     @torch.no_grad()
     def compress_chunk(
-        self,
-        frames_rgb: list[torch.Tensor],
-        qp: int,
-        reset_feature_memory: bool = False,
-        return_recon: bool = True,
+        self, frames_rgb: list[torch.Tensor], qp: int, reset_feature_memory: bool = False,
+        return_recon: bool = True, rans_version: str = "v5",
     ) -> tuple[bytes, list[torch.Tensor]]:
-        """Encode 8 RGB frames -> universal cross-platform zero-drift v2 Rust rANS bytes (BF16 Tensor Cores!)."""
+        """Encode 8 RGB frames -> zero-drift `v5` (`OVY5`, default) or `v4` Rust rANS bytes (FP32 causal prior)."""
         assert len(frames_rgb) == HT_FRAME_DELAY
         self.eval()
-        dev = next(self.parameters()).device
-        use_bf16 = self._use_bf16(dev)
-        ycbcr_list = [rgb_to_ycbcr(pad_to_multiple_replicate(f.to(dev).float(), 64)[0]) - 0.5 for f in frames_rgb]
-        oh, ow = frames_rgb[0].shape[-2:]
-        x = torch.cat(ycbcr_list, dim=1)
-
-        q_enc_p = self._idx_qp(self.q_encoder, qp)
-        q_dec_p = self._idx_qp(self.q_decoder, qp)
-        q_feat_p = self._idx_qp(self.q_feature, qp)
-
-        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
-            self._apply_feature_adaptor()
-            assert self.ctx is not None
-            y = self.encoder(x, self.ctx, q_enc_p)
-            z = self.hyper_encoder(y)
-            z_hat_int = torch.round(z.float()).clamp(-DCVC_MAX_Z_SYM, DCVC_MAX_Z_SYM)
-
-            common_params = self._res_prior_params(z_hat_int, q_feat_p)
-            q_enc, q_dec, scales, means = self._separate_prior_video(common_params)
-            cp_red = self.y_spatial_prior_reduction(common_params)
-
-            y_scaled = y.float() * q_enc.float()
-            means_f = means.float()
-            _, yc, yh, yw = y_scaled.shape
-            masks = self._get_masks_4x(1, yc, yh, yw, dev)
-
-            m0 = masks[0]
-            r0 = torch.round((y_scaled - means_f) * m0).clamp(-DCVC_MAX_Y_SYM, DCVC_MAX_Y_SYM) * m0
-            y_so_far = (r0 + means_f) * m0
-            r_tot = r0
-
-            adaptors = (self.y_spatial_prior_adaptor_1, self.y_spatial_prior_adaptor_2, self.y_spatial_prior_adaptor_3)
-            for step_idx, adaptor in enumerate(adaptors, start=1):
-                mk = masks[step_idx]
-                if self.is_hts:
-                    means_k = self.y_spatial_prior(adaptor(y_so_far, cp_red)).float()
-                else:
-                    _, mk_t = self.y_spatial_prior(adaptor(torch.cat((y_so_far, cp_red), dim=1))).chunk(2, dim=1)
-                    means_k = mk_t.float()
-                rk = torch.round((y_scaled - means_k) * mk).clamp(-DCVC_MAX_Y_SYM, DCVC_MAX_Y_SYM) * mk
-                y_so_far = y_so_far + (rk + means_k) * mk
-                r_tot = r_tot + rk
-
-            y_hat = y_so_far * q_dec.float()
-            feature = self.decoder(y_hat, self.ctx, q_dec_p)
-            x_hat_ycbcr_list = self.recon_head(feature) if return_recon else []
-            self._set_ref_feature(feature, reset_feature_memory)
-
-        z_np = z_hat_int[0].to(torch.int8).cpu().numpy().astype(np.int32) + DCVC_MAX_Z_SYM
-        r_i8 = r_tot[0].to(torch.int8).cpu().numpy()
-        blob = self._encode_rans_chunk_v2_cpu(
-            oh, ow, qp, z_np, r_i8, self._get_cat_models(qp), self._qg_model
-        )
-        x_hat_rgb_list = [ycbcr_to_rgb(xf.float() + 0.5, clamp=True)[:, :, :oh, :ow] for xf in x_hat_ycbcr_list]
-        return blob, x_hat_rgb_list
+        dev, (oh, ow) = next(self.parameters()).device, frames_rgb[0].shape[-2:]
+        x = torch.cat([rgb_to_ycbcr(pad_to_multiple_replicate(f.to(dev).float(), 64)[0]) - 0.5 for f in frames_rgb], dim=1)
+        blobs, recon = self._encode_ycbcr_batch_core(x, oh, ow, qp, reset_feature_memory, rans_version, return_recon=return_recon)
+        return blobs[0], recon
 
     @torch.no_grad()
     def compress_chunk_batch(
-        self,
-        frames_rgb_batch: torch.Tensor | None,
-        qp: int,
-        reset_feature_memory: bool = False,
-        r_pool: Any | None = None,
-        ycbcr_pre: tuple[torch.Tensor, int, int] | None = None,
+        self, frames_rgb_batch: torch.Tensor | None, qp: int, reset_feature_memory: bool = False,
+        r_pool: Any | None = None, ycbcr_pre: tuple[torch.Tensor, int, int] | None = None, rans_version: str = "v5",
     ) -> list[Any]:
-        """Encode B independent GOP chunks on Native FP16 CUDA Graphs + universal zero-drift v4 Rust rANS."""
+        """Encode B independent GOP chunks with FP32-pinned causal prior + zero-drift `v5` (`OVY5`) or `v4` rANS."""
         self.eval()
         dev = next(self.parameters()).device
-        use_bf16 = self._use_bf16(dev)
         if ycbcr_pre is not None:
-            ycbcr, oh, ow = ycbcr_pre
-            b, _, ph, pw = ycbcr.shape
-            if self._fast_fp16:
-                ycbcr = ycbcr.to(device=dev, dtype=torch.float16, memory_format=torch.channels_last)
-            elif self._fast_bf16:
-                ycbcr = ycbcr.to(device=dev, dtype=torch.bfloat16, memory_format=torch.channels_last)
-            else:
-                ycbcr = ycbcr.to(device=dev, dtype=torch.float32)
+            ycbcr, oh, ow = ycbcr_pre[0].to(device=dev, dtype=torch.float32), ycbcr_pre[1], ycbcr_pre[2]
         else:
             assert frames_rgb_batch is not None
-            b, n_f, _, oh, ow = frames_rgb_batch.shape
-            assert n_f == HT_FRAME_DELAY
-            flat = frames_rgb_batch.reshape(b * n_f, 3, oh, ow).to(dev, non_blocking=True).float()
-            flat_p, _, _ = pad_to_multiple_replicate(flat, 64)
-            _, _, ph, pw = flat_p.shape
-            ycbcr = (rgb_to_ycbcr(flat_p) - 0.5).reshape(b, n_f * 3, ph, pw)
-            if self._fast_fp16:
-                ycbcr = ycbcr.to(dtype=torch.float16, memory_format=torch.channels_last)
-            elif self._fast_bf16:
-                ycbcr = ycbcr.to(dtype=torch.bfloat16, memory_format=torch.channels_last)
-
-        q_enc_p, q_dec_p, q_feat_p = self._idx_qp(self.q_encoder, qp), self._idx_qp(self.q_decoder, qp), self._idx_qp(self.q_feature, qp)
-        if self._fast_fp16:
-            from omnicodec.neural.video_fast_gpu import run_fp16_enc_step
-            z_all_np, r_all_i8 = run_fp16_enc_step(self, ycbcr, q_enc_p, q_dec_p, q_feat_p, reset_feature_memory)
-        else:
-            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
-                self._apply_feature_adaptor(); assert self.ctx is not None
-                y = self.encoder(ycbcr, self.ctx, q_enc_p)
-                z_hat_int = torch.round(self.hyper_encoder(y).float()).clamp(-DCVC_MAX_Z_SYM, DCVC_MAX_Z_SYM)
-                common_params = self._res_prior_params(z_hat_int, q_feat_p)
-                q_enc, q_dec, _, means = self._separate_prior_video(common_params)
-                cp_red = self.y_spatial_prior_reduction(common_params)
-                y_scaled, means_f = y.float() * q_enc.float(), means.float()
-                _, yc, yh, yw = y_scaled.shape
-                masks = self._get_masks_4x(b, yc, yh, yw, dev)
-                r0 = torch.round((y_scaled - means_f) * masks[0]).clamp(-DCVC_MAX_Y_SYM, DCVC_MAX_Y_SYM) * masks[0]
-                y_so_far, r_tot = (r0 + means_f) * masks[0], r0
-                for step_idx, adaptor in enumerate((self.y_spatial_prior_adaptor_1, self.y_spatial_prior_adaptor_2, self.y_spatial_prior_adaptor_3), start=1):
-                    mk = masks[step_idx]
-                    means_k = (self.y_spatial_prior(adaptor(y_so_far, cp_red)) if self.is_hts else self.y_spatial_prior(adaptor(torch.cat((y_so_far, cp_red), dim=1))).chunk(2, dim=1)[1]).float()
-                    rk = torch.round((y_scaled - means_k) * mk).clamp(-DCVC_MAX_Y_SYM, DCVC_MAX_Y_SYM) * mk
-                    y_so_far, r_tot = y_so_far + (rk + means_k) * mk, r_tot + rk
-                feature = self.decoder(y_so_far * q_dec.float(), self.ctx, q_dec_p)
-                self._set_ref_feature(feature, reset_feature_memory)
-            z_all_np = z_hat_int.to(torch.int8).cpu().numpy().astype(np.int32) + DCVC_MAX_Z_SYM
-            r_all_i8 = r_tot.to(torch.int8).cpu().numpy()
-        cat_models = self._get_cat_models(qp)
-
-        out: list[Any] = []
-        for bi in range(b):
-            if r_pool is not None:
-                out.append(
-                    r_pool.submit(
-                        self._encode_rans_chunk_v2_cpu,
-                        oh, ow, qp, z_all_np[bi], r_all_i8[bi], cat_models, self._qg_model,
-                    )
-                )
-            else:
-                out.append(
-                    self._encode_rans_chunk_v2_cpu(
-                        oh, ow, qp, z_all_np[bi], r_all_i8[bi], cat_models, self._qg_model,
-                    )
-                )
-        return out
+            b, n_f, _, oh, ow = frames_rgb_batch.shape; assert n_f == HT_FRAME_DELAY
+            flat_p, _, _ = pad_to_multiple_replicate(frames_rgb_batch.reshape(b * n_f, 3, oh, ow).to(dev, non_blocking=True).float(), 64)
+            ycbcr = (rgb_to_ycbcr(flat_p) - 0.5).reshape(b, n_f * 3, flat_p.shape[2], flat_p.shape[3])
+        return self._encode_ycbcr_batch_core(ycbcr, oh, ow, qp, reset_feature_memory, rans_version, r_pool=r_pool)[0]
 
     @torch.no_grad()
-    def decompress_chunk(
-        self,
-        blob: bytes,
-        reset_feature_memory: bool = False,
-    ) -> list[torch.Tensor]:
-        """Decode 8 RGB frames from v2 zero-drift (BF16, zero GPU-CPU sync!) OR legacy v1 Rust rANS bytes."""
-        self.eval()
-        dev = next(self.parameters()).device
-        oh, ow, qp_flag, z_len, y_len = struct.unpack(">HHBII", blob[:13])
-        is_v2 = bool(qp_flag & 0x80)
-        qp = int(qp_flag & 0x7F)
-        z_bytes = blob[13 : 13 + z_len]
-        y_bytes = blob[13 + z_len : 13 + z_len + y_len]
-
-        ph = ((oh + 63) // 64) * 64
-        pw = ((ow + 63) // 64) * 64
-        yh, yw = ph // 16, pw // 16
-        zh, zw = ph // 64, pw // 64
-
-        q_dec_p = self._idx_qp(self.q_decoder, qp)
-        q_feat_p = self._idx_qp(self.q_feature, qp)
-
-        cat_models = self._get_cat_models(qp)
-        dec_z = constriction.stream.stack.AnsCoder(np.frombuffer(z_bytes, dtype=np.uint32).copy())
-        z_arr = np.empty((HT_CH_Z, zh * zw), dtype=np.int32)
-        for c in range(HT_CH_Z):
-            z_arr[c] = dec_z.decode(cat_models[c], zh * zw) - DCVC_MAX_Z_SYM
-        z_hat_int = torch.from_numpy(z_arr.reshape(1, HT_CH_Z, zh, zw).astype(np.float32)).to(dev)
-
-        if is_v2 and self._fast_fp16:
-            return self.decompress_chunk_batch([blob], reset_feature_memory=reset_feature_memory)[0]
-        if is_v2:
-            r_tot = torch.from_numpy(self._decode_rans_chunk_v2_cpu(y_bytes, yh, yw, self._qg_model)).unsqueeze(0).to(dev)
-            if self._fast_bf16:
-                z_hat_int = z_hat_int.to(dtype=torch.bfloat16, memory_format=torch.channels_last)
-                r_tot = r_tot.to(dtype=torch.bfloat16, memory_format=torch.channels_last)
-            wt = torch.bfloat16 if self._fast_bf16 else torch.float32
-            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(self._use_bf16(dev) and not self._fast_bf16)):
-                self._apply_feature_adaptor()
-                assert self.ctx is not None
-                common_params = self._res_prior_params(z_hat_int, q_feat_p)
-                _, q_dec, _, means = self._separate_prior_video(common_params)
-                cp_red = self.y_spatial_prior_reduction(common_params)
-                means_f = means if self._fast_bf16 else means.float()
-                masks = self._get_masks_4x(1, HT_CH_Y, yh, yw, dev)
-                y_so_far = (r_tot * masks[0] + means_f) * masks[0]
-                for step_idx, adaptor in enumerate((self.y_spatial_prior_adaptor_1, self.y_spatial_prior_adaptor_2, self.y_spatial_prior_adaptor_3), start=1):
-                    mk = masks[step_idx]
-                    means_k = self.y_spatial_prior(adaptor(y_so_far, cp_red)).to(wt) if self.is_hts else self.y_spatial_prior(adaptor(torch.cat((y_so_far, cp_red), dim=1))).chunk(2, dim=1)[1].to(wt)
-                    y_so_far = y_so_far + (r_tot * mk + means_k) * mk
-                feature = self.decoder((y_so_far * q_dec) if self._fast_bf16 else (y_so_far * q_dec.float()), self.ctx, q_dec_p)
-                x_hat_ycbcr_list = self.recon_head(feature)
-                self._set_ref_feature(feature, reset_feature_memory)
-            return [ycbcr_to_rgb(xf.float() + 0.5, clamp=True)[:, :, :oh, :ow] for xf in x_hat_ycbcr_list]
-
-        # Legacy v1 FP32 deterministic decode path (for backwards compatibility with older .omni videos)
-        with self._deterministic_fp32_ctx():
-            self._apply_feature_adaptor()
-            assert self.ctx is not None
-            common_params = self._res_prior_params(z_hat_int, q_feat_p)
-            _, q_dec, scales, means = self._separate_prior_video(common_params)
-            cp_red = self.y_spatial_prior_reduction(common_params)
-            scales_f, means_f = scales.float(), means.float()
-            masks = self._get_masks_4x(1, HT_CH_Y, yh, yw, dev)
-
-            dec_y = constriction.stream.stack.AnsCoder(np.frombuffer(y_bytes, dtype=np.uint32).copy())
-            m0 = masks[0]
-            stds_0 = quantize_dcvc_scales_deterministic(scales_f[m0])
-            syms_0 = dec_y.decode(self._qg_model, np.zeros_like(stds_0), stds_0).astype(np.float32)
-            r0 = torch.zeros((1, HT_CH_Y, yh, yw), dtype=torch.float32, device=dev)
-            r0[m0] = torch.from_numpy(syms_0).to(dev)
-            y_so_far = (r0 + means_f) * m0
-
-            adaptors = (self.y_spatial_prior_adaptor_1, self.y_spatial_prior_adaptor_2, self.y_spatial_prior_adaptor_3)
-            for step_idx, adaptor in enumerate(adaptors, start=1):
-                mk = masks[step_idx]
-                if self.is_hts:
-                    means_k = self.y_spatial_prior(adaptor(y_so_far, cp_red)).float()
-                    scales_k = scales_f
-                else:
-                    sk, mk_t = self.y_spatial_prior(adaptor(torch.cat((y_so_far, cp_red), dim=1))).chunk(2, dim=1)
-                    scales_k, means_k = sk.float(), mk_t.float()
-                stds_k = quantize_dcvc_scales_deterministic(scales_k[mk])
-                syms_k = dec_y.decode(self._qg_model, np.zeros_like(stds_k), stds_k).astype(np.float32)
-                rk = torch.zeros((1, HT_CH_Y, yh, yw), dtype=torch.float32, device=dev)
-                rk[mk] = torch.from_numpy(syms_k).to(dev)
-                y_so_far = y_so_far + (rk + means_k) * mk
-
-            y_hat = y_so_far * q_dec.float()
-            feature = self.decoder(y_hat, self.ctx, q_dec_p)
-            x_hat_ycbcr_list = self.recon_head(feature)
-            self._set_ref_feature(feature, reset_feature_memory)
-
-        return [ycbcr_to_rgb(xf.float() + 0.5, clamp=True)[:, :, :oh, :ow] for xf in x_hat_ycbcr_list]
+    def decompress_chunk(self, blob: bytes, reset_feature_memory: bool = False) -> list[torch.Tensor]:
+        """Decode 8 RGB frames from `v5` (`OVY5`), `v4`/`v3`/`v2`, or legacy `v1` Rust rANS bytes."""
+        return self.decompress_chunk_batch([blob], reset_feature_memory=reset_feature_memory)[0]
 
     def prefetch_rans_chunk_batch(self, blobs: list[bytes], r_pool: Any | None = None) -> Any:
-        """Async CPU Rust rANS decode for the next v2 chunk batch (overlaps 100% with GPU neural decode!)."""
+        """Async CPU Rust rANS decode (`v4`) or header/phase prefetch (`v5`) for the next chunk batch."""
+        from omnicodec.neural.video_rans import VideoV5YDecoder, is_video_y_v5
+
         parsed = [struct.unpack(">HHBII", bl[:13]) for bl in blobs]
         oh, ow, qp_flag0 = parsed[0][0], parsed[0][1], parsed[0][2]
-        if not bool(qp_flag0 & 0x80):
-            return None
-        qp = int(qp_flag0 & 0x7F)
+        if not bool(qp_flag0 & 0x80): return None
+        qp, ph, pw = int(qp_flag0 & 0x7F), ((oh + 63) // 64) * 64, ((ow + 63) // 64) * 64
+        yh, yw, zh, zw, cat_models = ph // 16, pw // 16, ph // 64, pw // 64, self._get_cat_models(qp)
+
+        def _one(idx: int) -> tuple[np.ndarray, Any]:
+            _, _, _, z_len, y_len = parsed[idx]
+            dz = constriction.stream.stack.AnsCoder(np.frombuffer(blobs[idx][13 : 13 + z_len], dtype=np.uint32).copy())
+            z_arr = np.empty((HT_CH_Z, zh * zw), dtype=np.int32)
+            for c in range(HT_CH_Z): z_arr[c] = dz.decode(cat_models[c], zh * zw) - DCVC_MAX_Z_SYM
+            yb = blobs[idx][13 + z_len : 13 + z_len + y_len]
+            return z_arr.reshape(HT_CH_Z, zh, zw).astype(np.float32), (VideoV5YDecoder(yb) if is_video_y_v5(yb) else self._decode_rans_chunk_v2_cpu(yb, yh, yw, self._qg_model))
+
+        return [r_pool.submit(_one, i) for i in range(len(blobs))] if r_pool is not None else [_one(i) for i in range(len(blobs))]
+
+    @torch.no_grad()
+    def decompress_chunk_batch(
+        self, blobs: list[bytes], reset_feature_memory: bool = False, r_pool: Any | None = None,
+        prefetched_zy: Any | None = None, return_stacked: bool = False, return_ycbcr: bool = False,
+    ) -> Any:
+        """Decode B independent GOP chunks (`v5` `OVY5`, `v4`/`v3`/`v2`, or legacy `v1`) with overlapped parallel Rust rANS."""
+        self.eval()
+        dev, b = next(self.parameters()).device, len(blobs)
+        parsed = [struct.unpack(">HHBII", bl[:13]) for bl in blobs]
+        oh, ow, qp_flag0 = parsed[0][0], parsed[0][1], parsed[0][2]
+        is_v2, qp = bool(qp_flag0 & 0x80), int(qp_flag0 & 0x7F)
         ph, pw = ((oh + 63) // 64) * 64, ((ow + 63) // 64) * 64
         yh, yw, zh, zw = ph // 16, pw // 16, ph // 64, pw // 64
         cat_models = self._get_cat_models(qp)
 
-        def _one(idx: int) -> tuple[np.ndarray, np.ndarray]:
-            _, _, _, z_len, y_len = parsed[idx]
-            dz = constriction.stream.stack.AnsCoder(np.frombuffer(blobs[idx][13 : 13 + z_len], dtype=np.uint32).copy())
-            z_arr = np.empty((HT_CH_Z, zh * zw), dtype=np.int32)
-            for c in range(HT_CH_Z):
-                z_arr[c] = dz.decode(cat_models[c], zh * zw) - DCVC_MAX_Z_SYM
-            r_arr = self._decode_rans_chunk_v2_cpu(blobs[idx][13 + z_len : 13 + z_len + y_len], yh, yw, self._qg_model)
-            return z_arr.reshape(HT_CH_Z, zh, zw).astype(np.float32), r_arr
-
-        if r_pool is not None:
-            return [r_pool.submit(_one, i) for i in range(len(blobs))]
-        return [_one(i) for i in range(len(blobs))]
-
-    @torch.no_grad()
-    def decompress_chunk_batch(
-        self,
-        blobs: list[bytes],
-        reset_feature_memory: bool = False,
-        r_pool: Any | None = None,
-        prefetched_zy: Any | None = None,
-        return_stacked: bool = False,
-        return_ycbcr: bool = False,
-    ) -> Any:
-        """Decode B independent GOP chunks on Native FP16 CUDA Graphs + overlapped parallel Rust rANS."""
-        self.eval()
-        dev = next(self.parameters()).device
-        b = len(blobs)
-        parsed = [struct.unpack(">HHBII", bl[:13]) for bl in blobs]
-        oh, ow, qp_flag0 = parsed[0][0], parsed[0][1], parsed[0][2]
-        is_v2 = bool(qp_flag0 & 0x80)
-        qp = int(qp_flag0 & 0x7F)
-        ph = ((oh + 63) // 64) * 64
-        pw = ((ow + 63) // 64) * 64
-        yh, yw = ph // 16, pw // 16
-        zh, zw = ph // 64, pw // 64
-
-        cat_models = self._get_cat_models(qp)
-
         def _dec_z_one(idx: int) -> np.ndarray:
             _, _, _, z_len, _ = parsed[idx]
-            z_bytes = blobs[idx][13 : 13 + z_len]
-            dz = constriction.stream.stack.AnsCoder(np.frombuffer(z_bytes, dtype=np.uint32).copy())
+            dz = constriction.stream.stack.AnsCoder(np.frombuffer(blobs[idx][13 : 13 + z_len], dtype=np.uint32).copy())
             arr = np.empty((HT_CH_Z, zh * zw), dtype=np.int32)
-            for c in range(HT_CH_Z):
-                arr[c] = dz.decode(cat_models[c], zh * zw) - DCVC_MAX_Z_SYM
+            for c in range(HT_CH_Z): arr[c] = dz.decode(cat_models[c], zh * zw) - DCVC_MAX_Z_SYM
             return arr.reshape(HT_CH_Z, zh, zw).astype(np.float32)
 
         if is_v2:
+            from omnicodec.neural.video_rans import VideoV5YDecoder, is_video_y_v5
+
             if prefetched_zy is not None:
                 zy_list = [f.result() if hasattr(f, "result") else f for f in prefetched_zy]
             else:
-                def _dec_zy_v2_one(idx: int) -> tuple[np.ndarray, np.ndarray]:
+                def _dec_zy_v2_one(idx: int) -> tuple[np.ndarray, Any]:
                     _, _, _, z_len, y_len = parsed[idx]
-                    return _dec_z_one(idx), self._decode_rans_chunk_v2_cpu(blobs[idx][13 + z_len : 13 + z_len + y_len], yh, yw, self._qg_model)
+                    yb = blobs[idx][13 + z_len : 13 + z_len + y_len]
+                    return _dec_z_one(idx), (VideoV5YDecoder(yb) if is_video_y_v5(yb) else self._decode_rans_chunk_v2_cpu(yb, yh, yw, self._qg_model))
                 zy_list = list(r_pool.map(_dec_zy_v2_one, range(b))) if (r_pool is not None and b > 1) else [_dec_zy_v2_one(i) for i in range(b)]
             z_hat_int = torch.from_numpy(np.stack([x[0] for x in zy_list], axis=0)).to(dev, non_blocking=True)
-            r_tot = torch.from_numpy(np.stack([x[1] for x in zy_list], axis=0)).to(dev, non_blocking=True)
-            q_dec_p, q_feat_p = self._idx_qp(self.q_decoder, qp), self._idx_qp(self.q_feature, qp)
+            y_objs = [x[1] for x in zy_list]
+            q_dec_p, q_feat_p = self._idx_qp(self.q_decoder, qp).float(), self._idx_qp(self.q_feature, qp).float()
+            if any(isinstance(o, VideoV5YDecoder) for o in y_objs):
+                with self._deterministic_fp32_ctx():
+                    with torch.amp.autocast("cuda", enabled=False):
+                        self._apply_feature_adaptor(); assert self.ctx is not None
+                        y_hat = self._decode_prior_4x_v5_fp32(z_hat_int, y_objs, q_feat_p, yh, yw, r_pool=r_pool)
+                        feature = self.decoder(y_hat, self.ctx, q_dec_p)
+                        self._set_ref_feature(feature, reset_feature_memory)
+                    with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self._use_bf16(dev)):
+                        x_hat_ycbcr_list = self.recon_head(feature)
+                if return_ycbcr: return torch.stack(x_hat_ycbcr_list, dim=1)
+                if return_stacked: return torch.stack([ycbcr_to_rgb(xf.float() + 0.5, clamp=True)[:, :, :oh, :ow] for xf in x_hat_ycbcr_list], dim=1)
+                rgb_frames_b = [ycbcr_to_rgb(xf.float() + 0.5, clamp=True)[:, :, :oh, :ow] for xf in x_hat_ycbcr_list]
+                return [[rgb_frames_b[fi][bi : bi + 1] for fi in range(HT_FRAME_DELAY)] for bi in range(b)]
+            r_tot = torch.from_numpy(np.stack(y_objs, axis=0)).to(dev, non_blocking=True)
             if self._fast_fp16:
                 from omnicodec.neural.video_fast_gpu import run_fp16_dec_step
                 ycbcr_8 = run_fp16_dec_step(self, z_hat_int.to(dtype=torch.float16, memory_format=torch.channels_last), r_tot.to(dtype=torch.float16, memory_format=torch.channels_last), q_dec_p, q_feat_p, reset_feature_memory)

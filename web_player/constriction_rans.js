@@ -6,7 +6,11 @@
 import { decompressZstd } from "../adapters/webgpu_player/zstd_msgpack.js";
 
 export const RANS_PRECISION = 24, RANS_TOTAL = 1 << 24, HT_CH_Y = 256, HT_CH_Z = 128;
+export const PGV5_NUM_BINS = 64, PGV5_SCALE_MIN = 0.11, PGV5_SCALE_MAX = 16.0, PGV5_PHASE_STEP = 7.0 / 2048.0;
 const RANS_MASK = BigInt(RANS_TOTAL - 1), STATE_LOWER = 1n << 32n, _pmfBuf = new Float64Array(1024);
+const _PGV5_LOG_MIN = Math.log(PGV5_SCALE_MIN), _PGV5_LOG_SPAN = Math.log(PGV5_SCALE_MAX) - _PGV5_LOG_MIN, _PGV5_N_SYM = 255, _PGV5_FREE_W = RANS_TOTAL - _PGV5_N_SYM;
+const _PGV5_PHASE_LUT = Float64Array.from({ length: 256 }, (_, k) => (k === 0 ? 0 : (k & 1) ? ((k + 1) >> 1) : -(k >> 1)) * PGV5_PHASE_STEP);
+const _pgv5CdfCache = new Map();
 
 function _buildCdf(probs, isF32, outCdf) {
   const n = probs.length, freeW = RANS_TOTAL - n, f = isF32 ? Math.fround : (x) => x;
@@ -130,6 +134,100 @@ export function decodeVideoV4Y(yBytes, yh, yw) {
     }
   }
   return rFull;
+}
+
+export function getPgv5GaussianCdfs(numBins = PGV5_NUM_BINS) {
+  if (_pgv5CdfCache.has(numBins)) return _pgv5CdfCache.get(numBins);
+  const cdfs = new Array(numBins), denom = Math.max(1, numBins - 1), raw = new Float64Array(_PGV5_N_SYM), wi = new Float64Array(_PGV5_N_SYM);
+  for (let b = 0; b < numBins; b++) {
+    const sig = Math.exp(_PGV5_LOG_MIN + (b * _PGV5_LOG_SPAN) / denom), inv2s2 = 0.5 / (sig * sig);
+    let sm = 0.0;
+    for (let s = -127; s <= 127; s++) {
+      const a = Math.abs(s); let acc = 0.0;
+      for (let j = 0; j < 32; j++) { const x = a + ((j + 0.5) / 32.0 - 0.5), t = x * x * inv2s2; if (t < 700.0) acc += Math.exp(-t); }
+      raw[s + 127] = acc; sm += acc;
+    }
+    let wsum = 0;
+    for (let i = 0; i < _PGV5_N_SYM; i++) { const v = Math.floor((raw[i] / sm) * _PGV5_FREE_W + 0.5); wi[i] = v; wsum += v; }
+    wi[127] += _PGV5_FREE_W - wsum;
+    cdfs[b] = buildCategoricalCdfFastF64(wi);
+  }
+  _pgv5CdfCache.set(numBins, cdfs); return cdfs;
+}
+
+export const isVideoV5Y = (b) => Boolean(b && b.length >= 4 && b[0] === 79 && b[1] === 86 && b[2] === 89 && b[3] === 53);
+
+export class VideoV5YDecoder {
+  constructor(yBytes) {
+    const b = yBytes instanceof Uint8Array ? yBytes : new Uint8Array(yBytes);
+    if (b.length < 26 || !isVideoV5Y(b)) throw new Error("Expected OVY5 v5 video y-stream");
+    const dv = new DataView(b.buffer, b.byteOffset, b.byteLength);
+    this.numBins = b[4]; this.nSteps = b[5] & 0x0f; this.allZero = (b[5] & 0x10) !== 0;
+    this.groupSize = dv.getUint16(6, false); this.margin = dv.getUint16(8, false) / 1e6;
+    this.nElems = dv.getUint32(10, false); this.stepLen = (this.nElems / Math.max(1, this.nSteps)) | 0; this.pos = 0;
+    const phLen = dv.getUint32(14, false), ovCount = dv.getUint32(18, false), ovLen = dv.getUint32(22, false);
+    if (this.allZero || !this.nElems) { this.phases = new Uint8Array(0); this.ovIdx = new Uint32Array(0); this.ovBins = new Uint8Array(0); this.coder = null; this.cdfs = null; return; }
+    let off = 26;
+    this.phases = decompressZstd(b.subarray(off, off + phLen)); off += phLen;
+    if (ovCount > 0) {
+      const ovRaw = decompressZstd(b.subarray(off, off + ovLen)), odv = new DataView(ovRaw.buffer, ovRaw.byteOffset, ovRaw.byteLength);
+      this.ovIdx = new Uint32Array(ovCount); let acc = 0;
+      for (let i = 0; i < ovCount; i++) { acc += odv.getUint32(i * 4, true); this.ovIdx[i] = acc; }
+      this.ovBins = ovRaw.subarray(ovCount * 4, ovCount * 5);
+    } else { this.ovIdx = new Uint32Array(0); this.ovBins = new Uint8Array(0); }
+    this.coder = new ConstrictionAnsDecoder(b.subarray(off + ovLen));
+    this.cdfs = getPgv5GaussianCdfs(this.numBins);
+  }
+  decodeStep(scalesStep) {
+    const n = scalesStep.length;
+    if (this.pos + n > this.nElems) throw new Error(`OVY5 overflow: ${this.pos}+${n} > ${this.nElems}`);
+    const out = new Float32Array(n);
+    if (this.allZero || !n || !this.coder) { this.pos += n; return out; }
+    const L = this.numBins, lM1 = L - 1, gs = this.groupSize, p0 = this.pos, bins = new Uint8Array(n), counts = new Int32Array(L);
+    for (let i = 0; i < n; i++) {
+      let s = scalesStep[i]; if (s < PGV5_SCALE_MIN) s = PGV5_SCALE_MIN; else if (s > PGV5_SCALE_MAX) s = PGV5_SCALE_MAX;
+      const u = ((Math.log(s) - _PGV5_LOG_MIN) / _PGV5_LOG_SPAN) * lM1;
+      let q = Math.floor(u + _PGV5_PHASE_LUT[this.phases[Math.floor((p0 + i) / gs)]] + 0.5);
+      bins[i] = q < 0 ? 0 : q > lM1 ? lM1 : q;
+    }
+    if (this.ovIdx.length) {
+      let lo = 0, hi = this.ovIdx.length;
+      while (lo < hi) { const mid = (lo + hi) >>> 1; if (this.ovIdx[mid] < p0) lo = mid + 1; else hi = mid; }
+      for (let j = lo; j < this.ovIdx.length && this.ovIdx[j] < p0 + n; j++) bins[this.ovIdx[j] - p0] = this.ovBins[j];
+    }
+    this.pos += n;
+    for (let i = 0; i < n; i++) counts[bins[i]]++;
+    const offsets = new Int32Array(L), decoded = new Int32Array(n); let tot = 0;
+    for (let b = 0; b < L; b++) { offsets[b] = tot; tot += counts[b]; }
+    for (let b = 0; b < L; b++) { const c = counts[b]; if (!c) continue; const cdf = this.cdfs[b], base = offsets[b]; for (let j = 0; j < c; j++) decoded[base + j] = this.coder.decodeSymbol(cdf) - 127; }
+    for (let i = 0; i < n; i++) out[i] = decoded[offsets[bins[i]]++];
+    return out;
+  }
+}
+
+export function decodeVideoV5Y(yBytes, scalesK) {
+  const dec = new VideoV5YDecoder(yBytes);
+  if (Array.isArray(scalesK)) {
+    const parts = scalesK.map((s) => dec.decodeStep(s)), out = new Float32Array(parts.reduce((a, p) => a + p.length, 0));
+    let off = 0; for (const p of parts) { out.set(p, off); off += p.length; } return out;
+  }
+  if (dec.nSteps <= 1) return dec.decodeStep(scalesK);
+  const out = new Float32Array(scalesK.length), c = dec.stepLen;
+  for (let i = 0; i < dec.nSteps; i++) out.set(dec.decodeStep(scalesK.subarray(i * c, (i + 1) * c)), i * c);
+  return out;
+}
+
+export function buildDcvcMasks4x(yh, yw) {
+  const hw = yh * yw, c4 = HT_CH_Y >>> 2, xorStep = [0, 3, 2, 1], masks = [];
+  for (let si = 0; si < 4; si++) {
+    const idx = new Int32Array(c4 * hw); let p = 0;
+    for (let c = 0; c < HT_CH_Y; c++) {
+      const pat = xorStep[si] ^ (c >>> 6), py = pat >>> 1, px = pat & 1, cOff = c * hw;
+      for (let y = py; y < yh; y += 2) { const rOff = cOff + y * yw; for (let x = px; x < yw; x += 2) idx[p++] = rOff + x; }
+    }
+    masks.push(idx.subarray(0, p));
+  }
+  return masks;
 }
 
 export async function inflateZlib(bytes) {
