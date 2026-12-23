@@ -249,10 +249,9 @@ async function rgbaToPngBlob(rgba, w, h) {
 }
 async function extractClientPhoto(f, dim) {
   if (!IS_PUBLIC_SITE || !dim || !/\.(png|jpe?g|webp)$/i.test(f.name || '') || Math.min(dim.w, dim.h) < 64 || Math.max(dim.w, dim.h) > 2048) return null;
-  if (/\.jpe?g$/i.test(f.name || '')) {
-    const ab = await f.slice(0, Math.min(f.size, 262144)).arrayBuffer(), tail = f.size > 262144 ? await f.slice(Math.max(0, f.size - 131072)).arrayBuffer() : null;
-    if (/HDRGainMap|hdrgainmap/i.test(new TextDecoder('latin1').decode(ab) + (tail ? new TextDecoder('latin1').decode(tail) : ''))) return null;
-  }
+  const hdr = new TextDecoder('latin1').decode(await f.slice(0, Math.min(f.size, 262144)).arrayBuffer());
+  const tail = f.size > 262144 ? new TextDecoder('latin1').decode(await f.slice(Math.max(0, f.size - 131072)).arrayBuffer()) : '';
+  if (/HDRGainMap|hdrgainmap|Display P3|Adobe RGB|ProPhoto|Rec\.?2020|Camera RGB|Apple RGB|Wide Gamut/i.test(hdr + tail)) return null;
   const bm = await createImageBitmap(f);
   try {
     const c = document.createElement('canvas'); c.width = bm.width; c.height = bm.height;
