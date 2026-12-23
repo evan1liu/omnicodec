@@ -187,7 +187,8 @@ def _checked_bd_pair(ref_pts: list[dict[str, Any]], test_pts: list[dict[str, Any
         bdr, ov_span, ov_frac = bd_rate_pchip_checked(r_r, q_r, r_t, q_t, lower_is_better=lib, min_overlap_frac=min_ov)
         raw_bdr, _, _ = bd_rate_pchip_checked(r_r, q_r, r_t, q_t, lower_is_better=lib, min_overlap_frac=0.0)
         bdr_out[mk] = bdr
-        diag_out[mk] = {"bd_rate": bdr, "unfiltered_bd_rate": raw_bdr, "overlap_span": ov_span, "overlap_frac": ov_frac, "ref_range": [round(min(q_r), 4), round(max(q_r), 4)], "test_range": [round(min(q_t), 4), round(max(q_t), 4)], "status": "valid" if bdr is not None else ("micro_overlap_rejected" if ov_span > 1e-6 else "no_overlap")}
+        st_lbl = "valid" if bdr is not None else ("no_overlap" if ov_span <= 1e-6 else ("micro_overlap_rejected" if ov_frac < min_ov else "insufficient_pareto_points"))
+        diag_out[mk] = {"bd_rate": bdr, "unfiltered_bd_rate": raw_bdr, "overlap_span": ov_span, "overlap_frac": ov_frac, "ref_range": [round(min(q_r), 4), round(max(q_r), 4)], "test_range": [round(min(q_t), 4), round(max(q_t), 4)], "status": st_lbl}
     return bdr_out, diag_out
 
 
