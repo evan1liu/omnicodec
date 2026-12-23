@@ -1,7 +1,13 @@
 /**
- * pulse_rans.js — Bit-Exact Pure-JS OmniImage-V5.4 (PULSE-L `OI5P`) Entropy & rANS Decoder.
+ * pulse_rans.js — Bit-Exact Pure-JS OmniImage-V5.4 (PULSE-L `OI5P`) Entropy & rANS Codec.
  */
 import { decompressZstd } from "../adapters/webgpu_player/zstd_msgpack.js";
+import { crc32 } from "./omni_parser.js";
+
+const roundEven = (v) => { const f = Math.floor(v), d = v - f; return d > 0.5 ? f + 1 : d < 0.5 ? f : (f & 1) ? f + 1 : f; };
+const clamp63 = (v) => (v < -63 ? -63 : v > 63 ? 63 : v);
+let _l2Lut = null;
+const l2Lut = () => { if (!_l2Lut) { _l2Lut = new Float32Array(65537); for (let i = 1; i <= 65536; i++) _l2Lut[i] = Math.log2(i); } return _l2Lut; };
 
 function unpackCdfBlock(bytes, off, rows) {
   const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength), lens = bytes.subarray(off, off + rows), cdfs = new Array(rows);
@@ -105,15 +111,8 @@ export class PulseRansDecoder {
   }
 }
 
-export function decodePulseZAndScales(stream, qp, cz, zh, zw, tables) {
-  const { metaIdx, ransBytes } = decodeMetaPriorPrefix(stream, zh, zw, qp, tables);
-  const dec = new PulseRansDecoder(ransBytes), nPos = zh * zw, zNhwc = new Int16Array(nPos * cz), zNchw = new Float32Array(cz * nPos);
-  const cdfs = metaIdx ? tables.metaPriorCdfs[qp] : tables.zCdfs[qp];
-  for (let p = 0; p < nPos; p++) {
-    const base = metaIdx ? metaIdx[p] * cz : 0, rowOff = p * cz;
-    for (let c = 0; c < cz; c++) { const sym = dec.decodeOne(cdfs[base + c]); zNhwc[rowOff + c] = sym; zNchw[c * nPos + p] = sym; }
-  }
-  const clip = tables.inputClip, div = tables.inputDivisor, wq = tables.weightQ, mult = tables.multiplier, bias = tables.affineBias[qp], zq = new Int8Array(nPos * cz);
+export function computePulseScales(zNhwc, qp, cz, zh, zw, tables) {
+  const nPos = zh * zw, clip = tables.inputClip, div = tables.inputDivisor, wq = tables.weightQ, mult = tables.multiplier, bias = tables.affineBias[qp], zq = new Int8Array(nPos * cz);
   for (let p = 0; p < nPos; p++) for (let c = 0; c < cz; c++) {
     const v = zNhwc[p * cz + c], d = div[c], mag = v < 0 ? -v : v; let q = (mag / d) | 0;
     const r2 = (mag - q * d) * 2; if (r2 > d || (r2 === d && (q & 1) === 1)) q++;
@@ -130,7 +129,18 @@ export function decodePulseZAndScales(stream, qp, cz, zh, zw, tables) {
       if (cFull < half) (even ? part0 : part1)[dst + cFull] = b; else (even ? part1 : part0)[dst + cFull - half] = b;
     }
   }
-  return { zNchw, part0, part1, dec };
+  return { part0, part1 };
+}
+
+export function decodePulseZAndScales(stream, qp, cz, zh, zw, tables) {
+  const { metaIdx, ransBytes } = decodeMetaPriorPrefix(stream, zh, zw, qp, tables);
+  const dec = new PulseRansDecoder(ransBytes), nPos = zh * zw, zNhwc = new Int16Array(nPos * cz), zNchw = new Float32Array(cz * nPos);
+  const cdfs = metaIdx ? tables.metaPriorCdfs[qp] : tables.zCdfs[qp];
+  for (let p = 0; p < nPos; p++) {
+    const base = metaIdx ? metaIdx[p] * cz : 0, rowOff = p * cz;
+    for (let c = 0; c < cz; c++) { const sym = dec.decodeOne(cdfs[base + c]); zNhwc[rowOff + c] = sym; zNchw[c * nPos + p] = sym; }
+  }
+  return { zNchw, ...computePulseScales(zNhwc, qp, cz, zh, zw, tables), dec };
 }
 
 export function decodePulseYPart(dec, partScales, partIdx, yh, yw, tables) {
@@ -141,4 +151,149 @@ export function decodePulseYPart(dec, partScales, partIdx, yh, yw, tables) {
     for (let c = 0; c < half; c++) { const dst = (cStart + c) * hw + pix; mask[dst] = 1.0; const sIdx = partScales[base + c]; if (sIdx > skip) ySym[dst] = dec.decodeOne(cdfs[sIdx + cdfOff]); }
   }
   return { ySym, mask };
+}
+
+export class PulseRansEncoder {
+  constructor() { this.st = 0x800000; this.rev = new Uint8Array(65536); this.len = 0; }
+  _push(b) { if (this.len >= this.rev.length) { const n = new Uint8Array(this.rev.length * 2); n.set(this.rev); this.rev = n; } this.rev[this.len++] = b; }
+  putBits(v) { let s = this.st; while (s >= 0x20000000) { this._push(s & 0xff); s >>>= 8; } this.st = ((s << 2) | v) >>> 0; }
+  put(start, freq) { let s = this.st; const rMax = freq * 32768; while (s >= rMax) { this._push(s & 0xff); s >>>= 8; } const q = Math.floor(s / freq); this.st = (q * 65536 + (s - q * freq) + start) >>> 0; }
+  encodeOne(sym, cdf) {
+    let val = (sym < 0 ? -sym : sym) * 2 - (sym > 0 ? 1 : 0); const maxVal = cdf.length - 2;
+    if (val >= maxVal) {
+      const raw = val - maxVal; val = maxVal;
+      let nb = 0; while ((raw >>> (nb * 2)) !== 0) nb++;
+      const bins = []; let rem = nb; while (rem >= 3) { bins.push(3); rem -= 3; } bins.push(rem);
+      for (let j = 0; j < nb; j++) bins.push((raw >>> (j * 2)) & 3);
+      for (let j = bins.length - 1; j >= 0; j--) this.putBits(bins[j]);
+    }
+    this.put(cdf[val], cdf[val + 1] - cdf[val]);
+  }
+  flush() {
+    const out = new Uint8Array(4 + this.len), s = this.st;
+    out[0] = s & 0xff; out[1] = (s >>> 8) & 0xff; out[2] = (s >>> 16) & 0xff; out[3] = (s >>> 24) & 0xff;
+    for (let i = 0; i < this.len; i++) out[4 + i] = this.rev[this.len - 1 - i];
+    return out;
+  }
+}
+
+export function selectMetaPriorIndexes(zNhwc, zh, zw, cz, qp, tables) {
+  const nPos = zh * zw, banks = tables.bankCount, cdfs = tables.metaPriorCdfs[qp], l2 = l2Lut(), out = new Uint8Array(nPos);
+  for (let p = 0; p < nPos; p++) {
+    const ro = p * cz; let bestK = 0, bestC = Infinity;
+    for (let k = 0; k < banks; k++) {
+      let cost = 0; const kb = k * cz;
+      for (let c = 0; c < cz; c++) {
+        const sym = zNhwc[ro + c], cdf = cdfs[kb + c], mv = cdf.length - 2;
+        let val = (sym < 0 ? -sym : sym) * 2 - (sym > 0 ? 1 : 0), bp = 0;
+        if (val >= mv) { const raw = val - mv; val = mv; let nb = 0; while ((raw >>> (nb * 2)) !== 0) nb++; bp = 2 * (((nb / 3) | 0) + 1 + nb); }
+        cost += bp - l2[cdf[val + 1] - cdf[val]];
+      }
+      if (cost < bestC) { bestC = cost; bestK = k; }
+    }
+    out[p] = bestK;
+  }
+  return out;
+}
+
+export function encodeMetaPriorPrefix(metaIdx, zh, zw, qp, tables) {
+  const banks = tables.bankCount, bits = Math.ceil(Math.log2(banks)), probs = new Int32Array(tables.imProbs[qp]), shift = tables.imShift;
+  const bytes = []; let cur = 0, used = 0, low = 0, high = 0xffffffff, pend = 0;
+  const wBit = (b) => { cur = (cur << 1) | b; if (++used === 8) { bytes.push(cur); cur = 0; used = 0; } };
+  const emit = (b) => { wBit(b); while (pend > 0) { wBit(b ^ 1); pend--; } };
+  const encBit = (ctx, bit) => {
+    let p = probs[ctx]; const split = (low + Math.floor((((high - low) + 1) * p) / 2048)) >>> 0;
+    if (bit === 0) { high = (split - 1) >>> 0; p += (2048 - p) >> shift; } else { low = split; p -= p >> shift; }
+    probs[ctx] = p < 1 ? 1 : p > 2047 ? 2047 : p;
+    for (;;) {
+      if (high < 0x80000000) emit(0);
+      else if (low >= 0x80000000) { emit(1); low = (low - 0x80000000) >>> 0; high = (high - 0x80000000) >>> 0; }
+      else if (low >= 0x40000000 && high < 0xc0000000) { pend++; low = (low - 0x40000000) >>> 0; high = (high - 0x40000000) >>> 0; }
+      else break;
+      low = (low << 1) >>> 0; high = ((high << 1) | 1) >>> 0;
+    }
+  };
+  for (let h = 0; h < zh; h++) for (let w = 0, ro = h * zw; w < zw; w++) {
+    const val = metaIdx[ro + w], hasL = w > 0, hasU = h > 0, left = hasL ? metaIdx[ro + w - 1] : 0, up = hasU ? metaIdx[ro - zw + w] : 0;
+    let m = false;
+    if (hasL) { const s = val === left ? 1 : 0; encBit(hasU && up === left ? 1 : 0, s); m = s === 1; }
+    if (!m && hasU && (!hasL || left !== up)) { const s = val === up ? 1 : 0; encBit(hasL && left !== up ? 3 : 2, s); m = s === 1; }
+    if (!m) for (let lv = 0, pre = 0; lv < bits; lv++) {
+      const bp = bits - 1 - lv, ctx = ((hasL && ((left >>> bp) & 1)) ? 1 : 0) | ((hasU && ((up >>> bp) & 1)) ? 2 : 0), b = (val >>> bp) & 1;
+      encBit(4 + (((1 << lv) - 1 + pre) * 4) + ctx, b); pre = (pre << 1) | b;
+    }
+  }
+  pend++; emit(low < 0x40000000 ? 0 : 1); if (used > 0) bytes.push(cur << (8 - used));
+  const out = new Uint8Array(12 + bytes.length), dv = new DataView(out.buffer);
+  out.set([77, 80, 82, 73, 2, bits], 0); dv.setUint16(6, banks, true); dv.setUint32(8, bytes.length, true); out.set(bytes, 12); return out;
+}
+
+export async function encodePulseOi5p({ y, zHat, qDec, means0, qp, origW, origH, cz, zh, zw, cy, yh, yw, tables, runEmStep2 }) {
+  const nPos = zh * zw, hw = yh * yw, half = cy >>> 1, skip = tables.skipCutoff, zNhwc = new Int16Array(nPos * cz);
+  for (let p = 0; p < nPos; p++) for (let c = 0; c < cz; c++) { const v = roundEven(zHat[c * nPos + p]); zNhwc[p * cz + c] = v < -32768 ? -32768 : v > 32767 ? 32767 : v; }
+  const { part0, part1 } = computePulseScales(zNhwc, qp, cz, zh, zw, tables), ySc = new Float32Array(cy * hw);
+  for (let i = 0; i < ySc.length; i++) ySc[i] = y[i] / qDec[i];
+  const sym0 = new Int8Array(hw * half), yHat0 = new Float32Array(cy * hw);
+  for (let py = 0; py < yh; py++) for (let px = 0; px < yw; px++) {
+    const pix = py * yw + px, base = pix * half, cs = ((py + px) & 1) === 0 ? 0 : half;
+    for (let c = 0; c < half; c++) { const dst = (cs + c) * hw + pix, qv = part0[base + c] > skip ? clamp63(roundEven(ySc[dst] - means0[dst])) : 0; sym0[base + c] = qv; yHat0[dst] = qv + means0[dst]; }
+  }
+  const means1 = await runEmStep2(yHat0), sym1 = new Int8Array(hw * half), yHat = yHat0.slice();
+  for (let py = 0; py < yh; py++) for (let px = 0; px < yw; px++) {
+    const pix = py * yw + px, base = pix * half, cs = ((py + px) & 1) === 0 ? half : 0;
+    for (let c = 0; c < half; c++) { const dst = (cs + c) * hw + pix, qv = part1[base + c] > skip ? clamp63(roundEven(ySc[dst] - means1[dst])) : 0; sym1[base + c] = qv; yHat[dst] = qv + means1[dst]; }
+  }
+  for (let i = 0; i < yHat.length; i++) yHat[i] *= qDec[i];
+  const metaIdx = selectMetaPriorIndexes(zNhwc, zh, zw, cz, qp, tables), enc = new PulseRansEncoder(), yCdfs = tables.yCdfs, off1 = tables.yCdfRows >= 128 ? 64 : 0;
+  for (let i = hw * half - 1; i >= 0; i--) if (part1[i] > skip) enc.encodeOne(sym1[i], yCdfs[part1[i] + off1]);
+  for (let i = hw * half - 1; i >= 0; i--) if (part0[i] > skip) enc.encodeOne(sym0[i], yCdfs[part0[i]]);
+  const mCdfs = tables.metaPriorCdfs[qp];
+  for (let p = nPos - 1; p >= 0; p--) for (let c = cz - 1, base = metaIdx[p] * cz, ro = p * cz; c >= 0; c--) enc.encodeOne(zNhwc[ro + c], mCdfs[base + c]);
+  const mpri = encodeMetaPriorPrefix(metaIdx, zh, zw, qp, tables), rans = enc.flush(), sLen = mpri.length + rans.length;
+  const oi5p = new Uint8Array(30 + sLen), dv = new DataView(oi5p.buffer);
+  oi5p.set([79, 73, 53, 80, 0, qp], 0);
+  dv.setUint16(6, origH, true); dv.setUint16(8, origW, true); dv.setUint16(10, cz, true); dv.setUint16(12, zh, true); dv.setUint16(14, zw, true);
+  dv.setUint16(16, cy, true); dv.setUint16(18, yh, true); dv.setUint16(20, yw, true); dv.setUint32(22, 0, true); dv.setUint32(26, sLen, true);
+  oi5p.set(mpri, 30); oi5p.set(rans, 30 + mpri.length);
+  return { oi5pBytes: oi5p, yHat };
+}
+
+function encodeMsgPack(val) {
+  const b = [], utf8 = new TextEncoder(), f64 = new ArrayBuffer(8), fdv = new DataView(f64);
+  const wr = (v) => {
+    if (v == null) b.push(0xc0);
+    else if (typeof v === "boolean") b.push(v ? 0xc3 : 0xc2);
+    else if (typeof v === "number") {
+      if (Number.isInteger(v) && v >= -2147483648 && v <= 4294967295) {
+        if (v >= 0 && v <= 127) b.push(v); else if (v >= -32 && v < 0) b.push(v & 0xff);
+        else if (v >= 0 && v <= 255) b.push(0xcc, v); else if (v >= 0 && v <= 65535) b.push(0xcd, v >>> 8, v & 0xff);
+        else if (v >= 0) b.push(0xce, (v >>> 24) & 0xff, (v >>> 16) & 0xff, (v >>> 8) & 0xff, v & 0xff);
+        else b.push(0xd2, (v >>> 24) & 0xff, (v >>> 16) & 0xff, (v >>> 8) & 0xff, v & 0xff);
+      } else { fdv.setFloat64(0, v, false); b.push(0xcb); for (let i = 0; i < 8; i++) b.push(fdv.getUint8(i)); }
+    } else if (typeof v === "string") {
+      const s = utf8.encode(v);
+      if (s.length < 32) b.push(0xa0 | s.length); else if (s.length < 256) b.push(0xd9, s.length); else b.push(0xda, s.length >>> 8, s.length & 0xff);
+      for (let i = 0; i < s.length; i++) b.push(s[i]);
+    } else {
+      const es = Object.entries(v);
+      if (es.length < 16) b.push(0x80 | es.length); else b.push(0xde, es.length >>> 8, es.length & 0xff);
+      for (const [k, x] of es) { wr(k); wr(x); }
+    }
+  };
+  wr(val); return new Uint8Array(b);
+}
+
+export function packOmniImageV5Container(oi5pBytes, { width, height, quality = 42, pulseQp = 4, origBytes = 0, origFmt = "" }) {
+  const rawH = encodeMsgPack({
+    route: 12, media_type: "image", route_name: "IMAGE_PHOTO", quality, w: width, h: height, fps: 0.0, sr: 0, ch: 0, dur: 0,
+    orig_sz: origBytes, orig_fmt: origFmt, model: "omni-image-v5.4-e2e-pulse-rans",
+    extra: { engine: "omni-image-v5", actual_engine: "OmniImage-V5.4 (Client-Side WebGPU PULSE-L, Pure-JS Zero-Drift rANS)", pure_neural_v4: true, pulse_qp: pulseQp, bpp: Number(((oi5pBytes.length * 8) / Math.max(1, width * height)).toFixed(4)), roi_bytes: 0, used_roi: false, tiled: false, edge_flags: {} },
+  });
+  const hdrZ = new Uint8Array(12 + rawH.length), hdv = new DataView(hdrZ.buffer), bh = (rawH.length << 3) | 1;
+  hdrZ.set([0x28, 0xb5, 0x2f, 0xfd, 0xa0], 0); hdv.setUint32(5, rawH.length, true); hdrZ[9] = bh & 0xff; hdrZ[10] = (bh >>> 8) & 0xff; hdrZ[11] = (bh >>> 16) & 0xff; hdrZ.set(rawH, 12);
+  const total = 11 + hdrZ.length + 8 + oi5pBytes.length + 4, out = new Uint8Array(total), dv = new DataView(out.buffer);
+  out.set([79, 77, 78, 73, 1, 0, 12], 0); dv.setUint32(7, hdrZ.length, false); out.set(hdrZ, 11);
+  const cOff = 11 + hdrZ.length; dv.setUint16(cOff, 1, false); out[cOff + 2] = 1; out[cOff + 3] = 0; dv.setUint32(cOff + 4, oi5pBytes.length, false); out.set(oi5pBytes, cOff + 8);
+  dv.setUint32(total - 4, crc32(out.subarray(0, total - 4)), false);
+  return out;
 }

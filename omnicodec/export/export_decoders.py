@@ -118,6 +118,28 @@ class OmniImageV5PulseDecoderWrapper(nn.Module):
         return ((self.dec(y_hat, qp_idx=qp).clamp(-1.0, 1.0) + 1.0) * 0.5).clamp(0.0, 1.0)
 
 
+class _WebGPUHyperDown(nn.Module):
+    def __init__(self, blk: nn.Module) -> None: super().__init__(); self.down, self.dcb = blk.down, blk.dcb
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        b, c, h, w = x.shape
+        return self.dcb(self.down(x.reshape(b, c, h // 2, 2, w // 2, 2).permute(0, 1, 3, 5, 2, 4).reshape(b, c * 4, h // 2, w // 2)))
+
+
+class OmniImageV5PulseEncoderWrapper(nn.Module):
+    def __init__(self, pulse: nn.Module) -> None:
+        super().__init__()
+        self.encoder = pulse.encoder
+        self.hyper_body = nn.ModuleList([_WebGPUHyperDown(m) if type(m).__name__ == "HyperDownBlock" else m for m in pulse.entropy_model.hyper_enc.body])
+        self.register_buffer("q_scale_enc", pulse.q_scale_enc.detach().float().clamp_min(0.0))
+        self.register_buffer("q_scale_hyper_z", pulse.entropy_model.q_scale_hyper_z.detach().float().clamp_min(0.0))
+
+    def forward(self, rgb01: torch.Tensor, qp: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        y = self.encoder(rgb01, torch.index_select(self.q_scale_enc, 0, qp)[:, :, None, None])
+        q_hz, z = torch.index_select(self.q_scale_hyper_z, 0, qp)[:, :, None, None], y
+        for blk in self.hyper_body: z = blk(z) * q_hz
+        return y, torch.round(z)
+
+
 class OmniAudioV7PriorWrapper(nn.Module):
     def __init__(self, prior: BiHierAudioPriorV7) -> None:
         super().__init__()
@@ -629,7 +651,7 @@ def _find_pulse_bundle() -> Path | None:
 def _build_jobs(modalities: tuple[str, ...], lightweight: bool, out_root: Path) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     jobs: list[dict[str, Any]] = []
     sidecars: dict[str, Any] = {}
-    if "image" in modalities:
+    if "image" in modalities or "image_encoder" in modalities:
         ensure_pulse_importable()
         if lightweight:
             from codec.models.pulse import PULSE
@@ -641,24 +663,31 @@ def _build_jobs(modalities: tuple[str, ...], lightweight: bool, out_root: Path) 
             from codec.checkpoint import load_model
             pulse = load_model(bundle, device="cpu", entropy=True).eval()
             pulse_ckpt, m_ch, z_ch = bundle / "model.pt", int(pulse.M), int(pulse.z_ch)
-            sidecars["image_pulse_entropy"] = export_pulse_entropy_sidecar(bundle, out_root / "pulse_entropy_tables.bin.zst")
+            if "image" in modalities:
+                sidecars["image_pulse_entropy"] = export_pulse_entropy_sidecar(bundle, out_root / "pulse_entropy_tables.bin.zst")
         _replace_pulse_autograd_activations(pulse)
         torch.manual_seed(105)
         z_ex, y_ex, common_ex, qp_ex = torch.randn(1, z_ch, 4, 4), torch.randn(1, m_ch, 16, 16), torch.randn(1, 2 * m_ch, 16, 16), torch.tensor([3], dtype=torch.long)
-        jobs.extend([
-            dict(name="image_pulse_em_step1", modality="image", model=OmniImageV5PulseEMStep1Wrapper(pulse.entropy_model),
-                 inputs=(z_ex, qp_ex), input_names=["z_hat", "qp"], output_names=["common", "q_dec", "means_0"],
-                 dynamic_axes={"z_hat": {0: "batch", 2: "hz", 3: "wz"}, "common": {0: "batch", 2: "hy", 3: "wy"}, "q_dec": {0: "batch", 2: "hy", 3: "wy"}, "means_0": {0: "batch", 2: "hy", 3: "wy"}},
-                 peak_value=10.0, checkpoint_path=pulse_ckpt, extra_meta={"architecture": "OmniImage-V5.4-PULSE-L-EMStep1", "M": m_ch, "z_ch": z_ch}),
-            dict(name="image_pulse_em_step2", modality="image", model=OmniImageV5PulseEMStep2Wrapper(pulse.entropy_model),
-                 inputs=(y_ex, common_ex, qp_ex), input_names=["y_hat_0", "common", "qp"], output_names=["means_1"],
-                 dynamic_axes={"y_hat_0": {0: "batch", 2: "hy", 3: "wy"}, "common": {0: "batch", 2: "hy", 3: "wy"}, "means_1": {0: "batch", 2: "hy", 3: "wy"}},
-                 peak_value=10.0, checkpoint_path=pulse_ckpt, extra_meta={"architecture": "OmniImage-V5.4-PULSE-L-EMStep2", "M": m_ch}),
-            dict(name="image_pulse_decoder", modality="image", model=OmniImageV5PulseDecoderWrapper(pulse.decoder),
-                 inputs=(y_ex, qp_ex), input_names=["y_hat", "qp"], output_names=["rgb01"],
-                 dynamic_axes={"y_hat": {0: "batch", 2: "hy", 3: "wy"}, "rgb01": {0: "batch", 2: "h", 3: "w"}},
-                 peak_value=1.0, checkpoint_path=pulse_ckpt, extra_meta={"architecture": "OmniImage-V5.4-PULSE-L-Decoder", "M": m_ch, "stride": 16}),
-        ])
+        if "image" in modalities:
+            jobs.extend([
+                dict(name="image_pulse_em_step1", modality="image", model=OmniImageV5PulseEMStep1Wrapper(pulse.entropy_model),
+                     inputs=(z_ex, qp_ex), input_names=["z_hat", "qp"], output_names=["common", "q_dec", "means_0"],
+                     dynamic_axes={"z_hat": {0: "batch", 2: "hz", 3: "wz"}, "common": {0: "batch", 2: "hy", 3: "wy"}, "q_dec": {0: "batch", 2: "hy", 3: "wy"}, "means_0": {0: "batch", 2: "hy", 3: "wy"}},
+                     peak_value=10.0, checkpoint_path=pulse_ckpt, extra_meta={"architecture": "OmniImage-V5.4-PULSE-L-EMStep1", "M": m_ch, "z_ch": z_ch}),
+                dict(name="image_pulse_em_step2", modality="image", model=OmniImageV5PulseEMStep2Wrapper(pulse.entropy_model),
+                     inputs=(y_ex, common_ex, qp_ex), input_names=["y_hat_0", "common", "qp"], output_names=["means_1"],
+                     dynamic_axes={"y_hat_0": {0: "batch", 2: "hy", 3: "wy"}, "common": {0: "batch", 2: "hy", 3: "wy"}, "means_1": {0: "batch", 2: "hy", 3: "wy"}},
+                     peak_value=10.0, checkpoint_path=pulse_ckpt, extra_meta={"architecture": "OmniImage-V5.4-PULSE-L-EMStep2", "M": m_ch}),
+                dict(name="image_pulse_decoder", modality="image", model=OmniImageV5PulseDecoderWrapper(pulse.decoder),
+                     inputs=(y_ex, qp_ex), input_names=["y_hat", "qp"], output_names=["rgb01"],
+                     dynamic_axes={"y_hat": {0: "batch", 2: "hy", 3: "wy"}, "rgb01": {0: "batch", 2: "h", 3: "w"}},
+                     peak_value=1.0, checkpoint_path=pulse_ckpt, extra_meta={"architecture": "OmniImage-V5.4-PULSE-L-Decoder", "M": m_ch, "stride": 16}),
+            ])
+        if "image_encoder" in modalities:
+            jobs.append(dict(name="image_pulse_encoder", modality="image", model=OmniImageV5PulseEncoderWrapper(pulse),
+                             inputs=(torch.rand(1, 3, 256, 256), qp_ex), input_names=["rgb01", "qp"], output_names=["y", "z_hat"],
+                             dynamic_axes={"rgb01": {0: "batch", 2: "h", 3: "w"}, "y": {0: "batch", 2: "hy", 3: "wy"}, "z_hat": {0: "batch", 2: "hz", 3: "wz"}},
+                             peak_value=20.0, checkpoint_path=pulse_ckpt, allow_mlpackage=False, extra_meta={"architecture": "OmniImage-V5.4-PULSE-L-Encoder", "M": m_ch, "z_ch": z_ch, "pad_mult": 64}))
     if "audio" in modalities:
         prior_ckpt, flow_ckpt = (None, None) if lightweight else find_audio_v7_checkpoints()
         if lightweight: prior, ctx_t = BiHierAudioPriorV7(d_model=32, n_layers=1, n_heads=2).eval(), 16

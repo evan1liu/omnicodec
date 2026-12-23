@@ -4,7 +4,7 @@
  * locally with ZERO server decode calls, lazy-loaded & IndexedDB-cached ONNX weights.
  */
 import { parseOmniFile } from "./omni_parser.js";
-import { decodePulseYPart, decodePulseZAndScales, parseOmpeSidecar } from "./pulse_rans.js";
+import { decodePulseYPart, decodePulseZAndScales, encodePulseOi5p, packOmniImageV5Container, parseOmpeSidecar } from "./pulse_rans.js";
 import {
   ConstrictionAnsDecoder, audioLogitsToPgCdf, audioLogitsToV1Cdf,
   decodeVideoV4Y, decodeVideoZHat, inflateZlib, parseOmvtSidecar,
@@ -60,6 +60,14 @@ function padChwEdge(src, h, w, ph, pw) {
     for (let x = 0; x < pw; x++) out[c * dPl + y * pw + x] = src[c * sPl + sy * w + (x < w ? x : w - 1)];
   }
   return out;
+}
+
+export function qualityToPulseQp(q, w = 0, h = 0) {
+  const qc = Math.max(1, Math.min(100, Math.round(q)));
+  if (qc <= 6) return 0; if (qc <= 12) return 1;
+  const base = qc <= 20 ? 2 : qc <= 38 ? 3 : qc <= 58 ? 4 : qc <= 74 ? 5 : qc <= 88 ? 6 : 7;
+  const mp = (w > 0 && h > 0) ? (w * h) / 1e6 : 4.0;
+  return Math.min(7, base + (mp < 0.6 ? 2 : mp < 2.5 ? 1 : 0));
 }
 
 export class OmniOfflineDecoder {
@@ -144,6 +152,35 @@ export class OmniOfflineDecoder {
     }
     const outRgb = await sDec.run({ y_hat: new ort.Tensor("float32", yHat, [1, oi5p.cy, oi5p.yh, oi5p.yw]), qp: qpT });
     return { width: oi5p.origW, height: oi5p.origH, rgba: rgbChwToRgba(outRgb.rgb01.data, outRgb.rgb01.dims[3], oi5p.origW, oi5p.origH, outRgb.rgb01.dims[2] * outRgb.rgb01.dims[3]), decodeMs: performance.now() - t0, provider: this.provider };
+  }
+
+  async encodeRgbaToOmni(rgba, width, height, { quality = 42, origBytes = 0, origFmt = "" } = {}, onStatus = () => {}) {
+    const ort = globalThis.ort, t0 = performance.now(), qp = qualityToPulseQp(quality, width, height), tables = await this.loadOmpe(onStatus);
+    const imgP = this.precision === "auto" ? (this.hasWebGPU && this.hasF16 ? "fp16" : "fp32") : this.precision;
+    const [sEnc, s1, s2, sDec] = await Promise.all(["image_pulse_encoder", "image_pulse_em_step1", "image_pulse_em_step2", "image_pulse_decoder"].map((n) => this.loadSession(n, onStatus, imgP)));
+    const padH = (height + 63) & ~63, padW = (width + 63) & ~63, pl = padH * padW, rgb = new Float32Array(3 * pl);
+    for (let y = 0; y < padH; y++) for (let x = 0, sy = y < height ? y : height - 1; x < padW; x++) {
+      const s = (sy * width + (x < width ? x : width - 1)) * 4, d = y * padW + x;
+      rgb[d] = rgba[s] / 255; rgb[pl + d] = rgba[s + 1] / 255; rgb[2 * pl + d] = rgba[s + 2] / 255;
+    }
+    onStatus("Encoding with OmniImage-V5.4 (Local)…", 35);
+    const qpT = new ort.Tensor("int64", BigInt64Array.from([BigInt(qp)]), [1]);
+    const encOut = await sEnc.run({ rgb01: new ort.Tensor("float32", rgb, [1, 3, padH, padW]), qp: qpT });
+    const [, cy, yh, yw] = encOut.y.dims, [, cz, zh, zw] = encOut.z_hat.dims;
+    const out1 = await s1.run({ z_hat: encOut.z_hat, qp: qpT });
+    onStatus("Entropy coding (Pure-JS PULSE rANS)…", 65);
+    const { oi5pBytes, yHat } = await encodePulseOi5p({
+      y: encOut.y.data, zHat: encOut.z_hat.data, qDec: out1.q_dec.data, means0: out1.means_0.data, qp, origW: width, origH: height, cz, zh, zw, cy, yh, yw, tables,
+      runEmStep2: async (yHat0) => (await s2.run({ y_hat_0: new ort.Tensor("float32", yHat0, [1, cy, yh, yw]), common: out1.common, qp: qpT })).means_1.data,
+    });
+    const encodeMs = performance.now() - t0, omniBytes = packOmniImageV5Container(oi5pBytes, { width, height, quality, pulseQp: qp, origBytes, origFmt });
+    onStatus("Rendering A/B preview…", 88);
+    const td0 = performance.now(), outRgb = await sDec.run({ y_hat: new ort.Tensor("float32", yHat, [1, cy, yh, yw]), qp: qpT });
+    const decodedRgba = rgbChwToRgba(outRgb.rgb01.data, outRgb.rgb01.dims[3], width, height, outRgb.rgb01.dims[2] * outRgb.rgb01.dims[3]), decodeMs = performance.now() - td0;
+    let mse = 0; const nPix = width * height;
+    for (let i = 0; i < nPix * 4; i += 4) for (let c = 0; c < 3; c++) { const d = rgba[i + c] - decodedRgba[i + c]; mse += d * d; }
+    const psnrDb = mse > 0 ? 10 * Math.log10((255 * 255 * 3 * nPix) / mse) : 99.9;
+    return { omniBytes, decodedRgba, width, height, qp, psnrDb, encodeMs, decodeMs, provider: this.provider, layerBreakdown: { HEADER: omniBytes.length - oi5pBytes.length - 4, BASE_SCAFFOLD: oi5pBytes.length } };
   }
 
   async decodeOav7(oav7, onStatus = () => {}) {
