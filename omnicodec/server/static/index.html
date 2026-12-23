@@ -47,11 +47,11 @@ body.embed .top:has(#newBtn.hidden){display:none!important}
       <div class="drop-foot">
         <span class="lbl">Mode</span>
         <div class="seg" data-qbar>
-          <button type="button" data-tier="max_compression" data-q="16" class="on">Maximum Compression</button>
-          <button type="button" data-tier="balanced" data-q="32">Balanced</button>
-          <button type="button" data-tier="highest_quality" data-q="55">Highest Quality</button>
+          <button type="button" data-tier="max_compression" data-q="24">Maximum Compression</button>
+          <button type="button" data-tier="balanced" data-q="42" class="on">Balanced</button>
+          <button type="button" data-tier="highest_quality" data-q="75">Highest Quality</button>
         </div>
-        <span class="qhint" data-qhint>Smallest file — aggressive compression for everyday viewing &amp; listening</span>
+        <span class="qhint" data-qhint>Indistinguishable in normal A/B across images, audio &amp; video</span>
       </div>
     </div>
   </section>
@@ -61,9 +61,9 @@ body.embed .top:has(#newBtn.hidden){display:none!important}
     <div class="filebar">
       <div class="fileinfo"><div class="fname" id="fName"></div><div class="fmeta num" id="fMeta"></div></div>
       <div class="seg" data-qbar id="qbarWork" title="Change compression mode and compress again">
-        <button type="button" data-tier="max_compression" data-q="16" class="on">Maximum Compression</button>
-        <button type="button" data-tier="balanced" data-q="32">Balanced</button>
-        <button type="button" data-tier="highest_quality" data-q="55">Highest Quality</button>
+        <button type="button" data-tier="max_compression" data-q="24">Maximum Compression</button>
+        <button type="button" data-tier="balanced" data-q="42" class="on">Balanced</button>
+        <button type="button" data-tier="highest_quality" data-q="75">Highest Quality</button>
       </div>
     </div>
 
@@ -232,11 +232,11 @@ const DEV_DASHBOARD = 'http://127.0.0.1:8080';
 const S = { run: 0, file: null, source: null, isOmni: false, jobId: null, decUrl: null, decScale: 1, retry: null };
 
 /* ================= Quality ================= */
-const Q_HINT = { max_compression: 'Smallest file — aggressive compression for everyday viewing & listening', balanced: 'Best balance of tiny files and crystal-clear fidelity', highest_quality: 'Maximum studio headroom for critical 4× inspection & fine detail' };
-const Q_TIER_BY_NUM = { 16: 'max_compression', 32: 'balanced', 55: 'highest_quality' };
-let quality = 16;
-let presetTier = 'max_compression';
-let livePresets = { image: { max_compression: 16, balanced: 32, highest_quality: 55 }, audio: { max_compression: 16, balanced: 32, highest_quality: 55 }, video: { max_compression: 16, balanced: 32, highest_quality: 55 } };
+const Q_HINT = { max_compression: 'Smallest file that stays clean at normal viewing & listening distance', balanced: 'Indistinguishable in normal A/B across images, audio & video', highest_quality: 'Archival headroom for 4× pixel zoom & studio headphones' };
+const Q_TIER_BY_NUM = { 16: 'max_compression', 24: 'max_compression', 32: 'balanced', 42: 'balanced', 55: 'highest_quality', 65: 'highest_quality', 75: 'highest_quality' };
+let quality = 42;
+let presetTier = 'balanced';
+let livePresets = { image: { max_compression: 24, balanced: 42, highest_quality: 75 }, audio: { max_compression: 16, balanced: 32, highest_quality: 55 }, video: { max_compression: 16, balanced: 32, highest_quality: 65 } };
 function syncQuality() {
   document.querySelectorAll('[data-qbar] button[data-q]').forEach(b => b.classList.toggle('on', (b.dataset.tier || Q_TIER_BY_NUM[Number(b.dataset.q)]) === presetTier));
   const p = livePresets;
@@ -1126,7 +1126,7 @@ async function renderImage(d) {
 }
 
 const Q_NAME = (q, tier) => {
-  const t = ({ max_compression: 'Maximum Compression', balanced: 'Balanced', highest_quality: 'Highest Quality' })[tier] || ({ 16: 'Maximum Compression', 32: 'Balanced', 55: 'Highest Quality', 80: 'Highest Quality' })[Number(q)] || 'Custom';
+  const t = ({ max_compression: 'Maximum Compression', balanced: 'Balanced', highest_quality: 'Highest Quality' })[tier] || ({ 16: 'Maximum Compression', 24: 'Maximum Compression', 32: 'Balanced', 42: 'Balanced', 55: 'Highest Quality', 65: 'Highest Quality', 75: 'Highest Quality', 80: 'Highest Quality' })[Number(q)] || 'Custom';
   return q != null ? `${t} (${Number(q)}/100)` : t;
 };
 const LAYER_COL = ['#ededef', '#6d8dff', '#fbbf24', '#8b7bff', '#fb7185', '#71717a', '#34d399', '#fb923c'];

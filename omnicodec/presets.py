@@ -15,9 +15,9 @@ TIER_LABELS: dict[str, str] = {
     "highest_quality": "Highest Quality",
 }
 DEFAULT_PRESETS: dict[str, dict[str, int]] = {
-    "image": {"max_compression": 16, "balanced": 32, "highest_quality": 55},
+    "image": {"max_compression": 24, "balanced": 42, "highest_quality": 75},
     "audio": {"max_compression": 16, "balanced": 32, "highest_quality": 55},
-    "video": {"max_compression": 16, "balanced": 32, "highest_quality": 55},
+    "video": {"max_compression": 16, "balanced": 32, "highest_quality": 65},
 }
 
 

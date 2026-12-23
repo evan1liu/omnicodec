@@ -302,10 +302,15 @@ def public_blind_eval_media(rel_path: str) -> Response:
 async def public_blind_eval_submit(request: Request) -> JSONResponse:
     payload = await request.json()
     try:
+        if not isinstance(payload, dict):
+            return JSONResponse({"ok": False, "error": "Invalid payload"}, status_code=400)
         EVAL_SUITES_DIR.mkdir(parents=True, exist_ok=True)
         rp = EVAL_SUITES_DIR / "results.json"
         hist = json.loads(rp.read_text(encoding="utf-8")) if rp.exists() else []
-        hist.append({"ts": time.time(), **payload})
+        clean_payload = dict(payload)
+        if isinstance(clean_payload.get("trials"), list):
+            clean_payload["trials"] = clean_payload["trials"][:100]
+        hist.append({"ts": time.time(), **clean_payload})
         rp.write_text(json.dumps(hist, indent=2), encoding="utf-8")
         return JSONResponse({"ok": True, "saved": len(hist)})
     except Exception:
@@ -318,18 +323,56 @@ def public_blind_eval_results() -> JSONResponse:
     hist = json.loads(rp.read_text(encoding="utf-8")) if rp.exists() else []
     m_all: dict[str, list[float]] = {}
     m_val: dict[str, list[float]] = {}
+    abx: dict[str, dict[str, Any]] = {}
     m_tot = m_ok = 0
     for r in hist:
-        if r.get("mode") != "mushra":
+        if not isinstance(r, dict):
             continue
-        m_tot += 1
-        ok = r.get("mushra_screened_pass") is not False
-        m_ok += int(ok)
+        if r.get("mode") == "mushra":
+            m_tot += 1
+            ok = r.get("mushra_screened_pass") is not False
+            m_ok += int(ok)
+            for tr in r.get("trials") or []:
+                for sys_id, sc in (tr.get("scores") or {}).items():
+                    m_all.setdefault(sys_id, []).append(float(sc))
+                    if ok:
+                        m_val.setdefault(sys_id, []).append(float(sc))
+            continue
+        mod = r.get("modality") or "unknown"
+        mode = r.get("mode") or "abx"
+        k = f"{mod}_{mode}"
+        bucket = abx.setdefault(k, {
+            "sessions": 0, "trials": 0, "correct": 0,
+            "omni_wins": 0, "orig_wins": 0, "fooled": 0, "omni_shown": 0,
+            "session_scores": [],
+        })
+        bucket["sessions"] += 1
+        s_dec = s_num = 0
         for tr in r.get("trials") or []:
-            for sys_id, sc in (tr.get("scores") or {}).items():
-                m_all.setdefault(sys_id, []).append(float(sc))
-                if ok:
-                    m_val.setdefault(sys_id, []).append(float(sc))
+            if not isinstance(tr, dict):
+                continue
+            bucket["trials"] += 1
+            t_mode = tr.get("mode") or mode
+            ch = tr.get("choice")
+            if t_mode == "turing" and ch:
+                s_dec += 1
+                if ch == tr.get("truth"):
+                    bucket["correct"] += 1
+                    s_num += 1
+                if tr.get("truth") == "omni":
+                    bucket["omni_shown"] += 1
+                    if ch == "orig":
+                        bucket["fooled"] += 1
+            elif t_mode == "pref" and ch and tr.get("omniKey"):
+                s_dec += 1
+                if ch == tr.get("omniKey"):
+                    bucket["omni_wins"] += 1
+                else:
+                    bucket["orig_wins"] += 1
+                    s_num += 1
+        if s_dec > 0:
+            bucket["session_scores"].append(round(s_num / s_dec, 4))
+
     def _agg(d: dict[str, list[float]]) -> dict[str, dict[str, float | int]]:
         out = {}
         for k, arr in d.items():
@@ -338,7 +381,12 @@ def public_blind_eval_results() -> JSONResponse:
             sd = (sum((x - mean) ** 2 for x in arr) / (n - 1)) ** 0.5 if n > 1 else 0.0
             out[k] = {"n": n, "mean": round(mean, 2), "sd": round(sd, 2), "ci95": round(1.96 * sd / (n ** 0.5), 2)}
         return out
-    return JSONResponse({"ok": True, "total_submissions": len(hist), "mushra": {"listeners": m_tot, "screened": m_ok, "systems_screened": _agg(m_val), "systems_all": _agg(m_all)}})
+    return JSONResponse({
+        "ok": True,
+        "total_submissions": len(hist),
+        "mushra": {"listeners": m_tot, "screened": m_ok, "systems_screened": _agg(m_val), "systems_all": _agg(m_all)},
+        "abx": abx,
+    })
 
 @app.get("/api/health")
 async def health() -> dict[str, Any]:
