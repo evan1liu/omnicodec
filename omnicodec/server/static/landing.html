@@ -37,19 +37,19 @@ footer{padding:32px 0 44px;color:var(--mut);font-size:13px;display:flex;flex-wra
 <body>
 <nav class="nav"><div class="nav-in">
   <a class="brand" href="/"><i></i>.omni</a>
-  <div class="links"><a href="/studio">Studio</a><a href="/player">Offline Player</a><a href="/eval">Blind Test</a><a href="/paper">Paper</a><a href="/github">GitHub</a></div>
+  <div class="links"><a href="/studio" target="_blank" rel="noopener">Studio</a><a href="/player" target="_blank" rel="noopener">Offline Player</a><a href="/eval" target="_blank" rel="noopener">Blind Test</a><a href="/paper" target="_blank" rel="noopener">Paper</a><a href="/github" target="_blank" rel="noopener">GitHub</a></div>
 </div></nav>
 <main class="wrap">
   <section class="hero">
     <h1>One Format for<br><span>Images, Audio, Videos</span></h1>
     <p class="lead">OmniCodec (<code style="font-family:var(--mono);color:#dce4f5">.omni</code>) unifies images, 48 kHz stereo audio, and 1080p HDR video under one generalized neural codec per modality with bit-exact integer rANS and zero category routers.</p>
     <div class="ctas">
-      <a class="btn pri" href="/studio">Open Live Studio</a>
-      <a class="btn sec" href="/eval">Try the Blind Test (478 items)</a>
+      <a class="btn pri" href="/studio" target="_blank" rel="noopener">Open Live Studio</a>
+      <a class="btn sec" href="/eval" target="_blank" rel="noopener">Try the Blind Test (478 items)</a>
     </div>
   </section>
   <section class="blk">
-    <div class="hdr"><h2>Verified v1.0.0 Benchmarks</h2><a href="/paper" style="font-size:13px;color:var(--cyan)">Read paper &amp; ablations &rarr;</a></div>
+    <div class="hdr"><h2>Verified v1.0.0 Benchmarks</h2><a href="/paper" target="_blank" rel="noopener" style="font-size:13px;color:var(--cyan)">Read paper &amp; ablations &rarr;</a></div>
     <div>
       <div class="row"><div class="rt">Images<small>OmniImage-V5.4</small></div><div class="rd">17.74M unfrozen Microsoft PULSE-L + 64-bank MetaPrior (C++ MLCodec rANS, refiner=None) distilled from ColorVideoVDP, DeepGazeIII, and 518px DINOv2. Preserves Display P3 ICC, RGBA alpha, EXIF 1&ndash;8, and Apple HDR Gain Maps.</div><div class="rm"><b>-5.14%</b> unseen TOPIQ<br>1,232/1,232 stress &middot; 100% ICC</div></div>
       <div class="row"><div class="rt">Audio<small>OmniAudio-V7</small></div><div class="rd">Native 48 kHz stereo on Descript DAC-44k with adaptive Mid/Side RVQ, 23.2M 8-pass prior (Rust rANS), and 8.0M 0&ndash;6 kHz rectified flow. Ties untouched 48 kHz WAV 10&ndash;10 in N=1 pilot blind 2AFC (p = 0.588).</div><div class="rm"><b>9.64 kbps</b> (-38.8% vs DAC)<br>708/708 stress &middot; 0.985 stereo corr</div></div>
@@ -67,16 +67,16 @@ uv run omni serve --port 8000</pre></div>
   <section class="blk" style="border-bottom:0">
     <div class="hdr"><h2>Resources</h2></div>
     <div class="res">
-      <a class="ri" href="/release">Release Notes <span>v1.0.0 &rarr;</span></a>
-      <a class="ri" href="/paper">Research Paper <span>Ablations &amp; Audit &rarr;</span></a>
-      <a class="ri" href="/spec">.omni Format Spec <span>IANA #1499931 &rarr;</span></a>
-      <a class="ri" href="/player">Offline WebGPU Player <span>Zero-Server Decode &rarr;</span></a>
-      <a class="ri" href="/mushra">MUSHRA Audio Study <span>6&ndash;21 kbps Stereo &rarr;</span></a>
-      <a class="ri" href="/weights">Model Weights <span>Hugging Face &rarr;</span></a>
-      <a class="ri" href="/dataset">Blind Eval Dataset <span>488 Items &rarr;</span></a>
+      <a class="ri" href="/release" target="_blank" rel="noopener">Release Notes <span>v1.0.0 &rarr;</span></a>
+      <a class="ri" href="/paper" target="_blank" rel="noopener">Research Paper <span>Ablations &amp; Audit &rarr;</span></a>
+      <a class="ri" href="/spec" target="_blank" rel="noopener">.omni Format Spec <span>IANA #1499931 &rarr;</span></a>
+      <a class="ri" href="/player" target="_blank" rel="noopener">Offline WebGPU Player <span>Zero-Server Decode &rarr;</span></a>
+      <a class="ri" href="/mushra" target="_blank" rel="noopener">MUSHRA Audio Study <span>6&ndash;21 kbps Stereo &rarr;</span></a>
+      <a class="ri" href="/weights" target="_blank" rel="noopener">Model Weights <span>Hugging Face &rarr;</span></a>
+      <a class="ri" href="/dataset" target="_blank" rel="noopener">Blind Eval Dataset <span>488 Items &rarr;</span></a>
     </div>
   </section>
-  <footer><span>OmniCodec v1.0.0 &middot; One generalized neural codec per modality</span><span><a href="/github">github.com/evan1liu/omnicodec</a></span></footer>
+  <footer><span>OmniCodec v1.0.0 &middot; One generalized neural codec per modality</span><span><a href="/github" target="_blank" rel="noopener">github.com/evan1liu/omnicodec</a></span></footer>
 </main>
 <script>document.getElementById('cp').onclick=async function(){await navigator.clipboard.writeText(document.getElementById('cli').textContent);this.textContent='Copied';setTimeout(()=>this.textContent='Copy',1500);};</script>
 </body>

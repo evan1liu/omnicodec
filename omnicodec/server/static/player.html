@@ -50,7 +50,7 @@
     <a class="brand" href="/"><span class="dot"></span><span>.omni Offline Player</span></a>
     <div class="toolbar">
       <span id="runtime-status">Initializing WebGPU…</span>
-      <button id="open-btn" class="btn ghost" type="button">Open .omni</button>
+      <button id="open-btn" class="btn ghost hidden" type="button">Open .omni</button>
       <a id="download-btn" class="btn hidden" download="decoded.png">Download</a>
       <input id="file-input" type="file" accept=".omni" />
     </div>
@@ -176,7 +176,7 @@
 
     async function handleBytes(u8, fileName = "decoded.omni") {
       stopPlayback();
-      empty.classList.add("hidden"); audioWrap.classList.add("hidden"); vidBar.classList.add("hidden"); canvas.style.display = "none"; dlBtn.classList.add("hidden");
+      empty.classList.add("hidden"); $("open-btn").classList.remove("hidden"); audioWrap.classList.add("hidden"); vidBar.classList.add("hidden"); canvas.style.display = "none"; dlBtn.classList.add("hidden");
       try {
         setProgress("Verifying CRC-32 & parsing container…", 6);
         const res = await decoder.decodeOmniBuffer(u8, setProgress, (fr) => drawFrame(fr.rgba, fr.width, fr.height));
@@ -220,7 +220,7 @@
         }
       } catch (err) {
         clearProgress(); $("s-crc").textContent = "FAILED"; $("s-crc").className = "v";
-        statusEl.textContent = err.message || String(err); empty.classList.remove("hidden");
+        statusEl.textContent = err.message || String(err); empty.classList.remove("hidden"); $("open-btn").classList.add("hidden");
       }
     }
 
