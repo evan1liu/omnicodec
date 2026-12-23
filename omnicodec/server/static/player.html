@@ -9,26 +9,39 @@
     * { box-sizing:border-box; }
     body { margin:0; min-height:100vh; background:var(--bg); color:var(--text); font-family:-apple-system,BlinkMacSystemFont,"Inter","SF Pro Text",sans-serif; display:flex; flex-direction:column; }
     header { height:56px; padding:0 24px; border-bottom:1px solid var(--border); display:flex; align-items:center; justify-content:space-between; gap:16px; }
-    .brand { display:flex; align-items:center; gap:10px; font-weight:600; font-size:15px; letter-spacing:-0.01em; color:var(--text); text-decoration:none; }
-    .dot { width:8px; height:8px; border-radius:50%; background:var(--accent); }
-    .toolbar { display:flex; align-items:center; gap:10px; font-size:13px; color:var(--muted); font-variant-numeric:tabular-nums; }
-    .btn { background:var(--accent); color:#09090b; border:0; border-radius:8px; padding:7px 14px; font-weight:600; font-size:13px; cursor:pointer; text-decoration:none; display:inline-flex; align-items:center; }
+    .brand { display:flex; align-items:center; gap:10px; font-weight:600; font-size:15px; letter-spacing:-0.01em; color:var(--text); text-decoration:none; white-space:nowrap; }
+    .dot { width:8px; height:8px; border-radius:50%; background:var(--accent); flex-shrink:0; }
+    .toolbar { display:flex; align-items:center; gap:10px; font-size:13px; color:var(--muted); font-variant-numeric:tabular-nums; min-width:0; }
+    #runtime-status { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:280px; }
+    .btn { background:var(--accent); color:#09090b; border:0; border-radius:8px; padding:7px 14px; font-weight:600; font-size:13px; cursor:pointer; text-decoration:none; display:inline-flex; align-items:center; gap:6px; white-space:nowrap; }
     .btn.ghost { background:transparent; color:var(--text); border:1px solid var(--border); }
-    main { flex:1; display:grid; grid-template-rows:1fr auto; min-height:0; padding:20px 24px; gap:16px; max-width:1320px; width:100%; margin:0 auto; }
-    .stage { position:relative; background:var(--surface); border:1px solid var(--border); border-radius:14px; display:flex; align-items:center; justify-content:center; min-height:68vh; overflow:hidden; padding:20px; }
+    .btn.ghost:hover { border-color:#3a4052; }
+    main { flex:1; display:grid; grid-template-rows:1fr auto; min-height:0; padding:18px 24px; gap:14px; max-width:1320px; width:100%; margin:0 auto; }
+    .stage { position:relative; background:var(--surface); border:1px solid var(--border); border-radius:14px; display:flex; flex-direction:column; align-items:center; justify-content:center; min-height:74vh; overflow:hidden; padding:20px; gap:14px; }
     .stage.drag { border-color:var(--accent); background:#141826; }
-    .empty { text-align:center; max-width:480px; }
-    .empty h1 { font-size:20px; font-weight:600; margin:0 0 10px; letter-spacing:-0.02em; }
-    .empty p { font-size:13px; color:var(--muted); margin:0 0 18px; line-height:1.5; }
+    .empty { text-align:center; max-width:520px; }
+    .empty h1 { font-size:21px; font-weight:600; margin:0 0 16px; letter-spacing:-0.02em; }
     .cta-row { display:flex; gap:10px; justify-content:center; flex-wrap:wrap; }
-    canvas { max-width:100%; max-height:70vh; border-radius:8px; display:none; box-shadow:0 16px 48px rgba(0,0,0,0.45); }
-    .info-bar { display:grid; grid-template-columns:0.9fr 1.25fr 0.85fr 1.4fr 0.8fr 1.35fr; gap:12px; background:var(--surface); border:1px solid var(--border); border-radius:12px; padding:12px 16px; font-variant-numeric:tabular-nums; }
+    .sample-row { display:flex; gap:8px; justify-content:center; flex-wrap:wrap; margin-top:12px; }
+    #canvas { max-width:100%; max-height:66vh; border-radius:8px; display:none; box-shadow:0 16px 48px rgba(0,0,0,0.45); }
+    .prog-wrap { position:absolute; bottom:18px; left:50%; transform:translateX(-50%); width:min(440px, 88%); background:rgba(9,9,11,0.88); border:1px solid var(--border); border-radius:10px; padding:10px 14px; backdrop-filter:blur(8px); }
+    .prog-lbl { font-size:12px; color:var(--text); margin-bottom:6px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; font-variant-numeric:tabular-nums; }
+    .prog-track { height:4px; background:#232630; border-radius:999px; overflow:hidden; }
+    .prog-fill { height:100%; width:0%; background:var(--accent); transition:width 0.15s ease; }
+    .vid-bar { display:flex; align-items:center; gap:10px; width:min(680px, 100%); background:#0c0d12; border:1px solid var(--border); border-radius:10px; padding:8px 12px; font-size:12px; font-variant-numeric:tabular-nums; }
+    .vid-bar input[type="range"] { flex:1; accent-color:var(--accent); cursor:pointer; }
+    .audio-wrap { width:min(680px, 100%); display:flex; flex-direction:column; align-items:center; gap:14px; }
+    .audio-title { font-size:16px; font-weight:600; letter-spacing:-0.01em; }
+    #wave-canvas { width:100%; height:112px; border-radius:10px; background:#0c0d12; border:1px solid var(--border); cursor:pointer; }
+    audio { width:100%; height:40px; }
+    .info-bar { display:grid; grid-template-columns:0.9fr 1.25fr 1fr 1.35fr 0.8fr 1.35fr; gap:12px; background:var(--surface); border:1px solid var(--border); border-radius:12px; padding:11px 16px; font-variant-numeric:tabular-nums; }
     .stat .k { font-size:11px; color:var(--muted); text-transform:uppercase; letter-spacing:0.04em; }
-    .stat .v { font-size:14px; font-weight:600; margin-top:3px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+    .stat .v { font-size:13.5px; font-weight:600; margin-top:2px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
     .stat .v.ok { color:var(--ok); }
     .hidden { display:none !important; }
     input[type="file"] { display:none; }
     @media (max-width:860px) { .info-bar { grid-template-columns:repeat(3, minmax(0,1fr)); } }
+    @media (max-width:720px) { header { padding:0 14px; } #runtime-status { display:none; } }
   </style>
   <script crossorigin="anonymous" src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.21.0/dist/ort.webgpu.min.js"></script>
 </head>
@@ -37,30 +50,44 @@
     <a class="brand" href="/"><span class="dot"></span><span>.omni Offline Player</span></a>
     <div class="toolbar">
       <span id="runtime-status">Initializing WebGPU…</span>
-      <button id="sample-btn" class="btn ghost" type="button">Try Sample .omni</button>
       <button id="open-btn" class="btn ghost" type="button">Open .omni</button>
-      <a id="download-btn" class="btn hidden" download="decoded.png">Download PNG</a>
-      <input id="file-input" type="file" />
+      <a id="download-btn" class="btn hidden" download="decoded.png">Download</a>
+      <input id="file-input" type="file" accept=".omni" />
     </div>
   </header>
   <main>
     <section id="stage" class="stage">
       <div id="empty-state" class="empty">
-        <h1>Drop an <code>.omni</code> file</h1>
-        <p>100% client-side WebGPU &amp; pure-JS rANS decode · Zero server calls during decode · Decoder weights (~20 MB) cached locally in IndexedDB.</p>
-        <div class="cta-row">
-          <button id="pick-cta" class="btn" type="button">Open .omni File</button>
-          <button id="sample-cta" class="btn ghost" type="button">Try Sample Landscape (32 KB)</button>
+        <h1>Drop an <code>.omni</code> image, audio, or video</h1>
+        <div class="cta-row"><button id="pick-cta" class="btn" type="button">Open .omni File</button></div>
+        <div class="sample-row">
+          <button id="s-img-btn" class="btn ghost" type="button">Sample Image (32 KB)</button>
+          <button id="s-aud-btn" class="btn ghost" type="button">Sample Audio (4.2 KB)</button>
+          <button id="s-vid-btn" class="btn ghost" type="button">Sample Video (14 KB)</button>
         </div>
       </div>
       <canvas id="canvas"></canvas>
-      <div id="audio-card" class="empty hidden"><h1 id="audio-title">OmniAudio-V7 Stream</h1><p id="audio-meta"></p></div>
+      <div id="vid-bar" class="vid-bar hidden">
+        <button id="vid-play" class="btn ghost" type="button" style="padding:5px 10px">Play</button>
+        <input id="vid-scrub" type="range" min="0" max="1" step="1" value="0" />
+        <span id="vid-time">0:00 / 0:00</span>
+        <button id="vid-mute" class="btn ghost hidden" type="button" style="padding:5px 10px">Mute</button>
+      </div>
+      <div id="audio-wrap" class="audio-wrap hidden">
+        <div id="audio-title" class="audio-title"></div>
+        <canvas id="wave-canvas" width="680" height="112"></canvas>
+        <audio id="audio-el" controls></audio>
+      </div>
+      <div id="prog-wrap" class="prog-wrap hidden">
+        <div id="prog-lbl" class="prog-lbl">Loading…</div>
+        <div class="prog-track"><div id="prog-fill" class="prog-fill"></div></div>
+      </div>
     </section>
     <section class="info-bar" aria-label="Container Verification">
       <div class="stat"><div class="k">CRC-32</div><div id="s-crc" class="v">—</div></div>
       <div class="stat"><div class="k">Codec</div><div id="s-codec" class="v">—</div></div>
       <div class="stat"><div class="k">Dimensions / Rate</div><div id="s-dims" class="v">—</div></div>
-      <div class="stat"><div class="k">Original -> .omni</div><div id="s-size" class="v">—</div></div>
+      <div class="stat"><div class="k">Original → .omni</div><div id="s-size" class="v">—</div></div>
       <div class="stat"><div class="k">Decode Time</div><div id="s-time" class="v">—</div></div>
       <div class="stat"><div class="k">Backend</div><div id="s-ep" class="v">Client Offline</div></div>
     </section>
@@ -68,74 +95,157 @@
   <script type="module">
     import { OmniOfflineDecoder } from "/player/omni_decoder.js";
     const $ = (id) => document.getElementById(id);
-    const stage = $("stage"), canvas = $("canvas"), empty = $("empty-state"), audioCard = $("audio-card");
-    const dlBtn = $("download-btn"), statusEl = $("runtime-status"), fileIn = $("file-input");
+    const stage = $("stage"), canvas = $("canvas"), empty = $("empty-state"), audioWrap = $("audio-wrap"), audioEl = $("audio-el");
+    const waveCanvas = $("wave-canvas"), vidBar = $("vid-bar"), vidPlay = $("vid-play"), vidScrub = $("vid-scrub"), vidTime = $("vid-time"), vidMute = $("vid-mute");
+    const dlBtn = $("download-btn"), statusEl = $("runtime-status"), fileIn = $("file-input"), progWrap = $("prog-wrap"), progLbl = $("prog-lbl"), progFill = $("prog-fill");
     const params = new URLSearchParams(location.search);
     const modelsUrl = params.get("models") || "/api/player/models";
-    const decoder = new OmniOfflineDecoder(modelsUrl, params.get("precision") || "fp32");
+    const decoder = new OmniOfflineDecoder(modelsUrl, params.get("precision") || "auto");
     const fmtBytes = (n) => !n ? "—" : n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1048576).toFixed(2)} MB`;
+    const fmtSec = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
+
+    let vidState = null, rafId = 0, wavePeaks = null, activeUrl = null;
+    const stopPlayback = () => {
+      if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+      if (vidState?.audioEl) { vidState.audioEl.pause(); vidState.audioEl.src = ""; }
+      audioEl.pause();
+      if (activeUrl) { URL.revokeObjectURL(activeUrl); activeUrl = null; }
+      vidState = null; wavePeaks = null;
+    };
+
+    const setProgress = (msg, pct = null) => {
+      statusEl.textContent = msg; progLbl.textContent = msg; progWrap.classList.remove("hidden");
+      if (pct !== null && Number.isFinite(pct)) progFill.style.width = `${Math.max(4, Math.min(100, pct))}%`;
+    };
+    const clearProgress = () => { progWrap.classList.add("hidden"); progFill.style.width = "0%"; };
+
+    const drawFrame = (rgba, w, h) => {
+      if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+      const ctx = canvas.getContext("2d", { colorSpace: "display-p3" }) || canvas.getContext("2d");
+      ctx.putImageData(new ImageData(rgba, w, h), 0, 0);
+      canvas.style.display = "block";
+    };
+
+    const drawWaveform = (peaks, frac = 0) => {
+      const ctx = waveCanvas.getContext("2d"), W = waveCanvas.width, H = waveCanvas.height, mid = H / 2, bw = W / peaks.length;
+      let maxP = 0.15; for (let i = 0; i < peaks.length; i++) if (peaks[i] > maxP) maxP = peaks[i];
+      ctx.clearRect(0, 0, W, H);
+      for (let i = 0; i < peaks.length; i++) {
+        const h = Math.max(3, (peaks[i] / maxP) * (H - 18)), x = i * bw;
+        ctx.fillStyle = (i / peaks.length) <= frac ? "#6d8dff" : "#303647";
+        ctx.fillRect(x + 0.5, mid - h / 2, Math.max(1.5, bw - 1), h);
+      }
+    };
+    audioEl.ontimeupdate = () => { if (wavePeaks && audioEl.duration) drawWaveform(wavePeaks, audioEl.currentTime / audioEl.duration); };
+    waveCanvas.onclick = (e) => { if (!audioEl.duration) return; const r = waveCanvas.getBoundingClientRect(); audioEl.currentTime = ((e.clientX - r.left) / r.width) * audioEl.duration; };
+
+    function startVideoLoop() {
+      if (!vidState) return;
+      const tick = () => {
+        if (!vidState || !vidState.playing) return;
+        const { frames, fps, audioEl: aEl, width, height } = vidState, dur = frames.length / fps;
+        let t = aEl ? aEl.currentTime : (performance.now() - vidState.t0) / 1000;
+        if (t >= dur) { t = 0; vidState.t0 = performance.now(); if (aEl) { aEl.currentTime = 0; aEl.play().catch(() => {}); } }
+        const idx = Math.min(frames.length - 1, Math.floor(t * fps));
+        if (idx !== vidState.curIdx) { vidState.curIdx = idx; drawFrame(frames[idx], width, height); vidScrub.value = String(idx); }
+        vidTime.textContent = `${fmtSec(t)} / ${fmtSec(dur)}`;
+        rafId = requestAnimationFrame(tick);
+      };
+      rafId = requestAnimationFrame(tick);
+    }
+
+    vidPlay.onclick = () => {
+      if (!vidState) return;
+      vidState.playing = !vidState.playing;
+      vidPlay.textContent = vidState.playing ? "Pause" : "Play";
+      if (vidState.playing) {
+        vidState.t0 = performance.now() - (vidState.curIdx / vidState.fps) * 1000;
+        if (vidState.audioEl) { vidState.audioEl.currentTime = vidState.curIdx / vidState.fps; vidState.audioEl.play().catch(() => {}); }
+        startVideoLoop();
+      } else if (vidState.audioEl) vidState.audioEl.pause();
+    };
+    vidScrub.oninput = () => {
+      if (!vidState) return;
+      const idx = Number(vidScrub.value); vidState.curIdx = idx;
+      drawFrame(vidState.frames[idx], vidState.width, vidState.height);
+      const t = idx / vidState.fps; vidState.t0 = performance.now() - t * 1000;
+      if (vidState.audioEl) vidState.audioEl.currentTime = t;
+      vidTime.textContent = `${fmtSec(t)} / ${fmtSec(vidState.frames.length / vidState.fps)}`;
+    };
+    vidMute.onclick = () => { if (!vidState?.audioEl) return; vidState.audioEl.muted = !vidState.audioEl.muted; vidMute.textContent = vidState.audioEl.muted ? "Unmute" : "Mute"; };
 
     async function handleBytes(u8, fileName = "decoded.omni") {
+      stopPlayback();
+      empty.classList.add("hidden"); audioWrap.classList.add("hidden"); vidBar.classList.add("hidden"); canvas.style.display = "none"; dlBtn.classList.add("hidden");
       try {
-        statusEl.textContent = "Verifying CRC-32 & parsing…";
-        const res = await decoder.decodeOmniBuffer(u8, (msg) => { statusEl.textContent = msg; });
+        setProgress("Verifying CRC-32 & parsing container…", 6);
+        const res = await decoder.decodeOmniBuffer(u8, setProgress, (fr) => drawFrame(fr.rgba, fr.width, fr.height));
+        clearProgress();
         const { parsed } = res;
         $("s-crc").textContent = `OK · ${parsed.crc32Hex}`; $("s-crc").className = "v ok";
         const mid = parsed.header.model_id || parsed.header.routeName;
-        $("s-codec").textContent = mid.includes("v5.4") ? "OmniImage-V5.4 (PULSE-L)" : mid.includes("v7") ? "OmniAudio-V7" : mid.includes("v5.3") ? "OmniVideo-V5.3" : mid;
+        $("s-codec").textContent = res.kind === "image" ? "OmniImage-V5.4" : res.kind === "audio" ? "OmniAudio-V7" : res.kind === "video" ? "OmniVideo-V5.3" : mid;
         const orig = Number(parsed.header.original_size_bytes || 0);
         const ratio = parsed.compressionRatio ? ` (${parsed.compressionRatio.toFixed(1)}×)` : "";
-        $("s-size").textContent = `${fmtBytes(orig)} -> ${fmtBytes(parsed.fileBytes)}${ratio}`;
+        $("s-size").textContent = `${fmtBytes(orig)} → ${fmtBytes(parsed.fileBytes)}${ratio}`;
         $("s-ep").textContent = `${decoder.provider.toUpperCase()} · 0 Server Calls`;
-        empty.classList.add("hidden"); audioCard.classList.add("hidden"); canvas.style.display = "none"; dlBtn.classList.add("hidden");
 
-        const img = res.image || res.keyframe;
-        if (img) {
-          canvas.width = img.width; canvas.height = img.height;
-          const ctx = canvas.getContext("2d", { colorSpace: "display-p3" }) || canvas.getContext("2d");
-          ctx.putImageData(new ImageData(img.rgba, img.width, img.height), 0, 0);
-          canvas.style.display = "block";
-          $("s-dims").textContent = res.kind === "video" ? `${img.width}×${img.height} · ${parsed.videoSummary.gopCount} GOPs` : `${img.width}×${img.height}`;
-          $("s-time").textContent = `${img.decodeMs.toFixed(0)} ms`;
-          canvas.toBlob((blob) => {
-            if (!blob) return;
-            dlBtn.href = URL.createObjectURL(blob);
-            dlBtn.download = fileName.replace(/\.omni$/i, "") + ".png";
-            dlBtn.textContent = res.kind === "video" ? "Download Keyframe PNG" : "Download PNG";
-            dlBtn.classList.remove("hidden");
-          }, "image/png");
-          statusEl.textContent = res.kind === "video" ? "Decoded GOP-0 Keyframe Offline" : "Decoded Offline";
+        if (res.kind === "image") {
+          const img = res.image; drawFrame(img.rgba, img.width, img.height);
+          $("s-dims").textContent = `${img.width}×${img.height}`; $("s-time").textContent = `${img.decodeMs.toFixed(0)} ms`;
+          canvas.toBlob((b) => { if (!b) return; activeUrl = URL.createObjectURL(b); dlBtn.href = activeUrl; dlBtn.download = fileName.replace(/\.omni$/i, "") + ".png"; dlBtn.textContent = "Download PNG"; dlBtn.classList.remove("hidden"); }, "image/png");
+          statusEl.textContent = "Decoded Image Offline";
         } else if (res.kind === "audio") {
-          const a = parsed.audioOav7;
-          $("s-dims").textContent = `${(a.sampleRate / 1000).toFixed(0)} kHz · Stereo · ${a.durationSec.toFixed(2)}s`;
-          $("s-time").textContent = "<1 ms parse";
-          $("audio-title").textContent = fileName;
-          $("audio-meta").textContent = `OAV7 · 48 kHz Stereo · ${a.usesPrior ? "BiHierPrior rANS" : "10-bit"} · Use omni-play CLI for full native WAV decode.`;
-          audioCard.classList.remove("hidden"); statusEl.textContent = "Verified OAV7 Container Offline";
+          const a = res.audio; wavePeaks = a.peaks;
+          activeUrl = URL.createObjectURL(a.wavBlob); audioEl.src = activeUrl;
+          $("audio-title").textContent = fileName; drawWaveform(wavePeaks, 0);
+          audioWrap.classList.remove("hidden");
+          $("s-dims").textContent = `48 kHz Stereo · ${a.durationSec.toFixed(2)}s`; $("s-time").textContent = `${(a.decodeMs / 1000).toFixed(2)} s`;
+          dlBtn.href = activeUrl; dlBtn.download = fileName.replace(/\.omni$/i, "") + ".wav"; dlBtn.textContent = "Download WAV"; dlBtn.classList.remove("hidden");
+          statusEl.textContent = "Decoded Audio Offline";
+        } else if (res.kind === "video") {
+          const v = res.video; drawFrame(v.frames[0], v.width, v.height);
+          let syncAudio = null;
+          if (v.audio) { activeUrl = URL.createObjectURL(v.audio.wavBlob); syncAudio = new Audio(activeUrl); syncAudio.preload = "auto"; vidMute.textContent = "Mute"; vidMute.classList.remove("hidden"); }
+          else vidMute.classList.add("hidden");
+          vidState = { ...v, curIdx: 0, playing: true, t0: performance.now(), audioEl: syncAudio };
+          vidScrub.max = String(Math.max(0, v.frames.length - 1)); vidScrub.value = "0"; vidPlay.textContent = "Pause";
+          vidBar.classList.remove("hidden");
+          $("s-dims").textContent = `${v.width}×${v.height} · ${v.frames.length}f @ ${v.fps.toFixed(0)} fps${v.audio ? " + 48k" : ""}`;
+          $("s-time").textContent = `${(v.decodeMs / 1000).toFixed(1)} s`;
+          canvas.toBlob((b) => { if (!b) return; dlBtn.href = URL.createObjectURL(b); dlBtn.download = fileName.replace(/\.omni$/i, "") + "_frame.png"; dlBtn.textContent = "Download Frame PNG"; dlBtn.classList.remove("hidden"); }, "image/png");
+          if (syncAudio) syncAudio.play().catch(() => {});
+          startVideoLoop();
+          statusEl.textContent = `Decoded ${v.frames.length}f Video${v.audio ? " + Audio" : ""} Offline`;
         }
       } catch (err) {
-        $("s-crc").textContent = "FAILED"; $("s-crc").className = "v";
-        statusEl.textContent = err.message || String(err);
+        clearProgress(); $("s-crc").textContent = "FAILED"; $("s-crc").className = "v";
+        statusEl.textContent = err.message || String(err); empty.classList.remove("hidden");
       }
     }
 
-    async function loadSample() {
-      statusEl.textContent = "Loading sample_landscape.omni (32 KB)…";
-      const r = await fetch(`${modelsUrl}/sample_landscape.omni`);
-      if (!r.ok) { statusEl.textContent = `Sample fetch failed (HTTP ${r.status})`; return; }
-      await handleBytes(new Uint8Array(await r.arrayBuffer()), "sample_landscape.omni");
+    async function loadSample(name) {
+      setProgress(`Fetching ${name}…`, 5);
+      const r = await fetch(`${modelsUrl}/${name}`);
+      if (!r.ok) { clearProgress(); statusEl.textContent = `Sample fetch failed (HTTP ${r.status})`; return; }
+      await handleBytes(new Uint8Array(await r.arrayBuffer()), name);
     }
 
     const triggerPick = () => fileIn.click();
     $("open-btn").onclick = triggerPick; $("pick-cta").onclick = triggerPick;
-    $("sample-btn").onclick = loadSample; $("sample-cta").onclick = loadSample;
+    $("s-img-btn").onclick = () => loadSample("sample_landscape.omni");
+    $("s-aud-btn").onclick = () => loadSample("sample_piano.omni");
+    $("s-vid-btn").onclick = () => loadSample("sample_video.omni");
     fileIn.onchange = async () => { const f = fileIn.files?.[0]; if (f) await handleBytes(new Uint8Array(await f.arrayBuffer()), f.name); };
     stage.ondragover = (e) => { e.preventDefault(); stage.classList.add("drag"); };
     stage.ondragleave = () => stage.classList.remove("drag");
     stage.ondrop = async (e) => { e.preventDefault(); stage.classList.remove("drag"); const f = e.dataTransfer?.files?.[0]; if (f) await handleBytes(new Uint8Array(await f.arrayBuffer()), f.name); };
 
     await decoder.init((msg) => { statusEl.textContent = msg; });
-    if (params.get("sample") === "1") await loadSample();
+    const s = params.get("sample");
+    if (s === "1" || s === "image") await loadSample("sample_landscape.omni");
+    else if (s === "audio") await loadSample("sample_piano.omni");
+    else if (s === "video") await loadSample("sample_video.omni");
   </script>
 </body>
 </html>

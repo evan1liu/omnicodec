@@ -231,7 +231,9 @@ class OmniVideoDCVCUFDecoderWrapper(nn.Module):
                 last_raw = self.recon_head.conv[i](feat)
                 rgbs.append(ycbcr_to_rgb(F.pixel_shuffle(last_raw, 8) + 0.5, clamp=True))
         assert last_raw is not None
-        return torch.stack(rgbs, dim=1), feat, last_raw
+        # Tree-stack 8 frames (max 4 inputs/Concat -> <=5 WebGPU storage buffers, strictly <= universal spec min 8)
+        frames = torch.cat([torch.stack(rgbs[:4], dim=1), torch.stack(rgbs[4:], dim=1)], dim=1) if len(rgbs) > 4 else torch.stack(rgbs, dim=1)
+        return frames, feat, last_raw
 
 
 def _pack_cdf_rows(cdf: np.ndarray, lengths: np.ndarray) -> bytes:

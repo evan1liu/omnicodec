@@ -17,11 +17,14 @@ class _OfflineHandler(SimpleHTTPRequestHandler):
         super().end_headers()
 
     def do_GET(self) -> None:
-        if self.path in ("/", ""):
-            self.send_response(302)
-            self.send_header("Location", "/web_player/index.html")
-            self.end_headers()
-            return
+        p, _, qs = self.path.partition("?")
+        q = f"?{qs}" if qs else ""
+        if p in ("/", "", "/player", "/player/"):
+            self.path = f"/omnicodec/server/static/player.html{q}"
+        elif p.startswith("/player/"):
+            self.path = f"/web_player/{p[len('/player/'):]}{q}"
+        elif p.startswith("/api/player/models/"):
+            self.path = f"/models/exported_decoders/{p[len('/api/player/models/'):]}{q}"
         super().do_GET()
 
 

@@ -84,10 +84,38 @@ export default {
         return Response.json({ ok: false, error: String(e) }, { status: 400 });
       }
     }
+    async function listAllEvalRecords(kv) {
+      const keys = [];
+      let cursor;
+      do {
+        const page = await kv.list({ prefix: "sub:", limit: 1000, cursor });
+        keys.push(...page.keys);
+        cursor = page.list_complete ? undefined : page.cursor;
+      } while (cursor);
+      const recs = [];
+      for (let i = 0; i < keys.length; i += 200) {
+        const batch = await Promise.all(keys.slice(i, i + 200).map(k => kv.get(k.name, "json")));
+        for (const r of batch) if (r) recs.push(r);
+      }
+      return recs;
+    }
+
+    if (url.pathname === "/api/eval/export" && request.method === "GET") {
+      if (!env.EVAL_KV) return new Response("", { headers: { "Content-Type": "application/x-ndjson; charset=utf-8", "Access-Control-Allow-Origin": "*" } });
+      const recs = await listAllEvalRecords(env.EVAL_KV);
+      const lines = recs.map(r => JSON.stringify({
+        id: r.id, ts: r.ts, mode: r.mode, modality: r.modality, gear: r.gear || "unspecified",
+        trials: Array.isArray(r.trials) ? r.trials : [],
+        mushra_screened_pass: typeof r.mushra_screened_pass === "boolean" ? r.mushra_screened_pass : null,
+      })).join("\n");
+      return new Response(lines ? `${lines}\n` : "", {
+        headers: { "Content-Type": "application/x-ndjson; charset=utf-8", "Access-Control-Allow-Origin": "*", "Cache-Control": "no-store" },
+      });
+    }
+
     if (url.pathname === "/api/eval/results" && request.method === "GET") {
       if (!env.EVAL_KV) return Response.json({ ok: true, mushra: { listeners: 0, screened: 0, systems: {} }, abx: {} });
-      const listed = await env.EVAL_KV.list({ prefix: "sub:", limit: 500 });
-      const recs = (await Promise.all(listed.keys.map(k => env.EVAL_KV.get(k.name, "json")))).filter(Boolean);
+      const recs = await listAllEvalRecords(env.EVAL_KV);
       const mAll = {}, mValid = {};
       let mTotal = 0, mPassed = 0;
       const abx = {};
@@ -106,16 +134,25 @@ export default {
           }
         } else {
           const k = `${r.modality || "unknown"}_${r.mode || "abx"}`;
-          abx[k] ||= { sessions: 0, trials: 0, omni_wins: 0, orig_wins: 0, fooled: 0, omni_shown: 0 };
+          abx[k] ||= { sessions: 0, trials: 0, correct: 0, omni_wins: 0, orig_wins: 0, fooled: 0, omni_shown: 0, session_scores: [] };
           abx[k].sessions++;
+          let sDec = 0, sNum = 0;
           for (const tr of r.trials || []) {
+            if (!tr || typeof tr !== "object") continue;
             abx[k].trials++;
-            if (tr.mode === "turing" && tr.truth === "omni") {
-              abx[k].omni_shown++;
-              if (tr.choice === "orig") abx[k].fooled++;
-            } else if (tr.mode === "pref" && tr.choice && tr.omniKey) {
-              if (tr.choice === tr.omniKey) abx[k].omni_wins++; else abx[k].orig_wins++;
+            const tMode = tr.mode || r.mode || "abx", ch = tr.choice;
+            if (tMode === "turing" && ch) {
+              sDec++;
+              if (ch === tr.truth) { abx[k].correct++; sNum++; }
+              if (tr.truth === "omni") { abx[k].omni_shown++; if (ch === "orig") abx[k].fooled++; }
+            } else if (tMode === "pref" && ch && tr.omniKey) {
+              sDec++;
+              if (ch === tr.omniKey) abx[k].omni_wins++; else { abx[k].orig_wins++; sNum++; }
             }
+          }
+          if (sDec > 0) {
+            abx[k].session_scores.push(+(sNum / sDec).toFixed(4));
+            if (abx[k].session_scores.length > 500) abx[k].session_scores.shift();
           }
         }
       }
@@ -151,6 +188,7 @@ export default {
       "/player/omni_decoder.js": "https://raw.githubusercontent.com/evan1liu/omnicodec/main/web_player/omni_decoder.js",
       "/player/omni_parser.js": "https://raw.githubusercontent.com/evan1liu/omnicodec/main/web_player/omni_parser.js",
       "/player/pulse_rans.js": "https://raw.githubusercontent.com/evan1liu/omnicodec/main/web_player/pulse_rans.js",
+      "/player/constriction_rans.js": "https://raw.githubusercontent.com/evan1liu/omnicodec/main/web_player/constriction_rans.js",
       "/adapters/webgpu_player/zstd_msgpack.js": "https://raw.githubusercontent.com/evan1liu/omnicodec/main/adapters/webgpu_player/zstd_msgpack.js",
     };
     if (PLAYER_JS_MAP[url.pathname]) {
@@ -176,8 +214,12 @@ export default {
           return Response.json({ status: "edge_frontend_only", version: "1.0.0", device: "Cloudflare Edge" });
         }
         if (url.pathname === "/api/presets") {
-          const d = { max_compression: 16, balanced: 32, highest_quality: 55 };
-          return Response.json({ presets: { image: d, audio: d, video: d }, defaults: { image: d, audio: d, video: d } });
+          const p = {
+            image: { max_compression: 24, balanced: 42, highest_quality: 75 },
+            audio: { max_compression: 16, balanced: 32, highest_quality: 55 },
+            video: { max_compression: 16, balanced: 32, highest_quality: 65 },
+          };
+          return Response.json({ presets: p, defaults: p });
         }
         return Response.json({ detail: "GPU backend not configured." }, { status: 503 });
       }

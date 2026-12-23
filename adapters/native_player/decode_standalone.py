@@ -182,7 +182,9 @@ def decode_video_standalone(parsed: dict[str, Any], rt: StandaloneORT, out_path:
             for fi in range(min(int(valid), fr_rgb.shape[1])):
                 cur = np.clip(fr_rgb[:, fi, :, :oh, :ow], 0.0, 1.0).astype(np.float32)
                 if ref_sess is not None:
-                    enh = np.clip(ref_sess.run(None, {"x_dec_t": cur, "x_dec_prev": prev_dec, "x_prev_enh": prev_enh, "qp_norm": qp_norm})[0], 0.0, 1.0)
+                    ph4, pw4 = (4 - oh % 4) % 4, (4 - ow % 4) % 4
+                    p4 = lambda a: np.pad(a, ((0, 0), (0, 0), (0, ph4), (0, pw4)), mode="edge") if (ph4 or pw4) else a
+                    enh = np.clip(ref_sess.run(None, {"x_dec_t": p4(cur), "x_dec_prev": p4(prev_dec), "x_prev_enh": p4(prev_enh), "qp_norm": qp_norm})[0][:, :, :oh, :ow], 0.0, 1.0)
                     prev_dec, prev_enh = cur, enh; cur = enh
                 frames_u8.append(np.clip(np.round(cur[0].transpose(1, 2, 0) * 255.0), 0, 255).astype(np.uint8))
 
