@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>OmniPlayer — Offline .omni Media Player</title>
+  <title>OmniPlayer — Offline .omni Player &amp; Photo Encoder</title>
   <link rel="stylesheet" href="./styles.css" />
   <script src="./ort/ort.webgpu.min.js"></script>
 </head>
@@ -15,11 +15,16 @@
     </div>
     <div class="toolbar">
       <span id="runtime-status">Initializing runtime…</span>
-      <button id="open-btn" class="btn ghost" type="button" title="Open .omni file (Cmd/Ctrl+O)">Open .omni</button>
+      <div id="toolbar-presets" class="preset-pill hidden" role="group" aria-label="Photo Quality Preset">
+        <button type="button" data-preset="max_compression">Max Compression</button>
+        <button type="button" data-preset="balanced" class="active">Balanced</button>
+        <button type="button" data-preset="highest_quality">Highest Quality</button>
+      </div>
+      <button id="open-btn" class="btn ghost hidden" type="button" title="Open .omni or Photos (Cmd/Ctrl+O)">Open Files</button>
       <button id="inspector-btn" class="btn ghost hidden" type="button" title="Toggle Metadata Inspector (I)">Inspector</button>
       <button id="cache-btn" class="btn ghost" type="button" title="Offline ONNX Weight Cache">Cache</button>
       <button id="export-btn" class="btn hidden" type="button">Export</button>
-      <input id="file-input" type="file" accept=".omni" />
+      <input id="file-input" type="file" accept=".omni,.png,.jpg,.jpeg,.webp" multiple />
     </div>
   </header>
 
@@ -28,39 +33,40 @@
       <section id="stage" class="stage">
         <div id="empty-state" class="empty">
           <div class="empty-mark"><span class="dot"></span></div>
-          <h1>Drop an <code>.omni</code> image, audio, or video</h1>
+          <h1>Drop <code>.omni</code> media or photos</h1>
           <p>
-            Plays OmniCodec <code>.omni</code> containers 100% locally offline.<br />
-            Double-click any <code>.omni</code> file or drop it onto this window.
+            Plays <code>.omni</code> images, 48 kHz audio, and video — or compresses <code>.png</code> / <code>.jpg</code> / <code>.webp</code> photos to <code>.omni</code> 100% offline.
           </p>
           <div class="cta-row">
-            <button id="pick-cta" class="btn" type="button">Open .omni File</button>
+            <button id="pick-cta" class="btn" type="button">Open .omni or Photos</button>
           </div>
-          <div class="sample-row">
-            <button id="s-img-btn" class="btn ghost sm" type="button">Sample Image</button>
-            <button id="s-aud-btn" class="btn ghost sm" type="button">Sample Audio</button>
-            <button id="s-vid-btn" class="btn ghost sm" type="button">Sample Video</button>
+          <p id="empty-notice" class="notice hidden"></p>
+          <div class="preset-wrap">
+            <span>Photo Quality</span>
+            <div class="preset-pill" role="group" aria-label="Default Photo Quality Preset">
+              <button type="button" data-preset="max_compression">Max Compression</button>
+              <button type="button" data-preset="balanced" class="active">Balanced</button>
+              <button type="button" data-preset="highest_quality">Highest Quality</button>
+            </div>
           </div>
         </div>
 
-        <div id="viewport" class="viewport hidden">
-          <canvas id="canvas"></canvas>
-        </div>
+        <div id="viewport" class="viewport hidden"><canvas id="canvas"></canvas></div>
 
         <div id="zoom-bar" class="zoom-bar hidden">
           <button id="z-fit" class="btn ghost sm active" type="button">Fit</button>
           <button id="z-100" class="btn ghost sm" type="button">100%</button>
           <button id="z-200" class="btn ghost sm" type="button">2×</button>
           <button id="z-400" class="btn ghost sm" type="button">4×</button>
-          <button id="z-out" class="btn ghost sm" type="button" title="Zoom Out">−</button>
+          <button id="z-out" class="btn ghost sm" type="button">−</button>
           <span id="zoom-pct" class="zoom-pct">Fit</span>
-          <button id="z-in" class="btn ghost sm" type="button" title="Zoom In">+</button>
+          <button id="z-in" class="btn ghost sm" type="button">+</button>
         </div>
 
         <div id="vid-bar" class="vid-bar hidden">
           <button id="vid-play" class="btn ghost sm" type="button">Pause</button>
-          <button id="vid-prev" class="btn ghost sm" type="button" title="Previous Frame (←)">−1f</button>
-          <button id="vid-next" class="btn ghost sm" type="button" title="Next Frame (→)">+1f</button>
+          <button id="vid-prev" class="btn ghost sm" type="button">−1f</button>
+          <button id="vid-next" class="btn ghost sm" type="button">+1f</button>
           <input id="vid-scrub" type="range" min="0" max="1" step="1" value="0" />
           <span id="vid-time" class="vid-meta">0:00 / 0:00</span>
           <span id="vid-frame" class="vid-meta">0 / 0</span>
@@ -72,7 +78,7 @@
             <div id="audio-title" class="audio-title"></div>
             <div id="audio-sub" class="audio-sub">48 kHz Stereo</div>
           </div>
-          <canvas id="wave-canvas" width="720" height="124"></canvas>
+          <canvas id="wave-canvas" width="720" height="120"></canvas>
           <div class="audio-controls">
             <button id="aud-play" class="btn sm" type="button">Play</button>
             <input id="aud-scrub" type="range" min="0" max="1000" step="1" value="0" />
@@ -88,15 +94,20 @@
         </div>
       </section>
 
+      <aside id="batch-panel" class="batch-panel hidden" aria-label="Batch Queue">
+        <div class="batch-head">
+          <span id="batch-count">Batch</span>
+          <div class="batch-actions">
+            <button id="batch-save-all" class="btn sm" type="button" disabled>Save All to Folder…</button>
+            <button id="batch-clear" class="btn ghost sm" type="button">Clear</button>
+          </div>
+        </div>
+        <div id="batch-list" class="batch-list"></div>
+      </aside>
+
       <aside id="inspector" class="inspector hidden" aria-label="Metadata Inspector">
-        <div>
-          <h2>Container &amp; Color</h2>
-          <div id="meta-kv" class="kv-list" style="margin-top: 8px;"></div>
-        </div>
-        <div>
-          <h2>Chunks</h2>
-          <div id="meta-chunks" class="kv-list" style="margin-top: 8px;"></div>
-        </div>
+        <div><h2>Container &amp; Color</h2><div id="meta-kv" class="kv-list" style="margin-top:8px"></div></div>
+        <div><h2>Chunks</h2><div id="meta-chunks" class="kv-list" style="margin-top:8px"></div></div>
       </aside>
     </div>
 
@@ -105,20 +116,15 @@
       <div class="stat"><div class="k">Codec</div><div id="s-codec" class="v">—</div></div>
       <div class="stat"><div class="k">Dimensions / Rate</div><div id="s-dims" class="v">—</div></div>
       <div class="stat"><div class="k">Original → .omni</div><div id="s-size" class="v">—</div></div>
-      <div class="stat"><div class="k">Decode Time</div><div id="s-time" class="v">—</div></div>
+      <div class="stat"><div class="k">Time</div><div id="s-time" class="v">—</div></div>
       <div class="stat"><div class="k">Backend</div><div id="s-ep" class="v">Local Offline</div></div>
     </section>
   </main>
 
   <div id="cache-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Offline Weight Cache">
     <div class="modal">
-      <div class="modal-head">
-        <h3>Offline Decoder Weight Cache</h3>
-        <button id="cache-close" class="btn ghost sm" type="button">Close</button>
-      </div>
-      <p class="modal-note">
-        ONNX decoder weights are downloaded once from Hugging Face and stored locally so every future <code>.omni</code> open works completely airplane-mode offline.
-      </p>
+      <div class="modal-head"><h3>Offline Weight Cache</h3><button id="cache-close" class="btn ghost sm" type="button">Close</button></div>
+      <p class="modal-note">ONNX encoder &amp; decoder weights download once from Hugging Face and stay cached locally for 100% airplane-mode offline use.</p>
       <div id="cache-kv" class="kv-list"></div>
       <div class="modal-actions">
         <button id="cache-pick-dir" class="btn ghost sm" type="button">Use Local Folder…</button>
@@ -127,7 +133,6 @@
       </div>
     </div>
   </div>
-
   <script type="module" src="./app.js"></script>
 </body>
 </html>

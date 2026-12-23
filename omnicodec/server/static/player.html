@@ -21,8 +21,8 @@
     .stage.drag { border-color:var(--accent); background:#141826; }
     .empty { text-align:center; max-width:520px; }
     .empty h1 { font-size:21px; font-weight:600; margin:0 0 16px; letter-spacing:-0.02em; }
+    .notice { margin:14px 0 0; padding:8px 12px; border-radius:8px; background:rgba(251,191,36,0.1); border:1px solid rgba(251,191,36,0.35); color:#fde68a; font-size:12.5px; line-height:1.45; }
     .cta-row { display:flex; gap:10px; justify-content:center; flex-wrap:wrap; }
-    .sample-row { display:flex; gap:8px; justify-content:center; flex-wrap:wrap; margin-top:12px; }
     #canvas { max-width:100%; max-height:66vh; border-radius:8px; display:none; box-shadow:0 16px 48px rgba(0,0,0,0.45); }
     .prog-wrap { position:absolute; bottom:18px; left:50%; transform:translateX(-50%); width:min(440px, 88%); background:rgba(9,9,11,0.88); border:1px solid var(--border); border-radius:10px; padding:10px 14px; backdrop-filter:blur(8px); }
     .prog-lbl { font-size:12px; color:var(--text); margin-bottom:6px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; font-variant-numeric:tabular-nums; }
@@ -60,11 +60,7 @@
       <div id="empty-state" class="empty">
         <h1>Drop an <code>.omni</code> image, audio, or video</h1>
         <div class="cta-row"><button id="pick-cta" class="btn" type="button">Open .omni File</button></div>
-        <div class="sample-row">
-          <button id="s-img-btn" class="btn ghost" type="button">Sample Image (32 KB)</button>
-          <button id="s-aud-btn" class="btn ghost" type="button">Sample Audio (4.2 KB)</button>
-          <button id="s-vid-btn" class="btn ghost" type="button">Sample Video (14 KB)</button>
-        </div>
+        <p id="empty-notice" class="notice hidden"></p>
       </div>
       <canvas id="canvas"></canvas>
       <div id="vid-bar" class="vid-bar hidden">
@@ -176,17 +172,18 @@
 
     async function handleBytes(u8, fileName = "decoded.omni") {
       stopPlayback();
-      empty.classList.add("hidden"); $("open-btn").classList.remove("hidden"); audioWrap.classList.add("hidden"); vidBar.classList.add("hidden"); canvas.style.display = "none"; dlBtn.classList.add("hidden");
+      empty.classList.add("hidden"); $("empty-notice").classList.add("hidden"); $("open-btn").classList.remove("hidden"); audioWrap.classList.add("hidden"); vidBar.classList.add("hidden"); canvas.style.display = "none"; dlBtn.classList.add("hidden");
+      let crcHex = null;
       try {
         setProgress("Verifying CRC-32 & parsing container…", 6);
         const res = await decoder.decodeOmniBuffer(u8, setProgress, (fr) => drawFrame(fr.rgba, fr.width, fr.height));
         clearProgress();
         const { parsed } = res;
-        $("s-crc").textContent = `OK · ${parsed.crc32Hex}`; $("s-crc").className = "v ok";
+        if (parsed?.crcVerified && parsed.crc32Hex) { crcHex = parsed.crc32Hex; $("s-crc").textContent = `OK · ${crcHex}`; $("s-crc").className = "v ok"; }
         const mid = String(parsed.header.model_id || parsed.header.routeName || "");
         const imgLbl = /v5\.4/i.test(mid) ? "OmniImage-V5.4" : /v5\.3/i.test(mid) ? "OmniImage-V5.3" : "OmniImage-V5.5";
         const vidLbl = /v5\.3/i.test(mid) ? "OmniVideo-V5.3" : "OmniVideo-V5.4";
-        $("s-codec").textContent = res.kind === "image" ? imgLbl : res.kind === "audio" ? "OmniAudio-V7" : res.kind === "video" ? vidLbl : mid;
+        $("s-codec").textContent = res.kind === "image" ? imgLbl : res.kind === "audio" ? "OmniAudio-V7" : res.kind === "video" ? vidLbl : (mid || "Legacy Pre-v1.0");
         const orig = Number(parsed.header.original_size_bytes || 0);
         const ratio = parsed.compressionRatio ? ` (${parsed.compressionRatio.toFixed(1)}×)` : "";
         $("s-size").textContent = `${fmtBytes(orig)} → ${fmtBytes(parsed.fileBytes)}${ratio}`;
@@ -219,10 +216,18 @@
           if (syncAudio) syncAudio.play().catch(() => {});
           startVideoLoop();
           statusEl.textContent = `Decoded ${v.frames.length}f Video${v.audio ? " + Audio" : ""} Offline`;
+        } else {
+          const msg = `Unsupported legacy pre-v1.0 format (${mid || "unknown"}) — re-encode with OmniCodec v1.0`;
+          $("s-dims").textContent = parsed.header.width && parsed.header.height ? `${parsed.header.width}×${parsed.header.height}` : "—";
+          $("s-time").textContent = "—";
+          statusEl.textContent = msg; $("empty-notice").textContent = msg; $("empty-notice").classList.remove("hidden");
+          empty.classList.remove("hidden"); $("open-btn").classList.add("hidden");
         }
       } catch (err) {
-        clearProgress(); $("s-crc").textContent = "FAILED"; $("s-crc").className = "v";
-        statusEl.textContent = err.message || String(err); empty.classList.remove("hidden"); $("open-btn").classList.add("hidden");
+        const msg = err.message || String(err);
+        clearProgress(); if (!crcHex) { $("s-crc").textContent = "FAILED"; $("s-crc").className = "v"; }
+        statusEl.textContent = msg; $("empty-notice").textContent = msg; $("empty-notice").classList.remove("hidden");
+        empty.classList.remove("hidden"); $("open-btn").classList.add("hidden");
       }
     }
 
@@ -235,9 +240,6 @@
 
     const triggerPick = () => fileIn.click();
     $("open-btn").onclick = triggerPick; $("pick-cta").onclick = triggerPick;
-    $("s-img-btn").onclick = () => loadSample("sample_landscape.omni");
-    $("s-aud-btn").onclick = () => loadSample("sample_piano.omni");
-    $("s-vid-btn").onclick = () => loadSample("sample_video.omni");
     fileIn.onchange = async () => { const f = fileIn.files?.[0]; if (f) await handleBytes(new Uint8Array(await f.arrayBuffer()), f.name); };
     stage.ondragover = (e) => { e.preventDefault(); stage.classList.add("drag"); };
     stage.ondragleave = () => stage.classList.remove("drag");
