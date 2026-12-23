@@ -192,37 +192,26 @@ export default {
       "/adapters/webgpu_player/zstd_msgpack.js": "https://raw.githubusercontent.com/evan1liu/omnicodec/main/adapters/webgpu_player/zstd_msgpack.js",
     };
     if (PLAYER_JS_MAP[url.pathname]) {
-      const resp = await fetch(PLAYER_JS_MAP[url.pathname], { headers: { "User-Agent": "OmniCodecEdge/1.0" } });
+      const resp = await fetch(PLAYER_JS_MAP[url.pathname], { headers: { "User-Agent": "OmniCodecEdge/1.0" }, cf: { cacheTtl: 60 } });
       return new Response(resp.body, {
         status: resp.status,
         headers: {
           "Content-Type": "text/javascript; charset=utf-8",
-          "Cache-Control": "public, max-age=3600",
+          "Cache-Control": "public, max-age=300",
           "Cross-Origin-Resource-Policy": "same-origin",
         },
       });
     }
 
-    // 4. API routes -> proxy to configured GPU inference backend (HF ZeroGPU Space)
+    // 4. API routes -> edge-served presets/status; fallback proxy to configured GPU backend
     if (url.pathname.startsWith("/api/")) {
-      if (url.pathname === "/api/models_status") {
-        return Response.json({ dev_panel: false });
+      if (url.pathname === "/api/models_status") return Response.json({ dev_panel: false });
+      if (url.pathname === "/api/presets") {
+        const p = { image: { max_compression: 24, balanced: 42, highest_quality: 75 }, audio: { max_compression: 16, balanced: 32, highest_quality: 55 }, video: { max_compression: 16, balanced: 32, highest_quality: 65 } };
+        return Response.json({ presets: p, defaults: p }, { headers: { "Cache-Control": "public, max-age=300" } });
       }
       const backend = (env.OMNI_BACKEND_URL || "").replace(/\/+$/, "");
-      if (!backend) {
-        if (url.pathname === "/api/health") {
-          return Response.json({ status: "edge_frontend_only", version: "1.0.0", device: "Cloudflare Edge" });
-        }
-        if (url.pathname === "/api/presets") {
-          const p = {
-            image: { max_compression: 24, balanced: 42, highest_quality: 75 },
-            audio: { max_compression: 16, balanced: 32, highest_quality: 55 },
-            video: { max_compression: 16, balanced: 32, highest_quality: 65 },
-          };
-          return Response.json({ presets: p, defaults: p });
-        }
-        return Response.json({ detail: "GPU backend not configured." }, { status: 503 });
-      }
+      if (!backend) return url.pathname === "/api/health" ? Response.json({ status: "edge_frontend_only", version: "1.0.0", device: "Cloudflare Edge" }) : Response.json({ detail: "GPU backend not configured." }, { status: 503 });
       const proxyReq = new Request(`${backend}${url.pathname}${url.search}`, {
         method: request.method,
         headers: request.headers,
@@ -245,7 +234,12 @@ export default {
       return env.ASSETS.fetch(new Request(new URL("/landing", url.origin), request));
     }
     if (url.pathname === "/studio" || url.pathname === "/studio/") {
-      return env.ASSETS.fetch(new Request(new URL("/", url.origin), request));
+      const resp = await env.ASSETS.fetch(new Request(new URL("/", url.origin), request));
+      if (url.searchParams.get("embed") === "1") return resp;
+      const h = new Headers(resp.headers);
+      h.set("Cross-Origin-Opener-Policy", "same-origin");
+      h.set("Cross-Origin-Embedder-Policy", "credentialless");
+      return new Response(resp.body, { status: resp.status, statusText: resp.statusText, headers: h });
     }
     if (url.pathname === "/eval" || url.pathname === "/eval/") {
       return env.ASSETS.fetch(new Request(new URL("/blind_eval", url.origin), request));

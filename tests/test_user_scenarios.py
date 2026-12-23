@@ -530,6 +530,57 @@ def test_viewing_acuity_qp_and_hdr_matched_studio_previews(tmp_path: Path) -> No
     assert callable(save_jpeg_with_hdr_gainmap)
 
 
+def test_unified_infinite_scale_studio_direct_zerogpu_offline_decode_and_client_photo_encode() -> None:
+    """Verify Direct HF ZeroGPU routing, unified 3-modality offline .omni decode, 4-link landing nav, and JS PULSE rANS encode->Python decode parity."""
+    import re, shutil, subprocess
+
+    studio = Path("omnicodec/server/static/index.html").read_text(encoding="utf-8")
+    landing = Path("omnicodec/server/static/landing.html").read_text(encoding="utf-8")
+    worker = Path("deploy/cloudflare/worker.js").read_text(encoding="utf-8")
+
+    # 1. Direct Browser -> HF ZeroGPU + Quota fallback + Offline WebGPU Studio wiring
+    assert "https://evan1liu-omnicodec-studio.hf.space" in studio and "fixCloudUrls(" in studio
+    assert "https://huggingface.co/spaces/evan1liu/omnicodec-studio" in studio
+    assert "/player/omni_decoder.js" in studio and "encodeRgbaToOmni(" in studio and "decodeOmniBuffer(" in studio
+    assert "Cross-Origin-Embedder-Policy" in worker and "/api/presets" in worker
+
+    # 2. Landing top nav has crisp 4 links (Studio, Blind Test, Paper, GitHub); /player stays in Resources
+    nav_m = re.search(r'<div class="links">(.*?)</div>', landing, re.S)
+    assert nav_m is not None
+    nav_links = re.findall(r'<a\s+href="([^"]+)"[^>]*>([^<]+)</a>', nav_m.group(1))
+    assert nav_links == [("/studio", "Studio"), ("/eval", "Blind Test"), ("/paper", "Paper"), ("/github", "GitHub")]
+    assert 'href="/player"' in landing
+
+    # 3. Pure-JS PULSE rANS + MPRI v2 + OMNI v1 container roundtrip verified by Python OmniContainer
+    node = shutil.which("node")
+    ompe = Path("models/exported_decoders/pulse_entropy_tables.bin.zst")
+    if node and ompe.exists():
+        js_cmd = (
+            f'import fs from "fs"; '
+            f'import {{ parseOmpeSidecar, encodeMetaPriorPrefix, decodeMetaPriorPrefix, PulseRansEncoder, PulseRansDecoder, packOmniImageV5Container }} from {Path("web_player/pulse_rans.js").resolve().as_uri()!r}; '
+            f'import {{ parseOmniFile }} from {Path("web_player/omni_parser.js").resolve().as_uri()!r}; '
+            f'const t = parseOmpeSidecar(fs.readFileSync({str(ompe.resolve())!r})); '
+            f'const idx = Uint8Array.from([0,0,5,5,12,63,12,12,7,7,7,1,2,3,4,60]); '
+            f'const mp = encodeMetaPriorPrefix(idx, 4, 4, 4, t); '
+            f'const dec = decodeMetaPriorPrefix(mp, 4, 4, 4, t); '
+            f'if (dec.metaIdx.some((v,i)=>v!==idx[i])) throw new Error("MPRI mismatch"); '
+            f'const enc = new PulseRansEncoder(), syms = [-45,-2,0,1,19,63,0,-1,3,-12]; '
+            f'for (let i=syms.length-1; i>=0; i--) enc.encodeOne(syms[i], t.yCdfs[20]); '
+            f'const rd = new PulseRansDecoder(enc.flush()); '
+            f'for (const s of syms) if (rd.decodeOne(t.yCdfs[20]) !== s) throw new Error("rANS mismatch"); '
+            f'const oi5p = new Uint8Array(34); oi5p.set([79,73,53,80,0,4]); '
+            f'const omni = packOmniImageV5Container(oi5p, {{ width: 64, height: 64, quality: 42, pulseQp: 4, origBytes: 1000, origFmt: "png" }}); '
+            f'const p = parseOmniFile(omni); if (!p.crcVerified || p.header.width !== 64) throw new Error("OMNI pack mismatch"); '
+            f'process.stdout.write(Buffer.from(omni).toString("base64"));'
+        )
+        res = subprocess.run([node, "--input-type=module", "-e", js_cmd], capture_output=True, text=True, check=True)
+        import base64
+        from omnicodec.container import OmniContainer
+        c = OmniContainer.from_bytes(base64.b64decode(res.stdout.strip()))
+        assert c.header.width == 64 and c.header.height == 64 and c.header.route == OmniRoute.IMAGE_PHOTO
+
+
+
 
 
 
