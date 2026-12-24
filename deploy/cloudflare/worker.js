@@ -22,7 +22,6 @@ const hasUnsafePath = (rel) => { try { const d = decodeURIComponent(rel); return
 const SHORT_REDIRECTS = {
   "/studio": "https://huggingface.co/spaces/evan1liu/omnicodec-studio",
   "/studio/": "https://huggingface.co/spaces/evan1liu/omnicodec-studio",
-  "/paper": "https://github.com/evan1liu/omnicodec/blob/main/paper/OMNICODEC_PAPER.md",
   "/spec": "https://github.com/evan1liu/omnicodec/blob/main/docs/OMNI_FORMAT_SPEC.md",
   "/github": "https://github.com/evan1liu/omnicodec",
   "/release": "https://github.com/evan1liu/omnicodec/releases/tag/v1.0.0",
@@ -256,13 +255,18 @@ export default {
     if (url.pathname === "/" || url.pathname === "/index.html") {
       return env.ASSETS.fetch(new Request(new URL("/landing", url.origin), request));
     }
-    if (url.pathname === "/studio" || url.pathname === "/studio/") {
-      const resp = await env.ASSETS.fetch(new Request(new URL("/", url.origin), request));
-      if (url.searchParams.get("embed") === "1") return resp;
-      const h = new Headers(resp.headers);
-      h.set("Cross-Origin-Opener-Policy", "same-origin");
-      h.set("Cross-Origin-Embedder-Policy", "credentialless");
-      return new Response(resp.body, { status: resp.status, statusText: resp.statusText, headers: h });
+    if (url.pathname === "/paper.pdf" || url.pathname === "/phaseguard.pdf") {
+      const fn = url.pathname === "/phaseguard.pdf" ? "PHASE_GUARD_RANS_PAPER.pdf" : "OMNICODEC_PAPER.pdf";
+      const resp = await fetch(`https://raw.githubusercontent.com/evan1liu/omnicodec/${playerRef}/paper/${fn}`, { headers: { "User-Agent": "OmniCodecEdge/1.0" }, cf: { cacheTtl: 300 } });
+      return new Response(resp.body, { status: resp.status, headers: { "Content-Type": "application/pdf", "Content-Disposition": `inline; filename="${fn}"`, "Cache-Control": "public, max-age=300", "Access-Control-Allow-Origin": "*" } });
+    }
+    if (url.pathname === "/paper" || url.pathname === "/paper/") {
+      const pg = url.searchParams.get("doc") === "phaseguard";
+      const pdf = pg ? "/phaseguard.pdf" : "/paper.pdf";
+      const fn = pg ? "PHASE_GUARD_RANS_PAPER.pdf" : "OMNICODEC_PAPER.pdf";
+      const md = `https://github.com/evan1liu/omnicodec/blob/main/paper/${fn.replace(".pdf", ".md")}`;
+      const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="dark"><title>OmniCodec (.omni) — Research Papers</title><style>:root{--bg:#07090f;--surf:#0e121b;--line:#1d2433;--txt:#f3f5fa;--mut:#8c96ab;--acc:#5b7fff;--cyan:#7dd3fc;--sans:-apple-system,BlinkMacSystemFont,"SF Pro Display",Inter,system-ui,sans-serif}*{box-sizing:border-box}html,body{margin:0;height:100%;background:var(--bg);color:var(--txt);font:14px/1.5 var(--sans);display:flex;flex-direction:column}a{color:inherit;text-decoration:none}.nav{flex:0 0 auto;background:rgba(7,9,15,.92);border-bottom:1px solid var(--line)}.in{max-width:1280px;margin:0 auto;padding:0 20px;display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap}.nav .in{height:56px}.brand{display:inline-flex;align-items:center;gap:9px;font-weight:700;font-size:16px}.brand i{width:10px;height:10px;border-radius:3px;background:var(--acc);display:inline-block}.links{display:flex;gap:20px;color:var(--mut)}.links a:hover,.links a.on{color:var(--txt)}.bar{flex:0 0 auto;background:var(--surf);border-bottom:1px solid var(--line);padding:9px 0}.tabs,.acts{display:flex;gap:8px;flex-wrap:wrap}.btn{padding:6px 13px;border-radius:8px;font-weight:600;font-size:13px;border:1px solid var(--line);background:var(--bg);color:var(--mut)}.btn:hover{color:var(--txt);border-color:#3a4661}.btn.on{background:var(--acc);border-color:var(--acc);color:#fff}iframe{flex:1 1 auto;width:100%;border:0;background:#111520}</style></head><body><nav class="nav"><div class="in"><a class="brand" href="/"><i></i>.omni</a><div class="links"><a href="/studio" target="_blank" rel="noopener">Studio</a><a href="/player" target="_blank" rel="noopener">Player</a><a href="/eval" target="_blank" rel="noopener">Blind Test</a><a href="/paper" class="on">Paper</a><a href="/github" target="_blank" rel="noopener">GitHub</a></div></div></nav><div class="bar"><div class="in"><div class="tabs"><a class="btn${pg ? "" : " on"}" href="/paper">Technical Report (PDF)</a><a class="btn${pg ? " on" : ""}" href="/paper?doc=phaseguard">PhaseGuard 8-Page Paper (PDF)</a></div><div class="acts"><a class="btn" href="${pdf}" download="${fn}">Download PDF</a><a class="btn" href="${md}" target="_blank" rel="noopener">Markdown &rarr;</a></div></div></div><iframe src="${pdf}#view=FitH" title="${fn}"></iframe></body></html>`;
+      return new Response(html, { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "public, max-age=300" } });
     }
     if (url.pathname === "/eval" || url.pathname === "/eval/") {
       return env.ASSETS.fetch(new Request(new URL("/blind_eval", url.origin), request));
