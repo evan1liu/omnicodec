@@ -47,7 +47,7 @@
         "ext": ["omni"],
         "name": "OmniCodec Media",
         "description": "OmniCodec Neural Media Container (.omni)",
-        "mimeType": "application/vnd.omnicodec",
+        "mimeType": "application/vnd.omnicodec.omni",
         "role": "Viewer",
         "rank": "Owner",
         "exportedType": {

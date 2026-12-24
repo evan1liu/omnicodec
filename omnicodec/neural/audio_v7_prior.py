@@ -12,9 +12,7 @@ CUDA/MPS/CPU using vectorized Rust `constriction` Categorical rANS.
 
 from __future__ import annotations
 
-import math
-import struct
-import zlib
+import math, struct, warnings, zlib
 
 import constriction
 import numpy as np
@@ -156,7 +154,17 @@ class BiHierAudioPriorV7(nn.Module):
                 v, m = u[r0:r1] + phi, margin[r0:r1]
                 if not bool(((v >= 1.5 - m) & (np.abs((v - np.floor(v)) - 0.5) < m)).any()):
                     phases[gi], unres[gi] = k, False
-        if bool(unres.any()): raise RuntimeError(f"Guard-phase search failed for {int(unres.sum())} groups")
+        if bool(unres.any()):
+            for gi in np.flatnonzero(unres):
+                r0, r1 = int(gi) * PG_GROUP, min(n, (int(gi) + 1) * PG_GROUP)
+                u_g, m_g, best_k, best_sc = u[r0:r1], margin[r0:r1], 0, -1.0
+                for k in range(256):
+                    v = u_g + (k / 256.0); act = v >= (1.5 - m_g)
+                    if not bool(act.any()): best_k = k; break
+                    sc = float(np.min(np.abs((v[act] - np.floor(v[act])) - 0.5) / m_g[act]))
+                    if sc > best_sc: best_sc, best_k = sc, k
+                phases[gi] = best_k
+            warnings.warn(f"PG01 guard-phase fallback used for {int(unres.sum())}/{n_grp} groups.", RuntimeWarning, stacklevel=2)
         return phases
 
     @classmethod

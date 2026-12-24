@@ -76,7 +76,7 @@ def _load_v5_image_codec() -> tuple[OmniImageV5PulseROI | None, str]:
             _V5_IMG_CACHE.update(
                 {"path": str(bdir), "mtime": mt, "sha8": _file_sha8(bdir / "model.pt"), "model": m, "is_e2e": is_e2e, "e2e_tag": e2e_tag}
             )
-        except Exception:
+        except FileNotFoundError:
             return None, ""
     return _V5_IMG_CACHE["model"], str(_V5_IMG_CACHE["sha8"])
 

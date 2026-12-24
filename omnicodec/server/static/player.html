@@ -16,6 +16,14 @@
     .btn { background:var(--accent); color:#09090b; border:0; border-radius:8px; padding:7px 14px; font-weight:600; font-size:13px; cursor:pointer; text-decoration:none; display:inline-flex; align-items:center; gap:6px; white-space:nowrap; }
     .btn.ghost { background:transparent; color:var(--text); border:1px solid var(--border); }
     .btn.ghost:hover { border-color:#3a4052; }
+    .preset-pill { display:inline-flex; background:#0c0d12; border:1px solid var(--border); border-radius:8px; padding:2px; gap:2px; }
+    .preset-pill button { background:transparent; color:var(--muted); border:0; border-radius:6px; padding:5px 10px; font-size:12px; font-weight:600; cursor:pointer; }
+    .preset-pill button.active { background:var(--accent); color:#09090b; }
+    .batch-strip { display:flex; gap:8px; flex-wrap:wrap; width:100%; max-width:960px; justify-content:center; }
+    .batch-chip { background:#0c0d12; color:var(--muted); border:1px solid var(--border); border-radius:8px; padding:5px 10px; font-size:12px; cursor:pointer; max-width:220px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+    .batch-chip.active { border-color:var(--accent); color:var(--text); }
+    .empty p.sub { margin:0 0 18px; color:var(--muted); font-size:13.5px; line-height:1.5; }
+    .notice a { color:#93c5fd; text-decoration:underline; }
     main { flex:1; display:grid; grid-template-rows:1fr auto; min-height:0; padding:18px 24px; gap:14px; max-width:1320px; width:100%; margin:0 auto; }
     .stage { position:relative; background:var(--surface); border:1px solid var(--border); border-radius:14px; display:flex; flex-direction:column; align-items:center; justify-content:center; min-height:74vh; overflow:hidden; padding:20px; gap:14px; }
     .stage.drag { border-color:var(--accent); background:#141826; }
@@ -50,18 +58,25 @@
     <a class="brand" href="/"><span class="dot"></span><span>.omni Offline Player</span></a>
     <div class="toolbar">
       <span id="runtime-status">Initializing WebGPU…</span>
-      <button id="open-btn" class="btn ghost hidden" type="button">Open .omni</button>
+      <div id="preset-bar" class="preset-pill hidden" role="group" aria-label="Photo Quality">
+        <button type="button" data-q="24">Max</button>
+        <button type="button" data-q="42" class="active">Balanced</button>
+        <button type="button" data-q="75">High</button>
+      </div>
+      <button id="open-btn" class="btn ghost hidden" type="button">Open Files</button>
       <a id="download-btn" class="btn hidden" download="decoded.png">Download</a>
-      <input id="file-input" type="file" accept=".omni" />
+      <input id="file-input" type="file" multiple />
     </div>
   </header>
   <main>
     <section id="stage" class="stage">
       <div id="empty-state" class="empty">
-        <h1>Drop an <code>.omni</code> image, audio, or video</h1>
-        <div class="cta-row"><button id="pick-cta" class="btn" type="button">Open .omni File</button></div>
+        <h1>Drop <code>.omni</code> media or photos</h1>
+        <p class="sub">Play <code>.omni</code> images, audio, and video — or encode photos (<code>.png</code>, <code>.jpg</code>, <code>.webp</code>) to <code>.omni</code> 100% locally offline.</p>
+        <div class="cta-row"><button id="pick-cta" class="btn" type="button">Open .omni or Photos</button></div>
         <p id="empty-notice" class="notice hidden"></p>
       </div>
+      <div id="batch-strip" class="batch-strip hidden"></div>
       <canvas id="canvas"></canvas>
       <div id="vid-bar" class="vid-bar hidden">
         <button id="vid-play" class="btn ghost" type="button" style="padding:5px 10px">Play</button>
@@ -90,15 +105,21 @@
   </main>
   <script type="module">
     import { OmniOfflineDecoder } from "/player/omni_decoder.js";
+    import { parseOmniFile } from "/player/omni_parser.js";
     const $ = (id) => document.getElementById(id);
     const stage = $("stage"), canvas = $("canvas"), empty = $("empty-state"), audioWrap = $("audio-wrap"), audioEl = $("audio-el");
     const waveCanvas = $("wave-canvas"), vidBar = $("vid-bar"), vidPlay = $("vid-play"), vidScrub = $("vid-scrub"), vidTime = $("vid-time"), vidMute = $("vid-mute");
     const dlBtn = $("download-btn"), statusEl = $("runtime-status"), fileIn = $("file-input"), progWrap = $("prog-wrap"), progLbl = $("prog-lbl"), progFill = $("prog-fill");
+    const presetBar = $("preset-bar"), batchStrip = $("batch-strip");
     const params = new URLSearchParams(location.search);
     const modelsUrl = params.get("models") || "/api/player/models";
     const decoder = new OmniOfflineDecoder(modelsUrl, params.get("precision") || "auto");
     const fmtBytes = (n) => !n ? "—" : n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1048576).toFixed(2)} MB`;
     const fmtSec = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
+    const isOmniBytes = (u8, name = "") => (u8.length >= 4 && u8[0] === 79 && u8[1] === 77 && u8[2] === 78 && u8[3] === 73) || /\.omni$/i.test(name);
+    const isImageFile = (f) => /^image\//i.test(f.type || "") || /\.(png|jpe?g|webp|bmp|gif|avif|heic|heif)$/i.test(f.name || "");
+    const isAvSource = (f) => /^(audio|video)\//i.test(f.type || "") || /\.(mp4|mov|mkv|webm|avi|m4v|wav|mp3|flac|m4a|aac|ogg|opus)$/i.test(f.name || "");
+    let photoQuality = 42, activePhotoSource = null, batchItems = [];
 
     let vidState = null, rafId = 0, wavePeaks = null, activeUrl = null;
     const stopPlayback = () => {
@@ -238,12 +259,102 @@
       await handleBytes(new Uint8Array(await r.arrayBuffer()), name);
     }
 
-    const triggerPick = () => fileIn.click();
+    async function decodeImageFileToRgba(file) {
+      let width, height, drawSrc, cleanup = () => {};
+      if (typeof createImageBitmap === "function") {
+        const bmp = await createImageBitmap(file);
+        width = bmp.width; height = bmp.height; drawSrc = bmp; cleanup = () => bmp.close();
+      } else {
+        const url = URL.createObjectURL(file);
+        const img = await new Promise((res, rej) => { const el = new Image(); el.onload = () => res(el); el.onerror = () => rej(new Error("Browser could not decode image format")); el.src = url; });
+        width = img.naturalWidth; height = img.naturalHeight; drawSrc = img; cleanup = () => URL.revokeObjectURL(url);
+      }
+      try {
+        const cv = document.createElement("canvas"); cv.width = width; cv.height = height;
+        const ctx = cv.getContext("2d", { willReadFrequently: true });
+        ctx.drawImage(drawSrc, 0, 0);
+        return { rgba: ctx.getImageData(0, 0, width, height).data, width, height, fmt: (file.name.split(".").pop() || "png").toLowerCase() };
+      } finally { cleanup(); }
+    }
+
+    async function encodePhotoFile(file, quality = photoQuality) {
+      stopPlayback();
+      activePhotoSource = file;
+      empty.classList.add("hidden"); $("empty-notice").classList.add("hidden"); $("open-btn").classList.remove("hidden"); presetBar.classList.remove("hidden"); audioWrap.classList.add("hidden"); vidBar.classList.add("hidden"); canvas.style.display = "none"; dlBtn.classList.add("hidden");
+      try {
+        setProgress(`Reading ${file.name}…`, 8);
+        const { rgba, width, height, fmt } = await decodeImageFileToRgba(file);
+        const enc = await decoder.encodeRgbaToOmni(rgba, width, height, { quality, origBytes: file.size, origFmt: fmt }, setProgress);
+        const parsed = parseOmniFile(enc.omniBytes);
+        clearProgress();
+        drawFrame(enc.decodedRgba, width, height);
+        $("s-crc").textContent = `OK · ${parsed.crc32Hex}`; $("s-crc").className = "v ok";
+        $("s-codec").textContent = `OmniImage-V5.5 (q=${quality})`;
+        $("s-dims").textContent = `${width}×${height} · ${enc.psnrDb.toFixed(1)} dB`;
+        const ratio = file.size / Math.max(1, enc.omniBytes.byteLength);
+        $("s-size").textContent = `${fmtBytes(file.size)} → ${fmtBytes(enc.omniBytes.byteLength)} (${ratio.toFixed(1)}×)`;
+        $("s-time").textContent = `${enc.encodeMs.toFixed(0)} ms`;
+        $("s-ep").textContent = `${decoder.provider.toUpperCase()} · Encoded Offline`;
+        activeUrl = URL.createObjectURL(new Blob([enc.omniBytes], { type: "application/vnd.omnicodec.omni" }));
+        dlBtn.href = activeUrl; dlBtn.download = file.name.replace(/\.[^.]+$/, "") + ".omni"; dlBtn.textContent = "Download .omni"; dlBtn.classList.remove("hidden");
+        statusEl.textContent = `Encoded ${file.name} Offline`;
+      } catch (err) {
+        const msg = err.message || String(err);
+        clearProgress(); statusEl.textContent = msg; $("empty-notice").textContent = msg; $("empty-notice").classList.remove("hidden");
+        empty.classList.remove("hidden"); $("open-btn").classList.add("hidden"); presetBar.classList.add("hidden");
+      }
+    }
+
+    async function handleFile(file) {
+      if (!file) return;
+      const head = new Uint8Array(await file.slice(0, 8).arrayBuffer());
+      if (isOmniBytes(head, file.name)) {
+        activePhotoSource = null; presetBar.classList.add("hidden");
+        await handleBytes(new Uint8Array(await file.arrayBuffer()), file.name);
+      } else if (isImageFile(file)) {
+        await encodePhotoFile(file, photoQuality);
+      } else if (isAvSource(file)) {
+        stopPlayback(); presetBar.classList.add("hidden"); empty.classList.remove("hidden"); $("open-btn").classList.add("hidden");
+        const n = $("empty-notice");
+        n.innerHTML = `<strong>${file.name}</strong> is a raw audio/video file. Offline Player plays <code>.omni</code> files and encodes photos locally — <a href="/studio" target="_blank" rel="noopener">open Live Studio</a> to encode audio &amp; video on GPU.`;
+        n.classList.remove("hidden"); statusEl.textContent = "Use Live Studio for audio/video encoding";
+      } else {
+        stopPlayback(); presetBar.classList.add("hidden"); empty.classList.remove("hidden"); $("open-btn").classList.add("hidden");
+        const n = $("empty-notice"); n.textContent = `Unsupported file "${file.name}". Select a .omni file to play or an image (.png, .jpg, .webp) to compress offline.`; n.classList.remove("hidden");
+      }
+    }
+
+    function renderBatch(activeIdx) {
+      if (batchItems.length <= 1) { batchStrip.classList.add("hidden"); batchStrip.innerHTML = ""; return; }
+      batchStrip.classList.remove("hidden"); batchStrip.innerHTML = "";
+      batchItems.forEach((f, idx) => {
+        const b = document.createElement("button"); b.type = "button";
+        b.className = "batch-chip" + (idx === activeIdx ? " active" : ""); b.textContent = f.name;
+        b.onclick = async () => { renderBatch(idx); await handleFile(f); };
+        batchStrip.appendChild(b);
+      });
+    }
+
+    async function handleFileList(files) {
+      const list = Array.from(files || []); if (!list.length) return;
+      batchItems = list; renderBatch(0);
+      await handleFile(list[0]);
+    }
+
+    presetBar.querySelectorAll("button").forEach((btn) => {
+      btn.onclick = async () => {
+        photoQuality = Number(btn.dataset.q || 42);
+        presetBar.querySelectorAll("button").forEach((b) => b.classList.toggle("active", b === btn));
+        if (activePhotoSource) await encodePhotoFile(activePhotoSource, photoQuality);
+      };
+    });
+
+    const triggerPick = () => { fileIn.value = ""; fileIn.click(); };
     $("open-btn").onclick = triggerPick; $("pick-cta").onclick = triggerPick;
-    fileIn.onchange = async () => { const f = fileIn.files?.[0]; if (f) await handleBytes(new Uint8Array(await f.arrayBuffer()), f.name); };
+    fileIn.onchange = async () => { if (fileIn.files?.length) await handleFileList(fileIn.files); };
     stage.ondragover = (e) => { e.preventDefault(); stage.classList.add("drag"); };
     stage.ondragleave = () => stage.classList.remove("drag");
-    stage.ondrop = async (e) => { e.preventDefault(); stage.classList.remove("drag"); const f = e.dataTransfer?.files?.[0]; if (f) await handleBytes(new Uint8Array(await f.arrayBuffer()), f.name); };
+    stage.ondrop = async (e) => { e.preventDefault(); stage.classList.remove("drag"); if (e.dataTransfer?.files?.length) await handleFileList(e.dataTransfer.files); };
 
     await decoder.init((msg) => { statusEl.textContent = msg; });
     const s = params.get("sample");

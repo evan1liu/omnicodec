@@ -1,5 +1,5 @@
 // OmniQuickLookExtension.swift
-// Native macOS QuickLook Preview & Thumbnail Extension for 2026 `.omni` files (UTType: dev.omnicodec.omni).
+// Native macOS QuickLook Preview & Thumbnail Extension for 2026 `.omni` files (UTType: org.omnicodec.omni).
 // Zero Python / Zero PyTorch / Zero VLM on decode:
 //   - Parses .omni container headers & CRC-32 checksums natively (`omni_decode` / `omni-play`).
 //   - Decodes via bundled CoreML `.mlpackage`/`.mlmodelc` or ONNX Runtime CoreML EP System-1 decoders:
@@ -18,7 +18,7 @@ import UniformTypeIdentifiers
 
 @available(macOS 14.0, *)
 public extension UTType {
-    static let omniMedia = UTType(exportedAs: "dev.omnicodec.omni", conformingTo: .audiovisualContent)
+    static let omniMedia = UTType(exportedAs: "org.omnicodec.omni", conformingTo: .audiovisualContent)
 }
 
 @available(macOS 14.0, *)
@@ -42,53 +42,47 @@ public enum OmniProductionDecoderModel: String, CaseIterable {
 }
 
 public struct OmniHeaderPayload: Decodable {
-    public let route: Int
-    public let route_name: String
-    public let media_type: String
-    public let quality: Int
-    public let width: Int
-    public let height: Int
+    public let route, quality, width, height, sample_rate, channels, duration_ms, original_size_bytes: Int
+    public let route_name, media_type, original_format, model_id: String
     public let fps: Double
-    public let sample_rate: Int
-    public let channels: Int
-    public let duration_ms: Int
-    public let original_size_bytes: Int
-    public let original_format: String
-    public let model_id: String
+    private enum CodingKeys: String, CodingKey {
+        case route, route_name, media_type, quality, fps, width, w, height, h, sample_rate, sr, channels, ch, duration_ms, dur, original_size_bytes, orig_sz, original_format, orig_fmt, model_id, model
+    }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let i = { (a: CodingKeys, b: CodingKeys?) -> Int in (try? c.decode(Int.self, forKey: a)) ?? (b.flatMap { try? c.decode(Int.self, forKey: $0) }) ?? 0 }
+        let s = { (a: CodingKeys, b: CodingKeys?, d: String) -> String in (try? c.decode(String.self, forKey: a)) ?? (b.flatMap { try? c.decode(String.self, forKey: $0) }) ?? d }
+        route = i(.route, nil); quality = i(.quality, nil); width = i(.w, .width); height = i(.h, .height)
+        sample_rate = i(.sr, .sample_rate); channels = i(.ch, .channels); duration_ms = i(.dur, .duration_ms); original_size_bytes = i(.orig_sz, .original_size_bytes)
+        route_name = s(.route_name, nil, ""); media_type = s(.media_type, nil, "unknown"); original_format = s(.orig_fmt, .original_format, ""); model_id = s(.model, .model_id, "")
+        fps = (try? c.decode(Double.self, forKey: .fps)) ?? 0.0
+    }
 }
 
 public struct OmniChunkEntry: Decodable {
-    public let index: Int
-    public let chunk_type: Int
-    public let chunk_type_name: String
-    public let compressed: Bool
-    public let payload_offset: Int
-    public let payload_len: Int
-}
-
-public struct OmniVideoGopPayload: Decodable {
-    public let gop_index: Int
-    public let start_frame: Int
-    public let frame_count: Int
-    public let start_ms: Int
-    public let end_ms: Int
-    public let dcvc_chunk_count: Int
-    public let v2_zero_drift_chunks: Int
-}
-
-public struct OmniIndexPayload: Decodable {
-    public let total_bytes: Int
-    public let header_bytes: Int
-    public let chunks: [OmniChunkEntry]
-    public let video_gops: [OmniVideoGopPayload]?
+    public let index, chunk_type, stored_bytes: Int; public let chunk_type_name: String; public let compressed: Bool
+    private static let names: [Int: String] = [1: "BASE_SCAFFOLD", 2: "SEMANTIC_HINT", 3: "ROI_PATCHES", 4: "VECTOR_SVG", 5: "AUDIO_TOKENS", 6: "VIDEO_BASE_STREAM", 7: "VIDEO_BG_IMAGE", 8: "VIDEO_AUDIO_STREAM", 9: "VIDEO_MASK_STREAM", 10: "EXTRA_BLOB", 11: "ALPHA_MASK", 12: "LOSSLESS_PATCHES", 13: "ICC_PROFILE", 14: "VIDEO_HDR_METADATA"]
+    private enum CodingKeys: String, CodingKey { case index, chunk_type, chunk_type_name, compressed, stored_bytes, payload_len }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        index = (try? c.decode(Int.self, forKey: .index)) ?? 0; chunk_type = (try? c.decode(Int.self, forKey: .chunk_type)) ?? 0
+        chunk_type_name = (try? c.decode(String.self, forKey: .chunk_type_name)) ?? Self.names[chunk_type] ?? "CHUNK_\(chunk_type)"
+        compressed = (try? c.decode(Bool.self, forKey: .compressed)) ?? false
+        stored_bytes = (try? c.decode(Int.self, forKey: .stored_bytes)) ?? (try? c.decode(Int.self, forKey: .payload_len)) ?? 0
+    }
 }
 
 public struct OmniInspectResponse: Decodable {
-    public let runtime_version: String
-    public let format_version: Int
-    public let header: OmniHeaderPayload
-    public let compression_ratio: Double
-    public let index: OmniIndexPayload
+    public let media_type, route_name, crc32: String; public let file_bytes: Int; public let header: OmniHeaderPayload; public let chunks: [OmniChunkEntry]; public let compression_ratio: Double
+    private struct LegacyIndex: Decodable { let total_bytes: Int; let chunks: [OmniChunkEntry] }
+    private enum CodingKeys: String, CodingKey { case media_type, route_name, file_bytes, crc32, header, chunk_meta, compression_ratio, index }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self); let hdr = try c.decode(OmniHeaderPayload.self, forKey: .header); let idx = try? c.decode(LegacyIndex.self, forKey: .index)
+        header = hdr; media_type = (try? c.decode(String.self, forKey: .media_type)) ?? hdr.media_type; route_name = (try? c.decode(String.self, forKey: .route_name)) ?? hdr.route_name
+        file_bytes = (try? c.decode(Int.self, forKey: .file_bytes)) ?? idx?.total_bytes ?? 0; crc32 = (try? c.decode(String.self, forKey: .crc32)) ?? ""
+        chunks = (try? c.decode([OmniChunkEntry].self, forKey: .chunk_meta)) ?? idx?.chunks ?? []
+        compression_ratio = (try? c.decode(Double.self, forKey: .compression_ratio)) ?? (file_bytes > 0 && hdr.original_size_bytes > 0 ? Double(hdr.original_size_bytes) / Double(file_bytes) : 0.0)
+    }
 }
 
 public enum OmniQuickLookError: Error, LocalizedError {
@@ -209,7 +203,7 @@ public enum OmniCardRenderer {
         NSGraphicsContext.saveGraphicsState()
         NSGraphicsContext.current = nsCtx
         let fs = max(9.0, min(14.0, size.width * 0.075))
-        let label = ".OMNI • \(info.header.media_type.uppercased()) • \(String(format: "%.1fx", info.compression_ratio))"
+        let label = ".OMNI • \(info.media_type.uppercased()) • \(String(format: "%.1fx", info.compression_ratio))"
         NSColor(white: 0.0, alpha: 0.65).setFill()
         NSBezierPath(rect: CGRect(x: 0, y: 0, width: size.width, height: fs * 2.1)).fill()
         (label as NSString).draw(at: CGPoint(x: 8, y: fs * 0.45), withAttributes: [
@@ -224,9 +218,10 @@ public enum OmniCardRenderer {
         let ratioStr = String(format: "%.2fx", info.compression_ratio)
         let dims = info.header.width > 0 ? "\(info.header.width) × \(info.header.height)" : "—"
         let sr = info.header.sample_rate > 0 ? "\(info.header.sample_rate) Hz" : "—"
-        let rows = info.index.chunks.map { c in
-            "<tr><td>#\(c.index)</td><td><code>\(c.chunk_type_name)</code></td><td>\(c.compressed ? "Zstd" : "Raw")</td><td>\(formatBytes(c.payload_len))</td></tr>"
+        let rows = info.chunks.map { c in
+            "<tr><td>#\(c.index)</td><td><code>\(c.chunk_type_name)</code></td><td>\(c.compressed ? "Zstd" : "Raw")</td><td>\(formatBytes(c.stored_bytes))</td></tr>"
         }.joined(separator: "\n")
+        let crcBadge = info.crc32.isEmpty ? "CRC-32 Verified" : "CRC-32 \(info.crc32)"
         let html = """
         <!DOCTYPE html><html lang="en"><head><meta charset="utf-8" /><style>
         body{font-family:-apple-system,sans-serif;background:#09090b;color:#ededef;margin:0;padding:24px}
@@ -236,9 +231,9 @@ public enum OmniCardRenderer {
         .stat{background:#15161b;border-radius:10px;padding:12px}.k{color:#71717a;font-size:11px}.v{font-size:15px;font-weight:600;margin-top:3px}
         table{width:100%;border-collapse:collapse;font-size:12.5px}th,td{text-align:left;padding:7px 8px;border-bottom:1px solid rgba(255,255,255,.08)}th{color:#71717a}
         </style></head><body><div class="card"><h1>\(fileURL.lastPathComponent)</h1>
-        <div class="sub">\(info.header.model_id) · \(info.header.media_type.uppercased()) · CRC-32 Verified</div>
+        <div class="sub">\(info.header.model_id) · \(info.route_name) · \(info.media_type.uppercased()) · \(crcBadge)</div>
         <div class="grid">
-          <div class="stat"><div class="k">Compression</div><div class="v">\(ratioStr) (\(formatBytes(info.index.total_bytes)) / \(formatBytes(info.header.original_size_bytes)))</div></div>
+          <div class="stat"><div class="k">Compression</div><div class="v">\(ratioStr) (\(formatBytes(info.file_bytes)) / \(formatBytes(info.header.original_size_bytes)))</div></div>
           <div class="stat"><div class="k">Geometry / Audio</div><div class="v">\(dims) · \(sr)</div></div>
           <div class="stat"><div class="k">Duration / Quality</div><div class="v">\(formatDuration(ms: info.header.duration_ms)) · Q\(info.header.quality)</div></div>
         </div><table><thead><tr><th>Chunk</th><th>Type</th><th>Encoding</th><th>Bytes</th></tr></thead><tbody>\(rows)</tbody></table></div></body></html>
@@ -253,10 +248,10 @@ public final class OmniThumbnailProvider: QLThumbnailProvider {
         do {
             let info = try OmniNativeBridge.shared.inspect(fileURL: request.fileURL)
             var decodedCG: CGImage?
-            if info.header.media_type == "image" || info.header.media_type == "video" {
+            if info.media_type == "image" || info.media_type == "video" {
                 let tmpPNG = FileManager.default.temporaryDirectory.appendingPathComponent("omni_ql_thumb_\(UUID().uuidString).png")
                 defer { try? FileManager.default.removeItem(at: tmpPNG) }
-                if OmniNativeBridge.shared.renderDecodedMedia(fileURL: request.fileURL, mediaType: info.header.media_type, outputURL: tmpPNG),
+                if OmniNativeBridge.shared.renderDecodedMedia(fileURL: request.fileURL, mediaType: info.media_type, outputURL: tmpPNG),
                    let src = CGImageSourceCreateWithURL(tmpPNG as CFURL, nil) {
                     decodedCG = CGImageSourceCreateImageAtIndex(src, 0, nil)
                 }
@@ -280,9 +275,9 @@ public final class OmniPreviewProvider: QLPreviewProvider, QLPreviewingControlle
         let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("omni_ql_preview_\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
         let extMap = ["image": "png", "audio": "wav", "video": "mp4"]
-        if let ext = extMap[info.header.media_type] {
+        if let ext = extMap[info.media_type] {
             let outURL = tmpDir.appendingPathComponent("preview.\(ext)")
-            if OmniNativeBridge.shared.renderDecodedMedia(fileURL: request.fileURL, mediaType: info.header.media_type, outputURL: outURL) {
+            if OmniNativeBridge.shared.renderDecodedMedia(fileURL: request.fileURL, mediaType: info.media_type, outputURL: outURL) {
                 return QLPreviewReply(fileURL: outURL)
             }
         }

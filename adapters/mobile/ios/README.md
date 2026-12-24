@@ -1,9 +1,9 @@
-# OmniCodec V4 iOS / iPadOS Mobile Adapter (`adapters/mobile/ios/`)
+# OmniCodec v1.0 iOS / iPadOS Mobile Adapter (`adapters/mobile/ios/`)
 
-Native Swift Package (`OmniMobileRuntime`) for decoding and playing Pure 2026 V4 `.omni` media on **iOS 17+ / iPadOS 17+** (and macOS 14+) using **CoreML (Apple Neural Engine + Metal GPU)** — with **ZERO VLM on decode**.
+Native Swift Package (`OmniMobileRuntime`) skeleton targeting **iOS 17+ / iPadOS 17+** (and macOS 14+) using **CoreML (Apple Neural Engine + Metal GPU)** and the `omni-runtime-v3.2.0` exported decoder bundle — with **ZERO VLM on decode**.
 
-## Pure 2026 V4 Components
-- **Container & Bitstream Parsing**: Pure-Swift `OmniBinaryParser` with IEEE CRC-32 verification, `OMV4` (`DCVC-UF-Intra`), `OA4\x01` (`MOSS-Audio-Tokenizer-v2` 48 kHz Stereo, 12.5 Hz, 32-layer RLFQ), and `DCVC-UF HT-L` v2 zero-drift chunk headers.
-- **CoreML / Metal System-1 Decoders**: `OmniMobileDecoder` wraps `image_base_decoder`, `image_res8_decoder`, `image_res8_prior`, `audio_v4_predictor`, and `video_dcvc_uf_decoder` using `MLComputeUnits.all` (ANE + Metal).
-- **48 kHz Stereo Streaming Audio**: `OmniStereoAudioEnginePlayer` streams 80 ms (3,840-sample) stereo PCM frames through `AVAudioEngine` with instant window seeking.
-- **~2s GOP Video Playback**: `OmniVideoGopDisplayPresenter` renders decoded `DCVC-UF HT-L` frames via `CVPixelBuffer` + `CMSampleBuffer` onto `AVSampleBufferDisplayLayer` with zero-glitch GOP seek flushes.
+## v1.0 Architecture (`omni-runtime-v3.2.0`)
+- **Container & Bitstream Formats**: `.omni` v1 container (`application/vnd.omnicodec.omni`, UTI `org.omnicodec.omni`) with IEEE CRC-32 verification and bounded Zstd/MessagePack headers across `OI5P` (OmniImage-V5.5 `PULSE-L` + 64-Bank MetaPrior rANS), `OAV7` (OmniAudio-V7 Descript `DAC-44k` + 8-pass `BiHierAudioPriorV7` `PG01` rANS + 48 kHz Stereo Rectified Flow), and `OVY5` (OmniVideo-V5.4 `DCVC-UF HT-L` + `PGV5` rANS).
+- **CoreML / Metal System-1 Decoders (`omni-runtime-v3.2.0`)**: `image_pulse_em_step1`, `image_pulse_em_step2`, `image_pulse_decoder`, `audio_v7_prior`, `audio_v7_dac_decoder`, `audio_v7_stereo_flow`, `video_dcvc_uf_decoder` (plus `video_dcvc_uf_mem_*` / `video_dcvc_uf_prior_v5_*` and opt-in `video_v5_static_refiner`) using `MLComputeUnits.all` (ANE + Metal).
+- **48 kHz Stereo Audio Output**: `OmniStereoAudioEnginePlayer` schedules decoded 48 kHz stereo PCM buffers through `AVAudioEngine` with seek flushing.
+- **~2s GOP Video Playback**: `OmniVideoGopDisplayPresenter` renders decoded `DCVC-UF HT-L` (`OVY5`) frames via `CVPixelBuffer` + `CMSampleBuffer` onto `AVSampleBufferDisplayLayer` with zero-glitch GOP seek flushes.

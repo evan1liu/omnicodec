@@ -287,7 +287,7 @@ export function packOmniImageV5Container(oi5pBytes, { width, height, quality = 4
   const rawH = encodeMsgPack({
     route: 12, media_type: "image", route_name: "IMAGE_PHOTO", quality, w: width, h: height, fps: 0.0, sr: 0, ch: 0, dur: 0,
     orig_sz: origBytes, orig_fmt: origFmt, model: "omni-image-v5.5-e2e-pulse-rans",
-    extra: { engine: "omni-image-v5", actual_engine: "OmniImage-V5.5 (Client-Side WebGPU PULSE-L, Pure-JS Zero-Drift rANS)", pure_neural_v4: true, pulse_qp: pulseQp, bpp: Number(((oi5pBytes.length * 8) / Math.max(1, width * height)).toFixed(4)), roi_bytes: 0, used_roi: false, tiled: false, edge_flags: {} },
+    extra: { engine: "omni-image-v5", actual_engine: "OmniImage-V5.5 (Client-Side WebGPU PULSE-L, Pure-JS Zero-Drift rANS)", pure_neural_v5: true, pulse_qp: pulseQp, bpp: Number(((oi5pBytes.length * 8) / Math.max(1, width * height)).toFixed(4)), roi_bytes: 0, used_roi: false, tiled: false, edge_flags: {} },
   });
   const hdrZ = new Uint8Array(12 + rawH.length), hdv = new DataView(hdrZ.buffer), bh = (rawH.length << 3) | 1;
   hdrZ.set([0x28, 0xb5, 0x2f, 0xfd, 0xa0], 0); hdv.setUint32(5, rawH.length, true); hdrZ[9] = bh & 0xff; hdrZ[10] = (bh >>> 8) & 0xff; hdrZ[11] = (bh >>> 16) & 0xff; hdrZ.set(rawH, 12);

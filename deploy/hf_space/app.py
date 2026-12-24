@@ -60,15 +60,12 @@ def _ensure_weights() -> None:
             repo_id=HF_WEIGHTS_REPO,
             local_dir=str(models_dir),
             allow_patterns=[
-                "omni_video_v5_refiner_s2.pt",
                 "omni_image_v5_pulse/*",
                 "omni_audio_v7_prior.pt",
                 "omni_audio_v7_flow.pt",
                 "omni_audio_v7_vbr_router.pt",
                 "omni_video_dcvc_uf.pt",
                 "omni_video_v5_refiner.pt",
-                "omni_image_v4_dcvc.pt",
-                "base_weights/cvpr2026_image.pth.tar",
             ],
         )
     except Exception:

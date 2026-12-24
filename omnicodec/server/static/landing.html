@@ -30,6 +30,10 @@ pre{margin:0;font:13.5px/1.65 var(--mono);color:#dce4f5}
 .cp{position:absolute;top:12px;right:12px;background:#171d2b;color:var(--mut);border:1px solid var(--line);border-radius:7px;padding:5px 10px;font:12px var(--sans);cursor:pointer}.cp:hover{color:var(--txt);border-color:var(--acc)}
 .res{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px 24px}
 .ri{display:flex;justify-content:space-between;align-items:baseline;padding:10px 0;border-bottom:1px solid var(--line);font-size:14px}.ri span{color:var(--mut);font-size:13px}.ri:hover{color:var(--cyan);border-color:#2e3a54}
+.dl-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:14px}
+.dl-card{background:var(--surf);border:1px solid var(--line);border-radius:12px;padding:18px 20px;display:flex;flex-direction:column;justify-content:space-between;gap:14px}
+.dl-card h3{margin:0;font-size:16px;font-weight:650}.dl-card p{margin:6px 0 0;color:#b8c1d4;font-size:13.5px;line-height:1.45}
+.dl-acts{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
 footer{padding:32px 0 44px;color:var(--mut);font-size:13px;display:flex;flex-wrap:wrap;justify-content:space-between;gap:12px}
 @media(max-width:700px){.hero{padding:52px 0 40px}.row{grid-template-columns:1fr;gap:6px}.rm{text-align:left}.links{gap:14px;font-size:13px}}
 </style>
@@ -37,7 +41,7 @@ footer{padding:32px 0 44px;color:var(--mut);font-size:13px;display:flex;flex-wra
 <body>
 <nav class="nav"><div class="nav-in">
   <a class="brand" href="/"><i></i>.omni</a>
-  <div class="links"><a href="/studio" target="_blank" rel="noopener">Studio</a><a href="/eval" target="_blank" rel="noopener">Blind Test</a><a href="/paper" target="_blank" rel="noopener">Paper</a><a href="/github" target="_blank" rel="noopener">GitHub</a></div>
+  <div class="links"><a href="/studio" target="_blank" rel="noopener">Studio</a><a href="/player" target="_blank" rel="noopener">Player</a><a href="/eval" target="_blank" rel="noopener">Blind Test</a><a href="#download">Download</a><a href="/paper" target="_blank" rel="noopener">Paper</a><a href="/github" target="_blank" rel="noopener">GitHub</a></div>
 </div></nav>
 <main class="wrap">
   <section class="hero">
@@ -45,7 +49,27 @@ footer{padding:32px 0 44px;color:var(--mut);font-size:13px;display:flex;flex-wra
     <p class="lead">OmniCodec (<code style="font-family:var(--mono);color:#dce4f5">.omni</code>) unifies images, 48 kHz stereo audio, and 1080p HDR video under one generalized neural codec per modality with cross-hardware exact-integer rANS, native Tauri v2 desktop OmniPlayer, 3-modality WebGPU decoding, and zero category routers.</p>
     <div class="ctas">
       <a class="btn pri" href="/studio" target="_blank" rel="noopener">Open Live Studio</a>
+      <a class="btn sec" href="#download">Download OmniPlayer (Mac &amp; Windows)</a>
       <a class="btn sec" href="/eval" target="_blank" rel="noopener">Try the Blind Test (478 items)</a>
+    </div>
+  </section>
+  <section class="blk" id="download">
+    <div class="hdr"><h2>Download Native OmniPlayer App</h2><a href="https://github.com/evan1liu/omnicodec/releases/tag/v1.0.0" target="_blank" rel="noopener" style="font-size:13px;color:var(--cyan)">All v1.0.0 installers &amp; SHA-256 &rarr;</a></div>
+    <div class="dl-grid">
+      <div class="dl-card">
+        <div><h3>macOS (Apple Silicon)</h3><p>Native Tauri v2 app (<code style="font-family:var(--mono)">.dmg</code>, macOS 12+) with Finder double-click <code style="font-family:var(--mono)">.omni</code> association, 100% offline playback (images, 48 kHz audio, video), and local offline batch photo encoding.</p></div>
+        <div class="dl-acts">
+          <a class="btn pri" href="https://github.com/evan1liu/omnicodec/releases/download/v1.0.0/OmniPlayer-macOS-arm64.dmg" target="_blank" rel="noopener">Download .dmg</a>
+          <a class="btn sec" href="/player" target="_blank" rel="noopener">Open Web Player</a>
+        </div>
+      </div>
+      <div class="dl-card">
+        <div><h3>Windows (x64)</h3><p>Native Tauri v2 installer (<code style="font-family:var(--mono)">.exe</code> / <code style="font-family:var(--mono)">.msi</code>) with Windows Explorer <code style="font-family:var(--mono)">.omni</code> file association, 100% offline playback across all 3 modalities, and local offline batch photo encoding.</p></div>
+        <div class="dl-acts">
+          <a class="btn pri" href="https://github.com/evan1liu/omnicodec/releases/download/v1.0.0/OmniPlayer-Windows-x64-setup.exe" target="_blank" rel="noopener">Download .exe</a>
+          <a class="btn sec" href="https://github.com/evan1liu/omnicodec/releases/download/v1.0.0/OmniPlayer-Windows-x64.msi" target="_blank" rel="noopener">.msi</a>
+        </div>
+      </div>
     </div>
   </section>
   <section class="blk">

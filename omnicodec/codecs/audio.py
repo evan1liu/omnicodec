@@ -2,7 +2,7 @@
 
 ONE generalized end-to-end 48 kHz Native Stereo neural audio codec for ALL real-world sound
 (studio music, speech, meetings, movies, ambient nature, sound effects) — ZERO legacy models,
-ZERO hand-coded speech/music/silence routers, and native streaming chunk decode (<0.2s start!).
+ZERO hand-coded speech/music/silence routers, with chunked PCM16 WAV delivery on decode.
 """
 
 from __future__ import annotations
@@ -199,7 +199,7 @@ def decode_audio_container(container: OmniContainer, max_seconds: float | None =
 
 
 # ---------------------------------------------------------------------------
-# Real Streaming Audio Playback (<0.2s first-byte WAV chunks + random seek!)
+# Chunked PCM16 WAV Slicing & Progressive Delivery
 # ---------------------------------------------------------------------------
 
 
@@ -245,7 +245,7 @@ def get_audio_stream_info(container: OmniContainer) -> dict[str, Any]:
 
 
 def iter_decode_audio_chunks(container: OmniContainer, *, start_sec: float = 0.0, end_sec: float | None = None, chunk_sec: float = 1.6) -> Iterator[bytes]:
-    """Yield progressive PCM16 stereo/mono chunks directly from OmniAudio-V7 decode."""
+    """Decode the OmniAudio-V7 container and yield chunked PCM16 stereo/mono slices for [start_sec, end_sec]."""
     blob = container.get_chunk(ChunkType.AUDIO_TOKENS)
     if blob is None or blob[:4] != MAGIC_V7:
         raise ValueError("Unsupported legacy audio stream; re-compress with OmniAudio-V7.")

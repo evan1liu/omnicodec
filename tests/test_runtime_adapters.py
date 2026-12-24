@@ -233,7 +233,7 @@ def test_all_cross_device_production_adapters() -> None:
     """Validate macOS QuickLook, Windows Shell, WebGPU Extension, Linux Desktop, iOS & Android adapters."""
     # 1. macOS QuickLook (updated for 2026 production decoders + omni-play + CoreML .mlpackage)
     info_plist = plistlib.loads((MACOS_QL_DIR / "Info.plist").read_bytes())
-    assert any(d["UTTypeIdentifier"] == "dev.omnicodec.omni" for d in info_plist["UTExportedTypeDeclarations"])
+    assert any(d["UTTypeIdentifier"] == "org.omnicodec.omni" for d in info_plist["UTExportedTypeDeclarations"])
     assert info_plist["NSExtension"]["NSExtensionPointIdentifier"] == "com.apple.quicklook.preview"
     thumb_plist = plistlib.loads((MACOS_QL_DIR / "ThumbnailInfo.plist").read_bytes())
     assert thumb_plist["NSExtension"]["NSExtensionPointIdentifier"] == "com.apple.quicklook.thumbnail"

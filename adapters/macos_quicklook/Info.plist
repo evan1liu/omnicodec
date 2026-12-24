@@ -5,11 +5,11 @@
     <key>CFBundleDevelopmentRegion</key>
     <string>en</string>
     <key>CFBundleDisplayName</key>
-    <string>OmniCodec V4 QuickLook Preview</string>
+    <string>OmniCodec QuickLook Preview</string>
     <key>CFBundleExecutable</key>
     <string>$(EXECUTABLE_NAME)</string>
     <key>CFBundleIdentifier</key>
-    <string>dev.omnicodec.quicklook.preview</string>
+    <string>org.omnicodec.quicklook.preview</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
@@ -30,7 +30,7 @@
             <true/>
             <key>QLSupportedContentTypes</key>
             <array>
-                <string>dev.omnicodec.omni</string>
+                <string>org.omnicodec.omni</string>
             </array>
             <key>QLSupportsSearchableItems</key>
             <true/>
@@ -50,11 +50,11 @@
                 <string>public.content</string>
             </array>
             <key>UTTypeDescription</key>
-            <string>OmniCodec V4 Neural Media File</string>
+            <string>OmniCodec Neural Media File</string>
             <key>UTTypeIconFile</key>
             <string>OmniDocumentIcon</string>
             <key>UTTypeIdentifier</key>
-            <string>dev.omnicodec.omni</string>
+            <string>org.omnicodec.omni</string>
             <key>UTTypeTagSpecification</key>
             <dict>
                 <key>public.filename-extension</key>

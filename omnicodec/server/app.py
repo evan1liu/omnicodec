@@ -12,6 +12,7 @@ Endpoints:
 
 from __future__ import annotations
 
+import hmac
 import json
 import os
 import tempfile
@@ -111,7 +112,7 @@ def _prewarm_gpu_models() -> None:
                 "omni_audio_v7_flow.pt",
                 "omni_video_dcvc_uf.metrics.json",
                 "omni_video_dcvc_uf.pt",
-                "omni_video_v5_refiner_s2.pt",
+                "omni_video_v5_refiner.pt",
             ]
             last_blobs: dict[str, str] = {}
             api = HfApi()
@@ -291,7 +292,7 @@ def public_blind_eval_media(rel_path: str) -> Response:
         return JSONResponse({"error": "Invalid path"}, status_code=400)
     target = (EVAL_SUITES_DIR / clean).resolve()
     root = EVAL_SUITES_DIR.resolve()
-    if str(target).startswith(str(root)) and target.is_file():
+    if target.is_relative_to(root) and target.is_file():
         return FileResponse(target)
     if EVAL_PUBLIC_BASE_URL:
         return RedirectResponse(f"{EVAL_PUBLIC_BASE_URL}/{clean.as_posix()}", status_code=307)
@@ -300,10 +301,16 @@ def public_blind_eval_media(rel_path: str) -> Response:
 
 @app.post("/api/eval/submit")
 async def public_blind_eval_submit(request: Request) -> JSONResponse:
-    payload = await request.json()
+    raw_body = await request.body()
+    if len(raw_body) > 64 * 1024:
+        return JSONResponse({"ok": False, "error": "Payload too large"}, status_code=413)
     try:
+        payload = json.loads(raw_body.decode("utf-8"))
         if not isinstance(payload, dict):
             return JSONResponse({"ok": False, "error": "Invalid payload"}, status_code=400)
+    except Exception:
+        return JSONResponse({"ok": False, "error": "Invalid JSON payload"}, status_code=400)
+    try:
         EVAL_SUITES_DIR.mkdir(parents=True, exist_ok=True)
         rp = EVAL_SUITES_DIR / "results.json"
         hist = json.loads(rp.read_text(encoding="utf-8")) if rp.exists() else []
@@ -419,51 +426,79 @@ def api_models_status() -> dict[str, Any]:
     return build_models_status()
 
 
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost", "testclient"})
+_MAX_CHECKPOINT_UPLOAD_BYTES, _MAX_TRAINING_STATUS_BYTES = 2 * 1024 * 1024 * 1024, 1024 * 1024
+
+
+def _is_public_deployment() -> bool:
+    return bool(os.environ.get("SPACE_ID") or os.environ.get("OMNI_PUBLIC_UI", "").strip() == "1")
+
+
+def _is_loopback_request(request: Request) -> bool:
+    """Return True only if client IP (and any proxy hop) is strictly loopback."""
+    for hdr in ("cf-connecting-ip", "x-forwarded-for"):
+        val = (request.headers.get(hdr) or "").split(",")[0].strip().lower()
+        if val and val not in {"127.0.0.1", "::1", "localhost"}:
+            return False
+    return ((request.client.host if request.client else "") or "").lower() in _LOOPBACK_HOSTS
+
+
+def _require_internal_access(request: Request) -> None:
+    """Strictly gate `/api/internal/*` routes (403 on public deployments, missing token, or non-loopback)."""
+    expected = os.environ.get("OMNI_INTERNAL_TOKEN", "").strip()
+    if _is_public_deployment() or not expected or not _is_loopback_request(request):
+        raise HTTPException(status_code=403, detail="Internal endpoints are disabled or restricted to loopback.")
+    auth = (request.headers.get("authorization") or "").strip()
+    supplied = auth[7:].strip() if auth.lower().startswith("bearer ") else (request.headers.get("x-omni-internal-token") or "").strip()
+    if not supplied or not hmac.compare_digest(supplied, expected):
+        raise HTTPException(status_code=403, detail="Invalid or missing internal authentication token.")
+
+
 @app.post("/api/internal/training_status")
-async def api_update_training_status(payload: dict[str, Any]) -> dict[str, str]:
-    """Update live Colab training status telemetry atomically (used by local sync daemon over SSH tunnel)."""
-    mdir = Path("models")
-    mdir.mkdir(parents=True, exist_ok=True)
+async def api_update_training_status(request: Request) -> dict[str, str]:
+    """Update live training telemetry atomically (loopback + OMNI_INTERNAL_TOKEN required)."""
+    _require_internal_access(request)
+    raw = await request.body()
+    if len(raw) > _MAX_TRAINING_STATUS_BYTES:
+        raise HTTPException(status_code=413, detail="Training status payload too large.")
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+        if not isinstance(payload, dict):
+            raise ValueError("expected JSON object")
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid JSON payload: {exc}") from exc
+    mdir = Path("models"); mdir.mkdir(parents=True, exist_ok=True)
     tmp = mdir / "training_status.json.tmp"
-    dst = mdir / "training_status.json"
     tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    tmp.replace(dst)
+    tmp.replace(mdir / "training_status.json")
     return {"status": "ok"}
 
 
 @app.post("/api/internal/sync_checkpoint")
-async def api_sync_checkpoint(file: UploadFile = File(...), filename: str = Form(...)) -> dict[str, Any]:
-    """Atomically hot-sync a trained OmniCodec checkpoint into models/ over the SSH tunnel."""
+async def api_sync_checkpoint(request: Request, file: UploadFile = File(...), filename: str = Form(...)) -> dict[str, Any]:
+    """Atomically hot-sync a trained OmniCodec checkpoint into models/ (loopback + OMNI_INTERNAL_TOKEN required)."""
+    _require_internal_access(request)
     name = Path(filename).name
-    allowed = name.startswith("omni_") and (name.endswith(".pt") or name.endswith(".metrics.json"))
-    if not allowed:
+    if not (name.startswith("omni_") and (name.endswith(".pt") or name.endswith(".metrics.json"))):
         raise HTTPException(status_code=400, detail=f"Disallowed checkpoint filename: {name}")
-    mdir = Path("models")
-    mdir.mkdir(parents=True, exist_ok=True)
-    tmp = mdir / f"{name}.tmp"
-    dst = mdir / name
-    total = 0
-    with tmp.open("wb") as f:
-        while True:
-            chunk = await file.read(1024 * 1024)
-            if not chunk:
-                break
-            f.write(chunk)
-            total += len(chunk)
-    tmp.replace(dst)
-    # Clear 2026 V4 image/audio model caches cleanly so freshly synced weights take effect on next drop!
+    mdir = Path("models"); mdir.mkdir(parents=True, exist_ok=True)
+    tmp, dst, total = mdir / f"{name}.tmp", mdir / name, 0
     try:
-        from omnicodec.codecs.image_photo import clear_image_codec_cache
-
-        clear_image_codec_cache()
+        with tmp.open("wb") as f:
+            while chunk := await file.read(1024 * 1024):
+                total += len(chunk)
+                if total > _MAX_CHECKPOINT_UPLOAD_BYTES:
+                    raise HTTPException(status_code=413, detail="Checkpoint upload exceeds limit.")
+                f.write(chunk)
+        tmp.replace(dst)
     except Exception:
-        pass
-    try:
-        from omnicodec.codecs.audio import clear_audio_codec_cache
-
-        clear_audio_codec_cache()
-    except Exception:
-        pass
+        tmp.unlink(missing_ok=True)
+        raise
+    for mod_path, fn_name in (("omnicodec.codecs.image_photo", "clear_image_codec_cache"), ("omnicodec.codecs.audio", "clear_audio_codec_cache")):
+        try:
+            getattr(__import__(mod_path, fromlist=[fn_name]), fn_name)()
+        except Exception:
+            pass
     return {"status": "ok", "filename": name, "bytes": total}
 
 
@@ -474,6 +509,8 @@ def api_get_presets() -> JSONResponse:
 
 @app.post("/api/presets")
 async def api_save_presets(request: Request) -> JSONResponse:
+    if _is_public_deployment() or not _is_loopback_request(request):
+        raise HTTPException(status_code=403, detail="Preset mutation is disabled on public deployments.")
     body = await request.json()
     presets = save_quality_presets(body.get("presets", body), reset=bool(body.get("reset", False)))
     return JSONResponse({"ok": True, "presets": presets}, headers={"Cache-Control": "no-store"})
@@ -717,7 +754,8 @@ def _launch_async_compress_job(
 
 @app.post("/api/internal/chunk_upload/{upload_id}")
 async def api_internal_chunk_upload(upload_id: str, request: Request, offset: int = 0) -> JSONResponse:
-    """Receive one parallel raw-byte upload chunk at exact byte offset (enables full-line multi-stream uploads)."""
+    """Receive one parallel raw-byte upload chunk at exact byte offset (loopback + OMNI_INTERNAL_TOKEN required)."""
+    _require_internal_access(request)
     safe_id = "".join(ch for ch in upload_id if ch.isalnum() or ch in {"-", "_"})[:40]
     if not safe_id:
         raise HTTPException(status_code=400, detail="Invalid upload_id")
@@ -734,10 +772,9 @@ async def api_internal_chunk_upload(upload_id: str, request: Request, offset: in
 
 
 @app.post("/api/internal/compress_uploaded")
-async def api_internal_compress_uploaded(payload: dict[str, Any]) -> JSONResponse:
+async def api_internal_compress_uploaded(request: Request, payload: dict[str, Any]) -> JSONResponse:
     """Start async compression immediately on a file assembled via parallel /api/internal/chunk_upload."""
-    if os.environ.get("SPACE_ID"):
-        raise HTTPException(status_code=404, detail="Not available on ZeroGPU")
+    _require_internal_access(request)
     safe_id = "".join(ch for ch in str(payload.get("upload_id", "")) if ch.isalnum() or ch in {"-", "_"})[:40]
     filename = str(payload.get("filename") or "upload.bin")
     src = SESSION_DIR / "_uploads" / f"{safe_id}.bin"
@@ -1341,8 +1378,7 @@ def api_stream_info(job_id: str) -> JSONResponse:
 
 @app.get("/api/stream/audio/{job_id}")
 def api_stream_audio(job_id: str, start: float = 0.0, chunk_sec: float = 4.0) -> StreamingResponse:
-    """Live chunked audio streaming (<0.2s start) — decodes and streams PCM16 WAV chunks sequentially."""
-    import numpy as np
+    """Decode an audio `.omni` container and stream chunked PCM16 WAV slices sequentially."""
     from omnicodec.codecs.audio import get_audio_stream_info, iter_decode_audio_chunks, make_streaming_wav_header
 
     _, omni_path = _resolve_job_omni(job_id)
@@ -1356,14 +1392,8 @@ def api_stream_audio(job_id: str, start: float = 0.0, chunk_sec: float = 4.0) ->
     def _wav_stream():
         yield make_streaming_wav_header(sr, ch, total_samples=rem_samples)
         with _pause_background_training():
-            for pcm, _ in iter_decode_audio_chunks(container, start_sec=start_s, chunk_sec=max(1.0, min(15.0, float(chunk_sec)))):
-                arr = np.clip(pcm, -1.0, 1.0)
-                if ch == 2 and arr.ndim == 1:
-                    arr = np.stack([arr, arr], axis=1)
-                elif ch == 1 and arr.ndim == 2:
-                    arr = arr.mean(axis=1)
-                pcm16 = (arr * 32767.0).round().astype("<i2")
-                yield pcm16.tobytes()
+            for pcm16_bytes in iter_decode_audio_chunks(container, start_sec=start_s, chunk_sec=max(1.0, min(15.0, float(chunk_sec)))):
+                yield pcm16_bytes
 
     return StreamingResponse(
         _wav_stream(),

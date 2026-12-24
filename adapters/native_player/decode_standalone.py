@@ -9,8 +9,7 @@ Decodes real 2026 production `.omni` files with ZERO `torch` dependency:
 
 from __future__ import annotations
 
-import argparse
-import json
+import argparse, io, json
 import shutil
 import struct
 import subprocess
@@ -53,30 +52,46 @@ from pulse_entropy_numpy import (
 )
 
 ROUTE_NAMES = {10: "IMAGE_VECTOR", 11: "IMAGE_DOCUMENT_UI", 12: "IMAGE_PHOTO", 13: "IMAGE_ILLUSTRATION", 20: "AUDIO_SPEECH", 21: "AUDIO_MUSIC", 22: "AUDIO_AMBIENT_SFX", 30: "VIDEO_TALKING_HEAD", 31: "VIDEO_SCREEN", 32: "VIDEO_GENERAL", 33: "VIDEO_STATIC_CAM"}
+MAX_HEADER_BYTES, MAX_CHUNK_BYTES = 16 * 1024 * 1024, 512 * 1024 * 1024
+
+
+def _unz_bounded(zdec: zstd.ZstdDecompressor, payload: bytes, max_bytes: int, label: str) -> bytes:
+    try: cs = int(getattr(zstd.get_frame_parameters(payload), "content_size", -1))
+    except Exception as exc: raise ValueError(f"Invalid Zstd {label}: {exc}") from exc
+    if 0 < cs < (1 << 63) and cs > max_bytes: raise ValueError(f"Zstd {label} exceeds max size ({cs} > {max_bytes})")
+    out = bytearray()
+    try:
+        with zdec.stream_reader(payload) as r:
+            while chunk := r.read(min(1024 * 1024, max_bytes - len(out) + 1)):
+                if len(out) + len(chunk) > max_bytes: raise ValueError(f"Zstd {label} exceeds max size ({max_bytes})")
+                out.extend(chunk)
+    except zstd.ZstdError as exc: raise ValueError(f"Zstd {label} error: {exc}") from exc
+    return bytes(out)
 
 
 def parse_omni_bytes(raw: bytes) -> dict[str, Any]:
-    if len(raw) < 17 or raw[:4] != b"OMNI":
-        raise ValueError("Invalid .omni magic")
-    exp_crc = struct.unpack(">I", raw[-4:])[0]
-    got_crc = zlib.crc32(raw[:-4]) & 0xFFFFFFFF
-    if exp_crc != got_crc:
-        raise ValueError(f"CRC32 mismatch: expected {exp_crc:#010x}, got {got_crc:#010x}")
+    if len(raw) < 17 or raw[:4] != b"OMNI": raise ValueError("Invalid .omni magic")
+    payload_end = len(raw) - 4
+    exp_crc, got_crc = struct.unpack(">I", raw[-4:])[0], zlib.crc32(raw[:-4]) & 0xFFFFFFFF
+    if exp_crc != got_crc: raise ValueError(f"CRC32 mismatch: expected {exp_crc:#010x}, got {got_crc:#010x}")
     ver, _flags, route, hdr_len = struct.unpack(">BBBI", raw[4:11])
-    if ver != 1:
-        raise ValueError(f"Unsupported .omni version {ver}")
+    if ver != 1: raise ValueError(f"Unsupported .omni version {ver}")
+    if hdr_len > MAX_HEADER_BYTES or 11 + hdr_len + 2 > payload_end: raise ValueError(f"Invalid or truncated .omni header length ({hdr_len})")
     zdec = zstd.ZstdDecompressor()
-    def _unz(b: bytes) -> bytes:
-        with zdec.stream_reader(b) as r: return r.read()
-    header = msgpack.unpackb(_unz(raw[11 : 11 + hdr_len]), raw=False)
+    hdr_raw = _unz_bounded(zdec, raw[11 : 11 + hdr_len], MAX_HEADER_BYTES, "header")
+    try: header = msgpack.unpackb(hdr_raw, raw=False, max_str_len=MAX_HEADER_BYTES, max_bin_len=MAX_HEADER_BYTES, max_array_len=65536, max_map_len=65536)
+    except Exception as exc: raise ValueError(f"Malformed MessagePack header: {exc}") from exc
+    if not isinstance(header, dict): raise ValueError("Invalid .omni header: expected map")
     pos = 11 + hdr_len
     (n_chunks,) = struct.unpack(">H", raw[pos : pos + 2]); pos += 2
-    chunks: dict[int, bytes] = {}
-    chunk_meta: list[dict[str, Any]] = []
+    if pos + n_chunks * 6 > payload_end: raise ValueError(f"Invalid .omni chunk count ({n_chunks})")
+    chunks: dict[int, bytes] = {}; chunk_meta: list[dict[str, Any]] = []
     for idx in range(n_chunks):
+        if pos + 6 > payload_end: raise ValueError(f"Truncated chunk #{idx} header")
         ctype, cflag, clen = struct.unpack(">BBI", raw[pos : pos + 6]); pos += 6
+        if clen > MAX_CHUNK_BYTES or pos + clen > payload_end or cflag not in (0, 1): raise ValueError(f"Invalid chunk #{idx} length/flag ({clen}, {cflag})")
         blob = raw[pos : pos + clen]; pos += clen
-        data = _unz(blob) if cflag == 1 else blob
+        data = _unz_bounded(zdec, blob, MAX_CHUNK_BYTES, f"chunk #{idx}") if cflag == 1 else blob
         chunks[ctype] = data
         chunk_meta.append({"index": idx, "chunk_type": ctype, "compressed": cflag == 1, "stored_bytes": clen, "decoded_bytes": len(data)})
     media = "image" if 10 <= route < 20 else ("audio" if 20 <= route < 30 else ("video" if 30 <= route < 40 else "unknown"))
@@ -148,10 +163,29 @@ def decode_image_oi5p(bitstream: bytes, rt: StandaloneORT) -> np.ndarray:
     return np.clip(np.round(rgb01 * 255.0), 0, 255).astype(np.uint8)
 
 
-def write_wav_stereo_16bit(path: Path, wav_2xN: np.ndarray, sr: int) -> None:
-    pcm = np.clip(np.round(wav_2xN.T * 32767.0), -32768, 32767).astype("<i2")
+def write_wav_16bit(path: Path, wav_2xN: np.ndarray, sr: int, channels: int = 2) -> None:
+    ch = 1 if int(channels) == 1 else 2
+    arr = (np.mean(wav_2xN, axis=0) if wav_2xN.ndim == 2 else wav_2xN) if ch == 1 else wav_2xN.T
+    pcm = np.clip(np.round(arr * 32767.0), -32768, 32767).astype("<i2")
     with wave.open(str(path), "wb") as wf:
-        wf.setnchannels(2); wf.setsampwidth(2); wf.setframerate(sr); wf.writeframes(pcm.tobytes())
+        wf.setnchannels(ch); wf.setsampwidth(2); wf.setframerate(sr); wf.writeframes(pcm.tobytes())
+
+
+def write_wav_stereo_16bit(path: Path, wav_2xN: np.ndarray, sr: int) -> None:
+    write_wav_16bit(path, wav_2xN, sr, channels=2)
+
+
+def _audio_out_channels(header: dict[str, Any]) -> int:
+    ex = header.get("extra") if isinstance(header.get("extra"), dict) else {}
+    try: return 1 if int(ex.get("orig_channels", header.get("ch", 2)) or 2) == 1 else 2
+    except Exception: return 2
+
+
+def restore_alpha_image(im: Image.Image, alpha_blob: bytes | None) -> Image.Image:
+    if not alpha_blob: return im
+    alpha = Image.open(io.BytesIO(alpha_blob)).convert("L")
+    if alpha.size != im.size: alpha = alpha.resize(im.size, Image.Resampling.LANCZOS)
+    rgba = im.convert("RGBA"); rgba.putalpha(alpha); return rgba
 
 
 def decode_video_standalone(parsed: dict[str, Any], rt: StandaloneORT, out_path: Path | None, frames_dir: Path | None, use_refiner: bool = False) -> dict[str, Any]:
@@ -166,8 +200,9 @@ def decode_video_standalone(parsed: dict[str, Any], rt: StandaloneORT, out_path:
         len(blob) >= 13 and is_video_v5_y(blob[13 + struct.unpack(">II", blob[5:13])[0] : 13 + struct.unpack(">II", blob[5:13])[0] + struct.unpack(">II", blob[5:13])[1]])
         for gop in rec["gops"] for blob in (gop.get("chunks") or [])
     )
-    v_prec = "fp32" if has_v5 else None
-    v_cpu = bool(has_v5)
+    v_prec, v_cpu = ("fp32" if has_v5 else None), bool(has_v5)
+    if has_v5 and (rt.precision != "fp32" or any(p != "CPUExecutionProvider" for p in rt.providers)):
+        print(f"[omni-play] Notice: OVY5 video requires FP32 CPU for zero-drift rANS; overriding precision={rt.precision} providers={rt.providers} -> fp32 CPU.", file=sys.stderr)
     frames_u8: list[np.ndarray] = []
     for gop in rec["gops"]:
         kf_parsed = parse_omni_bytes(gop["i_frame"])
@@ -237,7 +272,7 @@ def decode_video_standalone(parsed: dict[str, Any], rt: StandaloneORT, out_path:
             if 8 in parsed["chunks"]:
                 aud_p = parse_omni_bytes(parsed["chunks"][8])
                 w_arr, sr = decode_audio_v7_ort(aud_p["chunks"][5], rt.session("audio_v7_prior", "fp32", cpu_only=True), rt.session("audio_v7_dac_decoder"), rt.session("audio_v7_stereo_flow") if (rt.root / "audio_v7_stereo_flow").exists() else None)
-                wav_p = Path(td) / "audio.wav"; write_wav_stereo_16bit(wav_p, w_arr, sr)
+                wav_p = Path(td) / "audio.wav"; write_wav_16bit(wav_p, w_arr, sr, channels=_audio_out_channels(aud_p["header"]))
             cmd = ["ffmpeg", "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{ew}x{eh}", "-r", f"{fps:.6f}", "-i", "pipe:0"]
             if wav_p: cmd += ["-i", str(wav_p), "-c:a", "aac", "-b:a", "256k"]
             cmd += ["-c:v", "libx264", "-crf", "16", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(out_path)]
@@ -266,16 +301,19 @@ def main(argv: list[str] | None = None) -> int:
     media = parsed["media_type"]
     if media == "image":
         rgb = decode_image_oi5p(parsed["chunks"][1], rt)
-        im = Image.fromarray(rgb, mode="RGB")
+        im = restore_alpha_image(Image.fromarray(rgb, mode="RGB"), parsed["chunks"].get(11))
+        if args.output.suffix.lower() in {".jpg", ".jpeg"} and im.mode == "RGBA":
+            bg = Image.new("RGB", im.size, (255, 255, 255)); bg.paste(im, mask=im.split()[3]); im = bg
         save_kw: dict[str, Any] = {"icc_profile": parsed["chunks"][13]} if 13 in parsed["chunks"] else {}
         args.output.parent.mkdir(parents=True, exist_ok=True); im.save(args.output, **save_kw)
-        info: dict[str, Any] = {"width": rgb.shape[1], "height": rgb.shape[0]}
+        info: dict[str, Any] = {"width": rgb.shape[1], "height": rgb.shape[0], "has_alpha": bool(parsed["chunks"].get(11))}
     elif media == "audio":
         prior_s = rt.session("audio_v7_prior", "fp32", cpu_only=True) if (parsed["chunks"][5][4] & 1) else None
         flow_s = rt.session("audio_v7_stereo_flow") if ((parsed["chunks"][5][4] & 2) and (rt.root / "audio_v7_stereo_flow").exists()) else None
         wav, sr = decode_audio_v7_ort(parsed["chunks"][5], prior_s, rt.session("audio_v7_dac_decoder"), flow_s)
-        args.output.parent.mkdir(parents=True, exist_ok=True); write_wav_stereo_16bit(args.output, wav, sr)
-        info = {"sample_rate": sr, "channels": 2, "samples": int(wav.shape[1]), "duration_sec": round(wav.shape[1] / sr, 3)}
+        out_ch = _audio_out_channels(parsed["header"])
+        args.output.parent.mkdir(parents=True, exist_ok=True); write_wav_16bit(args.output, wav, sr, channels=out_ch)
+        info = {"sample_rate": sr, "channels": out_ch, "samples": int(wav.shape[1]), "duration_sec": round(wav.shape[1] / sr, 3)}
     else:
         info = decode_video_standalone(parsed, rt, args.output, args.frames_dir, use_refiner=bool(args.use_refiner and not args.no_refiner))
     ms = (time.perf_counter() - t0) * 1000.0

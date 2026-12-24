@@ -5,11 +5,11 @@
     <key>CFBundleDevelopmentRegion</key>
     <string>en</string>
     <key>CFBundleDisplayName</key>
-    <string>OmniCodec V4 QuickLook Thumbnail</string>
+    <string>OmniCodec QuickLook Thumbnail</string>
     <key>CFBundleExecutable</key>
     <string>$(EXECUTABLE_NAME)</string>
     <key>CFBundleIdentifier</key>
-    <string>dev.omnicodec.quicklook.thumbnail</string>
+    <string>org.omnicodec.quicklook.thumbnail</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
@@ -28,7 +28,7 @@
         <dict>
             <key>QLSupportedContentTypes</key>
             <array>
-                <string>dev.omnicodec.omni</string>
+                <string>org.omnicodec.omni</string>
             </array>
             <key>QLThumbnailMinimumDimension</key>
             <integer>32</integer>

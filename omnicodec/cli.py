@@ -12,7 +12,9 @@ from rich.panel import Panel
 from rich.table import Table
 
 from omnicodec import __version__
+from omnicodec.codecs.edge_guards import sniff_media_type
 from omnicodec.engine import compress_file, decompress_file, inspect_file
+from omnicodec.presets import PRESETS, resolve_preset_quality
 
 app = typer.Typer(
     name="omni",
@@ -30,29 +32,29 @@ def _fmt_bytes(n: int) -> str:
     return f"{n / (1024 * 1024):.2f} MB"
 
 
+def resolve_cli_quality(input_path: Path, preset: str = "balanced", quality: int | None = None) -> int:
+    preset_key = preset.strip().lower()
+    if preset_key not in PRESETS:
+        raise typer.BadParameter(f"Invalid preset {preset!r}. Choose from: {', '.join(PRESETS)}.")
+    if quality is not None:
+        return max(1, min(100, int(quality)))
+    media_type = sniff_media_type(input_path)
+    return resolve_preset_quality(media_type, preset_key, PRESETS[preset_key].get(media_type, 32))
+
+
 @app.command()
 def compress(
     input_path: Path = typer.Argument(..., exists=True, help="Input image, audio, or video file."),
     output: Optional[Path] = typer.Option(None, "-o", "--output", help="Output .omni file path."),
-    quality: int = typer.Option(32, "-q", "--quality", min=1, max=100, help="Quality knob (16=max compression, 32=balanced, 55=highest quality)."),
-    target_kb: Optional[float] = typer.Option(None, "--target-kb", help="Optional target file size in KB (for photos)."),
+    preset: str = typer.Option("balanced", "-p", "--preset", help="Quality preset: compact, balanced, or high."),
+    quality: Optional[int] = typer.Option(None, "-q", "--quality", min=1, max=100, help="Explicit quality override (1..100); overrides --preset."),
     route: Optional[str] = typer.Option(None, "--route", help="Optional modality route override."),
-    engine: str = typer.Option("auto", "--engine", help="Photo engine (default: auto unified neural codec)."),
     prompt: str = typer.Option("", "--prompt", help="Optional metadata hint."),
-    no_roi: bool = typer.Option(False, "--no-roi", help="Disable protected region guards."),
 ) -> None:
     """Compress an image, audio, or video into `.omni` using the unified neural codec."""
+    eff_quality = resolve_cli_quality(input_path, preset=preset, quality=quality)
     with console.status(f"[bold cyan]Compressing {input_path.name}...[/bold cyan]"):
-        res = compress_file(
-            input_path=input_path,
-            output_path=output,
-            quality=quality,
-            target_kb=target_kb,
-            route_override=route,
-            photo_engine=engine,
-            prompt=prompt,
-            enable_roi=not no_roi,
-        )
+        res = compress_file(input_path=input_path, output_path=output, quality=eff_quality, route_override=route, prompt=prompt)
 
     table = Table(title=f"OmniCodec v{__version__} — Compression Summary", show_header=True, header_style="bold magenta")
     table.add_column("Metric", style="cyan")
@@ -78,20 +80,11 @@ def compress(
 @app.command()
 def decompress(
     omni_path: Path = typer.Argument(..., exists=True, help="Input .omni file."),
-    output: Optional[Path] = typer.Option(None, "-o", "--output", help="Output decoded file (.png, .svg, .wav, .mp4)."),
-    scale: float = typer.Option(1.0, "--scale", help="Output scale factor for vector .omni files (e.g., 2.0 or 4.0)."),
-    engine: Optional[str] = typer.Option(None, "--engine", help="Override photo restoration engine on decode."),
-    neural_video: bool = typer.Option(False, "--neural-video", help="Enable neural post-restoration on video decode."),
+    output: Optional[Path] = typer.Option(None, "-o", "--output", help="Output decoded file (.png, .jpg, .wav, .mp4)."),
 ) -> None:
     """Decompress a `.omni` file back into a standard image, audio, or video."""
     with console.status(f"[bold cyan]Decoding {omni_path.name}...[/bold cyan]"):
-        res = decompress_file(
-            omni_path=omni_path,
-            output_path=output,
-            scale=scale,
-            photo_engine_override=engine,
-            neural_video_frames=neural_video,
-        )
+        res = decompress_file(omni_path=omni_path, output_path=output)
     console.print(
         Panel.fit(
             f"[bold green]Decoded![/bold green] {res.input_path.name} -> [bold]{res.output_path}[/bold]\n"

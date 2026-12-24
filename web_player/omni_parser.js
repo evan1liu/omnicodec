@@ -60,8 +60,8 @@ export function parseOmniFile(input) {
   if (expectedCrc !== actualCrc) throw new Error(`CRC32 mismatch (expected 0x${expectedCrc.toString(16)}, got 0x${actualCrc.toString(16)})`);
   const version = dv.getUint8(4), flags = dv.getUint8(5), route = dv.getUint8(6), hdrLen = dv.getUint32(7, false), hdrEnd = 11 + hdrLen;
   if (version !== 1) throw new Error(`Unsupported .omni container version ${version}`);
-  if (hdrEnd + 2 > bytes.length - 4) throw new Error("Truncated .omni header");
-  const rawHdr = decodeMsgPack(decompressZstd(bytes.subarray(11, hdrEnd)));
+  if (hdrLen > 16 * 1024 * 1024 || hdrEnd + 2 > bytes.length - 4) throw new Error("Invalid or truncated .omni header");
+  const rawHdr = decodeMsgPack(decompressZstd(bytes.subarray(11, hdrEnd), 16 * 1024 * 1024));
   const header = {
     ...rawHdr, route: Number(rawHdr.route ?? route), routeName: rawHdr.route_name || ROUTE_NAMES[route] || `ROUTE_${route}`,
     mediaType: rawHdr.media_type || routeMediaType(route), width: Number(rawHdr.w ?? rawHdr.width ?? 0), height: Number(rawHdr.h ?? rawHdr.height ?? 0),

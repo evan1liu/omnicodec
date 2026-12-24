@@ -19,6 +19,18 @@ DEFAULT_PRESETS: dict[str, dict[str, int]] = {
     "audio": {"max_compression": 16, "balanced": 32, "highest_quality": 55},
     "video": {"max_compression": 16, "balanced": 32, "highest_quality": 65},
 }
+PRESET_ALIASES: dict[str, str] = {
+    "compact": "max_compression",
+    "max_compression": "max_compression",
+    "balanced": "balanced",
+    "high": "highest_quality",
+    "highest_quality": "highest_quality",
+}
+PRESETS: dict[str, dict[str, int]] = {
+    "compact": {m: DEFAULT_PRESETS[m]["max_compression"] for m in MODALITIES},
+    "balanced": {m: DEFAULT_PRESETS[m]["balanced"] for m in MODALITIES},
+    "high": {m: DEFAULT_PRESETS[m]["highest_quality"] for m in MODALITIES},
+}
 
 
 def presets_path() -> Path:
@@ -74,7 +86,7 @@ def save_quality_presets(updates: dict[str, Any] | None = None, *, reset: bool =
 
 def resolve_preset_quality(modality: str | None, tier: str | None, fallback_quality: int) -> int:
     m = (modality or "").strip().lower()
-    t = (tier or "").strip().lower()
+    t = PRESET_ALIASES.get((tier or "").strip().lower(), "")
     if m in MODALITIES and t in TIERS:
         return int(load_quality_presets()[m][t])
     return max(1, min(100, int(fallback_quality)))

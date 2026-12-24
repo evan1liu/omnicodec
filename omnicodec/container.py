@@ -16,10 +16,27 @@ import zstandard as zstd
 MAGIC = b"OMNI"
 FORMAT_VERSION = 1
 OMNI_MIME_TYPE = "application/vnd.omnicodec.omni"
+MAX_HEADER_BYTES = 16 * 1024 * 1024  # 16 MiB cap per docs/OMNI_FORMAT_SPEC.md §4
+MAX_CHUNK_BYTES = 512 * 1024 * 1024  # 512 MiB cap per docs/OMNI_FORMAT_SPEC.md §4
 mimetypes.add_type(OMNI_MIME_TYPE, ".omni")
 
 _ZSTD_COMPRESSOR = zstd.ZstdCompressor(level=3)
 _ZSTD_DECOMPRESSOR = zstd.ZstdDecompressor()
+
+
+def _decompress_zstd_bounded(payload: bytes, max_bytes: int, label: str = "payload") -> bytes:
+    """Decompress Zstd while strictly capping expanded output to `max_bytes`."""
+    try: cs = int(getattr(zstd.get_frame_parameters(payload), "content_size", -1))
+    except Exception as exc: raise ValueError(f"Invalid Zstd {label} frame: {exc}") from exc
+    if 0 < cs < (1 << 63) and cs > max_bytes: raise ValueError(f"Zstd {label} exceeds max size ({cs} > {max_bytes})")
+    out = bytearray()
+    try:
+        with _ZSTD_DECOMPRESSOR.stream_reader(payload) as r:
+            while chunk := r.read(min(1024 * 1024, max_bytes - len(out) + 1)):
+                if len(out) + len(chunk) > max_bytes: raise ValueError(f"Zstd {label} exceeds max expanded size ({max_bytes})")
+                out.extend(chunk)
+    except zstd.ZstdError as exc: raise ValueError(f"Failed to decompress Zstd {label}: {exc}") from exc
+    return bytes(out)
 
 
 class OmniRoute(IntEnum):
@@ -207,35 +224,45 @@ class OmniContainer:
         if expected_crc != actual_crc:
             raise ValueError(f"Corrupted .omni file: CRC32 mismatch ({actual_crc:#x} != {expected_crc:#x})")
 
+        payload_end = len(raw) - 4
         version, _flags, _route_id, header_len = struct.unpack(">BBBI", raw[4:11])
         if version != FORMAT_VERSION:
             raise ValueError(f"Unsupported .omni format version: {version}")
+        if header_len > MAX_HEADER_BYTES or 11 + header_len + 2 > payload_end:
+            raise ValueError(f"Invalid or truncated .omni header length ({header_len})")
 
         offset = 11
-        header_zstd = raw[offset : offset + header_len]
+        header_raw = _decompress_zstd_bounded(raw[offset : offset + header_len], MAX_HEADER_BYTES, "header")
         offset += header_len
-        header_dict = msgpack.unpackb(_ZSTD_DECOMPRESSOR.decompress(header_zstd), raw=False)
+        try:
+            header_dict = msgpack.unpackb(header_raw, raw=False, max_str_len=MAX_HEADER_BYTES, max_bin_len=MAX_HEADER_BYTES, max_array_len=65536, max_map_len=65536)
+        except Exception as exc:
+            raise ValueError(f"Malformed MessagePack header: {exc}") from exc
+        if not isinstance(header_dict, dict):
+            raise ValueError("Invalid .omni header: expected MessagePack map")
         header = OmniHeader.from_dict(header_dict)
 
         num_chunks = struct.unpack(">H", raw[offset : offset + 2])[0]
         offset += 2
+        if offset + num_chunks * 6 > payload_end:
+            raise ValueError(f"Invalid .omni chunk count ({num_chunks}): exceeds remaining bytes")
 
         stored_sizes: dict[str, int] = {"HEADER": offset}
         chunks: list[OmniChunk] = []
 
-        for _ in range(num_chunks):
+        for idx in range(num_chunks):
+            if offset + 6 > payload_end:
+                raise ValueError(f"Truncated .omni chunk #{idx} header")
             c_type_id, comp_flag, c_len = struct.unpack(">BBI", raw[offset : offset + 6])
             offset += 6
+            if c_len > MAX_CHUNK_BYTES or offset + c_len > payload_end:
+                raise ValueError(f"Invalid or truncated .omni chunk #{idx} length ({c_len})")
             payload = raw[offset : offset + c_len]
             offset += c_len
 
-            c_type = ChunkType(c_type_id)
-            if comp_flag == ChunkCompression.ZSTD:
-                data = _ZSTD_DECOMPRESSOR.decompress(payload)
-            else:
-                data = payload
-
-            chunks.append(OmniChunk(chunk_type=c_type, data=data, compress=(comp_flag == ChunkCompression.ZSTD)))
+            c_type, comp_enum = ChunkType(c_type_id), ChunkCompression(comp_flag)
+            data = _decompress_zstd_bounded(payload, MAX_CHUNK_BYTES, f"chunk #{idx}") if comp_enum == ChunkCompression.ZSTD else payload
+            chunks.append(OmniChunk(chunk_type=c_type, data=data, compress=(comp_enum == ChunkCompression.ZSTD)))
             key = c_type.name
             stored_sizes[key] = stored_sizes.get(key, 0) + c_len + 6
 

@@ -101,6 +101,7 @@ def build_or_load_v7_cache(device: torch.device, target_clips: int = 10000, batc
             except Exception: pass
             for ex in ds:
                 if n_done + len(pend_w) >= min(target_clips, start_n + goal): break
+                if tag == "esc50" and int(ex.get("fold", 0)) == 5: continue
                 au, stereo = ex.get(col) or ex.get("audio"), None
                 if isinstance(au, dict) and (not au.get("bytes")) and str(au.get("path", "")).startswith("hf://"):
                     try:

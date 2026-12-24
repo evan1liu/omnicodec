@@ -258,7 +258,7 @@ function decodeCompressedBlock(src, bStart, bEnd, st, chunks, totalRef) {
   chunks.push(produced); totalRef.len += produced.length;
 }
 
-export function decompressZstd(input) {
+export function decompressZstd(input, maxOutputBytes = 512 * 1024 * 1024) {
   const src = input instanceof Uint8Array ? input : new Uint8Array(input);
   let pos = 0; const chunks = [], totalRef = { len: 0 };
   while (pos < src.length) {
@@ -272,6 +272,7 @@ export function decompressZstd(input) {
     pos += [0, 1, 2, 4][fhd & 3];
     const fcsSz = fcsFlag === 0 ? (singleSeg ? 1 : 0) : fcsFlag === 1 ? 2 : fcsFlag === 2 ? 4 : 8;
     const cap = fcsSz === 1 ? src[pos] : fcsSz === 2 ? (src[pos] | (src[pos + 1] << 8)) + 256 : fcsSz === 4 ? u32le(src, pos) : 4096;
+    if (cap > maxOutputBytes) throw new Error(`Zstd frame exceeds maxOutputBytes (${cap} > ${maxOutputBytes})`);
     pos += fcsSz;
 
     const st = { huff: null, ll: null, of: null, ml: null, rep: [1, 4, 8], hist: new Uint8Array(Math.min(Math.max(cap, 4096), 8388608)), hLen: 0 };
@@ -279,9 +280,9 @@ export function decompressZstd(input) {
     while (!last) {
       const bh = src[pos] | (src[pos + 1] << 8) | (src[pos + 2] << 16); pos += 3;
       last = (bh & 1) !== 0; const btype = (bh >>> 1) & 3, bsz = bh >>> 3;
-      if (btype === 0) { const r = src.slice(pos, pos + bsz); pos += bsz; appendHistory(st, r); chunks.push(r); totalRef.len += r.length; }
-      else if (btype === 1) { const r = new Uint8Array(bsz).fill(src[pos++]); appendHistory(st, r); chunks.push(r); totalRef.len += r.length; }
-      else if (btype === 2) { decodeCompressedBlock(src, pos, pos + bsz, st, chunks, totalRef); pos += bsz; }
+      if (btype === 0) { if (totalRef.len + bsz > maxOutputBytes) throw new Error("Zstd output exceeds maxOutputBytes"); const r = src.slice(pos, pos + bsz); pos += bsz; appendHistory(st, r); chunks.push(r); totalRef.len += r.length; }
+      else if (btype === 1) { if (totalRef.len + bsz > maxOutputBytes) throw new Error("Zstd output exceeds maxOutputBytes"); const r = new Uint8Array(bsz).fill(src[pos++]); appendHistory(st, r); chunks.push(r); totalRef.len += r.length; }
+      else if (btype === 2) { decodeCompressedBlock(src, pos, pos + bsz, st, chunks, totalRef); pos += bsz; if (totalRef.len > maxOutputBytes) throw new Error("Zstd output exceeds maxOutputBytes"); }
       else throw new Error("Reserved Zstd block type 3");
     }
     if (hasCsum) pos += 4;
