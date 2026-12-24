@@ -8,7 +8,7 @@ import { decodePulseYPart, decodePulseZAndScales, encodePulseOi5p, packOmniImage
 import {
   ConstrictionAnsDecoder, VideoV5YDecoder, audioLogitsToPgCdf, audioLogitsToV1Cdf,
   buildDcvcMasks4x, decodeVideoV4Y, decodeVideoZHat, inflateZlib, isVideoV5Y,
-  parseOmvtSidecar, resample44100To48000, rgbToYcbcrUnshuffle8,
+  parseOmvtSidecar, resample44100To48000, rgbChw01ToYcbcrUnshuffle8, rgbToYcbcrUnshuffle8,
 } from "./constriction_rans.js";
 
 const IDB_NAME = "omnicodec_offline_decoders_v4", IDB_STORE = "artifacts", ROI_GAINS = [0.74, 0.94, 1.16, 1.48];
@@ -132,10 +132,10 @@ export class OmniOfflineDecoder {
     this.sessions.set(cacheKey, sess); return sess;
   }
 
-  async decodeOi5pToRgba(oi5p, onStatus = () => {}) {
+  async decodeOi5pToRgba(oi5p, onStatus = () => {}, { forceFp32 = false, forceWasm = false, returnRgb01 = false } = {}) {
     const ort = globalThis.ort, t0 = performance.now(), tables = await this.loadOmpe(onStatus);
-    const imgP = this.precision === "auto" ? (this.hasWebGPU && this.hasF16 ? "fp16" : "fp32") : this.precision;
-    const [s1, s2, sDec] = await Promise.all(["image_pulse_em_step1", "image_pulse_em_step2", "image_pulse_decoder"].map((n) => this.loadSession(n, onStatus, imgP)));
+    const imgP = forceFp32 ? "fp32" : (this.precision === "auto" ? (this.hasWebGPU && this.hasF16 ? "fp16" : "fp32") : this.precision);
+    const [s1, s2, sDec] = await Promise.all(["image_pulse_em_step1", "image_pulse_em_step2", "image_pulse_decoder"].map((n) => this.loadSession(n, onStatus, imgP, forceWasm)));
     onStatus("Decoding PULSE rANS latents…");
     const { zNchw, part0, part1, dec } = decodePulseZAndScales(oi5p.stream, oi5p.qp, oi5p.cz, oi5p.zh, oi5p.zw, tables);
     const qpT = new ort.Tensor("int64", BigInt64Array.from([BigInt(oi5p.qp)]), [1]);
@@ -151,7 +151,10 @@ export class OmniOfflineDecoder {
       for (let i = 0; i < hw; i++) { const g = ROI_GAINS[(raw[i >>> 2] >>> ((i & 3) * 2)) & 3]; for (let c = 0; c < oi5p.cy; c++) yHat[c * hw + i] /= g; }
     }
     const outRgb = await sDec.run({ y_hat: new ort.Tensor("float32", yHat, [1, oi5p.cy, oi5p.yh, oi5p.yw]), qp: qpT });
-    return { width: oi5p.origW, height: oi5p.origH, rgba: rgbChwToRgba(outRgb.rgb01.data, outRgb.rgb01.dims[3], oi5p.origW, oi5p.origH, outRgb.rgb01.dims[2] * outRgb.rgb01.dims[3]), decodeMs: performance.now() - t0, provider: this.provider };
+    const padW = outRgb.rgb01.dims[3], planeStride = outRgb.rgb01.dims[2] * padW;
+    const res = { width: oi5p.origW, height: oi5p.origH, rgba: rgbChwToRgba(outRgb.rgb01.data, padW, oi5p.origW, oi5p.origH, planeStride), decodeMs: performance.now() - t0, provider: this.provider };
+    if (returnRgb01) { res.rgb01 = outRgb.rgb01.data; res.rgb01PadW = padW; res.rgb01PlaneStride = planeStride; }
+    return res;
   }
 
   async encodeRgbaToOmni(rgba, width, height, { quality = 42, origBytes = 0, origFmt = "" } = {}, onStatus = () => {}) {
@@ -271,6 +274,7 @@ export class OmniOfflineDecoder {
     const ort = globalThis.ort, t0 = performance.now(), vd = parsed.videoData, omvt = await this.loadOmvt(onStatus);
     let hasV5 = false, hasV4 = false;
     for (const g of vd.gops) for (const bl of (g.chunks || [])) {
+      if (!bl || bl.byteLength < 13) { hasV4 = true; continue; }
       const dv = new DataView(bl.buffer, bl.byteOffset, bl.byteLength), zL = dv.getUint32(5, false), yL = dv.getUint32(9, false);
       if (isVideoV5Y(bl.subarray(13 + zL, 13 + zL + yL))) hasV5 = true; else hasV4 = true;
     }
@@ -288,7 +292,7 @@ export class OmniOfflineDecoder {
     for (let gi = 0; gi < vd.gops.length; gi++) {
       const gop = vd.gops[gi];
       onStatus(`Decoding GOP ${gi + 1}/${vd.gops.length} keyframe…`, Math.round((frames.length / Math.max(1, totalEst)) * 100));
-      const kfImg = await this.decodeOi5pToRgba(parseOmniFile(gop.i_frame).imageOi5p, onStatus);
+      const kfImg = await this.decodeOi5pToRgba(parseOmniFile(gop.i_frame).imageOi5p, onStatus, { forceFp32: hasV5, forceWasm: hasV5, returnRgb01: hasV5 });
       const W = kfImg.width, H = kfImg.height, hw = W * H;
       frames.push(kfImg.rgba); onFrame({ index: frames.length - 1, total: totalEst, rgba: kfImg.rgba, width: W, height: H }); await yieldUI();
       if (!(gop.chunks || []).length) continue;
@@ -298,7 +302,7 @@ export class OmniOfflineDecoder {
         for (let i = 0; i < hw; i++) { prevDec[i] = kfImg.rgba[i * 4] / 255; prevDec[hw + i] = kfImg.rgba[i * 4 + 1] / 255; prevDec[2 * hw + i] = kfImg.rgba[i * 4 + 2] / 255; }
         prevEnh = prevDec;
       }
-      const rf = rgbToYcbcrUnshuffle8(kfImg.rgba, W, H);
+      const rf = (hasV5 && kfImg.rgb01) ? rgbChw01ToYcbcrUnshuffle8(kfImg.rgb01, kfImg.rgb01PadW, W, H, kfImg.rgb01PlaneStride) : rgbToYcbcrUnshuffle8(kfImg.rgba, W, H);
       let mem = (await sInit.run({ ref_feature: new ort.Tensor("float32", rf.data, rf.dims) })).memory;
       for (let ci = 0; ci < gop.chunks.length; ci++) {
         const blob = gop.chunks[ci], dv = new DataView(blob.buffer, blob.byteOffset, blob.byteLength);

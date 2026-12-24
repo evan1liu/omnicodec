@@ -743,7 +743,15 @@ def decode_video_container(
                     cur_gops.append(ni)
 
                 b_sz = len(cur_gops)
-                kf_t_batch = decode_video_keyframes_batch([gops_list[gi]["i_frame"] for gi in cur_gops], r_pool=rans_pool).to(dev, non_blocking=True)
+                import struct as _struct
+                from omnicodec.neural.video_rans import is_video_y_v5
+                has_v5_batch = any(
+                    len(bl) >= 13 and is_video_y_v5(bl[13 + _struct.unpack(">II", bl[5:13])[0] : 13 + _struct.unpack(">II", bl[5:13])[0] + _struct.unpack(">II", bl[5:13])[1]])
+                    for gi in cur_gops for bl in (gops_list[gi].get("chunks") or [])
+                )
+                kf_t_batch = decode_video_keyframes_batch(
+                    [gops_list[gi]["i_frame"] for gi in cur_gops], r_pool=rans_pool, quantize_u8=not has_v5_batch,
+                ).to(dev, non_blocking=True)
                 if kf_t_batch.shape[-2:] != (eh, ew):
                     kf_t_batch = torch.nn.functional.interpolate(kf_t_batch, size=(eh, ew), mode="bilinear", align_corners=False)
 
@@ -1004,17 +1012,31 @@ def decode_video_gop_segment(
     dev = next(model.parameters()).device
 
     # Decode ONLY this GOP's keyframe + its ~8 chunks!
-    dec_im, _ = decode_photo_image(OmniContainer.from_bytes(g["i_frame"]))
-    if dec_im.size != (ew, eh):
-        dec_im = dec_im.resize((ew, eh), Image.Resampling.LANCZOS)
-    kf_u8 = np.ascontiguousarray(np.asarray(dec_im, dtype=np.uint8))
-    frames_bytes: list[bytes] = [kf_u8.tobytes()]
-
     chunks = g.get("chunks") or []
     valids = g.get("valids") or []
     resets = g.get("resets") or [False] * len(chunks)
+    import struct as _struct
+    from omnicodec.neural.video_rans import is_video_y_v5
+    has_v5_g = any(
+        len(bl) >= 13 and is_video_y_v5(bl[13 + _struct.unpack(">II", bl[5:13])[0] : 13 + _struct.unpack(">II", bl[5:13])[0] + _struct.unpack(">II", bl[5:13])[1]])
+        for bl in chunks
+    )
+    if has_v5_g:
+        kf_t = decode_video_keyframes_batch([g["i_frame"]], quantize_u8=False).to(dev)
+        if kf_t.shape[-2:] != (eh, ew):
+            kf_t = torch.nn.functional.interpolate(kf_t, size=(eh, ew), mode="bilinear", align_corners=False)
+        kf_u8 = np.ascontiguousarray(
+            kf_t[0].detach().float().mul(255.0).round().clamp(0, 255).to(torch.uint8).permute(1, 2, 0).cpu().numpy()
+        )
+    else:
+        kf_img, _ = decode_photo_image(OmniContainer.from_bytes(g["i_frame"]))
+        if kf_img.size != (ew, eh):
+            kf_img = kf_img.resize((ew, eh), Image.Resampling.BILINEAR)
+        kf_u8 = np.ascontiguousarray(np.asarray(kf_img.convert("RGB"), dtype=np.uint8))
+        kf_t = torch.from_numpy(kf_u8).permute(2, 0, 1).unsqueeze(0).float().div(255.0).to(dev)
+    frames_bytes: list[bytes] = [kf_u8.tobytes()]
+
     if chunks:
-        kf_t = torch.from_numpy(kf_u8.astype(np.float32) / 255.0).permute(2, 0, 1).unsqueeze(0).to(dev)
         model.set_keyframe_rgb(kf_t)
         v5_ref = _get_video_v5_refiner(use_refiner)
         prev_dec_t, prev_enh_t = kf_t, kf_t

@@ -258,3 +258,72 @@ def test_dcvc_uf_v5_default_v4_compat_and_real_video_bitrate_savings() -> None:
         for ci in range(2):
             drift = max(float((a.cpu() - b).abs().max()) for a, b in zip(mps_r5[ci], cpu_dec[ci]))
             assert drift < 5e-4, f"MPS->CPU cross-hardware drift too high (possible rANS mismatch!): {drift}"
+
+
+def test_ovy5_end_to_end_pytorch_to_standalone_ort_parity(tmp_path) -> None:
+    """End-to-end OVY5 container test: PyTorch compress_file -> zero-PyTorch Standalone ORT FP32 decode <= 2/255."""
+    import json, math, shutil, struct, subprocess, sys
+    from pathlib import Path
+    import msgpack, numpy as np
+    from PIL import Image
+    from omnicodec.codecs.image_photo import decode_video_keyframes_batch
+    from omnicodec.codecs.video import _get_video_dcvc_uf_model
+    from omnicodec.container import ChunkType, OmniContainer
+    from omnicodec.engine import compress_file
+    from omnicodec.neural.video_dcvc_uf import find_video_dcvc_uf_checkpoint
+    from omnicodec.neural.video_rans import is_video_y_v5
+
+    repo = Path(__file__).resolve().parents[1]
+    clip = repo / "demo_stocks/video/02_nature_action.mp4"
+    models_dir = repo / "models/exported_decoders"
+    v5_common = models_dir / "video_dcvc_uf_prior_v5_common/video_dcvc_uf_prior_v5_common.fp32.onnx"
+    if not (find_video_dcvc_uf_checkpoint() and (repo / "models/omni_image_v5_pulse/model.pt").exists()
+            and v5_common.exists() and clip.exists() and shutil.which("ffmpeg")):
+        return
+
+    src_mp4 = tmp_path / "clip17.mp4"
+    subprocess.run([
+        "ffmpeg", "-y", "-v", "error", "-i", str(clip), "-vf", "scale=320:192:flags=lanczos",
+        "-frames:v", "17", "-c:v", "libx264", "-crf", "14", "-pix_fmt", "yuv420p", "-an", str(src_mp4),
+    ], check=True)
+    omni_p = tmp_path / "clip17_v5.omni"
+    compress_file(src_mp4, omni_p, quality=52)
+
+    c = OmniContainer.load(omni_p)
+    rec = msgpack.unpackb(c.get_chunk(ChunkType.VIDEO_BASE_STREAM), raw=False)
+    chunks = [bl for g in rec["gops"] for bl in (g.get("chunks") or [])]
+    assert len(chunks) == 2
+    for bl in chunks:
+        _, _, _, zl, yl = struct.unpack(">HHBII", bl[:13])
+        assert is_video_y_v5(bl[13 + zl : 13 + zl + yl]), "Expected OVY5 video chunk"
+
+    # Reference PyTorch decoded frames (unquantized FP32 keyframe -> temporal memory)
+    model, _ = _get_video_dcvc_uf_model(target_sha8=c.header.extra.get("model_sha8"))
+    assert model is not None
+    dev = next(model.parameters()).device
+    pt_frames: list[np.ndarray] = []
+    for g in rec["gops"]:
+        kf = decode_video_keyframes_batch([g["i_frame"]], quantize_u8=False).to(dev)
+        pt_frames.append(kf[0].detach().float().mul(255.0).round().clamp(0, 255).to(torch.uint8).permute(1, 2, 0).cpu().numpy())
+        model.set_keyframe_rgb(kf)
+        for bl, rst, val in zip(g["chunks"], g["resets"], g["valids"]):
+            for fr in model.decompress_chunk(bl, reset_feature_memory=bool(rst))[: int(val)]:
+                pt_frames.append(fr[0].detach().float().mul(255.0).round().clamp(0, 255).to(torch.uint8).permute(1, 2, 0).cpu().numpy())
+
+    st_dir = tmp_path / "st_frames"
+    out = subprocess.check_output([
+        sys.executable, str(repo / "adapters/native_player/decode_standalone.py"), "decode",
+        str(omni_p), "-o", str(tmp_path / "st.mp4"), "--frames-dir", str(st_dir),
+        "--models-dir", str(models_dir), "--precision", "fp32", "--provider", "cpu",
+    ], text=True)
+    meta = json.loads(out)
+    assert meta["ok"] is True and meta["torch_imported"] is False and meta["frames_decoded"] == 17
+
+    pt_arr = np.stack(pt_frames, axis=0).astype(np.int32)
+    st_arr = np.stack([np.asarray(Image.open(st_dir / f"frame_{i:05d}.png"), dtype=np.int32) for i in range(17)], axis=0)
+    diff = np.abs(pt_arr - st_arr)
+    max_abs = int(diff.max())
+    mse = float(np.mean(diff.astype(np.float64) ** 2))
+    psnr = float("inf") if mse == 0.0 else 10.0 * math.log10((255.0 ** 2) / mse)
+    assert max_abs <= 2, f"OVY5 PyTorch->Standalone ORT max_abs_diff={max_abs}/255 (PSNR={psnr:.2f} dB)"
+    assert psnr >= 70.0, f"OVY5 PyTorch->Standalone ORT PSNR too low: {psnr:.2f} dB"

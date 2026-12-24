@@ -268,6 +268,20 @@ export function rgbToYcbcrUnshuffle8(rgba, w, h) {
   return { data: out, dims: [1, 192, h8, w8] };
 }
 
+export function rgbChw01ToYcbcrUnshuffle8(rgb, padW, w, h, planeStride) {
+  const ph = ((h + 63) >> 6) << 6, pw = ((w + 63) >> 6) << 6, h8 = ph >>> 3, w8 = pw >>> 3, hw8 = h8 * w8, out = new Float32Array(192 * hw8);
+  for (let py = 0; py < ph; py++) {
+    const sy = py < h ? py : h - 1, by = py >>> 3, dy = py & 7, sRow = sy * padW;
+    for (let px = 0; px < pw; px++) {
+      const sx = px < w ? px : w - 1, bx = px >>> 3, dx = px & 7, s = sRow + sx;
+      const r = Math.max(0, Math.min(1, rgb[s])), g = Math.max(0, Math.min(1, rgb[planeStride + s])), b = Math.max(0, Math.min(1, rgb[2 * planeStride + s]));
+      const y = 0.2126 * r + 0.7152 * g + 0.0722 * b, sub = (dy << 3) + dx, pos = by * w8 + bx;
+      out[sub * hw8 + pos] = y - 0.5; out[(64 + sub) * hw8 + pos] = (b - y) / 1.8556; out[(128 + sub) * hw8 + pos] = (r - y) / 1.5748;
+    }
+  }
+  return { data: out, dims: [1, 192, h8, w8] };
+}
+
 export function resample44100To48000(src, outLen) {
   const out = new Float32Array(outLen), ratio = 44100.0 / 48000.0, half = 12, n = src.length;
   for (let i = 0; i < outLen; i++) {

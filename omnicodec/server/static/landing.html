@@ -42,22 +42,22 @@ footer{padding:32px 0 44px;color:var(--mut);font-size:13px;display:flex;flex-wra
 <main class="wrap">
   <section class="hero">
     <h1>One Format for<br><span>Images, Audio, Videos</span></h1>
-    <p class="lead">OmniCodec (<code style="font-family:var(--mono);color:#dce4f5">.omni</code>) unifies images, 48 kHz stereo audio, and 1080p HDR video under one generalized neural codec per modality with bit-exact integer rANS, 3-modality WebGPU decoding, and zero category routers.</p>
+    <p class="lead">OmniCodec (<code style="font-family:var(--mono);color:#dce4f5">.omni</code>) unifies images, 48 kHz stereo audio, and 1080p HDR video under one generalized neural codec per modality with cross-hardware exact-integer rANS, native Tauri v2 desktop OmniPlayer, 3-modality WebGPU decoding, and zero category routers.</p>
     <div class="ctas">
       <a class="btn pri" href="/studio" target="_blank" rel="noopener">Open Live Studio</a>
       <a class="btn sec" href="/eval" target="_blank" rel="noopener">Try the Blind Test (478 items)</a>
     </div>
   </section>
   <section class="blk">
-    <div class="hdr"><h2>Verified Standard Benchmarks</h2><a href="/paper" target="_blank" rel="noopener" style="font-size:13px;color:var(--cyan)">Read paper &amp; ablations &rarr;</a></div>
+    <div class="hdr"><h2>Verified Standard Benchmarks (Full-Res / Single-Machine / Full-Rigor BT.709)</h2><a href="/paper" target="_blank" rel="noopener" style="font-size:13px;color:var(--cyan)">Read paper &amp; full tables &rarr;</a></div>
     <div>
-      <div class="row"><div class="rt">Images<small>OmniImage-V5.5</small></div><div class="rd">18.55M trainable unfrozen Microsoft PULSE-L (1024px+ &amp; 16-iter 64-bank MetaPrior, C++ / pure-JS rANS, refiner=None) with client-side 25.72 MB FP16 WebGPU encoding. Preserves Display P3 / Adobe RGB ICC, RGBA alpha, EXIF 1&ndash;8, and Apple HDR Gain Maps.</div><div class="rm"><b>14/14</b> vs PULSE-L: <b>-17.78% / -10.97%</b> TOPIQ<br>VVC LPIPS/DISTS win (trails 5/7) &middot; 100% ICC</div></div>
-      <div class="row"><div class="rt">Audio<small>OmniAudio-V7</small></div><div class="rd">48 kHz stereo on Descript DAC-44k with shipping Heuristic VBR Mid/Side RVQ, 23.18M 8-pass prior (PG01 exact-integer Rust rANS, 0/7,805 drift), 8.00M 0&ndash;6 kHz rectified flow, plus released 423K Learned VBR v2 research router.</div><div class="rm"><b>-75.10%</b> PQ vs Opus &middot; <b>-52.07%</b> vs Raw DAC<br>5.1&ndash;9.2 kbps true stereo &middot; VBR v2: -13.44% vs CBR</div></div>
-      <div class="row"><div class="rt">Video<small>OmniVideo-V5.4</small></div><div class="rd">120.54M 3-chunk (25f) unfrozen Microsoft DCVC-UF HT-L (Rust rANS, refiner=None default; static lock opt-in) paired with OmniImage-V5.5 keyframes, OmniAudio-V7 soundtracks, and 10-bit HDR metadata.</div><div class="rm"><b>6/6</b> UVG vs LD VVC (faster) / LD SVT-AV1 / x265<br><b>5/6</b> MCL-JCV vs Stock (trails 32f RA)</div></div>
+      <div class="row"><div class="rt">Images<small>OmniImage-V5.5</small></div><div class="rd">18.55M trainable unfrozen Microsoft PULSE-L (1024px+ &amp; 16-iter 64-bank MetaPrior, C++ / pure-JS rANS, refiner=None) with 25.72 MB FP16 WebGPU/desktop offline encoding. Preserves Display P3 / Adobe RGB ICC, RGBA alpha, EXIF 1&ndash;8, and Apple HDR Gain Maps.</div><div class="rm"><b>14/14</b> native vs PULSE-L: <b>-14.40% / -15.83%</b> TOPIQ<br>VVC TOPIQ <b>-14.74% / -21.31%</b> (trails PSNR/SSIM/CVVDP)<br>MS-ILLM 5/7 (trails LPIPS &amp; CVVDP60)</div></div>
+      <div class="row"><div class="rt">Audio<small>OmniAudio-V7</small></div><div class="rd">48 kHz stereo on Descript DAC-44k with shipping Heuristic VBR Mid/Side RVQ, 23.18M 8-pass prior (PG01 exact-integer Rust rANS, 0/7,805 drift), 8.00M 0&ndash;6 kHz rectified flow, plus released 423K Learned VBR v2 research router.</div><div class="rm"><b>5/5</b> vs EnCodec 48k (<b>-75.42%</b> PQ) &middot; <b>-74.01%</b> vs Opus<br><b>-46.44%</b> vs Raw DAC &middot; beats FlowDec-75m (nq=10)<br>Mimi wins sub-5k PQ &middot; xHE-AAC/HE-AAC lead SI-SDR</div></div>
+      <div class="row"><div class="rt">Video<small>OmniVideo-V5.4 (v5)</small></div><div class="rd">120.54M 3-chunk (25f) unfrozen Microsoft DCVC-UF HT-L (refiner=None) with shipped PGV5 (OVY5/v5) FP32-pinned quantized Gaussian Rust rANS (-25.1% to -30.6% P-chunk bytes, 0.0 px diff, 0 drift across Python/NumPy/JS), OmniImage-V5.5 keyframes, and OmniAudio-V7 soundtracks.</div><div class="rm"><b>6/6</b> UVG vs DCVC-RT &middot; <b>5/6</b> vs VVC med LD / SVT-AV1 LD<br><b>4/4</b> perc. vs Clean Stock (loses PSNR/SSIM)<br>Trails 96f 30fps CVVDP, VVC med RA &amp; MCL videoSRC05</div></div>
     </div>
   </section>
   <section class="blk">
-    <div class="hdr"><h2>Quickstart</h2><span style="font-size:13px;color:var(--mut)">Python 3.11+ &middot; CUDA / Apple Silicon / CPU</span></div>
+    <div class="hdr"><h2>Quickstart</h2><span style="font-size:13px;color:var(--mut)">Python 3.11+ &middot; CUDA / Apple Silicon / CPU &middot; OmniPlayer (macOS &amp; Windows)</span></div>
     <div class="code"><button type="button" class="cp" id="cp">Copy</button><pre id="cli">git clone https://github.com/evan1liu/omnicodec &amp;&amp; cd omnicodec
 uv sync --python 3.11
 uv run omni compress photo.heic -o photo.omni
@@ -68,9 +68,9 @@ uv run omni serve --port 8000</pre></div>
     <div class="hdr"><h2>Resources</h2></div>
     <div class="res">
       <a class="ri" href="/release" target="_blank" rel="noopener">Release Notes <span>v1.0.0 &rarr;</span></a>
-      <a class="ri" href="/paper" target="_blank" rel="noopener">Research Paper <span>Ablations &amp; Audit &rarr;</span></a>
+      <a class="ri" href="/paper" target="_blank" rel="noopener">Research Paper <span>Benchmarks &amp; Audit &rarr;</span></a>
       <a class="ri" href="/spec" target="_blank" rel="noopener">.omni Format Spec <span>IANA #1499931 &rarr;</span></a>
-      <a class="ri" href="/player" target="_blank" rel="noopener">Offline WebGPU Player <span>3-Modality Decode &rarr;</span></a>
+      <a class="ri" href="/player" target="_blank" rel="noopener">Offline WebGPU Player <span>3-Modality v4/v5 &rarr;</span></a>
       <a class="ri" href="/mushra" target="_blank" rel="noopener">MUSHRA Audio Study <span>6&ndash;21 kbps Stereo &rarr;</span></a>
       <a class="ri" href="/weights" target="_blank" rel="noopener">Model Weights <span>Hugging Face &rarr;</span></a>
       <a class="ri" href="/dataset" target="_blank" rel="noopener">Blind Eval Dataset <span>478 Blind + 10 MUSHRA &rarr;</span></a>

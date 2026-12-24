@@ -851,6 +851,29 @@ def export_all_decoders(
         for job in jobs
     }
     manifest_path = out_root / "omni_runtime_manifest.json"
+    merged_sidecars = dict(sidecars)
+    merged_models = dict(models_manifest)
+    if manifest_path.exists() and not lightweight:
+        try:
+            prev = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if isinstance(prev, dict):
+                merged_sidecars = {**prev.get("sidecars", {}), **sidecars}
+                for k, v in prev.get("models", {}).items():
+                    if k not in merged_models:
+                        merged_models[k] = v
+                    else:
+                        have_fmts = {a["format"] for a in merged_models[k].get("artifacts", [])}
+                        kept = [
+                            a for a in v.get("artifacts", [])
+                            if a.get("format") not in have_fmts
+                            and (out_root / a["relative_path"]).exists()
+                            and _sha256_tree(out_root / a["relative_path"]) == a.get("sha256")
+                        ]
+                        if kept:
+                            merged_models[k] = {**merged_models[k], "artifacts": list(merged_models[k]["artifacts"]) + kept}
+                merged_models = dict(sorted(merged_models.items()))
+        except Exception:
+            pass
     manifest_path.write_text(json.dumps({
         "schema_version": MANIFEST_SCHEMA_VERSION, "container_format_version": FORMAT_VERSION,
         "frozen_release_tag": cfg.frozen_tag, "generated_at_utc": datetime.now(timezone.utc).isoformat(),
@@ -866,7 +889,7 @@ def export_all_decoders(
             "linux_android": "ONNX Runtime CUDA / NNAPI / XNNPACK / CPU EP",
             "browser": "onnxruntime-web WebGPU EP + WASM SIMD fallback",
         },
-        "sidecars": sidecars, "models": models_manifest,
+        "sidecars": merged_sidecars, "models": merged_models,
     }, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     return manifest_path
 

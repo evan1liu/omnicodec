@@ -115,18 +115,38 @@ class OmniImageV5PulseROI(nn.Module):
         return payload, {"bpp": len(payload) * 8.0 / (orig_h * orig_w), "roi_bytes": 0, "used_roi": False}
 
     @torch.no_grad()
-    def decompress_rgb_u8(self, payload: bytes, *, use_refiner: bool = True, y_scale: float | None = None) -> np.ndarray:
-        """Decode `.omni` V5 payload -> uint8 `[H, W, 3]` RGB image."""
+    def decompress_rgb_float01(
+        self, payload: bytes, *, use_refiner: bool = True, y_scale: float | None = None
+    ) -> torch.Tensor:
+        """Decode `.omni` V5 payload -> strict IEEE-754 FP32 `[3, H, W]` RGB tensor in `[0, 1]`."""
         self.eval()
         magic, _flags, qp, orig_h, orig_w, cz, zh, zw, cy, yh, yw, r_len, s_len = struct.unpack("<4sBBHHHHHHHHII", payload[:30])
         assert magic == MAGIC_IMG5, f"Bad OmniImage-V5 magic: {magic!r}"
         stream = payload[30 + r_len : 30 + r_len + s_len]
         z_shape = (1, cz, zh, zw) if cz > 0 else (zh, zw)
         y_shape = (1, cy, yh, yw) if cy > 0 else (yh, yw)
-        y_hat = self.pulse.decompress(stream, z_shape, y_shape, qp=int(qp))
-        rec = self.pulse.decode(y_hat, qp=int(qp))[:, :, :orig_h, :orig_w]
-        rec01 = ((rec.float().clamp(-1.0, 1.0) + 1.0) * 0.5).clamp(0.0, 1.0)
-        if use_refiner and self.refiner is not None:
-            rec01 = self.refiner(rec01, qp_norm=float(qp) / 7.0, y_scale=y_scale).clamp(0.0, 1.0)
-        u8 = (rec01[0] * 255.0).round().clamp(0, 255).byte()
+        cuda_avail = torch.cuda.is_available()
+        if cuda_avail:
+            prev_mt = torch.backends.cuda.matmul.allow_tf32
+            prev_ct = torch.backends.cudnn.allow_tf32
+            torch.backends.cuda.matmul.allow_tf32 = False
+            torch.backends.cudnn.allow_tf32 = False
+        try:
+            with torch.amp.autocast("cuda", enabled=False):
+                y_hat = self.pulse.decompress(stream, z_shape, y_shape, qp=int(qp))
+                rec = self.pulse.decode(y_hat, qp=int(qp))[:, :, :orig_h, :orig_w]
+                rec01 = ((rec.float().clamp(-1.0, 1.0) + 1.0) * 0.5).clamp(0.0, 1.0)
+                if use_refiner and self.refiner is not None:
+                    rec01 = self.refiner(rec01, qp_norm=float(qp) / 7.0, y_scale=y_scale).clamp(0.0, 1.0)
+        finally:
+            if cuda_avail:
+                torch.backends.cuda.matmul.allow_tf32 = prev_mt
+                torch.backends.cudnn.allow_tf32 = prev_ct
+        return rec01[0].float().contiguous()
+
+    @torch.no_grad()
+    def decompress_rgb_u8(self, payload: bytes, *, use_refiner: bool = True, y_scale: float | None = None) -> np.ndarray:
+        """Decode `.omni` V5 payload -> uint8 `[H, W, 3]` RGB image."""
+        rec01 = self.decompress_rgb_float01(payload, use_refiner=use_refiner, y_scale=y_scale)
+        u8 = (rec01 * 255.0).round().clamp(0, 255).byte()
         return u8.permute(1, 2, 0).cpu().numpy()

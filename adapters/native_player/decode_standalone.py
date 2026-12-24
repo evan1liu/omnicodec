@@ -122,23 +122,30 @@ class StandaloneORT:
         return self._omvt
 
 
-def decode_image_oi5p(bitstream: bytes, rt: StandaloneORT) -> np.ndarray:
+def decode_image_oi5p_float01(
+    bitstream: bytes, rt: StandaloneORT, *, precision_override: str | None = None, cpu_only: bool = False,
+) -> np.ndarray:
     info = parse_oi5p_bitstream(bitstream)
     qp, cz, zh, zw = int(info["qp"]), int(info["cz"]), int(info["zh"]), int(info["zw"])
     yh, yw, oh, ow = int(info["yh"]), int(info["yw"]), int(info["orig_h"]), int(info["orig_w"])
     tables = rt.ompe()
     z_hat, part0, part1, dec = decode_z_and_scales(bytes(info["stream"]), qp, cz, zh, zw, tables)
     qp_arr = np.array([qp], dtype=np.int64)
-    common, q_dec, means_0 = rt.session("image_pulse_em_step1").run(None, {"z_hat": z_hat, "qp": qp_arr})
+    common, q_dec, means_0 = rt.session("image_pulse_em_step1", precision_override, cpu_only=cpu_only).run(None, {"z_hat": z_hat, "qp": qp_arr})
     y_sym_0, mask_0 = decode_y_part_symbols(dec, part0, 0, tables)
     y_hat_0 = (y_sym_0 + means_0) * mask_0
-    means_1 = rt.session("image_pulse_em_step2").run(None, {"y_hat_0": y_hat_0, "common": common, "qp": qp_arr})[0]
+    means_1 = rt.session("image_pulse_em_step2", precision_override, cpu_only=cpu_only).run(None, {"y_hat_0": y_hat_0, "common": common, "qp": qp_arr})[0]
     y_sym_1, mask_1 = decode_y_part_symbols(dec, part1, 1, tables)
     y_hat = (y_hat_0 + (y_sym_1 + means_1) * mask_1) * q_dec
     if (int(info["flags"]) & 1) and info["roi_blob"]:
         y_hat = y_hat / unpack_roi_gain(bytes(info["roi_blob"]), yh, yw)
-    rgb01 = rt.session("image_pulse_decoder").run(None, {"y_hat": y_hat.astype(np.float32), "qp": qp_arr})[0][0, :, :oh, :ow]
-    return np.clip(np.round(rgb01.transpose(1, 2, 0) * 255.0), 0, 255).astype(np.uint8)
+    rgb01 = rt.session("image_pulse_decoder", precision_override, cpu_only=cpu_only).run(None, {"y_hat": y_hat.astype(np.float32), "qp": qp_arr})[0][0, :, :oh, :ow]
+    return np.clip(rgb01.transpose(1, 2, 0), 0.0, 1.0).astype(np.float32, copy=False)
+
+
+def decode_image_oi5p(bitstream: bytes, rt: StandaloneORT) -> np.ndarray:
+    rgb01 = decode_image_oi5p_float01(bitstream, rt)
+    return np.clip(np.round(rgb01 * 255.0), 0, 255).astype(np.uint8)
 
 
 def write_wav_stereo_16bit(path: Path, wav_2xN: np.ndarray, sr: int) -> None:
@@ -156,7 +163,7 @@ def decode_video_standalone(parsed: dict[str, Any], rt: StandaloneORT, out_path:
     ref_sess = rt.session("video_v5_static_refiner") if (use_refiner and (rt.root / "video_v5_static_refiner").exists()) else None
     qp_norm = np.array([float(parsed["header"].get("extra", {}).get("dcvc_qp", rec.get("qp", 32))) / 63.0], dtype=np.float32)
     has_v5 = any(
-        is_video_v5_y(blob[13 + struct.unpack(">II", blob[5:13])[0] : 13 + struct.unpack(">II", blob[5:13])[0] + struct.unpack(">II", blob[5:13])[1]])
+        len(blob) >= 13 and is_video_v5_y(blob[13 + struct.unpack(">II", blob[5:13])[0] : 13 + struct.unpack(">II", blob[5:13])[0] + struct.unpack(">II", blob[5:13])[1]])
         for gop in rec["gops"] for blob in (gop.get("chunks") or [])
     )
     v_prec = "fp32" if has_v5 else None
@@ -164,11 +171,18 @@ def decode_video_standalone(parsed: dict[str, Any], rt: StandaloneORT, out_path:
     frames_u8: list[np.ndarray] = []
     for gop in rec["gops"]:
         kf_parsed = parse_omni_bytes(gop["i_frame"])
-        kf_u8 = decode_image_oi5p(kf_parsed["chunks"][1], rt)
-        if kf_u8.shape[:2] != (eh, ew):
-            kf_u8 = np.asarray(Image.fromarray(kf_u8, "RGB").resize((ew, eh), Image.Resampling.BILINEAR), dtype=np.uint8)
+        if has_v5:
+            kf_f = decode_image_oi5p_float01(kf_parsed["chunks"][1], rt, precision_override="fp32", cpu_only=True)
+            kf_u8 = np.clip(np.round(kf_f * 255.0), 0, 255).astype(np.uint8)
+            if kf_u8.shape[:2] != (eh, ew):
+                kf_u8 = np.asarray(Image.fromarray(kf_u8, "RGB").resize((ew, eh), Image.Resampling.BILINEAR), dtype=np.uint8)
+                kf_f = kf_u8.astype(np.float32) / 255.0
+        else:
+            kf_u8 = decode_image_oi5p(kf_parsed["chunks"][1], rt)
+            if kf_u8.shape[:2] != (eh, ew):
+                kf_u8 = np.asarray(Image.fromarray(kf_u8, "RGB").resize((ew, eh), Image.Resampling.BILINEAR), dtype=np.uint8)
+            kf_f = kf_u8.astype(np.float32) / 255.0
         frames_u8.append(kf_u8)
-        kf_f = kf_u8.astype(np.float32) / 255.0
         prev_dec = prev_enh = kf_f.transpose(2, 0, 1)[None, :, :, :]
         chunks = gop.get("chunks") or []
         if not chunks: continue

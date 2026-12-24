@@ -206,9 +206,9 @@ def decode_photo_image(
 
 
 def encode_video_keyframes_batch(
-    frames_rgb: list[np.ndarray], quality: int = 32, r_pool: Any | None = None
+    frames_rgb: list[np.ndarray], quality: int = 32, r_pool: Any | None = None, *, quantize_u8: bool = False,
 ) -> tuple[list[bytes], torch.Tensor]:
-    """Encode a batch of equal-sized video keyframes via OmniImage-V5.5."""
+    """Encode a batch of equal-sized video keyframes via OmniImage-V5.5 (unquantized FP32 rec for OVY5 zero-drift)."""
     _ = r_pool
     q = max(1, min(100, int(quality)))
     v5, v5_sha8 = _load_v5_image_codec()
@@ -222,7 +222,10 @@ def encode_video_keyframes_batch(
     for fr in frames_rgb:
         eh, ew = int(fr.shape[0]), int(fr.shape[1])
         bs, _ = v5.compress_rgb_u8(fr, qp=pqp, use_roi=False)
-        recs.append(torch.from_numpy(v5.decompress_rgb_u8(bs).astype(np.float32) / 255.0).permute(2, 0, 1))
+        if quantize_u8:
+            recs.append(torch.from_numpy(v5.decompress_rgb_u8(bs).astype(np.float32) / 255.0).permute(2, 0, 1))
+        else:
+            recs.append(v5.decompress_rgb_float01(bs).cpu())
         c = OmniContainer(header=OmniHeader(
             route=OmniRoute.IMAGE_PHOTO, quality=q, width=ew, height=eh, model_id=kf_model_id,
             extra={"engine": "omni-image-v5", "pure_neural_v5": True, "model_sha8": v5_sha8, "tiled": False, "v5_e2e": True},
@@ -232,10 +235,22 @@ def encode_video_keyframes_batch(
     return out_bytes, torch.stack(recs, dim=0)
 
 
-def decode_video_keyframes_batch(kf_omni_bytes: list[bytes], r_pool: Any | None = None) -> torch.Tensor:
-    """Decode a batch of equal-sized video keyframes."""
+def decode_video_keyframes_batch(
+    kf_omni_bytes: list[bytes], r_pool: Any | None = None, *, quantize_u8: bool = False,
+) -> torch.Tensor:
+    """Decode a batch of equal-sized video keyframes (unquantized FP32 for OVY5 zero-drift; uint8 for legacy v4)."""
     _ = r_pool
     ts = []
+    if not quantize_u8:
+        v5_dec, _ = _load_v5_image_codec()
+        if v5_dec is None:
+            raise RuntimeError("Missing models/omni_image_v5_pulse bundle required to decode OI5P keyframe.")
+        for b in kf_omni_bytes:
+            bs = OmniContainer.from_bytes(b).get_chunk(ChunkType.BASE_SCAFFOLD)
+            if bs is None or bs[:4] != MAGIC_IMG5:
+                raise ValueError("Unsupported legacy keyframe stream; expected OI5P.")
+            ts.append(v5_dec.decompress_rgb_float01(bs).cpu().unsqueeze(0))
+        return torch.cat(ts, dim=0)
     for b in kf_omni_bytes:
         im, _ = decode_photo_image(OmniContainer.from_bytes(b))
         ts.append(torch.from_numpy(np.asarray(im, dtype=np.float32) / 255.0).permute(2, 0, 1).unsqueeze(0))
