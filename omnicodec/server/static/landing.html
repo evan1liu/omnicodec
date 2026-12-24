@@ -73,6 +73,14 @@ footer{padding:32px 0 44px;color:var(--mut);font-size:13px;display:flex;flex-wra
     </div>
   </section>
   <section class="blk">
+    <div class="hdr"><h2>Launch Demo Everyday-File Ratios (Showcase Assets)</h2><a href="https://github.com/evan1liu/omnicodec/blob/main/benchmarks/results_standard_2026/launch_demo_everyday_ratios.json" target="_blank" rel="noopener" style="font-size:13px;color:var(--cyan)">Per-file JSON receipts &rarr;</a></div>
+    <div>
+      <div class="row"><div class="rt">Images<small>10 demo JPEGs</small></div><div class="rd">Real-world byte reduction across the 10 launch showcase JPEG photos (18.77 MB &rarr; 1.72 MB, 35.31 dB mean PSNR; 10.95&times; across all 12 demo images).</div><div class="rm"><b>10.9&times; smaller</b> than JPEG<br>8.5&times; median (2.6&times;&ndash;22.5&times;)</div></div>
+      <div class="row"><div class="rt">Audio<small>8 stereo tracks</small></div><div class="rd">Full 48 kHz stereo launch showcase tracks at 9.08 kbps mean bitrate (9.86 kbps duration-weighted = 13.0&times;) vs. everyday 128k MP3/AAC &amp; 96k Opus.</div><div class="rm"><b>14.1&times; smaller</b> than 128k MP3/AAC<br>10.6&times; vs 96k Opus, 175&times; vs WAV</div></div>
+      <div class="row"><div class="rt">Videos<small>11 1080p MP4s</small></div><div class="rd">Real-world byte reduction across the 11 launch showcase 1080p H.264 MP4 clips (196.88 MB &rarr; 15.94 MB, 36.59 dB mean PSNR, shipped OVY5 trailers included).</div><div class="rm"><b>12.4&times; smaller</b> than H.264 MP4<br>8.6&times; median (3.4&times;&ndash;45.2&times;)</div></div>
+    </div>
+  </section>
+  <section class="blk">
     <div class="hdr"><h2>Verified Standard Benchmarks (Full-Res / Single-Machine / Full-Rigor BT.709)</h2><a href="/paper" target="_blank" rel="noopener" style="font-size:13px;color:var(--cyan)">Read paper &amp; full tables &rarr;</a></div>
     <div>
       <div class="row"><div class="rt">Images<small>OmniImage-V5.5</small></div><div class="rd">18.55M trainable unfrozen Microsoft PULSE-L (1024px+ &amp; 16-iter 64-bank MetaPrior, C++ / pure-JS rANS, refiner=None) with 25.72 MB FP16 WebGPU/desktop offline encoding. Preserves Display P3 / Adobe RGB ICC, RGBA alpha, EXIF 1&ndash;8, and Apple HDR Gain Maps.</div><div class="rm">Unseen <b>Tecnick20</b>: <b>6/7</b> vs PULSE-L (<b>-7.34%</b> PSNR, <b>-7.91%</b> TOPIQ)<br><b>5/7</b> MS-ILLM &middot; <b>7/7</b> JXL &middot; <b>6/7</b> AVIF &middot; <b>14/14</b> Kodak/CLIC<br>VVC Intra <b>-50.78%</b> LPIPS / <b>-59.18%</b> DISTS (trails PSNR/SSIM/CVVDP)</div></div>

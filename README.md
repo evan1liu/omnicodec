@@ -4,6 +4,16 @@
 
 **Release v1.0.0:** [Technical Report (`OMNICODEC_PAPER.md`)](paper/OMNICODEC_PAPER.md) ([PDF](paper/OMNICODEC_PAPER.pdf) · [Web `/paper`](https://omnicodec.org/paper)) · [Companion Paper: `PhaseGuard` Zero-Drift `rANS` (`PHASE_GUARD_RANS_PAPER.md`)](paper/PHASE_GUARD_RANS_PAPER.md) ([PDF](paper/PHASE_GUARD_RANS_PAPER.pdf)) · **Desktop `OmniPlayer` v1.0.0:** [`OmniPlayer-macOS-arm64.dmg`](https://github.com/evan1liu/omnicodec/releases/download/v1.0.0/OmniPlayer-macOS-arm64.dmg) · [`OmniPlayer-Windows-x64-setup.exe`](https://github.com/evan1liu/omnicodec/releases/download/v1.0.0/OmniPlayer-Windows-x64-setup.exe) · [`OmniPlayer-Windows-x64.msi`](https://github.com/evan1liu/omnicodec/releases/download/v1.0.0/OmniPlayer-Windows-x64.msi)
 
+### Launch Demo Everyday-File Ratios ([`launch_demo_everyday_ratios.json`](benchmarks/results_standard_2026/launch_demo_everyday_ratios.json))
+
+Real-world byte reductions measured across every source asset in the v1.0.0 launch showcase video (distinct from the equal-quality modern-codec BD-Rate lab curves vs. `AVIF`, `Opus`, `HE-AAC v2`, and `H.266/VVC` immediately below):
+
+| Modality | Everyday Source Baseline | Aggregate Ratio | Per-File Median (Range) | Exact Totals & Fidelity |
+| :--- | :--- | :---: | :---: | :--- |
+| **Images** (`OmniImage-V5.5`) | `10` everyday `.jpg` photos (`12` incl. `2` `.png`) | **`10.9×`** (`10.91×`; `10.95×` all `12`) | `8.5×` (`2.6×–22.5×`) | `18.77 MB → 1.72 MB` (`35.31 dB` mean PSNR) |
+| **Audio** (`OmniAudio-V7`) | `128 kbps` MP3/AAC (`96k` Opus / `WAV`) across `8` stereo tracks | **`14.1×`** vs. `128k` (`10.6×` vs. `96k`, `175×` vs. `WAV`) | `13.4×` (`9.6×–21.3×`) | `9.08 kbps` mean (`9.86 kbps` dur-weighted = `13.0×`), full 48 kHz stereo |
+| **Videos** (`OmniVideo-V5.4 OVY5`) | `11` everyday `1080p` H.264 `.mp4` clips | **`12.4×`** (`12.35×`) | `8.6×` (`3.4×–45.2×`) | `196.88 MB → 15.94 MB` (`36.59 dB` mean PSNR, `OVY5` trailers included) |
+
 > **Naming Disambiguation:** **OmniCodec (`.omni`)** is an independent open-source multi-modal `.omni` binary container and three-modality neural codec suite spanning Images (`OmniImage-V5.5`), 48 kHz Stereo Audio (`OmniAudio-V7`), and Video (`OmniVideo-V5.4`). It is unrelated to **[`ASLP-lab/OmniCodec`](https://github.com/ASLP-lab/OmniCodec)** (*"OmniCodec: Low Frame Rate Universal Audio Codec with Semantic–Acoustic Disentanglement"*, `arXiv:2603.20638`, March 2026, Northwestern Polytechnical University), which is an audio-only speech/music/SFX codec.
 
 Traditional codecs (`JPEG`, `PNG`, `MP3`, `Opus`, `H.264`) rely on fixed hand-crafted transforms, while brittle category routers and hand-coded edge-case patches break on real-world hybrid media. Following the **Bitter Lesson**, **OmniCodec (`.omni`)** uses **zero category splitters, zero face/OCR detectors, and zero hand-coded edge-case hacks** — one generalized neural codec per modality built atop permissively MIT-licensed upstream foundations, improved via offline training-time perceptual teacher distillation and zero-retraining cross-hardware exact-integer entropy coding (`PhaseGuard`):

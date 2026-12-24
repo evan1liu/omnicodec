@@ -490,6 +490,18 @@ The public `/eval` testbed (`evan1liu/omnicodec-eval-public`) hosts **`478` dedu
 | **Audio (`708`):** stereo music/speech/ambience + tonal, `0 dBFS` clipped, quiet acoustic, silence, sharp transients | `708 / 708` (`100.0%`) | `7.01 kbps` · `SI-SDR 10.16 dB` · `log-spec L1 0.0767` · `0.9851` stereo corr · `Audiobox PQ 6.106` (`ΔPQ -0.238`) | Zero crashes, clicks, or hiss on worst-outlier listening. Deleted earlier uncalibrated `odaq_mushra_proxy` heuristic from `benchmarks/human_judges_2026.py`. |
 | **Video (`250`):** `150` real HD + `100` synthetic (low-light, `9:16`, code, static, `16` 1-px random static noise) | `249 / 250` (`99.6%`) *(1 bug fixed)* | All `249`: `31.97 dB` · `0.9222` `SSIM` · `8.499/10` 30 fps `JOD`. `149` real HD: `33.54 dB` · `0.9379` `SSIM` · `9.406/10` 30 fps `JOD` · `7.49×` ratio. | All 12 worst paused frames were Shannon-incompressible 1-px noise (`~8.0 dB`). Fixed ISO `reserved` MP4 `colr` tag rejection via `sanitize_ffmpeg_color_tags()` with regression test. |
 
+#### Launch Demo Everyday-File Breakdown (`benchmarks/results_standard_2026/launch_demo_everyday_ratios.json`)
+
+To make the everyday file-size ratios shown in the public v1.0.0 launch video independently inspectable alongside our equal-quality modern-codec BD-Rate lab tables (§5.1–§5.3), Table 5.4C reports the exact aggregate and per-clip byte counts measured across all 31 showcase assets (10 everyday JPEGs + 2 PNGs, 8 stereo audio tracks, and 11 1080p H.264 MP4s):
+
+| Modality & Showcase Asset Pool | Everyday Source Baseline | Aggregate Ratio | Per-File Median (Range) | Exact Byte Totals & Mean Fidelity |
+| :--- | :--- | :---: | :---: | :--- |
+| **Images (`OmniImage-V5.5`):** `10` everyday `.jpg` photos (`12` incl. `2` `.png`) | Original `.jpg` source files | **`10.9×`** (`10.91×`; `10.95×` all `12`) | `8.46×` (`2.62×–22.50×`) | `18,770,646 B → 1,720,861 B` (`35.31 dB` PSNR, `0.8896` SSIM) |
+| **Audio (`OmniAudio-V7`):** `8` stereo tracks (`speech`, `nature`, `music`) | Everyday `128 kbps` MP3/AAC (`96k` Opus / `WAV`) | **`14.1×`** vs. `128k` (`10.6×` vs. `96k`, `175×` vs. `WAV`) | `13.4×` (`9.6×–21.3×`) | `9.08 kbps` mean (`9.86 kbps` dur-weighted = `13.0×`), full 48 kHz stereo |
+| **Videos (`OmniVideo-V5.4 OVY5`):** `11` `1080p` H.264 `.mp4` clips | Original H.264 `.mp4` files | **`12.4×`** (`12.35×`) | `8.56×` (`3.38×–45.17×`) | `196,878,606 B → 15,943,185 B` (`36.59 dB` PSNR, `OVY5` trailers included) |
+
+*(Note: Everyday source-file ratios compare `.omni` against real-world high-bitrate `JPEG`, `128k` MP3/AAC, and `H.264` `.mp4` inputs at matched visual/audio quality; strict matched-rate equal-quality BD-Rate comparisons against modern `AVIF`, `JPEG XL`, `Opus`, `HE-AAC v2`, `xHE-AAC`, `x265`, `SVT-AV1`, and `H.266/VVC` remain in Tables 5.1–5.3.)*
+
 ---
 
 ## 6. Chronological Engineering Audit: Negative Results & Failure Modes
