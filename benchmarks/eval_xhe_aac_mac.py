@@ -53,15 +53,23 @@ def load_eval_stocks_30() -> list[dict[str, Any]]:
     return clips
 
 
-def _enc_dec_mac(w: np.ndarray, kind: str, par: Any, exhale_bin: str) -> tuple[np.ndarray, int]:
+def probe_elementary_audio_bytes(media_path: Path) -> int:
+    """Measure true elementary compressed audio payload bytes (excluding container mux/moov/free boxes)."""
+    r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries", "packet=size", "-of", "csv=p=0", str(media_path)], check=True, capture_output=True, text=True)
+    return int(sum(int(x.strip()) for x in r.stdout.splitlines() if x.strip().isdigit()))
+
+
+def _enc_dec_mac(w: np.ndarray, kind: str, par: Any, exhale_bin: str, *, return_elem_bytes: bool = False) -> Any:
     with tempfile.TemporaryDirectory() as td:
         iw, om, dw = Path(td) / "in.wav", Path(td) / "out.m4a", Path(td) / "dec.wav"
         sf.write(iw, w.T, 48000, subtype="PCM_16")
         cmd = [exhale_bin, str(par), str(iw), str(om)] if kind == "exhale" else ["afconvert", "-f", "m4af", "-d", "aacp@48000", "-s", "0", "-b", str(int(par) * 1000), str(iw), str(om)]
         subprocess.run(cmd, check=True, capture_output=True)
+        elem_b = probe_elementary_audio_bytes(om) if return_elem_bytes else 0
         subprocess.run(["afconvert", "-f", "WAVE", "-d", "LEI16@48000", str(om), str(dw)], check=True, capture_output=True)
         dec_raw, sr = sf.read(dw, dtype="float32")
-        return to_stereo_48k(dec_raw, int(sr), max_sec=w.shape[1] / 48000.0 + 1.0), int(om.stat().st_size)
+        dec = to_stereo_48k(dec_raw, int(sr), max_sec=w.shape[1] / 48000.0 + 1.0)
+        return (dec, int(om.stat().st_size), elem_b) if return_elem_bytes else (dec, int(om.stat().st_size))
 
 
 class LocalAudiobox:
@@ -157,8 +165,11 @@ def _eval_v7_single_process(
         if dev.type == "mps": torch.mps.empty_cache()
 
 
-def _summarize(tag: str, clips: list[dict[str, Any]], dec_wavs: list[np.ndarray], nbytes: list[int], ref_mel: np.ndarray, ref_ab: list[dict[str, float]], ref_clap: np.ndarray, ab: LocalAudiobox, clap: LocalCLAP, elapsed_s: float) -> dict[str, Any]:
+def _summarize(tag: str, clips: list[dict[str, Any]], dec_wavs: list[np.ndarray], nbytes: list[int], ref_mel: np.ndarray, ref_ab: list[dict[str, float]], ref_clap: np.ndarray, ab: LocalAudiobox, clap: LocalCLAP, elapsed_s: float, *, elem_nbytes: list[int] | None = None) -> dict[str, Any]:
     rows = [{**compute_audio_pair_metrics(c["wav"], d, nb), "category": c["category"]} for c, d, nb in zip(clips, dec_wavs, nbytes)]
+    if elem_nbytes is not None:
+        for r, c, eb in zip(rows, clips, elem_nbytes):
+            r["elementary_kbps"] = eb * 8.0 / max(c["wav"].shape[1] / 48000.0, 1e-6) / 1000.0
     dec_ab, dec_clap = ab.score_batch(dec_wavs), clap.embed(dec_wavs)
     st, lags = [x for x in rows if x["has_stereo"] and x["ms_side_corr"] is not None], [x["lag"] for x in rows]
     s = {
@@ -171,19 +182,24 @@ def _summarize(tag: str, clips: list[dict[str, Any]], dec_wavs: list[np.ndarray]
         "audiobox_delta_pq": round(float(np.mean([d["PQ"] - r["PQ"] for d, r in zip(dec_ab, ref_ab)])), 4),
         "clap_fad": round(compute_frechet_distance(ref_clap, dec_clap), 4),
         "lag_mean_samples": round(float(np.mean(lags)), 2), "lag_max_abs_samples": int(max(abs(x) for x in lags)),
-        "by_category": {cat: {"kbps": round(float(np.mean([x["kbps"] for x in rows if x["category"] == cat])), 3), "si_sdr_lr_db": round(float(np.mean([x["si_sdr_lr_db"] for x in rows if x["category"] == cat])), 3), "mr_stft_log_l1": round(float(np.mean([x["mr_stft_log_l1"] for x in rows if x["category"] == cat])), 4)} for cat in ("music", "speech", "ambient")},
+        "by_category": {cat: {"kbps": round(float(np.mean([x["kbps"] for x in rows if x["category"] == cat])), 3), **({"elementary_kbps": round(float(np.mean([x["elementary_kbps"] for x in rows if x["category"] == cat])), 3)} if elem_nbytes is not None else {}), "si_sdr_lr_db": round(float(np.mean([x["si_sdr_lr_db"] for x in rows if x["category"] == cat])), 3), "mr_stft_log_l1": round(float(np.mean([x["mr_stft_log_l1"] for x in rows if x["category"] == cat])), 4)} for cat in ("music", "speech", "ambient") if any(x["category"] == cat for x in rows)},
         "elapsed_s": elapsed_s,
     }
-    print(f"  [{tag:16s}] {s['measured_kbps']:5.2f}kbps | PQ={s['audiobox_pq']:.4f} (d={s['audiobox_delta_pq']:+.4f}) | FAD={s['clap_fad']:.4f} | SDR={s['si_sdr_lr_db']:5.2f} | Side={s['ms_side_corr']} | STFT={s['mr_stft_log_l1']:.4f}", flush=True)
+    if elem_nbytes is not None:
+        s["elementary_kbps"] = round(float(np.mean([x["elementary_kbps"] for x in rows])), 3)
+        s["container_overhead_bytes_mean"] = round(float(np.mean([nb - eb for nb, eb in zip(nbytes, elem_nbytes)])), 1)
+        s["container_overhead_kbps"] = round(float(s["measured_kbps"] - s["elementary_kbps"]), 3)
+    print(f"  [{tag:16s}] {s['measured_kbps']:5.2f}kbps" + (f" (elem={s['elementary_kbps']:5.2f})" if "elementary_kbps" in s else "") + f" | PQ={s['audiobox_pq']:.4f} (d={s['audiobox_delta_pq']:+.4f}) | FAD={s['clap_fad']:.4f} | SDR={s['si_sdr_lr_db']:5.2f} | Side={s['ms_side_corr']} | STFT={s['mr_stft_log_l1']:.4f}", flush=True)
     return s
 
 
-def _checked_bd_pair(ref_pts: list[dict[str, Any]], test_pts: list[dict[str, Any]], min_ov: float) -> tuple[dict[str, float | None], dict[str, Any]]:
+def _checked_bd_pair(ref_pts: list[dict[str, Any]], test_pts: list[dict[str, Any]], min_ov: float, *, use_elementary: bool = False) -> tuple[dict[str, float | None], dict[str, Any]]:
     bdr_out: dict[str, float | None] = {}; diag_out: dict[str, Any] = {}
+    rk = lambda p: float(p.get("elementary_kbps", p["measured_kbps"])) if use_elementary else float(p["measured_kbps"])
     for mk, lib in METRICS_VBR:
         if not (all(p.get(mk) is not None for p in ref_pts) and all(p.get(mk) is not None for p in test_pts)):
             bdr_out[mk] = None; diag_out[mk] = {"bd_rate": None, "status": "missing"}; continue
-        r_r, q_r, r_t, q_t = [p["measured_kbps"] for p in ref_pts], [p[mk] for p in ref_pts], [p["measured_kbps"] for p in test_pts], [p[mk] for p in test_pts]
+        r_r, q_r, r_t, q_t = [rk(p) for p in ref_pts], [p[mk] for p in ref_pts], [rk(p) for p in test_pts], [p[mk] for p in test_pts]
         bdr, ov_span, ov_frac = bd_rate_pchip_checked(r_r, q_r, r_t, q_t, lower_is_better=lib, min_overlap_frac=min_ov)
         raw_bdr, _, _ = bd_rate_pchip_checked(r_r, q_r, r_t, q_t, lower_is_better=lib, min_overlap_frac=0.0)
         bdr_out[mk] = bdr
@@ -230,8 +246,8 @@ def main() -> None:
         if tag in codecs_map: continue
         if can_reuse and tag in prev_codecs: codecs_map[tag] = prev_codecs[tag]
         else:
-            t0 = time.perf_counter(); decs, nbs = zip(*[_enc_dec_mac(c["wav"], kind, par, args.exhale_bin) for c in clips])
-            codecs_map[tag] = _summarize(tag, clips, list(decs), list(nbs), ref_mel, ref_ab, ref_clap, ab, clap, round(time.perf_counter() - t0, 1))
+            t0 = time.perf_counter(); decs, nbs, enbs = zip(*[_enc_dec_mac(c["wav"], kind, par, args.exhale_bin, return_elem_bytes=True) for c in clips])
+            codecs_map[tag] = _summarize(tag, clips, list(decs), list(nbs), ref_mel, ref_ab, ref_clap, ab, clap, round(time.perf_counter() - t0, 1), elem_nbytes=list(enbs))
         _save_cache()
 
     heur_specs = [(f"heur_q{q}", "heur", q) for q in (8, 12, 16, 32, 55)]
@@ -243,8 +259,10 @@ def main() -> None:
 
     curves = {"xhe_aac_esbr": [codecs_map[k] for k in ("xhe_aac_esbr_a", "xhe_aac_esbr_b", "xhe_aac_esbr_c", "xhe_aac_esbr_d")], "xhe_aac_fd": [codecs_map[k] for k in ("xhe_aac_fd_0", "xhe_aac_fd_1") if k in codecs_map], "heaacv2": [codecs_map[k] for k in ("heaacv2_20k", "heaacv2_24k", "heaacv2_32k")], "opus": [codecs_map[f"opus_{b}k"] for b in (10, 12, 16, 24)], "omni_v7_heuristic": [codecs_map[t] for t, _, _ in heur_specs], "omni_v7_learned_vbr": [codecs_map[t] for t, _, _ in vbr_specs], "omni_v7_cbr": [codecs_map[t] for t, _, _ in cbr_specs]}
     pairs = [("omni_v7_learned_vbr_vs_xhe_aac_esbr", "xhe_aac_esbr", "omni_v7_learned_vbr"), ("omni_v7_heuristic_vs_xhe_aac_esbr", "xhe_aac_esbr", "omni_v7_heuristic"), ("omni_v7_cbr_vs_xhe_aac_esbr", "xhe_aac_esbr", "omni_v7_cbr"), ("omni_v7_learned_vbr_vs_heaacv2", "heaacv2", "omni_v7_learned_vbr"), ("omni_v7_heuristic_vs_heaacv2", "heaacv2", "omni_v7_heuristic"), ("omni_v7_cbr_vs_heaacv2", "heaacv2", "omni_v7_cbr"), ("omni_v7_learned_vbr_vs_opus", "opus", "omni_v7_learned_vbr"), ("omni_v7_heuristic_vs_opus", "opus", "omni_v7_heuristic"), ("omni_v7_cbr_vs_opus", "opus", "omni_v7_cbr"), ("omni_v7_learned_vbr_vs_cbr", "omni_v7_cbr", "omni_v7_learned_vbr"), ("omni_v7_learned_vbr_vs_heuristic", "omni_v7_heuristic", "omni_v7_learned_vbr"), ("omni_v7_heuristic_vs_cbr", "omni_v7_cbr", "omni_v7_heuristic"), ("xhe_aac_esbr_vs_opus", "opus", "xhe_aac_esbr"), ("heaacv2_vs_opus", "opus", "heaacv2")]
-    bd_pct, bd_diag = {}, {}
-    for pname, rk, tk in pairs: bd_pct[pname], bd_diag[pname] = _checked_bd_pair(curves[rk], curves[tk], args.min_overlap_frac)
+    bd_pct, bd_diag, bd_elem_pct, bd_elem_diag = {}, {}, {}, {}
+    for pname, rk, tk in pairs:
+        bd_pct[pname], bd_diag[pname] = _checked_bd_pair(curves[rk], curves[tk], args.min_overlap_frac, use_elementary=False)
+        bd_elem_pct[pname], bd_elem_diag[pname] = _checked_bd_pair(curves[rk], curves[tk], args.min_overlap_frac, use_elementary=True)
 
     plat = f"macOS-{_cmd_out(['sw_vers', '-productVersion'])}-{platform.machine()}" if platform.system() == "Darwin" else f"{platform.system()}-{platform.machine()}"
     payload = {
@@ -255,7 +273,7 @@ def main() -> None:
         "eval30_vbr_matching_audio_v7_vbr_flowdec": {
             "n_clips": 30, "ref_audiobox_pq": ref_pq, "single_machine_platform": plat,
             "dataset_composition": "12 music_genres_eval + 10 librispeech_test_clean + 8 esc50_fold5_sfx (evan1liu/omnicodec-datasets)",
-            "codecs": codecs_map, "curves": curves, "bd_rate_pct": bd_pct, "bd_rate_diagnostics": bd_diag,
+            "codecs": codecs_map, "curves": curves, "bd_rate_pct": bd_pct, "bd_rate_diagnostics": bd_diag, "bd_rate_elementary_pct": bd_elem_pct, "bd_rate_elementary_diagnostics": bd_elem_diag,
             "notes": {
                 "single_machine_guarantee": f"All codecs (exhale xHE-AAC, Apple CoreAudio HE-AAC v2, libopus, OmniAudio-V7 Heuristic/Learned-VBR-v2/CBR) evaluated on ONE platform ({plat}) with identical LocalAudiobox & LocalCLAP evaluators (ZERO CUDA-vs-MPS drift).",
                 "min_overlap_frac_guard": args.min_overlap_frac,

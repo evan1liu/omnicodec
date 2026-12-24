@@ -20,6 +20,8 @@ function isAllowedEvalOrigin(request) {
 }
 const hasUnsafePath = (rel) => { try { const d = decodeURIComponent(rel); return d.includes("..") || d.includes("\\") || d.includes("\0"); } catch { return true; } };
 const SHORT_REDIRECTS = {
+  "/studio": "https://huggingface.co/spaces/evan1liu/omnicodec-studio",
+  "/studio/": "https://huggingface.co/spaces/evan1liu/omnicodec-studio",
   "/paper": "https://github.com/evan1liu/omnicodec/blob/main/paper/OMNICODEC_PAPER.md",
   "/spec": "https://github.com/evan1liu/omnicodec/blob/main/docs/OMNI_FORMAT_SPEC.md",
   "/github": "https://github.com/evan1liu/omnicodec",
@@ -226,9 +228,12 @@ export default {
       });
     }
 
-    // 4. API routes -> edge-served presets/status; fallback proxy to configured GPU backend
+    // 4. API routes -> edge-served presets/status/health; GPU inference runs directly on official Hugging Face Space
     if (url.pathname.startsWith("/api/")) {
       if (url.pathname === "/api/models_status") return Response.json({ dev_panel: false });
+      if (url.pathname === "/api/health") {
+        return Response.json({ status: "ok", version: "1.0.0", device: "Cloudflare Edge", studio_url: "https://huggingface.co/spaces/evan1liu/omnicodec-studio" });
+      }
       if (url.pathname === "/api/presets") {
         if (request.method !== "GET" && request.method !== "HEAD") {
           return Response.json({ detail: "Method Not Allowed" }, { status: 405 });
@@ -236,18 +241,10 @@ export default {
         const p = { image: { max_compression: 24, balanced: 42, highest_quality: 75 }, audio: { max_compression: 16, balanced: 32, highest_quality: 55 }, video: { max_compression: 16, balanced: 32, highest_quality: 65 } };
         return Response.json({ presets: p, defaults: p }, { headers: { "Cache-Control": "public, max-age=300" } });
       }
-      const backend = (env.OMNI_BACKEND_URL || "").replace(/\/+$/, "");
-      if (!backend) return url.pathname === "/api/health" ? Response.json({ status: "edge_frontend_only", version: "1.0.0", device: "Cloudflare Edge" }) : Response.json({ detail: "GPU backend not configured." }, { status: 503 });
-      const proxyReq = new Request(`${backend}${url.pathname}${url.search}`, {
-        method: request.method,
-        headers: request.headers,
-        body: request.method === "GET" || request.method === "HEAD" ? undefined : request.body,
-        redirect: "follow",
-      });
-      const resp = await fetch(proxyReq);
-      const outHeaders = new Headers(resp.headers);
-      outHeaders.set("Access-Control-Allow-Origin", "*");
-      return new Response(resp.body, { status: resp.status, statusText: resp.statusText, headers: outHeaders });
+      return Response.json(
+        { detail: "Live GPU Studio runs directly on Hugging Face Spaces ZeroGPU.", studio_url: "https://huggingface.co/spaces/evan1liu/omnicodec-studio" },
+        { status: 410, headers: { "Access-Control-Allow-Origin": "*" } }
+      );
     }
 
     // 5. Never expose private dev/workspace routes publicly
