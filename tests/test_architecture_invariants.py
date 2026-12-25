@@ -178,3 +178,33 @@ def test_container_bounds_zstd_bombs_cli_presets_and_spec_compliance(tmp_path: P
     assert 'tag == "esc50" and int(ex.get("fold", 0)) == 5' in (REPO / "training/audio_v7_data.py").read_text()
     ql = (REPO / "adapters/macos_quicklook/OmniQuickLookExtension.swift").read_text()
     assert 'exportedAs: "org.omnicodec.omni"' in ql and "dev.omnicodec.omni" not in ql and all(k in ql for k in ("media_type", "route_name", "file_bytes", "crc32", "chunk_meta"))
+
+
+def test_social_embed_cards_and_favicons_on_all_public_pages() -> None:
+    """Every public omnicodec.org HTML route must ship X/Twitter + Open Graph cards and valid assets."""
+    static = REPO / "omnicodec" / "server" / "static"
+    og_png = static / "og-card.png"
+    assert og_png.exists() and og_png.stat().st_size < 5 * 1024 * 1024
+    with Image.open(og_png) as im:
+        assert im.size == (1200, 630)
+    assert (static / "favicon.ico").exists() and (static / "favicon.png").exists()
+    assert "Allow: /" in (static / "robots.txt").read_text(encoding="utf-8")
+
+    required_tags = (
+        'name="twitter:card" content="summary_large_image"',
+        'property="og:image" content="https://omnicodec.org/og-card.png"',
+        'name="twitter:image" content="https://omnicodec.org/og-card.png"',
+        'property="og:title"',
+        'property="og:description"',
+        'name="twitter:title"',
+        'name="twitter:description"',
+        'rel="icon"',
+    )
+    for rel in ("landing.html", "blind_eval.html", "mushra.html", "player.html", "index.html"):
+        html = (static / rel).read_text(encoding="utf-8")
+        for tag in required_tags:
+            assert tag in html, f"Missing {tag} in {rel}"
+
+    worker_js = (REPO / "deploy" / "cloudflare" / "worker.js").read_text(encoding="utf-8")
+    for tag in required_tags:
+        assert tag in worker_js, f"Missing {tag} in /paper HTML inside deploy/cloudflare/worker.js"
