@@ -1,57 +1,76 @@
 """Hugging Face Spaces ZeroGPU ($0 Free GPU) Host for .omni Studio.
 
-Serves the exact pixel-for-pixel .omni Studio interface (`index.html`) at `/`,
-while routing GPU inference through mounted Gradio `/gradio` endpoints with
-visitor `x-ip-token` forwarding so:
-  1. Authenticated Hugging Face visitors receive their real ZeroGPU quota
-     (not the shared anonymous fallback limit).
-  2. Each upload runs BOTH compress + preview decode inside ONE single
-     short-duration `@spaces.GPU` call and immediately detaches the GPU,
-     leaving `/api/inspect` 100% on free CPU (zero extra GPU seconds!).
+Instant ZeroGPU Release + Tight Reservations + Isolated Real-Neural CPU Fallback:
+  1. Direct `@spaces.GPU` invocation under `ZeroGPUMiddleware` (eliminating the localhost
+     Gradio HTTP/SSE proxy that masked real ZeroGPU errors into `raw='null'`).
+  2. Strict CPU / GPU separation: container probing, ffmpeg audio extraction, raw frame
+     decoding, H.264/HEVC encoding, AAC muxing, HDR NAL injection, MP4 HDR boxes, and `.omni`
+     packing all run on free CPU; ZeroGPU is held ONLY during pure neural inference and
+     flushed/released immediately (`torch.cuda.synchronize(); torch.cuda.empty_cache()`).
+  3. Physics-based tight `duration` computed from actual pixels/frames/duration (e.g. ~10s
+     for a short `.omni` clip instead of unconditionally reserving 60s/90s).
+  4. Seamless isolated CPU fallback (`SPACES_ZERO_GPU=0 OMNI_FORCE_CPU=1`) for small jobs
+     when ZeroGPU rejects a reservation, running the exact same real neural models.
 """
 
 from __future__ import annotations
 
+import base64
+import contextlib
 import json
+import math
 import os
+import subprocess
+import sys
+import tempfile
 import time
-import urllib.request
 from pathlib import Path
 from typing import Any
 
-# Disable Gradio SSR before importing gradio/spaces so FastAPI owns `/` cleanly
 os.environ.setdefault("GRADIO_SSR_MODE", "false")
 os.environ.setdefault("OMNI_DISABLE_PREWARM", "1")
 os.environ.setdefault("OMNI_DISABLE_COMPILE", "1")
-# Keep Stage-2 /api/inspect LPIPS on free CPU so inspect consumes ZERO ZeroGPU quota!
 os.environ.setdefault("OMNI_CPU_METRICS", "1")
 
+spaces: Any
+_spaces_ctx: Any = None
 try:
-    import spaces  # MUST be imported before torch / transformers / omnicodec
+    import spaces as _spaces_mod  # MUST be imported before torch / transformers / omnicodec
+    from spaces.zero import context as _spaces_ctx_mod
+    from spaces.zero.errors import (
+        ZeroGPUClientError, ZeroGPUIllegalDuration, ZeroGPUPendingCreditsExceeded,
+        ZeroGPUQueueTimeout, ZeroGPUQuotaExceeded, ZeroGPUTaskAborted,
+    )
+    spaces, _spaces_ctx = _spaces_mod, _spaces_ctx_mod
+    _ZERO_RESERVATION_EXCS: tuple[type[BaseException], ...] = (
+        ZeroGPUQuotaExceeded, ZeroGPUIllegalDuration, ZeroGPUPendingCreditsExceeded,
+        ZeroGPUQueueTimeout, ZeroGPUClientError, ZeroGPUTaskAborted,
+    )
+    _HAS_SPACES = True
 except ImportError:
     class _DummySpaces:
         @staticmethod
         def GPU(duration: Any = 30):
-            def _dec(fn):
-                return fn
-            return _dec
-    spaces = _DummySpaces()  # type: ignore[assignment]
+            return lambda fn: fn
+    spaces, _ZERO_RESERVATION_EXCS, _HAS_SPACES = _DummySpaces(), (), False
 
 import gradio as gr
 import uvicorn
+from PIL import Image
 
 HF_WEIGHTS_REPO = os.environ.get("OMNI_HF_WEIGHTS_REPO", "evan1liu/omnicodec-weights")
+_RESERVATION_EXC_NAMES = frozenset({
+    "ZeroGPUQuotaExceeded", "ZeroGPUIllegalDuration", "ZeroGPUPendingCreditsExceeded",
+    "ZeroGPUQueueTimeout", "ZeroGPUClientError", "ZeroGPUTaskAborted",
+})
 
 
 def _ensure_weights() -> None:
     models_dir = Path("models")
-    if (
-        (models_dir / "omni_image_v5_pulse/model.pt").exists()
-        and (models_dir / "omni_image_v5_pulse/entropy_control_int.pt").exists()
-        and (models_dir / "omni_audio_v7_prior.pt").exists()
-        and (models_dir / "omni_audio_v7_flow.pt").exists()
-        and (models_dir / "omni_video_dcvc_uf.pt").exists()
-    ):
+    if all((models_dir / p).exists() for p in (
+        "omni_image_v5_pulse/model.pt", "omni_image_v5_pulse/entropy_control_int.pt",
+        "omni_audio_v7_prior.pt", "omni_audio_v7_flow.pt", "omni_video_dcvc_uf.pt",
+    )):
         return
     try:
         from huggingface_hub import snapshot_download
@@ -60,12 +79,8 @@ def _ensure_weights() -> None:
             repo_id=HF_WEIGHTS_REPO,
             local_dir=str(models_dir),
             allow_patterns=[
-                "omni_image_v5_pulse/*",
-                "omni_audio_v7_prior.pt",
-                "omni_audio_v7_flow.pt",
-                "omni_audio_v7_vbr_router.pt",
-                "omni_video_dcvc_uf.pt",
-                "omni_video_v5_refiner.pt",
+                "omni_image_v5_pulse/*", "omni_audio_v7_prior.pt", "omni_audio_v7_flow.pt",
+                "omni_audio_v7_vbr_router.pt", "omni_video_dcvc_uf.pt", "omni_video_v5_refiner.pt",
             ],
         )
     except Exception:
@@ -74,235 +89,243 @@ def _ensure_weights() -> None:
 
 _ensure_weights()
 
-import omnicodec.server.app as studio_srv  # noqa: E402
-from omnicodec.container import OmniContainer, OmniRoute  # noqa: E402
-from omnicodec.engine import CompressResult  # noqa: E402
-from omnicodec.router import AUDIO_EXTS, VIDEO_EXTS  # noqa: E402
+import omnicodec.server.app as studio_srv
+from omnicodec.codecs.audio import AUDIO_V4_SAMPLE_RATE, load_audio_file, save_audio_file
+from omnicodec.codecs.edge_guards import sniff_media_type
+from omnicodec.codecs.video_staging import (
+    inspect_video_decode_plan, mux_staged_video_to_file, pack_video_omni_from_staging, prepare_video_encode_staging,
+)
+from omnicodec.container import OmniContainer, OmniRoute
+from omnicodec.engine import CompressResult, decompress_file
+from omnicodec.server.neural_ops import run_neural_op
 
 
-def _compress_duration(spec_json: str) -> int:
+def _estimate_gpu_duration(spec_json: str) -> int:
+    """Compute tight minimal GPU reservation seconds from pre-probed media metadata."""
     try:
         spec = json.loads(spec_json)
-        ext = Path(spec["in_path"]).suffix.lower()
-        if ext in VIDEO_EXTS:
-            return 60
-        if ext in AUDIO_EXTS:
-            return 20
+        op = str(spec.get("op", ""))
+        if op in {"image_decode", "image_encode"}:
+            mp = max(0.1, float(spec.get("pixels", 2_000_000)) / 1_000_000.0)
+            return max(8, min(20, int(math.ceil(6.0 + 0.5 * mp)))) if op == "image_decode" else max(10, min(25, int(math.ceil(7.0 + 0.8 * mp))))
+        if op in {"audio_decode", "audio_encode"}:
+            dur_s = max(0.0, float(spec.get("duration_s", 10.0)))
+            return max(8, min(45, int(math.ceil(6.0 + 0.08 * dur_s)))) if op == "audio_decode" else max(10, min(55, int(math.ceil(7.0 + 0.16 * dur_s))))
+        if op in {"video_decode", "video_encode"}:
+            nf, ng = max(1, int(spec.get("num_frames", 60))), max(1, int(spec.get("num_gops", 1)))
+            mp = max(0.25, float(spec.get("pixels", 1_000_000)) / 1_000_000.0)
+            dur_s, has_a = max(0.0, float(spec.get("duration_s", 0.0))), bool(spec.get("has_audio"))
+            if op == "video_decode":
+                return max(10, min(60, int(math.ceil(6.0 + nf * 0.012 * max(0.5, mp / 2.0) + ng * 0.25 + (0.06 * dur_s if has_a else 0.0)))))
+            return max(12, min(60, int(math.ceil(7.0 + nf * 0.018 * max(0.5, mp / 2.0) + ng * 0.35 + (0.12 * dur_s if has_a else 0.0)))))
     except Exception:
         pass
     return 15
 
 
-@spaces.GPU(duration=_compress_duration)
-def _zero_compress_and_decode_json(spec_json: str) -> str:
-    import traceback
+def _is_cpu_fallback_eligible(spec: dict[str, Any]) -> bool:
+    """Return True if a small job fits safely on Space CPU when ZeroGPU rejects a reservation."""
+    op = str(spec.get("op", ""))
+    if op in {"image_decode", "image_encode"}:
+        return int(spec.get("pixels", 0)) <= 12_000_000
+    if op in {"audio_decode", "audio_encode"}:
+        return float(spec.get("duration_s", 0.0)) <= 60.0
+    if op == "video_decode":
+        nf, px, ob = int(spec.get("num_frames", 0)), int(spec.get("pixels", 0)), int(spec.get("omni_bytes", 0))
+        return 0 < nf <= 240 and ob <= 10 * 1024 * 1024 and (nf * px) <= 240 * 1920 * 1080
+    if op == "video_encode":
+        nf, px = int(spec.get("num_frames", 0)), int(spec.get("pixels", 0))
+        return 0 < nf <= 120 and (nf * px) <= 120 * 1280 * 720
+    return False
 
+
+def _is_zero_reservation_error(exc: BaseException) -> bool:
+    return bool((_ZERO_RESERVATION_EXCS and isinstance(exc, _ZERO_RESERVATION_EXCS)) or type(exc).__name__ in _RESERVATION_EXC_NAMES)
+
+
+def _safe_token_diag(headers: dict[str, str]) -> str:
+    """Privacy-safe diagnostic summary of ZeroGPU headers (never logs raw tokens or IPs)."""
+    tok = {k.lower(): v for k, v in headers.items() if v}.get("x-ip-token")
+    if not tok:
+        return "x_ip_token=absent"
+    parts = ["x_ip_token=present"]
     try:
-        spec = json.loads(spec_json)
-        in_path = Path(spec["in_path"])
-        omni_path = Path(spec["omni_path"])
-        job_dir = Path(spec["job_dir"])
-
-        comp = studio_srv.compress_file(
-            input_path=in_path,
-            output_path=omni_path,
-            quality=int(spec.get("quality", 32)),
-            target_kb=spec.get("target_kb"),
-            route_override=spec.get("route_override"),
-            photo_engine=spec.get("engine", "auto"),
-            prompt=spec.get("prompt", ""),
-        )
-
-        # Pre-decode images & audio inside this SAME single GPU allocation (0 extra GPU calls on /api/inspect!).
-        # For video, skip pre-decode here so large clips never blow past ZeroGPU's 60s reservation limit.
-        dec_s: float | None = None
-        if comp.media_type == "image":
-            dec = studio_srv.decompress_file(omni_path, job_dir / "decoded.png")
-            dec_s = float(dec.decode_seconds)
-        elif comp.media_type == "audio":
-            t0 = time.perf_counter()
-            cont = OmniContainer.load(omni_path)
-            full_dur_s = float(cont.header.duration_ms or 0) / 1000.0
-            est_wav, sr = studio_srv.decode_audio_container(cont, max_seconds=3600.0 if full_dur_s > 3600.0 else None)
-            studio_srv.save_audio_file(job_dir / "decoded.wav", est_wav, sr)
-            dec_s = round(time.perf_counter() - t0, 3)
-
-        return json.dumps({
-            "media_type": comp.media_type,
-            "route": comp.route.name,
-            "router_reason": comp.router_reason,
-            "original_bytes": int(comp.original_bytes),
-            "omni_bytes": int(comp.omni_bytes),
-            "compression_ratio": float(comp.compression_ratio),
-            "encode_seconds": float(comp.encode_seconds),
-            "decode_seconds": dec_s,
-            "layer_breakdown": comp.layer_breakdown,
-            "extra": comp.extra,
-        })
-    except Exception as exc:
-        traceback.print_exc()
-        return json.dumps({"__error__": f"{type(exc).__name__}: {exc}"})
-
-
-def _decompress_duration(spec_json: str) -> int:
-    try:
-        spec = json.loads(spec_json)
-        ext = Path(spec["out_path"]).suffix.lower()
-        if ext in VIDEO_EXTS:
-            return 60
-        if ext in AUDIO_EXTS:
-            return 20
+        segs = tok.split(".")
+        if len(segs) >= 2:
+            pl = json.loads(base64.urlsafe_b64decode(segs[1] + "==").decode("utf-8", "replace"))
+            if isinstance(pl, dict):
+                if pl.get("error"): parts.append(f"tok_err={pl['error']}")
+                if isinstance(pl.get("exp"), (int, float)): parts.append(f"exp_in={round(float(pl['exp']) - time.time(), 1)}s")
+                parts.append(f"authed={bool(pl.get('sub') or pl.get('user') or pl.get('pro'))}")
     except Exception:
         pass
-    return 30
+    return " ".join(parts)
 
 
-@spaces.GPU(duration=_decompress_duration)
-def _zero_decompress_json(spec_json: str) -> str:
+@spaces.GPU(duration=_estimate_gpu_duration)
+def _zero_neural_run(spec_json: str) -> str:
     import traceback
 
     try:
-        spec = json.loads(spec_json)
-        dec = studio_srv.decompress_file(
-            Path(spec["omni_path"]),
-            Path(spec["out_path"]),
-            scale=float(spec.get("scale", 1.0)),
-        )
-        return json.dumps({"decode_seconds": float(dec.decode_seconds)})
+        return json.dumps(run_neural_op(json.loads(spec_json)))
     except Exception as exc:
         traceback.print_exc()
         return json.dumps({"__error__": f"{type(exc).__name__}: {exc}"})
 
 
-def _call_local_gradio_zero(api_name: str, spec: dict[str, Any], req_headers: dict[str, str]) -> dict[str, Any]:
-    """Forward the visitor's real HF x-ip-token header into Gradio's ZeroGPU route."""
-    fwd_headers = {"Content-Type": "application/json"}
-    for hk in ("x-ip-token", "x-forwarded-for", "authorization", "cookie"):
-        for k, v in req_headers.items():
-            if k.lower() == hk and v:
-                fwd_headers[hk] = v
-                break
+def _run_cpu_fallback_subprocess(spec: dict[str, Any]) -> dict[str, Any]:
+    """Run the exact same real neural op inside an isolated unpatched CPU subprocess."""
+    with tempfile.TemporaryDirectory(prefix="omni_cpu_fb_") as td:
+        sp, op = Path(td) / "spec.json", Path(td) / "out.json"
+        sp.write_text(json.dumps(spec), encoding="utf-8")
+        n_thr = str(min(6, max(2, (os.cpu_count() or 4) // 2)))
+        env = {**os.environ, "SPACES_ZERO_GPU": "0", "CUDA_VISIBLE_DEVICES": "", "OMNI_FORCE_CPU": "1", "OMP_NUM_THREADS": n_thr, "MKL_NUM_THREADS": n_thr, "OPENBLAS_NUM_THREADS": "2"}
+        proc = subprocess.run([sys.executable, "-m", "omnicodec.server.neural_ops", str(sp), str(op)], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=150)
+        if proc.returncode != 0 or not op.exists():
+            raise RuntimeError(f"CPU neural fallback failed (exit {proc.returncode}): {(proc.stderr or proc.stdout or '').strip()[-600:]}")
+        return json.loads(op.read_text(encoding="utf-8"))
 
-    base = "http://127.0.0.1:7860/gradio/gradio_api/call"
-    req = urllib.request.Request(
-        f"{base}/{api_name}",
-        data=json.dumps({"data": [json.dumps(spec)]}).encode("utf-8"),
-        headers=fwd_headers,
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=30) as r:
-        ev = json.loads(r.read().decode("utf-8"))
-    event_id = ev["event_id"]
 
-    req2 = urllib.request.Request(f"{base}/{api_name}/{event_id}", headers=fwd_headers)
-    cur_event = ""
-    err_msg = ""
-    with urllib.request.urlopen(req2, timeout=180) as r2:
-        for raw in r2:
-            line = raw.decode("utf-8", "replace").strip()
-            if line.startswith("event:"):
-                cur_event = line[6:].strip()
-            elif line.startswith("data:"):
-                data_str = line[5:].strip()
-                if cur_event == "complete":
-                    arr = json.loads(data_str)
-                    out_obj = json.loads(arr[0])
-                    if isinstance(out_obj, dict) and out_obj.get("__error__"):
-                        raise RuntimeError(str(out_obj["__error__"]))
-                    return out_obj
-                if cur_event == "error":
-                    print(f"[hf_zero] SSE error for {api_name}: raw={data_str!r} fwd_keys={sorted(fwd_headers.keys())}", flush=True)
-                    try:
-                        parsed = json.loads(data_str)
-                        if isinstance(parsed, dict):
-                            err_msg = str(parsed.get("message") or parsed.get("error") or "")
-                        elif parsed is not None:
-                            err_msg = str(parsed)
-                        else:
-                            err_msg = ""
-                    except Exception:
-                        err_msg = data_str or ""
-                    if not err_msg or err_msg.lower() in {"none", "null"}:
-                        err_msg = (
-                            "Hugging Face ZeroGPU rejected or timed out this GPU reservation "
-                            "(free accounts share a 5-min/day ZeroGPU pool; for large 4K videos, use your local Studio on 127.0.0.1:8000)."
-                        )
-                    raise RuntimeError(err_msg)
-    raise RuntimeError(err_msg or "ZeroGPU worker closed without returning a result")
+def _dispatch_neural(spec: dict[str, Any], req_headers: dict[str, str], *, pre_cpu_ms: float = 0.0) -> tuple[dict[str, Any], str]:
+    """Run neural op via tight-duration ZeroGPU (direct context, instant release), with small-job CPU fallback."""
+    spec_json, op = json.dumps(spec), str(spec["op"])
+    req_dur = _estimate_gpu_duration(spec_json)
+    norm_hdrs = {k.lower(): v for k, v in (req_headers or {}).items() if v}
+    ctx_cm: Any = contextlib.nullcontext()
+    diag_hdrs = norm_hdrs
+    if _HAS_SPACES and _spaces_ctx is not None:
+        cur_ctx = _spaces_ctx.get()
+        if cur_ctx.headers: diag_hdrs = cur_ctx.headers
+        elif norm_hdrs: ctx_cm = _spaces_ctx.set_context_var(_spaces_ctx.ZeroGPUContext(headers=norm_hdrs, server_ports=cur_ctx.get_server_ports(), connection_state=cur_ctx.connection_state))
+    print(f"[hf_zero] request op={op} req_dur={req_dur}s pre_cpu_ms={pre_cpu_ms} {_safe_token_diag(diag_hdrs)}", flush=True)
+
+    t_gpu0 = time.perf_counter()
+    try:
+        with ctx_cm:
+            out = json.loads(_zero_neural_run(spec_json))
+        wall_gpu_ms = round((time.perf_counter() - t_gpu0) * 1000.0, 1)
+        if isinstance(out, dict) and out.get("__error__"):
+            raise RuntimeError(str(out["__error__"]))
+        print(f"[hf_zero] gpu_released op={op} req_dur={req_dur}s gpu_ms={out.get('gpu_ms')} wall_gpu_ms={wall_gpu_ms} device={out.get('neural_device', 'cuda')}", flush=True)
+        return out, "zerogpu"
+    except Exception as exc:
+        if not _is_zero_reservation_error(exc):
+            raise
+        real_msg = str(exc).strip() or type(exc).__name__
+        if _is_cpu_fallback_eligible(spec):
+            print(f"[hf_zero] gpu_rejected op={op} req_dur={req_dur}s exc={type(exc).__name__} msg={real_msg!r} -> cpu_fallback", flush=True)
+            t_fb = time.perf_counter()
+            out = _run_cpu_fallback_subprocess(spec)
+            print(f"[hf_zero] cpu_fallback_done op={op} cpu_neural_ms={out.get('gpu_ms')} wall_cpu_ms={round((time.perf_counter() - t_fb) * 1000.0, 1)}", flush=True)
+            return out, "cpu-fallback"
+        print(f"[hf_zero] gpu_rejected op={op} req_dur={req_dur}s exc={type(exc).__name__} msg={real_msg!r} (too large for CPU fallback)", flush=True)
+        raise RuntimeError(
+            f"{real_msg}. For large 4K or long media without cloud ZeroGPU limits, "
+            "use the 100% local offline player at https://omnicodec.org/player or Desktop OmniPlayer."
+        ) from exc
 
 
 def _hf_compress_request(
-    req_headers: dict[str, str],
-    job_dir: Path,
-    in_path: Path,
-    omni_path: Path,
-    quality: int,
-    target_kb: float | None,
-    route_override: str | None,
-    engine: str,
-    prompt: str,
-) -> tuple[CompressResult, float]:
-    res = _call_local_gradio_zero(
-        "compress_job",
-        {
-            "job_dir": str(job_dir),
-            "in_path": str(in_path),
-            "omni_path": str(omni_path),
-            "quality": int(quality),
-            "target_kb": target_kb,
-            "route_override": route_override,
-            "engine": engine,
-            "prompt": prompt,
-        },
-        req_headers,
-    )
-    comp = CompressResult(
-        input_path=in_path,
-        output_path=omni_path,
-        media_type=res["media_type"],
-        route=OmniRoute[res["route"]],
-        router_reason=res["router_reason"],
-        original_bytes=res["original_bytes"],
-        omni_bytes=res["omni_bytes"],
-        compression_ratio=res["compression_ratio"],
-        encode_seconds=res["encode_seconds"],
-        layer_breakdown=res.get("layer_breakdown") or {},
-        extra=res.get("extra") or {},
-    )
-    dec_val = res.get("decode_seconds")
-    return comp, (float(dec_val) if dec_val is not None else None)
+    req_headers: dict[str, str], job_dir: Path, in_path: Path, omni_path: Path,
+    quality: int, target_kb: float | None, route_override: str | None, engine: str, prompt: str,
+) -> tuple[CompressResult, float | None]:
+    t_all, media_type = time.perf_counter(), sniff_media_type(in_path)
+    if media_type == "omni":
+        raise ValueError("Input file is already a .omni archive; use decompress instead.")
+    orig_bytes, orig_fmt = int(in_path.stat().st_size), in_path.suffix.lstrip(".").lower()
+
+    with tempfile.TemporaryDirectory(prefix="omni_hf_enc_") as td:
+        st_dir = Path(td)
+        if media_type == "image":
+            t_pre, pixels = time.perf_counter(), 2_000_000
+            try:
+                with Image.open(in_path) as im: pixels = max(1, im.width * im.height)
+            except Exception:
+                pass
+            res, compute = _dispatch_neural(
+                {"op": "image_encode", "in_path": str(in_path), "omni_path": str(omni_path), "decoded_path": str(job_dir / "decoded.png"), "quality": int(quality), "target_kb": target_kb, "route_override": route_override, "engine": engine, "prompt": prompt, "pixels": pixels, "original_bytes": orig_bytes},
+                req_headers, pre_cpu_ms=round((time.perf_counter() - t_pre) * 1000.0, 1),
+            )
+            extra = dict(res.get("extra") or {}); extra["compute_device"] = compute
+            return CompressResult(in_path, omni_path, "image", OmniRoute[res["route"]], res["router_reason"], orig_bytes, int(res["omni_bytes"]), round(orig_bytes / max(1, int(res["omni_bytes"])), 2), round(time.perf_counter() - t_all, 3), res.get("layer_breakdown") or {}, extra), (float(res["decode_seconds"]) if res.get("decode_seconds") is not None else None)
+
+        if media_type == "audio":
+            t_pre = time.perf_counter()
+            wav, sr = load_audio_file(in_path, target_sr=AUDIO_V4_SAMPLE_RATE, preserve_stereo=True)
+            dur_s = round(len(wav) / float(sr or AUDIO_V4_SAMPLE_RATE), 3)
+            wav_48k = st_dir / "in_48k.wav"; save_audio_file(wav_48k, wav, sr)
+            res, compute = _dispatch_neural(
+                {"op": "audio_encode", "wav_48k_path": str(wav_48k), "omni_path": str(omni_path), "decoded_path": str(job_dir / "decoded.wav"), "quality": int(quality), "route_override": route_override, "duration_s": dur_s, "original_bytes": orig_bytes, "original_format": orig_fmt},
+                req_headers, pre_cpu_ms=round((time.perf_counter() - t_pre) * 1000.0, 1),
+            )
+            extra = dict(res.get("extra") or {}); extra["compute_device"] = compute
+            return CompressResult(in_path, omni_path, "audio", OmniRoute[res["route"]], res["router_reason"], orig_bytes, int(res["omni_bytes"]), round(orig_bytes / max(1, int(res["omni_bytes"])), 2), round(time.perf_counter() - t_all, 3), res.get("layer_breakdown") or {}, extra), (float(res["decode_seconds"]) if res.get("decode_seconds") is not None else None)
+
+        if media_type == "video":
+            stage_meta = prepare_video_encode_staging(in_path, st_dir)
+            enc_meta, compute = _dispatch_neural(
+                {"op": "video_encode", "stage_meta": stage_meta, "quality": int(quality), "staging_dir": str(st_dir), "num_frames": stage_meta["num_frames"], "num_gops": stage_meta["num_gops"], "pixels": stage_meta["pixels"], "duration_s": stage_meta["duration_s"], "has_audio": stage_meta["has_audio"]},
+                req_headers, pre_cpu_ms=float(stage_meta.get("pre_cpu_ms", 0.0)),
+            )
+            t_post = time.perf_counter()
+            cont, dec, omni_bytes = pack_video_omni_from_staging(stage_meta, enc_meta, omni_path, int(quality))
+            cont.header.extra["compute_device"] = compute
+            print(f"[hf_zero] post_cpu_done op=video_encode post_cpu_ms={round((time.perf_counter() - t_post) * 1000.0, 1)} total_ms={round((time.perf_counter() - t_all) * 1000.0, 1)} compute={compute}", flush=True)
+            return CompressResult(in_path, omni_path, "video", cont.header.route, dec.reason, orig_bytes, omni_bytes, round(orig_bytes / max(1, omni_bytes), 2), round(time.perf_counter() - t_all, 3), dict(cont.stored_chunk_sizes), dict(cont.header.extra)), None
+
+    raise ValueError(f"Unsupported media type: {media_type}")
 
 
-def _hf_decompress_request(
-    req_headers: dict[str, str],
-    omni_path: Path,
-    out_path: Path,
-    scale: float,
-) -> float:
-    res = _call_local_gradio_zero(
-        "decompress_job",
-        {"omni_path": str(omni_path), "out_path": str(out_path), "scale": float(scale)},
-        req_headers,
-    )
-    return float(res.get("decode_seconds", 0.0))
+def _hf_decompress_request(req_headers: dict[str, str], omni_path: Path, out_path: Path, scale: float) -> dict[str, Any]:
+    t_all = time.perf_counter()
+    cont = OmniContainer.load(omni_path)
+    route, media_type = cont.header.route, cont.header.route.media_type
+    if route == OmniRoute.IMAGE_DOCUMENT_UI and cont.header.extra.get("lossless_discrete"):
+        dec = decompress_file(omni_path, out_path, scale=scale)
+        return {"decode_seconds": float(dec.decode_seconds), "compute_device": "cpu"}
+
+    if media_type == "image":
+        pixels = max(1, int(cont.header.width or 1024) * int(cont.header.height or 1024))
+        _, compute = _dispatch_neural({"op": "image_decode", "omni_path": str(omni_path), "out_path": str(out_path), "scale": float(scale), "pixels": pixels}, req_headers)
+        return {"decode_seconds": round(time.perf_counter() - t_all, 3), "compute_device": compute}
+
+    if media_type == "audio":
+        dur_s = round(float(cont.header.duration_ms or 0) / 1000.0, 3)
+        _, compute = _dispatch_neural({"op": "audio_decode", "omni_path": str(omni_path), "out_path": str(out_path), "scale": float(scale), "duration_s": dur_s}, req_headers)
+        return {"decode_seconds": round(time.perf_counter() - t_all, 3), "compute_device": compute}
+
+    if media_type == "video":
+        with tempfile.TemporaryDirectory(prefix="omni_hf_dec_") as td:
+            st_dir, t_pre = Path(td), time.perf_counter()
+            plan = inspect_video_decode_plan(cont, staging_root=st_dir)
+            plan["omni_bytes"] = int(omni_path.stat().st_size)
+            stage_res, compute = _dispatch_neural(
+                {"op": "video_decode", "omni_path": str(omni_path), "staging_dir": str(st_dir), "out_path": str(out_path), "staged": bool(plan["can_stage"]), "num_frames": plan["num_frames"], "num_gops": plan["num_gops"], "pixels": plan["pixels"], "duration_s": plan["duration_s"], "has_audio": plan["has_audio"], "omni_bytes": plan["omni_bytes"]},
+                req_headers, pre_cpu_ms=round((time.perf_counter() - t_pre) * 1000.0, 1),
+            )
+            ffmpeg_cpu_ms = 0.0 if stage_res.get("streamed_direct") else mux_staged_video_to_file(stage_res, out_path)
+            print(f"[hf_zero] post_cpu_done op=video_decode frames={plan['num_frames']} size={plan['ew']}x{plan['eh']} staged={plan['can_stage']} ffmpeg_cpu_ms={ffmpeg_cpu_ms} total_ms={round((time.perf_counter() - t_all) * 1000.0, 1)} compute={compute}", flush=True)
+            return {"decode_seconds": round(time.perf_counter() - t_all, 3), "compute_device": compute}
+
+    raise ValueError(f"Unsupported route in container: {route}")
 
 
 studio_srv._run_gpu_compress_request = _hf_compress_request
 studio_srv._run_gpu_decompress_request = _hf_decompress_request
 
-# Mounted Gradio ZeroGPU bridge at /gradio (receives forwarded x-ip-token headers cleanly)
 with gr.Blocks(title=".omni Studio ZeroGPU Engine") as _zero_bridge:
-    _c_in = gr.Textbox()
-    _c_out = gr.Textbox()
-    _c_btn = gr.Button("compress")
-    _c_btn.click(_zero_compress_and_decode_json, inputs=_c_in, outputs=_c_out, api_name="compress_job")
-
-    _d_in = gr.Textbox()
-    _d_out = gr.Textbox()
-    _d_btn = gr.Button("decompress")
-    _d_btn.click(_zero_decompress_json, inputs=_d_in, outputs=_d_out, api_name="decompress_job")
+    gr.Markdown(".omni Studio ZeroGPU Engine")
 
 app = gr.mount_gradio_app(studio_srv.app, _zero_bridge, path="/gradio")
+
+if _HAS_SPACES:
+    try:
+        from spaces.zero import config as _zcfg, gradio as _zgr, lifecycle as _zlife
+
+        _zgr.setup_middleware(app)
+        print(f"[hf_zero] startup gpu_config={_zcfg.get_config()} zerogpu_enabled={_zlife.zerogpu_mode_enabled()}", flush=True)
+    except Exception as _exc:
+        print(f"[hf_zero] startup info warning: {_exc}", flush=True)
 
 if __name__ == "__main__":
     uvicorn.run(app, host="0.0.0.0", port=7860)
