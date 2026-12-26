@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable
@@ -502,6 +503,88 @@ def _iter_video_gops_stream(
             raise RuntimeError(f"ffmpeg video frame read failed (exit {rc}): {err_txt or 'no stderr'}")
 
 
+def _encode_video_gops_core(
+    model: Any, gop_iter: Any, ew: int, eh: int, quality: int, color_meta: dict[str, Any],
+    use_nv12: bool, est_frames: int = 1, report_progress: bool = True,
+) -> tuple[list[dict[str, Any]], int, int, int]:
+    """Shared neural GOP encoder used by streaming `encode_video_dcvc_uf` and decoupled staging."""
+    from omnicodec.neural.video_dcvc_uf import HT_FRAME_DELAY, quality_to_dcvc_qp
+
+    dev, qp = next(model.parameters()).device, quality_to_dcvc_qp(int(quality))
+    batch_gops = _optimal_gop_batch(dev, ew, eh, compiled=bool(getattr(model, "_compiled", False)))
+    nv12_full = ffmpeg_swscale_range(str(color_meta.get("color_range") or "tv")) == "full"
+    gops_out: list[dict[str, Any]] = []
+    n_total, total_chunks, est_total_chunks = 0, 0, max(1, (int(est_frames) + HT_FRAME_DELAY - 1) // HT_FRAME_DELAY)
+    rans_pool, pending_gop, eof, it = ThreadPoolExecutor(max_workers=12), None, False, iter(gop_iter)
+    try:
+        while not eof or pending_gop is not None:
+            cur_frames: list[list[np.ndarray]] = []
+            if pending_gop is not None:
+                cur_frames.append(pending_gop); pending_gop = None
+            while len(cur_frames) < batch_gops and not eof:
+                try:
+                    nxt = next(it)
+                except StopIteration:
+                    eof = True; break
+                if cur_frames:
+                    c0 = (max(0, len(cur_frames[0]) - 1) + HT_FRAME_DELAY - 1) // HT_FRAME_DELAY
+                    cn = (max(0, len(nxt) - 1) + HT_FRAME_DELAY - 1) // HT_FRAME_DELAY
+                    if cn != c0:
+                        pending_gop = nxt; break
+                cur_frames.append(nxt)
+            if not cur_frames:
+                break
+            b_sz = len(cur_frames)
+            n_total += sum(len(gf) for gf in cur_frames)
+            g0_chunks = (max(0, len(cur_frames[0]) - 1) + HT_FRAME_DELAY - 1) // HT_FRAME_DELAY
+            if use_nv12:
+                from omnicodec.neural.video_dcvc_uf import ycbcr_to_rgb
+                from omnicodec.neural.video_fast_gpu import nv12_batch_to_dcvc_ycbcr
+                kf_nv = torch.from_numpy(np.stack([gf[0] for gf in cur_frames], axis=0)).to(dev, non_blocking=True)
+                kf_yc = nv12_batch_to_dcvc_ycbcr(kf_nv, eh, ew, full_range=nv12_full, dtype=torch.float32)[:, :, :eh, :ew]
+                kf_rgb_np = ycbcr_to_rgb(kf_yc + 0.5, clamp=True).mul_(255.0).round().clamp_(0, 255).to(torch.uint8).permute(0, 2, 3, 1).cpu().numpy()
+                kf_in_list = [kf_rgb_np[bi] for bi in range(b_sz)]
+            else:
+                kf_in_list = [gf[0] for gf in cur_frames]
+            kf_bytes_b, kf_rec_t = encode_video_keyframes_batch(kf_in_list, quality=int(quality), r_pool=rans_pool)
+            if g0_chunks > 0:
+                model.set_keyframe_rgb(kf_rec_t.to(dev, non_blocking=True))
+            per_gop_futs: list[list[Any]] = [[] for _ in range(b_sz)]
+            per_gop_valids: list[list[int]] = [[] for _ in range(b_sz)]
+            per_gop_resets: list[list[bool]] = [[] for _ in range(b_sz)]
+            for c_idx in range(g0_chunks):
+                batch_np = np.empty((b_sz, HT_FRAME_DELAY, eh * 3 // 2, ew) if use_nv12 else (b_sz, HT_FRAME_DELAY, eh, ew, 3), dtype=np.uint8)
+                for bi, gf in enumerate(cur_frames):
+                    f_start, f_end = 1 + c_idx * HT_FRAME_DELAY, min(len(gf), 1 + (c_idx + 1) * HT_FRAME_DELAY)
+                    valid = f_end - f_start
+                    per_gop_valids[bi].append(valid)
+                    for fi in range(valid):
+                        batch_np[bi, fi] = gf[f_start + fi]
+                    for fi in range(valid, HT_FRAME_DELAY):
+                        batch_np[bi, fi] = gf[f_end - 1]
+                reset_mem = (c_idx + 1) % 10 == 0 and (c_idx + 1) < g0_chunks
+                for bi in range(b_sz):
+                    per_gop_resets[bi].append(reset_mem)
+                if use_nv12:
+                    from omnicodec.neural.video_fast_gpu import nv12_batch_to_dcvc_ycbcr
+                    nv_t = torch.from_numpy(batch_np.reshape(b_sz * HT_FRAME_DELAY, eh * 3 // 2, ew)).to(dev, non_blocking=True)
+                    yc_flat = nv12_batch_to_dcvc_ycbcr(nv_t, eh, ew, full_range=nv12_full, dtype=torch.float16 if getattr(model, "_fast_fp16", False) else torch.float32)
+                    futs = model.compress_chunk_batch(None, qp=qp, reset_feature_memory=reset_mem, r_pool=rans_pool, ycbcr_pre=(yc_flat.reshape(b_sz, HT_FRAME_DELAY * 3, yc_flat.shape[2], yc_flat.shape[3]), eh, ew))
+                else:
+                    batch_t = torch.from_numpy(batch_np).to(dev, non_blocking=True).permute(0, 1, 4, 2, 3).float().mul_(1.0 / 255.0)
+                    futs = model.compress_chunk_batch(batch_t, qp=qp, reset_feature_memory=reset_mem, r_pool=rans_pool)
+                for bi in range(b_sz):
+                    per_gop_futs[bi].append(futs[bi])
+                total_chunks += b_sz
+                if report_progress:
+                    _report_video_progress(4.0 + 90.0 * min(1.0, total_chunks / float(max(est_total_chunks, total_chunks))), f"Compressing motion chunks ({total_chunks}/{max(est_total_chunks, total_chunks)})…")
+            for bi in range(b_sz):
+                gops_out.append({"i_frame": kf_bytes_b[bi], "chunks": [f.result() for f in per_gop_futs[bi]], "valids": per_gop_valids[bi], "resets": per_gop_resets[bi]})
+    finally:
+        rans_pool.shutdown(wait=True)
+    return gops_out, n_total, total_chunks, qp
+
+
 def encode_video_dcvc_uf(
     video_path: str | Path,
     quality: int = 50,
@@ -510,7 +593,7 @@ def encode_video_dcvc_uf(
 ) -> tuple[OmniContainer, RouteDecision]:
     """Unified Neural Video Codec: Streaming-Overlapped OmniImage-V5.5 keyframes + Batched BF16 OmniVideo-V5.4 DCVC-UF HT-L + OmniAudio-V7."""
     import queue as _queue
-    from omnicodec.neural.video_dcvc_uf import HT_FRAME_DELAY, quality_to_dcvc_qp
+    from omnicodec.neural.video_dcvc_uf import HT_FRAME_DELAY
 
     model, model_sha8 = _get_video_dcvc_uf_model()
     if model is None:
@@ -521,33 +604,20 @@ def encode_video_dcvc_uf(
     _report_video_progress(2.0, "Reading video stream & extracting soundtrack…")
 
     dev = next(model.parameters()).device
-    # Apple Silicon Metal (MPS) is NOT thread-safe for concurrent GPU command buffers;
-    # keep soundtrack overlapped on CUDA/CPU and sequential on MPS.
     if dev.type == "mps":
-        audio_pool = None
-        audio_fut = None
-        audio_omni_seq: bytes | None = _extract_and_compress_audio(orig_p, quality, False)
+        audio_pool, audio_fut, audio_omni_seq = None, None, _extract_and_compress_audio(orig_p, quality, False)
     else:
         audio_pool = ThreadPoolExecutor(max_workers=1)
-        audio_fut = audio_pool.submit(_extract_and_compress_audio, orig_p, quality, False)
-        audio_omni_seq = None
+        audio_fut, audio_omni_seq = audio_pool.submit(_extract_and_compress_audio, orig_p, quality, False), None
 
     color_meta = probe_video_color_info(orig_p)
     hdr_blob = extract_video_hdr_payload(orig_p, color_meta)
     width, height, ew, eh, fps, est_frames = _probe_video_encode_dims(orig_p, max_dim=max_dim)
-    qp = quality_to_dcvc_qp(quality)
     eff_gop_chunks = int(gop_chunks) if gop_chunks is not None else max(12, min(28, int(round((fps * 5.3 - 1.0) / float(HT_FRAME_DELAY)))))
     gop_frames = 1 + eff_gop_chunks * HT_FRAME_DELAY
     batch_gops = _optimal_gop_batch(dev, ew, eh, compiled=bool(getattr(model, "_compiled", False)))
-    fast_nv12 = bool(
-        dev.type == "cuda"
-        and not bool(color_meta.get("is_hdr"))
-        and ffmpeg_swscale_matrix(str(color_meta.get("color_space") or "bt709")) == "bt709"
-        and ew % 2 == 0 and eh % 2 == 0
-    )
-    nv12_full = ffmpeg_swscale_range(str(color_meta.get("color_range") or "tv")) == "full"
+    fast_nv12 = bool(dev.type == "cuda" and not bool(color_meta.get("is_hdr")) and ffmpeg_swscale_matrix(str(color_meta.get("color_space") or "bt709")) == "bt709" and ew % 2 == 0 and eh % 2 == 0)
 
-    # Background producer reads GOP batches while GPU encodes in parallel (NV12 = 1,403 fps, 8.6x faster I/O!)
     gop_q: _queue.Queue[list[np.ndarray] | None] = _queue.Queue(maxsize=max(4, batch_gops * 2))
     read_err: list[BaseException] = []
 
@@ -560,95 +630,15 @@ def encode_video_dcvc_uf(
         finally:
             gop_q.put(None)
 
+    def _q_iter():
+        while (item := gop_q.get()) is not None:
+            yield item
+
     reader_t = threading.Thread(target=_reader, daemon=True)
     reader_t.start()
-
-    gops_out: list[dict[str, Any]] = []
-    n_total = total_chunks = 0
-    est_total_chunks = max(1, (est_frames + HT_FRAME_DELAY - 1) // HT_FRAME_DELAY)
-    rans_pool = ThreadPoolExecutor(max_workers=12)
-    pending_gop: list[np.ndarray] | None = None
-    eof = False
     try:
-        while not eof or pending_gop is not None:
-            cur_frames: list[list[np.ndarray]] = []
-            if pending_gop is not None:
-                cur_frames.append(pending_gop)
-                pending_gop = None
-            while len(cur_frames) < batch_gops and not eof:
-                nxt = gop_q.get()
-                if nxt is None:
-                    eof = True
-                    break
-                if cur_frames:
-                    c0 = (max(0, len(cur_frames[0]) - 1) + HT_FRAME_DELAY - 1) // HT_FRAME_DELAY
-                    cn = (max(0, len(nxt) - 1) + HT_FRAME_DELAY - 1) // HT_FRAME_DELAY
-                    if cn != c0:
-                        pending_gop = nxt
-                        break
-                cur_frames.append(nxt)
-            if not cur_frames:
-                break
-
-            b_sz = len(cur_frames)
-            n_total += sum(len(gf) for gf in cur_frames)
-            g0_chunks = (max(0, len(cur_frames[0]) - 1) + HT_FRAME_DELAY - 1) // HT_FRAME_DELAY
-            if fast_nv12:
-                from omnicodec.neural.video_dcvc_uf import ycbcr_to_rgb
-                from omnicodec.neural.video_fast_gpu import nv12_batch_to_dcvc_ycbcr
-                kf_nv = torch.from_numpy(np.stack([gf[0] for gf in cur_frames], axis=0)).to(dev, non_blocking=True)
-                kf_yc = nv12_batch_to_dcvc_ycbcr(kf_nv, eh, ew, full_range=nv12_full, dtype=torch.float32)[:, :, :eh, :ew]
-                kf_rgb_np = ycbcr_to_rgb(kf_yc + 0.5, clamp=True).mul_(255.0).round().clamp_(0, 255).to(torch.uint8).permute(0, 2, 3, 1).cpu().numpy()
-                kf_in_list = [kf_rgb_np[bi] for bi in range(b_sz)]
-            else:
-                kf_in_list = [gf[0] for gf in cur_frames]
-            kf_bytes_b, kf_rec_t = encode_video_keyframes_batch(kf_in_list, quality=quality, r_pool=rans_pool)
-            if g0_chunks > 0:
-                model.set_keyframe_rgb(kf_rec_t.to(dev, non_blocking=True))
-
-            per_gop_futs: list[list[Any]] = [[] for _ in range(b_sz)]
-            per_gop_valids: list[list[int]] = [[] for _ in range(b_sz)]
-            per_gop_resets: list[list[bool]] = [[] for _ in range(b_sz)]
-
-            for c_idx in range(g0_chunks):
-                batch_np = np.empty((b_sz, HT_FRAME_DELAY, eh * 3 // 2, ew) if fast_nv12 else (b_sz, HT_FRAME_DELAY, eh, ew, 3), dtype=np.uint8)
-                for bi, gf in enumerate(cur_frames):
-                    f_start = 1 + c_idx * HT_FRAME_DELAY
-                    f_end = min(len(gf), f_start + HT_FRAME_DELAY)
-                    valid = f_end - f_start
-                    per_gop_valids[bi].append(valid)
-                    for fi in range(valid):
-                        batch_np[bi, fi] = gf[f_start + fi]
-                    for fi in range(valid, HT_FRAME_DELAY):
-                        batch_np[bi, fi] = gf[f_end - 1]
-                reset_mem = (c_idx + 1) % 10 == 0 and (c_idx + 1) < g0_chunks
-                for bi in range(b_sz):
-                    per_gop_resets[bi].append(reset_mem)
-
-                if fast_nv12:
-                    nv_t = torch.from_numpy(batch_np.reshape(b_sz * HT_FRAME_DELAY, eh * 3 // 2, ew)).to(dev, non_blocking=True)
-                    yc_flat = nv12_batch_to_dcvc_ycbcr(nv_t, eh, ew, full_range=nv12_full, dtype=torch.float16 if getattr(model, "_fast_fp16", False) else torch.float32)
-                    yc_b = yc_flat.reshape(b_sz, HT_FRAME_DELAY * 3, yc_flat.shape[2], yc_flat.shape[3])
-                    futs = model.compress_chunk_batch(None, qp=qp, reset_feature_memory=reset_mem, r_pool=rans_pool, ycbcr_pre=(yc_b, eh, ew))
-                else:
-                    batch_t = torch.from_numpy(batch_np).to(dev, non_blocking=True).permute(0, 1, 4, 2, 3).float().mul_(1.0 / 255.0)
-                    futs = model.compress_chunk_batch(batch_t, qp=qp, reset_feature_memory=reset_mem, r_pool=rans_pool)
-                for bi in range(b_sz):
-                    per_gop_futs[bi].append(futs[bi])
-
-                total_chunks += b_sz
-                pct = 4.0 + 90.0 * min(1.0, total_chunks / float(max(est_total_chunks, total_chunks)))
-                _report_video_progress(pct, f"Compressing motion chunks ({total_chunks}/{max(est_total_chunks, total_chunks)})…")
-
-            for bi in range(b_sz):
-                gops_out.append({
-                    "i_frame": kf_bytes_b[bi],
-                    "chunks": [f.result() for f in per_gop_futs[bi]],
-                    "valids": per_gop_valids[bi],
-                    "resets": per_gop_resets[bi],
-                })
+        gops_out, n_total, total_chunks, qp = _encode_video_gops_core(model, _q_iter(), ew, eh, quality, color_meta, use_nv12=fast_nv12, est_frames=est_frames, report_progress=True)
     finally:
-        rans_pool.shutdown(wait=True)
         reader_t.join(timeout=15)
     if read_err:
         raise RuntimeError(f"Video read failed: {read_err[0]}")
@@ -776,6 +766,7 @@ def _build_ffmpeg_video_out_args(
     direct_pix_fmt: str | None = None,
     selected_encoder: str | None = None,
     out_pix_fmt: str | None = None,
+    input_is_yuv: bool = False,
 ) -> list[str]:
     """Build exact color-space/range/HDR-preserving ffmpeg output flags (symmetric with _iter_video_gops_stream)."""
     is_hdr = bool(cm.get("is_hdr"))
@@ -797,7 +788,12 @@ def _build_ffmpeg_video_out_args(
         out_pf = out_pix_fmt or "yuv420p"
 
     eff_inject = bool(raw_hevc_inject and enc in {"hevc_nvenc", "libx265"})
-    vf_args = [] if direct_pix_fmt else ["-vf", f"scale=trunc(iw/2)*2:trunc(ih/2)*2:in_range=full:out_range={sw_rng}:out_color_matrix={mat}:flags=accurate_rnd+full_chroma_int,format={out_pf},setparams=range={mux_rng}:colorspace={cs}:color_primaries={cp}:color_trc={ct}"]
+    if direct_pix_fmt:
+        vf_args: list[str] = []
+    elif input_is_yuv:
+        vf_args = ["-vf", f"scale=trunc(iw/2)*2:trunc(ih/2)*2,format={out_pf},setparams=range={mux_rng}:colorspace={cs}:color_primaries={cp}:color_trc={ct}"]
+    else:
+        vf_args = ["-vf", f"scale=trunc(iw/2)*2:trunc(ih/2)*2:in_range=full:out_range={sw_rng}:out_color_matrix={mat}:flags=accurate_rnd+full_chroma_int,format={out_pf},setparams=range={mux_rng}:colorspace={cs}:color_primaries={cp}:color_trc={ct}"]
     color_flags = ["-color_range", mux_rng, "-colorspace", cs, "-color_primaries", cp, "-color_trc", ct]
     if enc == "hevc_nvenc":
         args = [*vf_args, "-c:v", "hevc_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "18", "-b:v", "0", "-maxrate", "20M", "-bufsize", "40M", "-pix_fmt", out_pf]
@@ -846,6 +842,97 @@ def encode_video_file(
             ) from exc
 
 
+def _decode_video_gops_core(
+    model: Any, gops_list: list[dict[str, Any]], ew: int, eh: int, cm: dict[str, Any], extra: dict[str, Any],
+    pix_fmt: str | None, write_fn: Callable[[bytes], Any], use_refiner: bool | None = None, report_progress: bool = True,
+) -> int:
+    """Shared neural GOP decoder writing raw frame bytes (`nv12`/`p010le`/`rgb24`) to any sink."""
+    import struct as _struct
+    from omnicodec.neural.video_rans import is_video_y_v5
+
+    dev, is_hdr = next(model.parameters()).device, bool(cm.get("is_hdr"))
+    direct_pix = pix_fmt if pix_fmt in {"nv12", "p010le"} else None
+    batch_gops = _optimal_gop_batch(dev, ew, eh, compiled=bool(getattr(model, "_compiled", False)))
+    rans_pool, frames_written = ThreadPoolExecutor(max_workers=12), 0
+    try:
+        g_idx, n_gops = 0, len(gops_list)
+        est_dec_chunks, dec_chunks_done = max(1, sum(len(g.get("chunks") or []) for g in gops_list)), 0
+        if report_progress:
+            _report_video_progress(4.0, "Decoding video…")
+        while g_idx < n_gops:
+            cur_gops, n_ch0 = [g_idx], len(gops_list[g_idx]["chunks"])
+            while len(cur_gops) < batch_gops and (g_idx + len(cur_gops)) < n_gops and len(gops_list[g_idx + len(cur_gops)]["chunks"]) == n_ch0:
+                cur_gops.append(g_idx + len(cur_gops))
+            b_sz = len(cur_gops)
+            has_v5_batch = any(
+                len(bl) >= 13 and is_video_y_v5(bl[13 + _struct.unpack(">II", bl[5:13])[0] : 13 + _struct.unpack(">II", bl[5:13])[0] + _struct.unpack(">II", bl[5:13])[1]])
+                for gi in cur_gops for bl in (gops_list[gi].get("chunks") or [])
+            )
+            all_v2_batch = all(len(bl) >= 5 and bool(bl[4] & 0x80) for gi in cur_gops for bl in (gops_list[gi].get("chunks") or []))
+            kf_t_batch = decode_video_keyframes_batch([gops_list[gi]["i_frame"] for gi in cur_gops], r_pool=rans_pool, quantize_u8=not has_v5_batch).to(dev, non_blocking=True)
+            if kf_t_batch.shape[-2:] != (eh, ew):
+                kf_t_batch = torch.nn.functional.interpolate(kf_t_batch, size=(eh, ew), mode="bilinear", align_corners=False)
+            if n_ch0 > 0:
+                model.set_keyframe_rgb(kf_t_batch)
+            v5_ref = _get_video_v5_refiner(use_refiner)
+            direct_ycbcr_nv12 = bool(v5_ref is None and direct_pix == "nv12" and not is_hdr and all_v2_batch and n_ch0 > 0 and ffmpeg_swscale_matrix(str(cm.get("color_space") or "bt709")) == "bt709")
+            nv12_full_dec = ffmpeg_swscale_range(str(cm.get("color_range") or "tv")) == "full"
+            if direct_ycbcr_nv12:
+                from omnicodec.neural.video_fast_gpu import dcvc_ycbcr_to_nv12_bytes
+            prev_dec_b, prev_enh_b, qp_norm_v5 = kf_t_batch.float(), kf_t_batch.float(), float(extra.get("dcvc_qp", 32)) / 63.0
+            if direct_pix:
+                per_gop_frames: list[list[bytes]] = [[_gpu_rgb_to_yuv_frames(kf_t_batch[bi : bi + 1], cm, direct_pix)] for bi in range(b_sz)]
+            else:
+                kf_u8 = kf_t_batch.detach().float().mul(255.0).round().clamp(0, 255).to(torch.uint8).permute(0, 2, 3, 1).contiguous().cpu().numpy()
+                per_gop_frames = [[kf_u8[bi].tobytes()] for bi in range(b_sz)]
+            frames_written += b_sz
+            if b_sz == 1:
+                write_fn(per_gop_frames[0].pop())
+            next_pf = model.prefetch_rans_chunk_batch([gops_list[gi]["chunks"][0] for gi in cur_gops], r_pool=rans_pool) if n_ch0 > 0 else None
+            for c_idx in range(n_ch0):
+                blobs_c = [gops_list[gi]["chunks"][c_idx] for gi in cur_gops]
+                cur_pf, next_pf = next_pf, (model.prefetch_rans_chunk_batch([gops_list[gi]["chunks"][c_idx + 1] for gi in cur_gops], r_pool=rans_pool) if (c_idx + 1) < n_ch0 else None)
+                batch_out = model.decompress_chunk_batch(blobs_c, reset_feature_memory=bool(gops_list[cur_gops[0]]["resets"][c_idx]), r_pool=rans_pool, prefetched_zy=cur_pf, return_stacked=not direct_ycbcr_nv12, return_ycbcr=direct_ycbcr_nv12)
+                if v5_ref is not None and not direct_ycbcr_nv12:
+                    all_t = batch_out if isinstance(batch_out, torch.Tensor) else torch.stack([torch.cat(batch_out[bi], dim=0) for bi in range(b_sz)], dim=0)
+                    enh_list = []
+                    with torch.no_grad(), torch.amp.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=dev.type == "cuda"):
+                        for fi in range(all_t.shape[1]):
+                            cur_f = all_t[:, fi].float().clamp(0.0, 1.0)
+                            enh_f = v5_ref.forward_frame(cur_f, prev_dec_b, prev_enh_b, qp_norm_v5, use_static_lock=True)
+                            prev_dec_b, prev_enh_b = cur_f, enh_f
+                            enh_list.append(enh_f)
+                    batch_out = torch.stack(enh_list, dim=1)
+                if direct_ycbcr_nv12:
+                    for bi, gi in enumerate(cur_gops):
+                        if (valid := int(gops_list[gi]["valids"][c_idx])) > 0:
+                            fb = dcvc_ycbcr_to_nv12_bytes(batch_out[bi, :valid], eh, ew, full_range=nv12_full_dec)
+                            frames_written += valid; write_fn(fb) if b_sz == 1 else per_gop_frames[bi].append(fb)
+                elif direct_pix:
+                    all_t = batch_out if isinstance(batch_out, torch.Tensor) else torch.stack([torch.cat(batch_out[bi], dim=0) for bi in range(b_sz)], dim=0)
+                    for bi, gi in enumerate(cur_gops):
+                        if (valid := int(gops_list[gi]["valids"][c_idx])) > 0:
+                            fb = _gpu_rgb_to_yuv_frames(all_t[bi, :valid], cm, direct_pix)
+                            frames_written += valid; write_fn(fb) if b_sz == 1 else per_gop_frames[bi].append(fb)
+                else:
+                    all_t = batch_out if isinstance(batch_out, torch.Tensor) else torch.stack([torch.cat(batch_out[bi], dim=0) for bi in range(b_sz)], dim=0)
+                    all_u8 = all_t.detach().float().mul(255.0).round().clamp(0, 255).to(torch.uint8).permute(0, 1, 3, 4, 2).contiguous().cpu().numpy()
+                    for bi, gi in enumerate(cur_gops):
+                        if (valid := int(gops_list[gi]["valids"][c_idx])) > 0:
+                            fb = all_u8[bi, :valid].tobytes()
+                            frames_written += valid; write_fn(fb) if b_sz == 1 else per_gop_frames[bi].append(fb)
+                dec_chunks_done += b_sz
+                if report_progress and ((c_idx + 1) % 2 == 0 or (c_idx + 1) == n_ch0):
+                    _report_video_progress(6.0 + 88.0 * min(1.0, dec_chunks_done / float(est_dec_chunks)), "Decoding video…")
+            for bi in range(b_sz):
+                for fb in per_gop_frames[bi]:
+                    write_fn(fb)
+            g_idx += b_sz
+    finally:
+        rans_pool.shutdown(wait=True)
+    return frames_written
+
+
 def decode_video_container(
     container: OmniContainer,
     output_mp4_path: str | Path,
@@ -855,16 +942,11 @@ def decode_video_container(
     """Decode a video .omni container back into a standard playable .mp4 file."""
     out_path = Path(output_mp4_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    header = container.header
-    route = header.route
-    extra = header.extra
+    header, extra = container.header, container.header.extra
     fps = _sanitize_fps(header.fps, default=24.0)
-
     base_stream = container.get_chunk(ChunkType.VIDEO_BASE_STREAM)
     if base_stream is None:
         raise ValueError("Missing VIDEO_BASE_STREAM chunk in video .omni container")
-
-    # Decode Unified Neural Video (OmniImage-V5.5 keyframes + Batched BF16 OmniVideo-V5.4 DCVC-UF HT-L 8-frame Rust rANS chunks)
     if extra.get("codec") != "omni_video_dcvc_uf":
         raise ValueError("Unsupported legacy video stream; re-compress with OmniVideo-V5.4 (omni_video_dcvc_uf).")
     want_sha8 = str(extra.get("model_sha8") or "").strip()
@@ -878,18 +960,15 @@ def decode_video_container(
             "current model — once training finishes and weights are locked, every .omni file will decode forever."
         )
     rec = msgpack.unpackb(base_stream, raw=False)
-    ew, eh = int(rec["ew"]), int(rec["eh"])
+    ew, eh, gops_list = int(rec["ew"]), int(rec["eh"]), (rec.get("gops") or [])
     if ew < 2 or eh < 2:
         raise ValueError(f"Invalid video dimensions in .omni container: {ew}x{eh}")
-    dev = next(model.parameters()).device
-    gops_list = rec.get("gops") or []
     if not gops_list:
         raise ValueError("Video .omni container contains no GOPs")
+    dev = next(model.parameters()).device
     with tempfile.TemporaryDirectory() as tmpdir:
         tmp = Path(tmpdir)
         audio_bytes = container.get_chunk(ChunkType.VIDEO_AUDIO_STREAM)
-        # Overlap soundtrack decode in parallel with GPU video decode on CUDA/CPU;
-        # run sequentially on Apple Silicon MPS to avoid Metal command-buffer races.
         audio_pool = None if dev.type == "mps" else ThreadPoolExecutor(max_workers=1)
         audio_fut, audio_wav_seq = None, None
         try:
@@ -907,12 +986,7 @@ def decode_video_container(
             hdr_payload = unpack_video_hdr_payload(container.get_chunk(ChunkType.VIDEO_HDR_METADATA))
             want_inject = bool(is_hdr and needs_hevc_nal_injection(hdr_payload))
             use_mov = needs_qt_mov_container(hdr_payload)
-            raw_h265_path = tmp / "video_raw.h265"
-            has_audio_out = audio_fut is not None or audio_wav_seq is not None
-
-            import struct as _struct
-            from omnicodec.neural.video_rans import is_video_y_v5
-
+            raw_h265_path, has_audio_out = tmp / "video_raw.h265", (audio_fut is not None or audio_wav_seq is not None)
             allow_hw, inject_nals, video_only_path = (dev.type == "cuda"), False, out_path
             for attempt in range(2):
                 sel_enc, out_pf, direct_pix = _select_ffmpeg_video_encoder(is_hdr=is_hdr, use_cuda=allow_hw, width=ew, height=eh)
@@ -929,106 +1003,14 @@ def decode_video_container(
                 cmd += (["-f", "hevc", str(video_only_path)] if inject_nals else (["-f", "mov", "-movflags", "+faststart", str(video_only_path)] if use_mov else ["-movflags", "+faststart", str(video_only_path)]))
 
                 pipe = _FFmpegFramePipe(cmd, tmp / f"ffmpeg_encode_{attempt}.log", async_write=True)
-                batch_gops = _optimal_gop_batch(dev, ew, eh, compiled=bool(getattr(model, "_compiled", False)))
-                rans_pool = ThreadPoolExecutor(max_workers=12)
                 aborted = False
                 try:
-                    g_idx, n_gops = 0, len(gops_list)
-                    est_dec_chunks = max(1, sum(len(g.get("chunks") or []) for g in gops_list))
-                    dec_chunks_done = 0
-                    _report_video_progress(4.0, "Decoding video…")
-                    while g_idx < n_gops:
-                        cur_gops: list[int] = [g_idx]
-                        n_ch0 = len(gops_list[g_idx]["chunks"])
-                        while len(cur_gops) < batch_gops and (g_idx + len(cur_gops)) < n_gops:
-                            ni = g_idx + len(cur_gops)
-                            if len(gops_list[ni]["chunks"]) != n_ch0:
-                                break
-                            cur_gops.append(ni)
-
-                        b_sz = len(cur_gops)
-                        has_v5_batch = any(
-                            len(bl) >= 13 and is_video_y_v5(bl[13 + _struct.unpack(">II", bl[5:13])[0] : 13 + _struct.unpack(">II", bl[5:13])[0] + _struct.unpack(">II", bl[5:13])[1]])
-                            for gi in cur_gops for bl in (gops_list[gi].get("chunks") or [])
-                        )
-                        kf_t_batch = decode_video_keyframes_batch(
-                            [gops_list[gi]["i_frame"] for gi in cur_gops], r_pool=rans_pool, quantize_u8=not has_v5_batch,
-                        ).to(dev, non_blocking=True)
-                        if kf_t_batch.shape[-2:] != (eh, ew):
-                            kf_t_batch = torch.nn.functional.interpolate(kf_t_batch, size=(eh, ew), mode="bilinear", align_corners=False)
-                        if n_ch0 > 0:
-                            model.set_keyframe_rgb(kf_t_batch)
-
-                        v5_ref = _get_video_v5_refiner(use_refiner)
-                        direct_ycbcr_nv12 = bool(v5_ref is None and direct_pix == "nv12" and not is_hdr and ffmpeg_swscale_matrix(str(cm.get("color_space") or "bt709")) == "bt709")
-                        nv12_full_dec = ffmpeg_swscale_range(str(cm.get("color_range") or "tv")) == "full"
-                        if direct_ycbcr_nv12:
-                            from omnicodec.neural.video_fast_gpu import dcvc_ycbcr_to_nv12_bytes
-
-                        prev_dec_b, prev_enh_b = kf_t_batch.float(), kf_t_batch.float()
-                        qp_norm_v5 = float(extra.get("dcvc_qp", 32)) / 63.0
-                        if direct_pix:
-                            per_gop_frames: list[list[bytes]] = [[_gpu_rgb_to_yuv_frames(kf_t_batch[bi : bi + 1], cm, direct_pix)] for bi in range(b_sz)]
-                        else:
-                            kf_u8 = kf_t_batch.detach().float().mul(255.0).round().clamp(0, 255).to(torch.uint8).permute(0, 2, 3, 1).contiguous().cpu().numpy()
-                            per_gop_frames = [[kf_u8[bi].tobytes()] for bi in range(b_sz)]
-                        if b_sz == 1:
-                            pipe.write(per_gop_frames[0].pop())
-
-                        next_pf = model.prefetch_rans_chunk_batch([gops_list[gi]["chunks"][0] for gi in cur_gops], r_pool=rans_pool) if n_ch0 > 0 else None
-                        for c_idx in range(n_ch0):
-                            blobs_c = [gops_list[gi]["chunks"][c_idx] for gi in cur_gops]
-                            cur_pf = next_pf
-                            next_pf = model.prefetch_rans_chunk_batch([gops_list[gi]["chunks"][c_idx + 1] for gi in cur_gops], r_pool=rans_pool) if (c_idx + 1) < n_ch0 else None
-                            reset_mem = bool(gops_list[cur_gops[0]]["resets"][c_idx])
-                            batch_out = model.decompress_chunk_batch(
-                                blobs_c, reset_feature_memory=reset_mem, r_pool=rans_pool,
-                                prefetched_zy=cur_pf, return_stacked=not direct_ycbcr_nv12, return_ycbcr=direct_ycbcr_nv12,
-                            )
-                            if v5_ref is not None and not direct_ycbcr_nv12:
-                                all_t = batch_out if isinstance(batch_out, torch.Tensor) else torch.stack([torch.cat(batch_out[bi], dim=0) for bi in range(b_sz)], dim=0)
-                                enh_list = []
-                                with torch.no_grad(), torch.amp.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=dev.type == "cuda"):
-                                    for fi in range(all_t.shape[1]):
-                                        cur_f = all_t[:, fi].float().clamp(0.0, 1.0)
-                                        enh_f = v5_ref.forward_frame(cur_f, prev_dec_b, prev_enh_b, qp_norm_v5, use_static_lock=True)
-                                        prev_dec_b, prev_enh_b = cur_f, enh_f
-                                        enh_list.append(enh_f)
-                                batch_out = torch.stack(enh_list, dim=1)
-                            if direct_ycbcr_nv12:
-                                for bi, gi in enumerate(cur_gops):
-                                    valid = int(gops_list[gi]["valids"][c_idx])
-                                    if valid > 0:
-                                        fb = dcvc_ycbcr_to_nv12_bytes(batch_out[bi, :valid], eh, ew, full_range=nv12_full_dec)
-                                        pipe.write(fb) if b_sz == 1 else per_gop_frames[bi].append(fb)
-                            elif direct_pix:
-                                all_t = batch_out if isinstance(batch_out, torch.Tensor) else torch.stack([torch.cat(batch_out[bi], dim=0) for bi in range(b_sz)], dim=0)
-                                for bi, gi in enumerate(cur_gops):
-                                    valid = int(gops_list[gi]["valids"][c_idx])
-                                    if valid > 0:
-                                        fb = _gpu_rgb_to_yuv_frames(all_t[bi, :valid], cm, direct_pix)
-                                        pipe.write(fb) if b_sz == 1 else per_gop_frames[bi].append(fb)
-                            else:
-                                all_t = batch_out if isinstance(batch_out, torch.Tensor) else torch.stack([torch.cat(batch_out[bi], dim=0) for bi in range(b_sz)], dim=0)
-                                all_u8 = all_t.detach().float().mul(255.0).round().clamp(0, 255).to(torch.uint8).permute(0, 1, 3, 4, 2).contiguous().cpu().numpy()
-                                for bi, gi in enumerate(cur_gops):
-                                    valid = int(gops_list[gi]["valids"][c_idx])
-                                    if valid > 0:
-                                        fb = all_u8[bi, :valid].tobytes()
-                                        pipe.write(fb) if b_sz == 1 else per_gop_frames[bi].append(fb)
-                            dec_chunks_done += b_sz
-                            if (c_idx + 1) % 2 == 0 or (c_idx + 1) == n_ch0:
-                                _report_video_progress(6.0 + 88.0 * min(1.0, dec_chunks_done / float(est_dec_chunks)), "Decoding video…")
-                        for bi in range(b_sz):
-                            for fb in per_gop_frames[bi]:
-                                pipe.write(fb)
-                        g_idx += b_sz
+                    _decode_video_gops_core(model, gops_list, ew, eh, cm, extra, direct_pix or "rgb24", pipe.write, use_refiner=use_refiner, report_progress=True)
                 except RuntimeError as exc:
                     if str(exc) != "__ffmpeg_pipe_abort__":
                         raise
                     aborted = True
                 finally:
-                    rans_pool.shutdown(wait=True)
                     rc, stderr_txt = pipe.close(aborted=aborted)
                 if not pipe.write_err and rc == 0:
                     break

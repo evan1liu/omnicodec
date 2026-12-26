@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 import math
+import os
 from typing import Any
 
 import numpy as np
@@ -13,6 +14,8 @@ from skimage.metrics import structural_similarity as skimage_ssim
 
 
 def get_device() -> torch.device:
+    if os.environ.get("OMNI_FORCE_CPU", "").strip().lower() in {"1", "true", "yes"}:
+        return torch.device("cpu")
     if torch.cuda.is_available():
         return torch.device("cuda")
     if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():

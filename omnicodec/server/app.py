@@ -1138,7 +1138,10 @@ async def _build_inspection_payload(
         elif _run_gpu_decompress_request is not None:
             t0 = time.perf_counter()
             ret = await run_in_threadpool(_run_gpu_decompress_request, req_headers or {}, omni_path, decoded_path, 1.0)
-            vid_dec_s = float(ret) if isinstance(ret, (int, float)) else round(time.perf_counter() - t0, 3)
+            if isinstance(ret, dict):
+                vid_dec_s = float(ret.get("decode_seconds", round(time.perf_counter() - t0, 3)))
+            else:
+                vid_dec_s = float(ret) if isinstance(ret, (int, float)) else round(time.perf_counter() - t0, 3)
         else:
             def _dec_with_cb():
                 from omnicodec.codecs.video import set_video_progress_callback
@@ -1295,17 +1298,26 @@ async def api_decompress(request: Request, file: UploadFile = File(...), scale: 
         ext = {"image": ".png", "audio": ".wav", "video": ".mp4"}.get(info["media_type"], ".bin")
         mime = {"image": "image/png", "audio": "audio/wav", "video": "video/mp4"}.get(info["media_type"], "application/octet-stream")
         out_path = job_dir / f"decoded{ext}"
+        compute_dev = ""
         if _run_gpu_decompress_request is not None:
-            await run_in_threadpool(_run_gpu_decompress_request, dict(request.headers), omni_path, out_path, safe_scale)
+            ret = await run_in_threadpool(_run_gpu_decompress_request, dict(request.headers), omni_path, out_path, safe_scale)
+            if isinstance(ret, dict):
+                compute_dev = str(ret.get("compute_device") or "")
         else:
             await run_in_threadpool(_run_gpu_decompress, omni_path, out_path, scale=safe_scale)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Decompression failed: {exc}") from exc
+    resp_headers = {
+        "X-Omni-Route": str(info.get("route", "")),
+        "Access-Control-Expose-Headers": "X-Omni-Route, X-Omni-Compute",
+    }
+    if compute_dev:
+        resp_headers["X-Omni-Compute"] = compute_dev
     return FileResponse(
         out_path,
         filename=f"{stem}{ext}",
         media_type=mime,
-        headers={"X-Omni-Route": str(info.get("route", "")), "Access-Control-Expose-Headers": "X-Omni-Route"},
+        headers=resp_headers,
     )
 
 
