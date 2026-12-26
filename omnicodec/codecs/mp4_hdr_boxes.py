@@ -320,8 +320,8 @@ def inject_mp4_hdr_boxes(mp4_path: Path, stsd_boxes: dict[str, bytes], qt_meta: 
     mdat_i = next((i for i, x in enumerate(top) if x[0] == b"mdat"), None)
     if moov_i is None:
         return
-    shift_mdat, (_, m_pos, m_sz, _) = (mdat_i is not None and moov_i < mdat_i), top[moov_i]
-    moov_body = buf[m_pos + 8 : m_pos + m_sz]
+    shift_mdat, (_, m_pos, m_sz, m_hdr) = (mdat_i is not None and moov_i < mdat_i), top[moov_i]
+    moov_body = buf[m_pos + m_hdr : m_pos + m_sz]
 
     out_ts, out_dur, max_tid, vid_tid, has_mmeta = 1000, 0, 0, 1, False
     for bt, pos, sz, hdr in iter_boxes(moov_body, 0, len(moov_body)):
@@ -338,9 +338,14 @@ def inject_mp4_hdr_boxes(mp4_path: Path, stsd_boxes: dict[str, bytes], qt_meta: 
 
     app_samples, rel_offs = bytearray(), []
     if mdat_i is not None and meta_traks:
-        for mt in meta_traks:
-            rel_offs.append(len(app_samples))
-            app_samples.extend(mt["samples"])
+        total_meta_b = sum(len(mt["samples"]) for mt in meta_traks)
+        _, _, mdat_orig_sz, mdat_orig_hdr = top[mdat_i]
+        if mdat_orig_hdr == 16 or (mdat_orig_sz + total_meta_b) <= 0xFFFFFFFF:
+            for mt in meta_traks:
+                rel_offs.append(len(app_samples))
+                app_samples.extend(mt["samples"])
+        else:
+            meta_traks = []
     else:
         meta_traks = []
 
@@ -371,7 +376,12 @@ def inject_mp4_hdr_boxes(mp4_path: Path, stsd_boxes: dict[str, bytes], qt_meta: 
                     esz, ety = struct.unpack(">I4s", body[8:16])
                     if struct.unpack(">I", body[4:8])[0] >= 1 and ety in VIDEO_SAMPLE_ENTRIES and 8 + esz <= len(body):
                         have = {sbt for sbt, _, _, _ in iter_boxes(body, 94, 8 + esz)}
-                        add_b = b"".join(struct.pack(">I4s", 8 + len(pl), t) + pl for t, pl in extra if t not in have)
+                        is_hevc_entry = ety in (b"hvc1", b"hev1", b"dvh1", b"dvhe")
+                        add_b = b"".join(
+                            struct.pack(">I4s", 8 + len(pl), t) + pl
+                            for t, pl in extra
+                            if t not in have and (is_hevc_entry or t not in (b"dvvC", b"dvcC"))
+                        )
                         if add_b:
                             nb = body[:8] + struct.pack(">I4s", esz + len(add_b), ety) + body[16 : 8 + esz] + add_b + body[8 + esz :]
                             out.extend(struct.pack(">I4s", 8 + len(nb), bt) + nb)

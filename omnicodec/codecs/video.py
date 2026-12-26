@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -47,6 +48,190 @@ _VIDEO_UF_CACHE: dict[str, Any] = {"path": None, "mtime": 0.0, "sha8": "", "mode
 _VIDEO_UF_ARCHIVE: dict[str, Any] = {}  # sha8 -> cached model (max 2) for bit-exact hot-swap safety
 _VIDEO_V5_REF_CACHE: dict[str, Any] = {"path": None, "mtime": 0.0, "model": None}
 _VIDEO_PROGRESS_TLS = threading.local()
+
+_FFMPEG_CAP_LOCK = threading.Lock()
+_FFMPEG_ENCODERS_TEXT: dict[str, str] = {}
+_FFMPEG_ENCODER_PIXFMTS: dict[tuple[str, str], set[str]] = {}
+_FFMPEG_ENCODER_PROBE_CACHE: dict[tuple[str, str, str], bool] = {}
+
+
+def _clear_ffmpeg_encoder_cache() -> None:
+    with _FFMPEG_CAP_LOCK:
+        _FFMPEG_ENCODERS_TEXT.clear(); _FFMPEG_ENCODER_PIXFMTS.clear(); _FFMPEG_ENCODER_PROBE_CACHE.clear()
+
+
+def _sanitize_fps(fps: Any, default: float = 30.0) -> float:
+    try:
+        v = float(fps)
+    except (TypeError, ValueError):
+        return float(default)
+    return min(240.0, max(0.1, v)) if (math.isfinite(v) and v > 0.0) else float(default)
+
+
+def _format_ffmpeg_stderr(stderr_text: str, max_chars: int = 1600) -> str:
+    txt = (stderr_text or "").strip()
+    return txt if len(txt) <= max_chars else ("…" + txt[-max_chars:])
+
+
+def _run_ffmpeg_checked(cmd: list[str], desc: str, timeout: int | None = None) -> None:
+    res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=timeout)
+    if res.returncode != 0:
+        err = _format_ffmpeg_stderr(res.stderr)
+        raise RuntimeError(f"{desc} (exit {res.returncode}): {err}" if err else f"{desc} (exit {res.returncode})")
+
+
+def _probe_ffmpeg_encoder(encoder: str, pix_fmt: str, extra_args: list[str] | None = None, ffmpeg_bin: str | None = None) -> bool:
+    """Verify `encoder` + `pix_fmt` actually opens and encodes a 1-frame rawvideo pipe at runtime."""
+    fb = ffmpeg_bin or shutil.which("ffmpeg") or "ffmpeg"
+    key = (fb, encoder, pix_fmt)
+    with _FFMPEG_CAP_LOCK:
+        if key in _FFMPEG_ENCODER_PROBE_CACHE:
+            return _FFMPEG_ENCODER_PROBE_CACHE[key]
+        compiled, fmts = _FFMPEG_ENCODERS_TEXT.get(fb), _FFMPEG_ENCODER_PIXFMTS.get((fb, encoder))
+    ok = False
+    if not (encoder.endswith("_nvenc") and os.environ.get("OMNI_DISABLE_NVENC", "").strip().lower() in {"1", "true", "yes"}):
+        if compiled is None:
+            try:
+                compiled = subprocess.check_output([fb, "-hide_banner", "-encoders"], text=True, stderr=subprocess.DEVNULL, timeout=5)
+            except Exception:
+                compiled = ""
+            with _FFMPEG_CAP_LOCK:
+                _FFMPEG_ENCODERS_TEXT[fb] = compiled
+        if compiled and encoder in compiled:
+            if fmts is None:
+                fmts = set()
+                try:
+                    for ln in subprocess.check_output([fb, "-hide_banner", "-h", f"encoder={encoder}"], text=True, stderr=subprocess.DEVNULL, timeout=5).splitlines():
+                        if "Supported pixel formats:" in ln:
+                            fmts.update(ln.split("Supported pixel formats:", 1)[1].strip().split())
+                            break
+                except Exception:
+                    pass
+                with _FFMPEG_CAP_LOCK:
+                    _FFMPEG_ENCODER_PIXFMTS[(fb, encoder)] = fmts
+            if not fmts or pix_fmt in fmts:
+                nbytes = 256 * 256 * (3 if pix_fmt in {"p010le", "yuv420p10le"} else 3 // 2)
+                if pix_fmt not in {"p010le", "yuv420p10le"}:
+                    nbytes = (256 * 256 * 3) // 2
+                cmd = [fb, "-hide_banner", "-v", "error", "-f", "rawvideo", "-pix_fmt", pix_fmt, "-s", "256x256", "-r", "25", "-i", "pipe:0", "-frames:v", "1", "-c:v", encoder, *(extra_args or []), "-pix_fmt", pix_fmt, "-f", "null", "-"]
+                try:
+                    ok = subprocess.run(cmd, input=b"\x00" * nbytes, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=6).returncode == 0
+                except Exception:
+                    ok = False
+    with _FFMPEG_CAP_LOCK:
+        _FFMPEG_ENCODER_PROBE_CACHE[key] = ok
+    return ok
+
+
+def _mark_ffmpeg_encoder_broken(encoder: str, pix_fmt: str, ffmpeg_bin: str | None = None) -> None:
+    with _FFMPEG_CAP_LOCK:
+        _FFMPEG_ENCODER_PROBE_CACHE[(ffmpeg_bin or shutil.which("ffmpeg") or "ffmpeg", encoder, pix_fmt)] = False
+
+
+def _select_ffmpeg_video_encoder(is_hdr: bool, use_cuda: bool, width: int, height: int) -> tuple[str, str, str | None]:
+    """Return runtime-verified `(encoder, out_pix_fmt, direct_pix_fmt)` with HW->SW & 10-bit->8-bit fallback."""
+    even = (width % 2 == 0 and height % 2 == 0)
+    nv_h264 = use_cuda and even and 160 <= width <= 4096 and 160 <= height <= 4096
+    nv_hevc = use_cuda and even and 160 <= width <= 8192 and 160 <= height <= 8192
+    nv_f, x265_f, x264_f = ["-preset", "p4", "-rc", "vbr", "-cq", "18", "-b:v", "0"], ["-preset", "veryfast", "-crf", "17", "-x265-params", "log-level=error"], ["-preset", "veryfast", "-crf", "17"]
+    cands = (
+        [("hevc_nvenc", "p010le", "p010le", nv_f, nv_hevc), ("libx265", "yuv420p10le", None, x265_f, True), ("libx265", "yuv420p", None, x265_f, True), ("h264_nvenc", "nv12", "nv12", nv_f, nv_h264), ("libx264", "yuv420p", None, x264_f, True), ("libopenh264", "yuv420p", None, [], True), ("mpeg4", "yuv420p", None, [], True)]
+        if is_hdr else
+        [("h264_nvenc", "nv12", "nv12", nv_f, nv_h264), ("libx264", "yuv420p", None, x264_f, True), ("libx265", "yuv420p", None, x265_f, True), ("libopenh264", "yuv420p", None, [], True), ("mpeg4", "yuv420p", None, [], True)]
+    )
+    for enc, out_pf, direct_pf, flg, allowed in cands:
+        if allowed and _probe_ffmpeg_encoder(enc, out_pf, extra_args=flg):
+            return enc, out_pf, direct_pf
+    return ("libx265", "yuv420p10le", None) if is_hdr else ("libx264", "yuv420p", None)
+
+
+class _FFmpegFramePipe:
+    """Deadlock-free rawvideo pipe writer with temp-file stderr capture and fail-fast BrokenPipe detection."""
+
+    def __init__(self, cmd: list[str], stderr_log: Path, async_write: bool = True) -> None:
+        import queue as _queue
+        self._q_mod, self._log, self._async = _queue, stderr_log, async_write
+        self._stderr_f = stderr_log.open("wb")
+        self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=self._stderr_f)
+        assert self.proc.stdin is not None
+        self.write_err: list[BaseException] = []
+        self._q: _queue.Queue[bytes | None] = _queue.Queue(maxsize=64)
+        self._t: threading.Thread | None = None
+        if async_write:
+            def _loop() -> None:
+                try:
+                    assert self.proc.stdin is not None
+                    while (item := self._q.get()) is not None:
+                        self.proc.stdin.write(item)
+                except BaseException as exc:
+                    self.write_err.append(exc)
+            self._t = threading.Thread(target=_loop, daemon=True)
+            self._t.start()
+
+    def write(self, data: bytes) -> None:
+        if not self._async:
+            try:
+                assert self.proc.stdin is not None
+                self.proc.stdin.write(data)
+            except BaseException as exc:
+                self.write_err.append(exc)
+                raise RuntimeError("__ffmpeg_pipe_abort__") from exc
+            return
+        while True:
+            if self.write_err:
+                raise RuntimeError("__ffmpeg_pipe_abort__")
+            if self._t is not None and not self._t.is_alive():
+                self.write_err.append(BrokenPipeError("ffmpeg writer stopped unexpectedly"))
+                raise RuntimeError("__ffmpeg_pipe_abort__")
+            try:
+                self._q.put(data, timeout=0.2)
+                return
+            except self._q_mod.Full:
+                continue
+
+    def close(self, aborted: bool = False) -> tuple[int, str]:
+        if self._t is not None and self._t.is_alive():
+            if self.write_err or aborted:
+                while not self._q.empty():
+                    try:
+                        self._q.get_nowait()
+                    except self._q_mod.Empty:
+                        break
+            try:
+                self._q.put(None, timeout=0.5)
+            except self._q_mod.Full:
+                pass
+            self._t.join(timeout=5.0)
+        try:
+            assert self.proc.stdin is not None
+            self.proc.stdin.close()
+        except OSError:
+            pass
+        try:
+            rc = self.proc.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            rc = self.proc.wait()
+        self._stderr_f.close()
+        txt = _format_ffmpeg_stderr(self._log.read_text("utf-8", "replace")) if self._log.exists() else ""
+        return rc, txt
+
+
+def _mux_hevc_nals(raw_h265: Path, out_p: Path, hdr_payload: dict[str, Any], cm: dict[str, Any], fps: float, audio_wav: Path | None, *, use_mov: bool = False, seg_fmt: str | None = None, t_start: float = 0.0, frame_offset: int = 0) -> None:
+    inj_h265 = raw_h265.with_name(raw_h265.stem + "_inj.h265")
+    inject_hevc_hdr_nals(raw_h265, inj_h265, hdr_payload, frame_offset=frame_offset)
+    cs_m, cp_m, ct_m = sanitize_ffmpeg_color_tags(cm)
+    mcmd = ["ffmpeg", "-y", "-v", "error", "-r", f"{fps:.6f}", "-i", str(inj_h265)]
+    if audio_wav is not None and audio_wav.exists() and audio_wav.stat().st_size > 44:
+        mcmd += ["-i", str(audio_wav), "-c:a", "aac", "-b:a", "320k", *(["-shortest"] if seg_fmt else [])]
+    mcmd += ["-c:v", "copy", "-tag:v", "hvc1", "-color_range", ffmpeg_mux_range(str(cm.get("color_range") or "tv")), "-colorspace", cs_m, "-color_primaries", cp_m, "-color_trc", ct_m]
+    if seg_fmt == "ts":
+        mcmd += ["-output_ts_offset", f"{t_start:.6f}", "-f", "mpegts", str(out_p)]
+    elif seg_fmt:
+        mcmd += ["-movflags", "+frag_keyframe+empty_moov+default_base_moof", str(out_p)]
+    else:
+        mcmd += [*(["-f", "mov"] if use_mov else []), "-movflags", "+faststart", str(out_p)]
+    _run_ffmpeg_checked(mcmd, desc="ffmpeg HDR HEVC muxing failed")
 
 
 def _get_video_v5_refiner(use_refiner: bool | None = None) -> Any | None:
@@ -202,16 +387,32 @@ def _probe_video_encode_dims(orig_p: Path, max_dim: int) -> tuple[int, int, int,
     cap = cv2.VideoCapture(str(orig_p))
     width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-    fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
+    fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
     est_frames = max(1, int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0))
     ok0, bgr0 = cap.read()
     cap.release()
     if ok0 and bgr0 is not None:
         height, width = int(bgr0.shape[0]), int(bgr0.shape[1])
+    if width <= 0 or height <= 0 or not math.isfinite(fps) or fps <= 0.0:
+        try:
+            vs = next((s for s in probe_video(orig_p).get("streams", []) if s.get("codec_type") == "video"), None)
+            if vs is not None:
+                if width <= 0 or height <= 0:
+                    pw, ph = int(vs.get("width") or 0), int(vs.get("height") or 0)
+                    rot = next((int(round(float(sd["rotation"]))) for sd in (vs.get("side_data_list") or []) if "rotation" in sd), 0)
+                    width, height = (ph, pw) if abs(rot) % 180 == 90 else (pw, ph)
+                if not math.isfinite(fps) or fps <= 0.0:
+                    rt = str(vs.get("avg_frame_rate") or vs.get("r_frame_rate") or "30/1")
+                    fps = (float(rt.split("/")[0]) / float(rt.split("/")[1])) if ("/" in rt and float(rt.split("/")[1]) > 0) else float(rt)
+                if est_frames <= 1 and vs.get("nb_frames"):
+                    est_frames = max(1, int(vs["nb_frames"]))
+        except Exception:
+            pass
     if width <= 0 or height <= 0:
         raise ValueError(f"Empty or unreadable video file: {orig_p}")
+    fps = _sanitize_fps(fps, default=30.0)
     if max(width, height) <= max_dim:
-        ew, eh = (width // 2) * 2, (height // 2) * 2
+        ew, eh = max(2, (width // 2) * 2), max(2, (height // 2) * 2)
     else:
         scale = float(max_dim) / float(max(width, height))
         ew, eh = max(64, (int(round(width * scale)) // 2) * 2), max(64, (int(round(height * scale)) // 2) * 2)
@@ -234,16 +435,17 @@ def _iter_video_gops_stream(
         vf_str = f"scale={ew}:{eh}:in_color_matrix={in_mat}:in_range={in_rng}:out_range=full:flags=accurate_rnd+full_chroma_int,format=rgb24"
         shape_tail = (eh, ew, 3)
     cmd = ["ffmpeg", "-v", "error", "-threads", "0", "-i", str(orig_p), "-vf", vf_str, "-vsync", "0", "-f", "rawvideo", "-pix_fmt", pix_fmt, "pipe:1"]
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    stderr_f = tempfile.TemporaryFile(mode="w+b")
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=stderr_f)
     assert proc.stdout is not None
     read_bytes = max(frame_bytes * 8, min(64 * 1024 * 1024, frame_bytes * gop_frames))
     cur: list[np.ndarray] = []
-    saw_blank = False
-    rem = b""
+    saw_blank, rem, yielded_any, natural_eof = False, b"", False, False
     try:
         while True:
             buf = proc.stdout.read(read_bytes)
             if not buf:
+                natural_eof = True
                 break
             data = rem + buf if rem else buf
             n_full = len(data) // frame_bytes
@@ -267,6 +469,7 @@ def _iter_video_gops_stream(
                             corr_kf = float((a0 * k0).sum() / (float(np.sqrt((a0 * a0).sum() * (k0 * k0).sum())) + 1e-6))
                             scene_repl = corr_kf < 0.15
                         if hard_cut or fade_in or scene_repl:
+                            yielded_any = True
                             yield cur
                             cur = []
                             saw_blank = False
@@ -274,15 +477,29 @@ def _iter_video_gops_stream(
                         saw_blank = True
                     cur.append(fr)
                     if len(cur) == gop_frames:
+                        yielded_any = True
                         yield cur
                         cur = []
                         saw_blank = False
             rem = data[n_full * frame_bytes :]
         if cur:
+            yielded_any = True
             yield cur
     finally:
-        proc.stdout.close()
-        proc.wait(timeout=15)
+        try:
+            proc.stdout.close()
+        except OSError:
+            pass
+        try:
+            rc = proc.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            rc = proc.wait()
+        stderr_f.seek(0)
+        err_txt = _format_ffmpeg_stderr(stderr_f.read().decode("utf-8", "replace"))
+        stderr_f.close()
+        if natural_eof and not yielded_any and rc != 0:
+            raise RuntimeError(f"ffmpeg video frame read failed (exit {rc}): {err_txt or 'no stderr'}")
 
 
 def encode_video_dcvc_uf(
@@ -494,31 +711,29 @@ def encode_video_dcvc_uf(
     return container, dec
 
 
+def _first_decodable_audio_stream_index(video_path: Path) -> int | None:
+    """Return index of first decodable audio stream (skipping undecodable tracks like Apple `apac`)."""
+    for s in probe_video(video_path).get("streams", []):
+        if s.get("codec_type") == "audio" and s.get("codec_name") and s.get("index") is not None:
+            return int(s["index"])
+    return None
+
+
 def _has_audio_stream(video_path: Path) -> bool:
-    info = probe_video(video_path)
-    return any(s.get("codec_type") == "audio" for s in info.get("streams", []))
+    return _first_decodable_audio_stream_index(video_path) is not None
 
 
 def _extract_and_compress_audio(video_path: Path, quality: int, force_speech: bool = False) -> bytes | None:
-    if not _has_audio_stream(video_path):
+    audio_idx = _first_decodable_audio_stream_index(video_path)
+    if audio_idx is None:
         return None
     with tempfile.NamedTemporaryFile(suffix=".wav", delete=True) as tmp:
-        subprocess.run(
+        _run_ffmpeg_checked(
             [
-                "ffmpeg",
-                "-y",
-                "-v",
-                "error",
-                "-i",
-                str(video_path),
-                "-vn",
-                "-ac",
-                "1" if force_speech else "2",
-                "-ar",
-                "48000",
-                tmp.name,
+                "ffmpeg", "-y", "-v", "error", "-i", str(video_path),
+                "-map", f"0:{audio_idx}", "-vn", "-ac", "1" if force_speech else "2", "-ar", "48000", tmp.name,
             ],
-            check=True,
+            desc="ffmpeg audio extraction failed",
         )
         wav, sr = load_audio_file(tmp.name, target_sr=48000, preserve_stereo=not force_speech)
         if len(wav) < 1000:
@@ -539,7 +754,7 @@ def _normalize_animated_or_hdr_video(video_path: Path, tmp_dir: Path) -> Path:
     ext = video_path.suffix.lower()
     if ext in {".gif", ".webp", ".png", ".apng"}:
         out_mp4 = tmp_dir / "anim_input.mp4"
-        subprocess.run(
+        _run_ffmpeg_checked(
             [
                 "ffmpeg", "-y", "-v", "error", "-i", str(video_path),
                 "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2:in_range=full:out_range=tv:out_color_matrix=bt709:flags=accurate_rnd+full_chroma_int,format=yuv420p",
@@ -547,7 +762,7 @@ def _normalize_animated_or_hdr_video(video_path: Path, tmp_dir: Path) -> Path:
                 "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
                 str(out_mp4),
             ],
-            check=True,
+            desc="ffmpeg animated image normalization failed",
         )
         return out_mp4
     return video_path
@@ -555,35 +770,53 @@ def _normalize_animated_or_hdr_video(video_path: Path, tmp_dir: Path) -> Path:
 
 def _build_ffmpeg_video_out_args(
     cm: dict[str, Any],
-    enc_list: str,
+    enc_list: str = "",
     raw_hevc_inject: bool = False,
     gop_len: int | None = None,
     direct_pix_fmt: str | None = None,
+    selected_encoder: str | None = None,
+    out_pix_fmt: str | None = None,
 ) -> list[str]:
-    """Build exact color-space/range/HDR-preserving ffmpeg output flags (symmetric with _read_video_frames_fast)."""
+    """Build exact color-space/range/HDR-preserving ffmpeg output flags (symmetric with _iter_video_gops_stream)."""
     is_hdr = bool(cm.get("is_hdr"))
     cs, cp, ct = sanitize_ffmpeg_color_tags(cm)
     sw_rng = ffmpeg_swscale_range(str(cm.get("color_range") or "tv"))
     mux_rng = ffmpeg_mux_range(str(cm.get("color_range") or "tv"))
     mat = ffmpeg_swscale_matrix(cs)
-    out_pf = "p010le" if (is_hdr and "hevc_nvenc" in enc_list) else ("yuv420p10le" if is_hdr else "yuv420p")
-    vf_args = [] if direct_pix_fmt else ["-vf", f"scale=in_range=full:out_range={sw_rng}:out_color_matrix={mat}:flags=accurate_rnd+full_chroma_int,format={out_pf}"]
-    color_flags = ["-color_range", mux_rng, "-colorspace", cs, "-color_primaries", cp, "-color_trc", ct]
-    if is_hdr:
-        if "hevc_nvenc" in enc_list:
-            args = [*vf_args, "-c:v", "hevc_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "18", "-b:v", "0", "-maxrate", "20M", "-bufsize", "40M", "-pix_fmt", "p010le"]
-            args += ["-bf", "0"] if raw_hevc_inject else ["-tag:v", "hvc1"]
-        else:
-            x265_p = "log-level=error:bframes=0" if raw_hevc_inject else "log-level=error"
-            args = [*vf_args, "-c:v", "libx265", "-preset", "veryfast", "-crf", "17", "-x265-params", x265_p, "-pix_fmt", "yuv420p10le"]
-            if not raw_hevc_inject:
-                args += ["-tag:v", "hvc1"]
+    if selected_encoder is not None:
+        enc = selected_encoder
+        out_pf = out_pix_fmt or ("p010le" if enc == "hevc_nvenc" else ("yuv420p10le" if (is_hdr and enc == "libx265") else ("nv12" if enc == "h264_nvenc" else "yuv420p")))
+    elif is_hdr:
+        enc = "hevc_nvenc" if "hevc_nvenc" in enc_list else "libx265"
+        out_pf = out_pix_fmt or ("p010le" if enc == "hevc_nvenc" else "yuv420p10le")
     elif "h264_nvenc" in enc_list:
-        args = [*vf_args, "-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "18", "-b:v", "0", "-maxrate", "14M", "-bufsize", "28M", "-pix_fmt", direct_pix_fmt or "yuv420p"]
+        enc = "h264_nvenc"
+        out_pf = out_pix_fmt or (direct_pix_fmt or "yuv420p")
     else:
-        args = [*vf_args, "-c:v", "libx264", "-preset", "veryfast", "-crf", "17", "-pix_fmt", "yuv420p"]
+        enc = "libx264"
+        out_pf = out_pix_fmt or "yuv420p"
+
+    eff_inject = bool(raw_hevc_inject and enc in {"hevc_nvenc", "libx265"})
+    vf_args = [] if direct_pix_fmt else ["-vf", f"scale=trunc(iw/2)*2:trunc(ih/2)*2:in_range=full:out_range={sw_rng}:out_color_matrix={mat}:flags=accurate_rnd+full_chroma_int,format={out_pf},setparams=range={mux_rng}:colorspace={cs}:color_primaries={cp}:color_trc={ct}"]
+    color_flags = ["-color_range", mux_rng, "-colorspace", cs, "-color_primaries", cp, "-color_trc", ct]
+    if enc == "hevc_nvenc":
+        args = [*vf_args, "-c:v", "hevc_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "18", "-b:v", "0", "-maxrate", "20M", "-bufsize", "40M", "-pix_fmt", out_pf]
+        args += ["-bf", "0"] if eff_inject else ["-tag:v", "hvc1"]
+    elif enc == "libx265":
+        x265_p = "log-level=error:bframes=0" if eff_inject else "log-level=error"
+        args = [*vf_args, "-c:v", "libx265", "-preset", "veryfast", "-crf", "17", "-x265-params", x265_p, "-pix_fmt", out_pf]
+        if not eff_inject:
+            args += ["-tag:v", "hvc1"]
+    elif enc == "h264_nvenc":
+        args = [*vf_args, "-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "18", "-b:v", "0", "-maxrate", "14M", "-bufsize", "28M", "-pix_fmt", direct_pix_fmt or out_pf]
+    elif enc == "libx264":
+        args = [*vf_args, "-c:v", "libx264", "-preset", "veryfast", "-crf", "17", "-pix_fmt", out_pf]
+    else:
+        args = [*vf_args, "-c:v", enc, "-pix_fmt", out_pf]
     if gop_len is not None:
-        args += ["-g", str(max(1, gop_len)), "-keyint_min", str(max(1, gop_len))]
+        args += ["-g", str(max(1, gop_len))]
+        if enc != "libopenh264":
+            args += ["-keyint_min", str(max(1, gop_len))]
     return args + color_flags
 
 
@@ -625,7 +858,7 @@ def decode_video_container(
     header = container.header
     route = header.route
     extra = header.extra
-    fps = float(header.fps or 24.0)
+    fps = _sanitize_fps(header.fps, default=24.0)
 
     base_stream = container.get_chunk(ChunkType.VIDEO_BASE_STREAM)
     if base_stream is None:
@@ -646,245 +879,184 @@ def decode_video_container(
         )
     rec = msgpack.unpackb(base_stream, raw=False)
     ew, eh = int(rec["ew"]), int(rec["eh"])
+    if ew < 2 or eh < 2:
+        raise ValueError(f"Invalid video dimensions in .omni container: {ew}x{eh}")
     dev = next(model.parameters()).device
-    gops_list = rec["gops"]
+    gops_list = rec.get("gops") or []
+    if not gops_list:
+        raise ValueError("Video .omni container contains no GOPs")
     with tempfile.TemporaryDirectory() as tmpdir:
         tmp = Path(tmpdir)
-        audio_wav_path: Path | None = None
         audio_bytes = container.get_chunk(ChunkType.VIDEO_AUDIO_STREAM)
         # Overlap soundtrack decode in parallel with GPU video decode on CUDA/CPU;
         # run sequentially on Apple Silicon MPS to avoid Metal command-buffer races.
         audio_pool = None if dev.type == "mps" else ThreadPoolExecutor(max_workers=1)
-        audio_fut = None
-        audio_wav_seq: Path | None = None
-        if audio_bytes:
-            def _dec_audio() -> Path:
-                wav, sr = decode_audio_container(OmniContainer.from_bytes(audio_bytes))
-                ap = tmp / "audio.wav"
-                save_audio_file(ap, wav, sr)
-                return ap
-            if audio_pool is not None:
-                audio_fut = audio_pool.submit(_dec_audio)
-            else:
-                audio_wav_seq = _dec_audio()
-
-        cm = extra.get("color_meta") or {}
-        is_hdr = bool(cm.get("is_hdr"))
-        hdr_payload = unpack_video_hdr_payload(container.get_chunk(ChunkType.VIDEO_HDR_METADATA))
-        inject_nals = bool(is_hdr and needs_hevc_nal_injection(hdr_payload))
-        use_mov = needs_qt_mov_container(hdr_payload)
-        enc_list = ""
-        if dev.type == "cuda":
-            try:
-                enc_list = subprocess.check_output(["ffmpeg", "-hide_banner", "-encoders"], text=True, stderr=subprocess.DEVNULL, timeout=4)
-            except Exception:
-                enc_list = ""
-
-        raw_h265_path = tmp / "video_raw.h265"
-        has_audio_out = audio_fut is not None or audio_wav_seq is not None
-        video_only_path = raw_h265_path if inject_nals else ((tmp / "video_only.mp4") if has_audio_out else out_path)
-        direct_pix = ("p010le" if (is_hdr and "hevc_nvenc" in enc_list) else ("nv12" if (not is_hdr and "h264_nvenc" in enc_list) else None)) if (dev.type == "cuda" and ew % 2 == 0 and eh % 2 == 0) else None
-        cs_in, cp_in, ct_in = sanitize_ffmpeg_color_tags(cm)
-        in_color_flags = (
-            [
-                "-color_range", ffmpeg_mux_range(str(cm.get("color_range") or "tv")),
-                "-colorspace", cs_in,
-                "-color_primaries", cp_in,
-                "-color_trc", ct_in,
-            ]
-            if direct_pix
-            else []
-        )
-        cmd = [
-            "ffmpeg", "-y", "-v", "error", "-threads", "0",
-            "-f", "rawvideo", "-pix_fmt", direct_pix or "rgb24",
-            "-s", f"{ew}x{eh}", "-r", f"{fps:.6f}",
-            *in_color_flags,
-            "-i", "pipe:0",
-        ] + _build_ffmpeg_video_out_args(cm, enc_list, raw_hevc_inject=inject_nals, direct_pix_fmt=direct_pix)
-        cmd += (["-f", "hevc", str(video_only_path)] if inject_nals else (["-f", "mov", "-movflags", "+faststart", str(video_only_path)] if use_mov else ["-movflags", "+faststart", str(video_only_path)]))
-        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
-        assert proc.stdin is not None
-
-        # Pipelined background ffmpeg writer so H.264 muxing never stalls the GPU!
-        import queue as _queue
-        write_q: _queue.Queue[bytes | None] = _queue.Queue(maxsize=64)
-        write_err: list[BaseException] = []
-
-        def _writer_loop() -> None:
-            try:
-                assert proc.stdin is not None
-                while True:
-                    item = write_q.get()
-                    if item is None:
-                        break
-                    proc.stdin.write(item)
-            except BaseException as exc:
-                write_err.append(exc)
-
-        writer_t = threading.Thread(target=_writer_loop, daemon=True)
-        writer_t.start()
-
-        batch_gops = _optimal_gop_batch(dev, ew, eh, compiled=bool(getattr(model, "_compiled", False)))
-        rans_pool = ThreadPoolExecutor(max_workers=12)
+        audio_fut, audio_wav_seq = None, None
         try:
-            g_idx = 0
-            n_gops = len(gops_list)
-            est_dec_chunks = max(1, sum(len(g.get("chunks") or []) for g in gops_list))
-            dec_chunks_done = 0
-            _report_video_progress(4.0, "Decoding video…")
-            while g_idx < n_gops:
-                cur_gops: list[int] = [g_idx]
-                n_ch0 = len(gops_list[g_idx]["chunks"])
-                while len(cur_gops) < batch_gops and (g_idx + len(cur_gops)) < n_gops:
-                    ni = g_idx + len(cur_gops)
-                    if len(gops_list[ni]["chunks"]) != n_ch0:
-                        break
-                    cur_gops.append(ni)
+            if audio_bytes:
+                def _dec_audio() -> Path:
+                    wav, sr = decode_audio_container(OmniContainer.from_bytes(audio_bytes))
+                    ap = tmp / "audio.wav"
+                    save_audio_file(ap, wav, sr)
+                    return ap
+                audio_fut = audio_pool.submit(_dec_audio) if audio_pool is not None else None
+                audio_wav_seq = None if audio_pool is not None else _dec_audio()
 
-                b_sz = len(cur_gops)
-                import struct as _struct
-                from omnicodec.neural.video_rans import is_video_y_v5
-                has_v5_batch = any(
-                    len(bl) >= 13 and is_video_y_v5(bl[13 + _struct.unpack(">II", bl[5:13])[0] : 13 + _struct.unpack(">II", bl[5:13])[0] + _struct.unpack(">II", bl[5:13])[1]])
-                    for gi in cur_gops for bl in (gops_list[gi].get("chunks") or [])
-                )
-                kf_t_batch = decode_video_keyframes_batch(
-                    [gops_list[gi]["i_frame"] for gi in cur_gops], r_pool=rans_pool, quantize_u8=not has_v5_batch,
-                ).to(dev, non_blocking=True)
-                if kf_t_batch.shape[-2:] != (eh, ew):
-                    kf_t_batch = torch.nn.functional.interpolate(kf_t_batch, size=(eh, ew), mode="bilinear", align_corners=False)
+            cm = extra.get("color_meta") or {}
+            is_hdr = bool(cm.get("is_hdr"))
+            hdr_payload = unpack_video_hdr_payload(container.get_chunk(ChunkType.VIDEO_HDR_METADATA))
+            want_inject = bool(is_hdr and needs_hevc_nal_injection(hdr_payload))
+            use_mov = needs_qt_mov_container(hdr_payload)
+            raw_h265_path = tmp / "video_raw.h265"
+            has_audio_out = audio_fut is not None or audio_wav_seq is not None
 
-                if n_ch0 > 0:
-                    model.set_keyframe_rgb(kf_t_batch)
+            import struct as _struct
+            from omnicodec.neural.video_rans import is_video_y_v5
 
-                v5_ref = _get_video_v5_refiner(use_refiner)
-                direct_ycbcr_nv12 = bool(v5_ref is None and direct_pix == "nv12" and not is_hdr and ffmpeg_swscale_matrix(str(cm.get("color_space") or "bt709")) == "bt709")
-                nv12_full_dec = ffmpeg_swscale_range(str(cm.get("color_range") or "tv")) == "full"
-                if direct_ycbcr_nv12:
-                    from omnicodec.neural.video_fast_gpu import dcvc_ycbcr_to_nv12_bytes
+            allow_hw, inject_nals, video_only_path = (dev.type == "cuda"), False, out_path
+            for attempt in range(2):
+                sel_enc, out_pf, direct_pix = _select_ffmpeg_video_encoder(is_hdr=is_hdr, use_cuda=allow_hw, width=ew, height=eh)
+                inject_nals = bool(want_inject and sel_enc in {"hevc_nvenc", "libx265"})
+                video_only_path = raw_h265_path if inject_nals else ((tmp / "video_only.mp4") if has_audio_out else out_path)
+                video_only_path.unlink(missing_ok=True)
+                cs_in, cp_in, ct_in = sanitize_ffmpeg_color_tags(cm)
+                in_cf = ["-color_range", ffmpeg_mux_range(str(cm.get("color_range") or "tv")), "-colorspace", cs_in, "-color_primaries", cp_in, "-color_trc", ct_in] if direct_pix else []
+                cmd = [
+                    "ffmpeg", "-y", "-v", "error", "-threads", "0",
+                    "-f", "rawvideo", "-pix_fmt", direct_pix or "rgb24", "-s", f"{ew}x{eh}", "-r", f"{fps:.6f}",
+                    *in_cf, "-i", "pipe:0",
+                ] + _build_ffmpeg_video_out_args(cm, "", raw_hevc_inject=inject_nals, direct_pix_fmt=direct_pix, selected_encoder=sel_enc, out_pix_fmt=out_pf)
+                cmd += (["-f", "hevc", str(video_only_path)] if inject_nals else (["-f", "mov", "-movflags", "+faststart", str(video_only_path)] if use_mov else ["-movflags", "+faststart", str(video_only_path)]))
 
-                prev_dec_b = kf_t_batch.float()
-                prev_enh_b = kf_t_batch.float()
-                qp_norm_v5 = float(extra.get("dcvc_qp", 32)) / 63.0
+                pipe = _FFmpegFramePipe(cmd, tmp / f"ffmpeg_encode_{attempt}.log", async_write=True)
+                batch_gops = _optimal_gop_batch(dev, ew, eh, compiled=bool(getattr(model, "_compiled", False)))
+                rans_pool = ThreadPoolExecutor(max_workers=12)
+                aborted = False
+                try:
+                    g_idx, n_gops = 0, len(gops_list)
+                    est_dec_chunks = max(1, sum(len(g.get("chunks") or []) for g in gops_list))
+                    dec_chunks_done = 0
+                    _report_video_progress(4.0, "Decoding video…")
+                    while g_idx < n_gops:
+                        cur_gops: list[int] = [g_idx]
+                        n_ch0 = len(gops_list[g_idx]["chunks"])
+                        while len(cur_gops) < batch_gops and (g_idx + len(cur_gops)) < n_gops:
+                            ni = g_idx + len(cur_gops)
+                            if len(gops_list[ni]["chunks"]) != n_ch0:
+                                break
+                            cur_gops.append(ni)
 
-                if direct_pix:
-                    per_gop_frames: list[list[bytes]] = [[_gpu_rgb_to_yuv_frames(kf_t_batch[bi : bi + 1], cm, direct_pix)] for bi in range(b_sz)]
-                else:
-                    kf_u8 = kf_t_batch.detach().float().mul(255.0).round().clamp(0, 255).to(torch.uint8).permute(0, 2, 3, 1).contiguous().cpu().numpy()
-                    per_gop_frames = [[kf_u8[bi].tobytes()] for bi in range(b_sz)]
-                if b_sz == 1:
-                    write_q.put(per_gop_frames[0].pop())
-
-                # Overlapped CPU Rust rANS prefetch: decode chunk c+1 on CPU threads WHILE GPU decodes chunk c!
-                next_pf = model.prefetch_rans_chunk_batch([gops_list[gi]["chunks"][0] for gi in cur_gops], r_pool=rans_pool) if n_ch0 > 0 else None
-                for c_idx in range(n_ch0):
-                    blobs_c = [gops_list[gi]["chunks"][c_idx] for gi in cur_gops]
-                    cur_pf = next_pf
-                    next_pf = (
-                        model.prefetch_rans_chunk_batch([gops_list[gi]["chunks"][c_idx + 1] for gi in cur_gops], r_pool=rans_pool)
-                        if (c_idx + 1) < n_ch0 else None
-                    )
-                    reset_mem = bool(gops_list[cur_gops[0]]["resets"][c_idx])
-                    batch_out = model.decompress_chunk_batch(
-                        blobs_c, reset_feature_memory=reset_mem, r_pool=rans_pool,
-                        prefetched_zy=cur_pf, return_stacked=not direct_ycbcr_nv12, return_ycbcr=direct_ycbcr_nv12,
-                    )
-                    if v5_ref is not None and not direct_ycbcr_nv12:
-                        all_t = batch_out if isinstance(batch_out, torch.Tensor) else torch.stack([torch.cat(batch_out[bi], dim=0) for bi in range(b_sz)], dim=0)
-                        enh_list = []
-                        with torch.no_grad(), torch.amp.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=dev.type == "cuda"):
-                            for fi in range(all_t.shape[1]):
-                                cur_f = all_t[:, fi].float().clamp(0.0, 1.0)
-                                enh_f = v5_ref.forward_frame(cur_f, prev_dec_b, prev_enh_b, qp_norm_v5, use_static_lock=True)
-                                prev_dec_b, prev_enh_b = cur_f, enh_f
-                                enh_list.append(enh_f)
-                        batch_out = torch.stack(enh_list, dim=1)
-                    if direct_ycbcr_nv12:
-                        for bi, gi in enumerate(cur_gops):
-                            valid = int(gops_list[gi]["valids"][c_idx])
-                            if valid > 0:
-                                fb = dcvc_ycbcr_to_nv12_bytes(batch_out[bi, :valid], eh, ew, full_range=nv12_full_dec)
-                                write_q.put(fb) if b_sz == 1 else per_gop_frames[bi].append(fb)
-                    elif direct_pix:
-                        all_t = batch_out if isinstance(batch_out, torch.Tensor) else torch.stack([torch.cat(batch_out[bi], dim=0) for bi in range(b_sz)], dim=0)
-                        for bi, gi in enumerate(cur_gops):
-                            valid = int(gops_list[gi]["valids"][c_idx])
-                            if valid > 0:
-                                fb = _gpu_rgb_to_yuv_frames(all_t[bi, :valid], cm, direct_pix)
-                                write_q.put(fb) if b_sz == 1 else per_gop_frames[bi].append(fb)
-                    else:
-                        all_t = batch_out if isinstance(batch_out, torch.Tensor) else torch.stack([torch.cat(batch_out[bi], dim=0) for bi in range(b_sz)], dim=0)
-                        all_u8 = all_t.detach().float().mul(255.0).round().clamp(0, 255).to(torch.uint8).permute(0, 1, 3, 4, 2).contiguous().cpu().numpy()
-                        for bi, gi in enumerate(cur_gops):
-                            valid = int(gops_list[gi]["valids"][c_idx])
-                            if valid > 0:
-                                fb = all_u8[bi, :valid].tobytes()
-                                write_q.put(fb) if b_sz == 1 else per_gop_frames[bi].append(fb)
-                    dec_chunks_done += b_sz
-                    if (c_idx + 1) % 2 == 0 or (c_idx + 1) == n_ch0:
-                        _report_video_progress(
-                            6.0 + 88.0 * min(1.0, dec_chunks_done / float(est_dec_chunks)),
-                            "Decoding video…",
+                        b_sz = len(cur_gops)
+                        has_v5_batch = any(
+                            len(bl) >= 13 and is_video_y_v5(bl[13 + _struct.unpack(">II", bl[5:13])[0] : 13 + _struct.unpack(">II", bl[5:13])[0] + _struct.unpack(">II", bl[5:13])[1]])
+                            for gi in cur_gops for bl in (gops_list[gi].get("chunks") or [])
                         )
+                        kf_t_batch = decode_video_keyframes_batch(
+                            [gops_list[gi]["i_frame"] for gi in cur_gops], r_pool=rans_pool, quantize_u8=not has_v5_batch,
+                        ).to(dev, non_blocking=True)
+                        if kf_t_batch.shape[-2:] != (eh, ew):
+                            kf_t_batch = torch.nn.functional.interpolate(kf_t_batch, size=(eh, ew), mode="bilinear", align_corners=False)
+                        if n_ch0 > 0:
+                            model.set_keyframe_rgb(kf_t_batch)
 
-                for bi in range(b_sz):
-                    for fb in per_gop_frames[bi]:
-                        write_q.put(fb)
-                g_idx += b_sz
-        finally:
-            rans_pool.shutdown(wait=True)
-            write_q.put(None)
-            writer_t.join()
-        if write_err:
-            raise RuntimeError(f"ffmpeg pipe write failed: {write_err[0]}")
-        _report_video_progress(95.0, "Finalizing video…")
-        proc.stdin.close()
-        if proc.wait() != 0:
-            raise RuntimeError("ffmpeg video muxing failed during OmniVideo DCVC-UF decode")
-        if inject_nals:
-            assert hdr_payload is not None
-            inj_h265 = tmp / "video_inj.h265"
-            inject_hevc_hdr_nals(raw_h265_path, inj_h265, hdr_payload, frame_offset=0)
-            mux_cmd = ["ffmpeg", "-y", "-v", "error", "-r", f"{fps:.6f}", "-i", str(inj_h265)]
-            if audio_fut is not None:
-                audio_wav_path = audio_fut.result()
-            else:
-                audio_wav_path = audio_wav_seq
-            if audio_pool is not None:
-                audio_pool.shutdown(wait=True)
-            if audio_wav_path is not None:
-                mux_cmd += ["-i", str(audio_wav_path), "-c:a", "aac", "-b:a", "320k"]
-            cs_m, cp_m, ct_m = sanitize_ffmpeg_color_tags(cm)
-            mux_cmd += [
-                "-c:v", "copy", "-tag:v", "hvc1",
-                "-color_range", ffmpeg_mux_range(str(cm.get("color_range") or "tv")),
-                "-colorspace", cs_m,
-                "-color_primaries", cp_m,
-                "-color_trc", ct_m,
-                *(["-f", "mov"] if use_mov else []),
-                "-movflags", "+faststart", str(out_path),
-            ]
-            subprocess.run(mux_cmd, check=True)
-        else:
-            if audio_fut is not None:
-                audio_wav_path = audio_fut.result()
-            else:
-                audio_wav_path = audio_wav_seq
-            if audio_pool is not None:
-                audio_pool.shutdown(wait=True)
-            if audio_wav_path is not None:
-                subprocess.run(
-                    [
-                        "ffmpeg", "-y", "-v", "error",
-                        "-i", str(video_only_path),
-                        "-i", str(audio_wav_path),
-                        "-c:v", "copy", "-c:a", "aac", "-b:a", "320k",
-                        *(["-f", "mov"] if use_mov else []), "-movflags", "+faststart", str(out_path),
-                    ],
-                    check=True,
+                        v5_ref = _get_video_v5_refiner(use_refiner)
+                        direct_ycbcr_nv12 = bool(v5_ref is None and direct_pix == "nv12" and not is_hdr and ffmpeg_swscale_matrix(str(cm.get("color_space") or "bt709")) == "bt709")
+                        nv12_full_dec = ffmpeg_swscale_range(str(cm.get("color_range") or "tv")) == "full"
+                        if direct_ycbcr_nv12:
+                            from omnicodec.neural.video_fast_gpu import dcvc_ycbcr_to_nv12_bytes
+
+                        prev_dec_b, prev_enh_b = kf_t_batch.float(), kf_t_batch.float()
+                        qp_norm_v5 = float(extra.get("dcvc_qp", 32)) / 63.0
+                        if direct_pix:
+                            per_gop_frames: list[list[bytes]] = [[_gpu_rgb_to_yuv_frames(kf_t_batch[bi : bi + 1], cm, direct_pix)] for bi in range(b_sz)]
+                        else:
+                            kf_u8 = kf_t_batch.detach().float().mul(255.0).round().clamp(0, 255).to(torch.uint8).permute(0, 2, 3, 1).contiguous().cpu().numpy()
+                            per_gop_frames = [[kf_u8[bi].tobytes()] for bi in range(b_sz)]
+                        if b_sz == 1:
+                            pipe.write(per_gop_frames[0].pop())
+
+                        next_pf = model.prefetch_rans_chunk_batch([gops_list[gi]["chunks"][0] for gi in cur_gops], r_pool=rans_pool) if n_ch0 > 0 else None
+                        for c_idx in range(n_ch0):
+                            blobs_c = [gops_list[gi]["chunks"][c_idx] for gi in cur_gops]
+                            cur_pf = next_pf
+                            next_pf = model.prefetch_rans_chunk_batch([gops_list[gi]["chunks"][c_idx + 1] for gi in cur_gops], r_pool=rans_pool) if (c_idx + 1) < n_ch0 else None
+                            reset_mem = bool(gops_list[cur_gops[0]]["resets"][c_idx])
+                            batch_out = model.decompress_chunk_batch(
+                                blobs_c, reset_feature_memory=reset_mem, r_pool=rans_pool,
+                                prefetched_zy=cur_pf, return_stacked=not direct_ycbcr_nv12, return_ycbcr=direct_ycbcr_nv12,
+                            )
+                            if v5_ref is not None and not direct_ycbcr_nv12:
+                                all_t = batch_out if isinstance(batch_out, torch.Tensor) else torch.stack([torch.cat(batch_out[bi], dim=0) for bi in range(b_sz)], dim=0)
+                                enh_list = []
+                                with torch.no_grad(), torch.amp.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=dev.type == "cuda"):
+                                    for fi in range(all_t.shape[1]):
+                                        cur_f = all_t[:, fi].float().clamp(0.0, 1.0)
+                                        enh_f = v5_ref.forward_frame(cur_f, prev_dec_b, prev_enh_b, qp_norm_v5, use_static_lock=True)
+                                        prev_dec_b, prev_enh_b = cur_f, enh_f
+                                        enh_list.append(enh_f)
+                                batch_out = torch.stack(enh_list, dim=1)
+                            if direct_ycbcr_nv12:
+                                for bi, gi in enumerate(cur_gops):
+                                    valid = int(gops_list[gi]["valids"][c_idx])
+                                    if valid > 0:
+                                        fb = dcvc_ycbcr_to_nv12_bytes(batch_out[bi, :valid], eh, ew, full_range=nv12_full_dec)
+                                        pipe.write(fb) if b_sz == 1 else per_gop_frames[bi].append(fb)
+                            elif direct_pix:
+                                all_t = batch_out if isinstance(batch_out, torch.Tensor) else torch.stack([torch.cat(batch_out[bi], dim=0) for bi in range(b_sz)], dim=0)
+                                for bi, gi in enumerate(cur_gops):
+                                    valid = int(gops_list[gi]["valids"][c_idx])
+                                    if valid > 0:
+                                        fb = _gpu_rgb_to_yuv_frames(all_t[bi, :valid], cm, direct_pix)
+                                        pipe.write(fb) if b_sz == 1 else per_gop_frames[bi].append(fb)
+                            else:
+                                all_t = batch_out if isinstance(batch_out, torch.Tensor) else torch.stack([torch.cat(batch_out[bi], dim=0) for bi in range(b_sz)], dim=0)
+                                all_u8 = all_t.detach().float().mul(255.0).round().clamp(0, 255).to(torch.uint8).permute(0, 1, 3, 4, 2).contiguous().cpu().numpy()
+                                for bi, gi in enumerate(cur_gops):
+                                    valid = int(gops_list[gi]["valids"][c_idx])
+                                    if valid > 0:
+                                        fb = all_u8[bi, :valid].tobytes()
+                                        pipe.write(fb) if b_sz == 1 else per_gop_frames[bi].append(fb)
+                            dec_chunks_done += b_sz
+                            if (c_idx + 1) % 2 == 0 or (c_idx + 1) == n_ch0:
+                                _report_video_progress(6.0 + 88.0 * min(1.0, dec_chunks_done / float(est_dec_chunks)), "Decoding video…")
+                        for bi in range(b_sz):
+                            for fb in per_gop_frames[bi]:
+                                pipe.write(fb)
+                        g_idx += b_sz
+                except RuntimeError as exc:
+                    if str(exc) != "__ffmpeg_pipe_abort__":
+                        raise
+                    aborted = True
+                finally:
+                    rans_pool.shutdown(wait=True)
+                    rc, stderr_txt = pipe.close(aborted=aborted)
+                if not pipe.write_err and rc == 0:
+                    break
+                if attempt == 0 and sel_enc.endswith("_nvenc"):
+                    _mark_ffmpeg_encoder_broken(sel_enc, out_pf)
+                    allow_hw = False
+                    continue
+                if pipe.write_err:
+                    raise RuntimeError(f"ffmpeg pipe write failed ({sel_enc}): {pipe.write_err[0]}" + (f": {stderr_txt}" if stderr_txt else ""))
+                raise RuntimeError(f"ffmpeg video muxing failed during OmniVideo DCVC-UF decode ({sel_enc}, exit {rc})" + (f": {stderr_txt}" if stderr_txt else ""))
+
+            _report_video_progress(95.0, "Finalizing video…")
+            audio_wav_path = audio_fut.result() if audio_fut is not None else audio_wav_seq
+            has_valid_audio = bool(audio_wav_path is not None and audio_wav_path.exists() and audio_wav_path.stat().st_size > 44)
+            if inject_nals:
+                assert hdr_payload is not None
+                _mux_hevc_nals(raw_h265_path, out_path, hdr_payload, cm, fps, audio_wav_path if has_valid_audio else None, use_mov=use_mov)
+            elif has_valid_audio and audio_wav_path is not None:
+                _run_ffmpeg_checked(
+                    ["ffmpeg", "-y", "-v", "error", "-i", str(video_only_path), "-i", str(audio_wav_path), "-c:v", "copy", "-c:a", "aac", "-b:a", "320k", *(["-f", "mov"] if use_mov else []), "-movflags", "+faststart", str(out_path)],
+                    desc="ffmpeg audio+video muxing failed",
                 )
-        apply_mp4_hdr_boxes(out_path, hdr_payload)
+            elif video_only_path != out_path:
+                shutil.copyfile(video_only_path, out_path)
+            apply_mp4_hdr_boxes(out_path, hdr_payload)
+        finally:
+            if audio_pool is not None:
+                audio_pool.shutdown(wait=True)
     return out_path
 
 
@@ -897,7 +1069,7 @@ def get_video_gop_index(container: OmniContainer) -> dict[str, Any]:
     """Read instant (<5ms) independent GOP streaming & seek index from a video .omni container."""
     hdr = container.header
     extra = hdr.extra or {}
-    fps = float(hdr.fps or 30.0)
+    fps = _sanitize_fps(hdr.fps, default=30.0)
     num_frames = int(extra.get("num_frames") or round((float(hdr.duration_ms or 0) / 1000.0) * fps))
     codec = str(extra.get("codec") or "")
     enc_sz = extra.get("encoded_size") or [hdr.width, hdr.height]
@@ -984,7 +1156,7 @@ def decode_video_gop_segment(
     out_p = Path(output_path)
     out_p.parent.mkdir(parents=True, exist_ok=True)
     extra = container.header.extra or {}
-    fps = float(container.header.fps or 30.0)
+    fps = _sanitize_fps(container.header.fps, default=30.0)
     if extra.get("codec") != "omni_video_dcvc_uf":
         raise ValueError("Unsupported legacy video stream; re-compress with OmniVideo-V5.4 (omni_video_dcvc_uf).")
 
@@ -1000,6 +1172,8 @@ def decode_video_gop_segment(
         raise ValueError("Missing VIDEO_BASE_STREAM chunk in video .omni container")
     rec = msgpack.unpackb(base_stream, raw=False)
     ew, eh = int(rec["ew"]), int(rec["eh"])
+    if ew < 2 or eh < 2:
+        raise ValueError(f"Invalid video dimensions in .omni container: {ew}x{eh}")
     gops_list = rec["gops"]
     if gop_idx < 0 or gop_idx >= len(gops_list):
         raise IndexError(f"GOP index {gop_idx} out of range (0..{len(gops_list) - 1})")
@@ -1032,7 +1206,7 @@ def decode_video_gop_segment(
         kf_img, _ = decode_photo_image(OmniContainer.from_bytes(g["i_frame"]))
         if kf_img.size != (ew, eh):
             kf_img = kf_img.resize((ew, eh), Image.Resampling.BILINEAR)
-        kf_u8 = np.ascontiguousarray(np.asarray(kf_img.convert("RGB"), dtype=np.uint8))
+        kf_u8 = np.array(kf_img.convert("RGB"), dtype=np.uint8, copy=True)
         kf_t = torch.from_numpy(kf_u8).permute(2, 0, 1).unsqueeze(0).float().div(255.0).to(dev)
     frames_bytes: list[bytes] = [kf_u8.tobytes()]
 
@@ -1084,46 +1258,33 @@ def decode_video_gop_segment(
                     )
 
         cm = extra.get("color_meta") or {}
+        is_hdr = bool(cm.get("is_hdr"))
         hdr_payload = unpack_video_hdr_payload(container.get_chunk(ChunkType.VIDEO_HDR_METADATA))
-        inject_nals = bool(cm.get("is_hdr") and needs_hevc_nal_injection(hdr_payload))
+        sel_enc, out_pf, _ = _select_ffmpeg_video_encoder(is_hdr=is_hdr, use_cuda=False, width=ew, height=eh)
+        inject_nals = bool(is_hdr and needs_hevc_nal_injection(hdr_payload) and sel_enc in {"hevc_nvenc", "libx265"})
+        has_valid_audio = bool(audio_wav is not None and audio_wav.exists() and audio_wav.stat().st_size > 44)
         seg_raw_h265 = tmp / "seg_raw.h265"
-        cmd = [
-            "ffmpeg", "-y", "-v", "error", "-threads", "4",
-            "-f", "rawvideo", "-pix_fmt", "rgb24",
-            "-s", f"{ew}x{eh}", "-r", f"{fps:.6f}",
-            "-i", "pipe:0",
-        ]
-        if audio_wav is not None and not inject_nals:
+        cmd = ["ffmpeg", "-y", "-v", "error", "-threads", "4", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{ew}x{eh}", "-r", f"{fps:.6f}", "-i", "pipe:0"]
+        if has_valid_audio and audio_wav is not None and not inject_nals:
             cmd += ["-i", str(audio_wav), "-c:a", "aac", "-b:a", "320k"]
-        cmd += _build_ffmpeg_video_out_args(cm, "", raw_hevc_inject=inject_nals, gop_len=len(frames_bytes))
-        if inject_nals:
-            cmd += ["-f", "hevc", str(seg_raw_h265)]
-        elif fmt == "ts":
-            cmd += ["-output_ts_offset", f"{t_start:.6f}", "-f", "mpegts", str(out_p)]
-        else:
-            cmd += ["-movflags", "+frag_keyframe+empty_moov+default_base_moof", str(out_p)]
-
-        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
-        assert proc.stdin is not None
-        for fb in frames_bytes:
-            proc.stdin.write(fb)
-        proc.stdin.close()
-        if proc.wait() != 0:
-            raise RuntimeError(f"ffmpeg failed while muxing streaming video GOP {gop_idx}")
-
+        cmd += _build_ffmpeg_video_out_args(cm, "", raw_hevc_inject=inject_nals, gop_len=len(frames_bytes), selected_encoder=sel_enc, out_pix_fmt=out_pf)
+        cmd += (["-f", "hevc", str(seg_raw_h265)] if inject_nals else (["-output_ts_offset", f"{t_start:.6f}", "-f", "mpegts", str(out_p)] if fmt == "ts" else ["-movflags", "+frag_keyframe+empty_moov+default_base_moof", str(out_p)]))
+        pipe = _FFmpegFramePipe(cmd, tmp / "ffmpeg_seg.log", async_write=False)
+        aborted = False
+        try:
+            for fb in frames_bytes:
+                pipe.write(fb)
+        except RuntimeError as exc:
+            if str(exc) != "__ffmpeg_pipe_abort__":
+                raise
+            aborted = True
+        finally:
+            rc, err_txt = pipe.close(aborted=aborted)
+        if pipe.write_err or rc != 0:
+            raise RuntimeError(f"ffmpeg failed while muxing streaming video GOP {gop_idx} ({sel_enc}, exit {rc})" + (f": {err_txt}" if err_txt else ""))
         if inject_nals:
             assert hdr_payload is not None
-            seg_inj = tmp / "seg_inj.h265"
-            inject_hevc_hdr_nals(seg_raw_h265, seg_inj, hdr_payload, frame_offset=start_frame)
-            mcmd = ["ffmpeg", "-y", "-v", "error", "-r", f"{fps:.6f}", "-i", str(seg_inj)]
-            if audio_wav is not None:
-                mcmd += ["-i", str(audio_wav), "-c:a", "aac", "-b:a", "320k", "-shortest"]
-            mcmd += ["-c:v", "copy", "-tag:v", "hvc1"]
-            if fmt == "ts":
-                mcmd += ["-output_ts_offset", f"{t_start:.6f}", "-f", "mpegts", str(out_p)]
-            else:
-                mcmd += ["-movflags", "+frag_keyframe+empty_moov+default_base_moof", str(out_p)]
-            subprocess.run(mcmd, check=True)
+            _mux_hevc_nals(seg_raw_h265, out_p, hdr_payload, cm, fps, audio_wav if has_valid_audio else None, seg_fmt=fmt, t_start=t_start, frame_offset=start_frame)
         if fmt != "ts":
             apply_mp4_hdr_boxes(out_p, hdr_payload)
 

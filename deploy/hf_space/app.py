@@ -144,7 +144,20 @@ def _zero_compress_and_decode_json(spec_json: str) -> str:
         return json.dumps({"__error__": f"{type(exc).__name__}: {exc}"})
 
 
-@spaces.GPU(duration=30)
+def _decompress_duration(spec_json: str) -> int:
+    try:
+        spec = json.loads(spec_json)
+        ext = Path(spec["out_path"]).suffix.lower()
+        if ext in VIDEO_EXTS:
+            return 60
+        if ext in AUDIO_EXTS:
+            return 20
+    except Exception:
+        pass
+    return 30
+
+
+@spaces.GPU(duration=_decompress_duration)
 def _zero_decompress_json(spec_json: str) -> str:
     import traceback
 
