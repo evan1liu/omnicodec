@@ -1,8 +1,8 @@
 /**
  * app.js — OmniPlayer native desktop controller: offline 3-modality .omni player,
- * local offline photo encoder (3 unified presets), and multi-file batch queue.
+ * local offline image/audio/video encoder (3 unified presets), and multi-file batch queue.
  */
-import { DesktopOmniDecoder, IMAGE_PRESETS, getTauri } from "./desktop_decoder.js";
+import { DesktopOmniDecoder, PRESET_QUALITIES, getTauri } from "./desktop_decoder.js";
 import { createZoomController, drawFrame, drawWaveform, fmtBytes, fmtSec, renderBatchPanel, renderInspector, renderKvRows, rgbaToPngBytes, saveBatchToFolder } from "./player_ui.js";
 
 const $ = (id) => document.getElementById(id);
@@ -16,12 +16,12 @@ const statusEl = $("runtime-status"), filePill = $("file-pill"), openBtn = $("op
 const inspectorBtn = $("inspector-btn"), inspectorEl = $("inspector"), fileIn = $("file-input");
 const batchPanel = $("batch-panel"), batchList = $("batch-list"), batchCount = $("batch-count"), batchSaveBtn = $("batch-save-all"), toolbarPresets = $("toolbar-presets");
 
-const PHOTO_EXTS = new Set(["png", "jpg", "jpeg", "webp"]);
-const RAW_AV_EXTS = new Set(["wav", "mp3", "flac", "m4a", "aac", "ogg", "opus", "mp4", "mov", "mkv", "webm", "avi"]);
-const RAW_AV_MSG = "Local desktop encoding currently supports photos (.png/.jpg/.webp); encode audio/video at omnicodec.org/studio";
+const PHOTO_EXTS = new Set(["png", "jpg", "jpeg", "webp", "heic", "heif", "avif", "bmp", "gif", "tif", "tiff"]);
+const AUDIO_EXTS = new Set(["wav", "mp3", "flac", "m4a", "aac", "ogg", "opus", "aiff", "aif", "caf"]);
+const VIDEO_EXTS = new Set(["mp4", "mov", "m4v", "mkv", "webm", "avi", "ts", "mts"]);
 
 const tauri = getTauri(), decoder = new DesktopOmniDecoder("auto");
-let selectedPreset = "balanced", activeKind = null, activeExport = null, activePhotoSrc = null;
+let selectedPreset = "balanced", activeKind = null, activeExport = null, activeLocalSrc = null;
 let vidState = null, rafId = 0, wavePeaks = null, activeBlobUrl = null, busy = false, batchItems = [], activeItemId = null, nextId = 1;
 const zoom = createZoomController(viewport, canvas, $("zoom-pct"), () => activeKind);
 
@@ -42,7 +42,7 @@ function stopPlayback() {
 }
 
 function resetToEmpty(keepCrc = false, notice = "", isErr = false) {
-  stopPlayback(); activePhotoSrc = null;
+  stopPlayback(); activeLocalSrc = null;
   for (const el of [viewport, zoomBar, vidBar, audioWrap, exportBtn, inspectorBtn, inspectorEl, openBtn, filePill, toolbarPresets]) el.classList.add("hidden");
   empty.classList.remove("hidden"); document.title = "OmniPlayer";
   emptyNotice.textContent = notice; emptyNotice.className = isErr ? "notice err" : "notice"; emptyNotice.classList.toggle("hidden", !notice);
@@ -108,20 +108,20 @@ function buildExportSpec(res, fileName) {
   return null;
 }
 
-function presentResult(res, fileName, photoSrc = null) {
-  stopPlayback(); activePhotoSrc = photoSrc;
+function presentResult(res, fileName, localSrc = null) {
+  stopPlayback(); activeLocalSrc = localSrc;
   empty.classList.add("hidden"); openBtn.classList.remove("hidden"); inspectorBtn.classList.remove("hidden");
   for (const el of [viewport, zoomBar, vidBar, audioWrap, exportBtn]) el.classList.add("hidden");
-  toolbarPresets.classList.toggle("hidden", !photoSrc);
+  toolbarPresets.classList.toggle("hidden", !localSrc);
   filePill.textContent = fileName; filePill.classList.remove("hidden"); document.title = `${fileName} — OmniPlayer`;
 
   const { parsed } = res, mid = String(parsed.header.model_id || parsed.header.routeName || "");
-  $("s-crc").textContent = `OK · ${parsed.crc32Hex}`; $("s-crc").className = "v ok";
+  $("s-crc").textContent = `OK (${parsed.crc32Hex})`; $("s-crc").className = "v ok";
   const imgLbl = /v5\.4/i.test(mid) ? "OmniImage-V5.4" : /v5\.3/i.test(mid) ? "OmniImage-V5.3" : "OmniImage-V5.5";
   $("s-codec").textContent = res.kind === "image" ? imgLbl : res.kind === "audio" ? "OmniAudio-V7" : res.kind === "video" ? (/v5\.3/i.test(mid) ? "OmniVideo-V5.3" : "OmniVideo-V5.4") : mid;
   const orig = Number(parsed.header.original_size_bytes || res.origBytes || 0), ratio = parsed.compressionRatio ? ` (${parsed.compressionRatio.toFixed(1)}×)` : "";
   $("s-size").textContent = `${fmtBytes(orig)} → ${fmtBytes(parsed.fileBytes)}${ratio}`;
-  $("s-ep").textContent = `${decoder.provider.toUpperCase()} · Local Offline`;
+  $("s-ep").textContent = `${decoder.provider.toUpperCase()} (Local Offline)`;
   renderInspector($("meta-kv"), $("meta-chunks"), parsed, res);
 
   activeExport = buildExportSpec(res, fileName);
@@ -136,11 +136,12 @@ function presentResult(res, fileName, photoSrc = null) {
   } else if (res.kind === "audio") {
     activeKind = "audio"; const a = res.audio; wavePeaks = a.peaks;
     activeBlobUrl = URL.createObjectURL(a.wavBlob); audioEl.src = activeBlobUrl; audioEl.muted = false;
-    $("audio-title").textContent = fileName; $("audio-sub").textContent = `48 kHz Stereo · ${a.durationSec.toFixed(2)}s`;
+    $("audio-title").textContent = fileName; $("audio-sub").textContent = `48 kHz Stereo, ${a.durationSec.toFixed(2)}s`;
     drawWaveform(waveCanvas, wavePeaks, 0); audTime.textContent = `0:00 / ${fmtSec(a.durationSec)}`; audScrub.value = "0"; audPlay.textContent = "Play"; audMute.textContent = "Mute";
     audioWrap.classList.remove("hidden");
-    $("s-dims").textContent = `48 kHz Stereo · ${a.durationSec.toFixed(2)}s`; $("s-time").textContent = `${(a.decodeMs / 1000).toFixed(2)} s`;
-    statusEl.textContent = "Decoded 48 kHz stereo audio offline";
+    $("s-dims").textContent = `48 kHz Stereo, ${a.durationSec.toFixed(2)}s`;
+    $("s-time").textContent = `${((res.encoded && res.encodeMs ? res.encodeMs : a.decodeMs) / 1000).toFixed(2)} s`;
+    statusEl.textContent = res.encoded ? `Encoded ${fileName} → ${fmtBytes(parsed.fileBytes)}${ratio}${res.kbps ? ` (${res.kbps.toFixed(0)} kbps)` : ""}` : "Decoded 48 kHz stereo audio offline";
   } else if (res.kind === "video") {
     activeKind = "video"; const v = res.video; viewport.classList.remove("hidden");
     let syncAudio = null;
@@ -149,40 +150,50 @@ function presentResult(res, fileName, photoSrc = null) {
     vidState = { ...v, curIdx: 0, playing: true, t0: performance.now(), audioEl: syncAudio };
     vidScrub.max = String(Math.max(0, v.frames.length - 1)); vidPlay.textContent = "Pause"; vidBar.classList.remove("hidden");
     renderVideoFrame(0); requestAnimationFrame(() => zoom.setPreset("fit"));
-    $("s-dims").textContent = `${v.width}×${v.height} · ${v.frames.length}f @ ${v.fps.toFixed(0)} fps${v.audio ? " + 48k" : ""}`;
-    $("s-time").textContent = `${(v.decodeMs / 1000).toFixed(1)} s`;
+    $("s-dims").textContent = `${v.width}×${v.height}, ${v.frames.length}f @ ${v.fps.toFixed(0)} fps${v.audio ? " + 48k" : ""}`;
+    $("s-time").textContent = `${((res.encoded && res.encodeMs ? res.encodeMs : v.decodeMs) / 1000).toFixed(1)} s`;
     syncAudio?.play().catch(() => {}); startVideoLoop();
-    statusEl.textContent = `Decoded ${v.frames.length}f video${v.audio ? " + audio" : ""} offline`;
+    statusEl.textContent = res.encoded ? `Encoded ${fileName} → ${fmtBytes(parsed.fileBytes)}${ratio} (${v.frames.length}f)` : `Decoded ${v.frames.length}f video${v.audio ? " + audio" : ""} offline`;
   }
 }
 
+const isMediaSourceExt = (ext) => PHOTO_EXTS.has(ext) || AUDIO_EXTS.has(ext) || VIDEO_EXTS.has(ext);
+
 async function processEntry(entry, showLiveFrames) {
   const ext = fileExt(entry.name);
-  if (RAW_AV_EXTS.has(ext)) return { status: "warn", summary: RAW_AV_MSG };
-  const u8 = entry.bytes || new Uint8Array(await tauri.core.invoke("read_local_file", { path: entry.path }));
-  if (PHOTO_EXTS.has(ext)) {
-    const res = await decoder.encodePhotoToOmni(u8, entry.name, { quality: IMAGE_PRESETS[selectedPreset] }, setProgress);
-    const ratio = res.parsed.compressionRatio ? ` (${res.parsed.compressionRatio.toFixed(1)}×)` : "";
-    return { status: "done", res, photoSrc: { bytes: u8, name: entry.name }, exportSpec: buildExportSpec(res, entry.name), summary: `${fmtBytes(u8.length)} → ${fmtBytes(res.parsed.fileBytes)}${ratio}` };
+  const drawLive = showLiveFrames ? (fr) => { viewport.classList.remove("hidden"); drawFrame(canvas, fr.rgba, fr.width, fr.height); zoom.setPreset("fit"); } : () => {};
+  if (isMediaSourceExt(ext)) {
+    try {
+      const res = PHOTO_EXTS.has(ext)
+        ? await decoder.encodePhotoToOmni(entry, { preset: selectedPreset }, setProgress)
+        : AUDIO_EXTS.has(ext)
+          ? await decoder.encodeAudioFileToOmni(entry, { preset: selectedPreset }, setProgress)
+          : await decoder.encodeVideoFileToOmni(entry, { preset: selectedPreset }, setProgress, drawLive);
+      const origSize = entry.origBytes || entry.bytes?.length || res.origBytes || 0;
+      const ratio = res.parsed.compressionRatio ? ` (${res.parsed.compressionRatio.toFixed(1)}×)` : "";
+      const localSrc = { path: entry.path, bytes: entry.bytes, name: entry.name, origBytes: origSize };
+      return { status: "done", res, localSrc, exportSpec: buildExportSpec(res, entry.name), summary: `${fmtBytes(origSize)} → ${fmtBytes(res.parsed.fileBytes)}${ratio}` };
+    } catch (err) { return { status: "error", summary: err.message || String(err) }; }
   }
-  if (ext !== "omni") return { status: "warn", summary: `Unsupported file type (.${ext || "unknown"}) — drop .omni or .png/.jpg/.webp` };
+  if (ext !== "omni") return { status: "warn", summary: `Unsupported file type (.${ext || "unknown"}) — drop .omni, image, audio, or video` };
   let crcHex = null;
   try {
-    setProgress(`Verifying CRC-32 · ${entry.name}…`, 6);
-    const res = await decoder.decodeOmniBuffer(u8, setProgress, showLiveFrames ? (fr) => { viewport.classList.remove("hidden"); drawFrame(canvas, fr.rgba, fr.width, fr.height); zoom.setPreset("fit"); } : () => {});
+    const u8 = entry.bytes || new Uint8Array(await tauri.core.invoke("read_local_file", { path: entry.path }));
+    setProgress(`Verifying CRC-32 (${entry.name})…`, 6);
+    const res = await decoder.decodeOmniBuffer(u8, setProgress, drawLive);
     if (res.parsed?.crcVerified) crcHex = res.parsed.crc32Hex;
     if (res.kind === "unknown") {
       const mid = String(res.parsed?.header?.model_id || res.parsed?.header?.routeName || "unknown");
       return { status: "warn", crcHex, parsed: res.parsed, summary: `Unsupported legacy pre-v1.0 format (${mid}) — re-encode with OmniCodec v1.0` };
     }
     const dim = res.kind === "image" ? `${res.image.width}×${res.image.height}` : res.kind === "audio" ? `${res.audio.durationSec.toFixed(1)}s stereo` : `${res.video.frames.length}f video`;
-    return { status: "done", res, exportSpec: buildExportSpec(res, entry.name), summary: `Decoded · ${dim}` };
+    return { status: "done", res, exportSpec: buildExportSpec(res, entry.name), summary: `Decoded (${dim})` };
   } catch (err) { return { status: "error", crcHex, summary: err.message || String(err) }; }
 }
 
 const syncBatchUI = () => {
   batchPanel.classList.toggle("hidden", batchItems.length < 2);
-  if (batchItems.length >= 2) renderBatchPanel(batchList, batchCount, batchSaveBtn, batchItems, activeItemId, (it) => { activeItemId = it.id; presentResult(it.res, it.name, it.photoSrc || null); syncBatchUI(); });
+  if (batchItems.length >= 2) renderBatchPanel(batchList, batchCount, batchSaveBtn, batchItems, activeItemId, (it) => { activeItemId = it.id; presentResult(it.res, it.name, it.localSrc || null); syncBatchUI(); });
 };
 
 async function runInputs(entries) {
@@ -190,7 +201,7 @@ async function runInputs(entries) {
   busy = true;
   const isBatch = entries.length > 1;
   emptyNotice.classList.add("hidden");
-  batchItems = entries.map((e) => ({ id: nextId++, ...e, mode: PHOTO_EXTS.has(fileExt(e.name)) ? "ENCODE" : fileExt(e.name) === "omni" ? "DECODE" : "SKIP", status: "queued", summary: "Queued" }));
+  batchItems = entries.map((e) => ({ id: nextId++, ...e, mode: isMediaSourceExt(fileExt(e.name)) ? "ENCODE" : fileExt(e.name) === "omni" ? "DECODE" : "SKIP", status: "queued", summary: "Queued" }));
   activeItemId = null;
   if (isBatch) { empty.classList.add("hidden"); openBtn.classList.remove("hidden"); syncBatchUI(); }
   let shownFirst = false;
@@ -201,10 +212,10 @@ async function runInputs(entries) {
       const out = await processEntry(it, !isBatch);
       Object.assign(it, out); syncBatchUI();
       if (out.status === "done" && !shownFirst) {
-        shownFirst = true; activeItemId = it.id; presentResult(out.res, it.name, out.photoSrc || null); syncBatchUI();
+        shownFirst = true; activeItemId = it.id; presentResult(out.res, it.name, out.localSrc || null); syncBatchUI();
       } else if (!isBatch && out.status !== "done") {
         if (out.crcHex) {
-          $("s-crc").textContent = `OK · ${out.crcHex}`; $("s-crc").className = "v ok";
+          $("s-crc").textContent = `OK (${out.crcHex})`; $("s-crc").className = "v ok";
           const h = out.parsed?.header || {};
           $("s-codec").textContent = String(h.model_id || h.routeName || "Legacy Pre-v1.0");
           $("s-size").textContent = `${fmtBytes(h.original_size_bytes)} → ${fmtBytes(out.parsed?.fileBytes)}`;
@@ -225,13 +236,19 @@ async function runInputs(entries) {
 
 async function openFromPaths(paths) {
   if (!paths?.length || !tauri?.core?.invoke) return;
-  const entries = await Promise.all(paths.map(async (p) => ({ path: p, name: await tauri.core.invoke("get_file_name", { path: p }) })));
+  const entries = await Promise.all(paths.map(async (p) => {
+    const [name, origBytes] = await Promise.all([
+      tauri.core.invoke("get_file_name", { path: p }),
+      tauri.core.invoke("get_file_size", { path: p }).catch(() => 0),
+    ]);
+    return { path: p, name, origBytes: Number(origBytes || 0) };
+  }));
   await runInputs(entries);
 }
 
 async function pickFiles() {
   if (tauri?.dialog?.open) {
-    const sel = await tauri.dialog.open({ multiple: true, filters: [{ name: "OmniCodec & Photos", extensions: ["omni", "png", "jpg", "jpeg", "webp"] }] });
+    const sel = await tauri.dialog.open({ multiple: true });
     const list = Array.isArray(sel) ? sel : typeof sel === "string" ? [sel] : [];
     if (list.length) await openFromPaths(list);
   } else fileIn.click();
@@ -253,10 +270,10 @@ exportBtn.onclick = async () => {
 document.querySelectorAll("[data-preset]").forEach((btn) => {
   btn.onclick = async () => {
     const p = btn.dataset.preset;
-    if (!IMAGE_PRESETS[p]) return;
+    if (!PRESET_QUALITIES[p]) return;
     selectedPreset = p;
     document.querySelectorAll("[data-preset]").forEach((b) => b.classList.toggle("active", b.dataset.preset === p));
-    if (activePhotoSrc && !busy && batchItems.length <= 1) await runInputs([{ bytes: activePhotoSrc.bytes, name: activePhotoSrc.name }]);
+    if (activeLocalSrc && !busy && batchItems.length <= 1) await runInputs([activeLocalSrc]);
   };
 });
 
@@ -279,10 +296,10 @@ $("cache-clear").onclick = async () => { const n = await tauri.core.invoke("clea
 $("z-fit").onclick = () => zoom.setPreset("fit"); $("z-100").onclick = () => zoom.setPreset("fixed", 1); $("z-200").onclick = () => zoom.setPreset("fixed", 2); $("z-400").onclick = () => zoom.setPreset("fixed", 4); $("z-in").onclick = () => zoom.zoomBy(1.25); $("z-out").onclick = () => zoom.zoomBy(0.8);
 inspectorBtn.onclick = () => { const h = inspectorEl.classList.toggle("hidden"); inspectorBtn.classList.toggle("active", !h); if (activeKind === "image" || activeKind === "video") requestAnimationFrame(zoom.apply); };
 openBtn.onclick = pickFiles; $("pick-cta").onclick = pickFiles;
-fileIn.onchange = async () => { const fs = Array.from(fileIn.files || []); if (fs.length) await runInputs(await Promise.all(fs.map(async (f) => ({ bytes: new Uint8Array(await f.arrayBuffer()), name: f.name })))); fileIn.value = ""; };
+fileIn.onchange = async () => { const fs = Array.from(fileIn.files || []); if (fs.length) await runInputs(await Promise.all(fs.map(async (f) => ({ bytes: new Uint8Array(await f.arrayBuffer()), name: f.name, origBytes: f.size })))); fileIn.value = ""; };
 stage.ondragover = (e) => { e.preventDefault(); stage.classList.add("drag"); };
 stage.ondragleave = () => stage.classList.remove("drag");
-stage.ondrop = async (e) => { e.preventDefault(); stage.classList.remove("drag"); const fs = Array.from(e.dataTransfer?.files || []); if (fs.length) await runInputs(await Promise.all(fs.map(async (f) => ({ bytes: new Uint8Array(await f.arrayBuffer()), name: f.name })))); };
+stage.ondrop = async (e) => { e.preventDefault(); stage.classList.remove("drag"); const fs = Array.from(e.dataTransfer?.files || []); if (fs.length) await runInputs(await Promise.all(fs.map(async (f) => ({ bytes: new Uint8Array(await f.arrayBuffer()), name: f.name, origBytes: f.size })))); };
 window.addEventListener("resize", () => { if (activeKind === "image" || activeKind === "video") zoom.apply(); });
 window.addEventListener("keydown", (e) => {
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "o") { e.preventDefault(); pickFiles(); return; }

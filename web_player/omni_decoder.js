@@ -3,17 +3,20 @@
  * Decodes Images (`OI5P`), Audio (`OAV7`), and Video (`omni_video_dcvc_uf` + `OAV7`)
  * locally with ZERO server decode calls, lazy-loaded & IndexedDB-cached ONNX weights.
  */
-import { parseOmniFile } from "./omni_parser.js";
+import { parseOav7Header, parseOmniFile } from "./omni_parser.js";
 import { decodePulseYPart, decodePulseZAndScales, encodePulseOi5p, packOmniImageV5Container, parseOmpeSidecar } from "./pulse_rans.js";
 import {
-  ConstrictionAnsDecoder, VideoV5YDecoder, audioLogitsToPgCdf, audioLogitsToV1Cdf,
-  buildDcvcMasks4x, decodeVideoV4Y, decodeVideoZHat, inflateZlib, isVideoV5Y,
-  parseOmvtSidecar, resample44100To48000, rgbChw01ToYcbcrUnshuffle8, rgbToYcbcrUnshuffle8,
+  AUDIO_PASS_SCHED, ConstrictionAnsDecoder, VideoV5YDecoder, audioLogitsToPgCdf, audioLogitsToV1Cdf,
+  buildDcvcMasks4x, computeAdaptiveMsDepths, decodeVideoV4Y, decodeVideoZHat, encodeAudioPg01Body,
+  encodeVideoV5Y, encodeVideoZHat, inflateZlib, isVideoV5Y, packOmniAudioV7Container, packOmniVideoV5Container,
+  parseOmvtSidecar, resample44100To48000, resample48000To44100, resampleLinearOrSinc,
+  rgbChw01ToYcbcrUnshuffle8, rgbFramesToYcbcrUnshuffle, rgbToYcbcrUnshuffle8, roundHalfToEven,
 } from "./constriction_rans.js";
 
-const IDB_NAME = "omnicodec_offline_decoders_v4", IDB_STORE = "artifacts", ROI_GAINS = [0.74, 0.94, 1.16, 1.48];
-const PASS_SCHED = [[[0], "even"], [[0], "odd"], [[1, 2], "all"], [[3, 4, 5], "all"], [[6, 7, 8], "all"], [[9, 10], "all"], [[11, 12, 13], "all"], [[14, 15, 16, 17], "all"]];
+const IDB_NAME = "omnicodec_offline_decoders_v4", IDB_STORE = "artifacts", ROI_GAINS = [0.74, 0.94, 1.16, 1.48], PASS_SCHED = AUDIO_PASS_SCHED;
+const V5_PRIOR_NAMES = ["video_dcvc_uf_prior_v5_common", "video_dcvc_uf_prior_v5_adaptor_1", "video_dcvc_uf_prior_v5_adaptor_2", "video_dcvc_uf_prior_v5_adaptor_3", "video_dcvc_uf_prior_v5_spatial"];
 const yieldUI = () => new Promise((r) => setTimeout(r, 0));
+export const PRESET_QUALITIES = { max_compression: { image: 24, audio: 16, video: 16 }, balanced: { image: 42, audio: 32, video: 32 }, highest_quality: { image: 75, audio: 55, video: 65 } };
 
 function idbOp(mode, fn) {
   if (typeof indexedDB === "undefined") return Promise.resolve(null);
@@ -63,12 +66,16 @@ function padChwEdge(src, h, w, ph, pw) {
 }
 
 export function qualityToPulseQp(q, w = 0, h = 0) {
-  const qc = Math.max(1, Math.min(100, Math.round(q)));
-  if (qc <= 6) return 0; if (qc <= 12) return 1;
-  const base = qc <= 20 ? 2 : qc <= 38 ? 3 : qc <= 58 ? 4 : qc <= 74 ? 5 : qc <= 88 ? 6 : 7;
-  const mp = (w > 0 && h > 0) ? (w * h) / 1e6 : 4.0;
+  const qc = Math.max(1, Math.min(100, Math.round(q))); if (qc <= 6) return 0; if (qc <= 12) return 1;
+  const base = qc <= 20 ? 2 : qc <= 38 ? 3 : qc <= 58 ? 4 : qc <= 74 ? 5 : qc <= 88 ? 6 : 7, mp = (w > 0 && h > 0) ? (w * h) / 1e6 : 4.0;
   return Math.min(7, base + (mp < 0.6 ? 2 : mp < 2.5 ? 1 : 0));
 }
+export function qualityToDcvcQp(quality) {
+  const q = Math.max(0, Math.min(100, Math.trunc(quality)));
+  return Math.max(0, Math.min(63, q <= 32 ? roundHalfToEven((q / 32) * 28) : q <= 55 ? roundHalfToEven(28 + ((q - 32) / 23) * 9) : q <= 80 ? roundHalfToEven(37 + ((q - 55) / 25) * 11) : roundHalfToEven(48 + ((q - 80) / 20) * 14)));
+}
+const replicatePad1d = (s, lp, rp) => { const n = s.length, o = new Float32Array(lp + n + rp); if (n) { o.fill(s[0], 0, lp); o.set(s, lp); o.fill(s[n - 1], lp + n); } return o; };
+const cropRgbaEven = (rgba, w, h, ew, eh) => { if (w === ew && h === eh) return rgba; const o = new Uint8ClampedArray(ew * eh * 4); for (let y = 0; y < eh; y++) o.set(rgba.subarray(y * w * 4, y * w * 4 + ew * 4), y * ew * 4); return o; };
 
 export class OmniOfflineDecoder {
   constructor(modelsBaseUrl = "../models/exported_decoders", precision = "auto") {
@@ -111,11 +118,9 @@ export class OmniOfflineDecoder {
   async loadOmvt(onStatus = () => {}) { return this.omvt || (this.omvt = parseOmvtSidecar(await this._fetchCached("video_dcvc_uf_tables.bin.zst", onStatus, "OMVT tables"))); }
 
   _resolveSuffix(name, override) {
-    if (name === "audio_v7_prior" || name.startsWith("video_dcvc_uf_prior")) return "webgpu.onnx";
+    if (name === "audio_v7_prior" || name === "audio_v7_dac_encoder" || name === "video_dcvc_uf_encoder" || name.startsWith("video_dcvc_uf_prior")) return "webgpu.onnx";
     const p = override || (this.precision === "auto" ? (this.hasWebGPU && this.hasF16 ? "fp16" : "int8") : this.precision);
-    if (p === "fp16") return "fp16.onnx";
-    if (p === "int8" && !name.startsWith("image_pulse_")) return "int8_dynamic.onnx";
-    return "webgpu.onnx";
+    return p === "fp16" ? "fp16.onnx" : (p === "int8" && !name.startsWith("image_pulse_")) ? "int8_dynamic.onnx" : "webgpu.onnx";
   }
 
   async loadSession(name, onStatus = () => {}, precOverride = null, forceWasm = false) {
@@ -157,10 +162,20 @@ export class OmniOfflineDecoder {
     return res;
   }
 
-  async encodeRgbaToOmni(rgba, width, height, { quality = 42, origBytes = 0, origFmt = "" } = {}, onStatus = () => {}) {
+  async _runVideoV5Prior(v5P, zHat, mem, qpT, yh, yw, zh, zw, stepFn) {
+    const ort = globalThis.ort, [sCom, sA1, sA2, sA3, sSp] = v5P, masks = buildDcvcMasks4x(yh, yw), nY = 256 * yh * yw;
+    const com = await sCom.run({ z_hat: new ort.Tensor("float32", zHat, [1, 128, zh, zw]), memory: mem, qp: qpT }), qDec = com.q_dec.data, ysf = new Float32Array(nY);
+    const apply = (si, sc, mn) => { const mk = masks[si], rk = stepFn(si, mk, sc, mn, qDec); for (let i = 0; i < mk.length; i++) ysf[mk[i]] = rk[i] + mn[mk[i]]; };
+    apply(0, com.scales_0.data, com.means_0.data);
+    for (let si = 1; si <= 3; si++) { const h = (await [sA1, sA2, sA3][si - 1].run({ y_so_far: new ort.Tensor("float32", ysf, [1, 256, yh, yw]), cp_red: com.cp_red })).h, sp = await sSp.run({ h }); apply(si, sp.scales_k.data, sp.means_k.data); }
+    for (let i = 0; i < nY; i++) ysf[i] *= qDec[i];
+    return { y_hat: new ort.Tensor("float32", ysf, [1, 256, yh, yw]), ctx: com.ctx };
+  }
+
+  async encodeRgbaToOmni(rgba, width, height, { quality = 42, origBytes = 0, origFmt = "", forceFp32 = false, forceWasm = false, returnRgb01 = false } = {}, onStatus = () => {}) {
     const ort = globalThis.ort, t0 = performance.now(), qp = qualityToPulseQp(quality, width, height), tables = await this.loadOmpe(onStatus);
-    const imgP = this.precision === "auto" ? (this.hasWebGPU && this.hasF16 ? "fp16" : "fp32") : this.precision;
-    const [sEnc, s1, s2, sDec] = await Promise.all(["image_pulse_encoder", "image_pulse_em_step1", "image_pulse_em_step2", "image_pulse_decoder"].map((n) => this.loadSession(n, onStatus, imgP)));
+    const imgP = forceFp32 ? "fp32" : (this.precision === "auto" ? (this.hasWebGPU && this.hasF16 ? "fp16" : "fp32") : this.precision);
+    const [sEnc, s1, s2, sDec] = await Promise.all(["image_pulse_encoder", "image_pulse_em_step1", "image_pulse_em_step2", "image_pulse_decoder"].map((n) => this.loadSession(n, onStatus, imgP, forceWasm)));
     const padH = (height + 63) & ~63, padW = (width + 63) & ~63, pl = padH * padW, rgb = new Float32Array(3 * pl);
     for (let y = 0; y < padH; y++) for (let x = 0, sy = y < height ? y : height - 1; x < padW; x++) {
       const s = (sy * width + (x < width ? x : width - 1)) * 4, d = y * padW + x;
@@ -179,11 +194,86 @@ export class OmniOfflineDecoder {
     const encodeMs = performance.now() - t0, omniBytes = packOmniImageV5Container(oi5pBytes, { width, height, quality, pulseQp: qp, origBytes, origFmt });
     onStatus("Rendering A/B preview…", 88);
     const td0 = performance.now(), outRgb = await sDec.run({ y_hat: new ort.Tensor("float32", yHat, [1, cy, yh, yw]), qp: qpT });
-    const decodedRgba = rgbChwToRgba(outRgb.rgb01.data, outRgb.rgb01.dims[3], width, height, outRgb.rgb01.dims[2] * outRgb.rgb01.dims[3]), decodeMs = performance.now() - td0;
+    const rgb01PadW = outRgb.rgb01.dims[3], rgb01PlaneStride = outRgb.rgb01.dims[2] * rgb01PadW;
+    const decodedRgba = rgbChwToRgba(outRgb.rgb01.data, rgb01PadW, width, height, rgb01PlaneStride), decodeMs = performance.now() - td0;
     let mse = 0; const nPix = width * height;
     for (let i = 0; i < nPix * 4; i += 4) for (let c = 0; c < 3; c++) { const d = rgba[i + c] - decodedRgba[i + c]; mse += d * d; }
     const psnrDb = mse > 0 ? 10 * Math.log10((255 * 255 * 3 * nPix) / mse) : 99.9;
-    return { omniBytes, decodedRgba, width, height, qp, psnrDb, encodeMs, decodeMs, provider: this.provider, layerBreakdown: { HEADER: omniBytes.length - oi5pBytes.length - 4, BASE_SCAFFOLD: oi5pBytes.length } };
+    const res = { omniBytes, decodedRgba, width, height, qp, psnrDb, encodeMs, decodeMs, provider: this.provider, layerBreakdown: { HEADER: omniBytes.length - oi5pBytes.length - 4, BASE_SCAFFOLD: oi5pBytes.length } };
+    if (returnRgb01) { res.rgb01 = outRgb.rgb01.data; res.rgb01PadW = rgb01PadW; res.rgb01PlaneStride = rgb01PlaneStride; }
+    return res;
+  }
+
+  async encodeAudioToOmni(left, right, sampleRate, { quality = 32, origBytes = 0, origFmt = "" } = {}, onStatus = () => {}) {
+    const ort = globalThis.ort, t0 = performance.now(), sr = Math.max(1, Math.round(sampleRate || 48000)), isMono = !right?.length;
+    const lSrc = left instanceof Float32Array ? left : Float32Array.from(left), rSrc = isMono ? lSrc : (right instanceof Float32Array ? right : Float32Array.from(right)), nIn = Math.min(lSrc.length, rSrc.length);
+    const l48 = sr === 48000 ? lSrc.subarray(0, nIn) : resampleLinearOrSinc(lSrc.subarray(0, nIn), sr, 48000), r48 = isMono ? l48 : (sr === 48000 ? rSrc.subarray(0, nIn) : resampleLinearOrSinc(rSrc.subarray(0, nIn), sr, 48000));
+    const n48 = l48.length, n44 = Math.ceil((n48 * 147) / 160), l44 = resample48000To44100(l48, n44), r44 = isMono ? l44 : resample48000To44100(r48, n44), mid44 = new Float32Array(n44), side44 = new Float32Array(n44);
+    for (let i = 0; i < n44; i++) { mid44[i] = 0.5 * (l44[i] + r44[i]); side44[i] = 0.5 * (l44[i] - r44[i]); }
+    const padTail = (512 - ((n44 + 4096) % 512)) % 512, midEnc = replicatePad1d(mid44, 2048, 2048 + padTail), sideEnc = replicatePad1d(side44, 2048, 2048 + padTail), tTotal = (midEnc.length / 512) | 0;
+    const [dacEncS, priorS] = await Promise.all([this.loadSession("audio_v7_dac_encoder", onStatus, "fp32"), this.loadSession("audio_v7_prior", onStatus, "fp32", true)]);
+    const encMono = async (xPad, label, p0) => {
+      const c9 = new Int32Array(9 * tTotal);
+      for (let f0 = 0; f0 < tTotal; f0 += 80) {
+        const f1 = Math.min(tTotal, f0 + 80), c0 = Math.max(0, f0 - 16), c1 = Math.min(tTotal, f1 + 16), seg = xPad.subarray(c0 * 512, c1 * 512);
+        onStatus(`Encoding 44.1 kHz ${label}…`, p0 + Math.round((f0 / Math.max(1, tTotal)) * 22));
+        const cT = (await dacEncS.run({ wav: new ort.Tensor("float32", seg, [1, 1, seg.length]) })).codes, tw = cT.dims[2], cd = cT.data;
+        for (let q = 0; q < 9; q++) for (let i = 0, sB = q * tw + (f0 - c0), dB = q * tTotal + f0, n = f1 - f0; i < n; i++) c9[dB + i] = Number(cd[sB + i]);
+        await yieldUI();
+      }
+      return c9;
+    };
+    const codes18 = new Int32Array(18 * tTotal); codes18.set(await encMono(midEnc, "Mid", 12), 0); codes18.set(await encMono(sideEnc, "Side", 34), 9 * tTotal);
+    const { nqM, nqS } = computeAdaptiveMsDepths(replicatePad1d(mid44, 2048, 2048), replicatePad1d(side44, 2048, 2048), tTotal, quality, true, true);
+    const body = await encodeAudioPg01Body(codes18, nqM, nqS, async (ctxSub, bs, pIdx, books) => (await priorS.run({ ctx_codes: new ort.Tensor("int64", ctxSub, [bs, 18, 256]), pass_idx: new ort.Tensor("int64", BigInt64Array.of(BigInt(pIdx)), [1]), book_indices: new ort.Tensor("int64", BigInt64Array.from(books.map(BigInt)), [books.length]) })).logits.data, (i, tot) => onStatus(`Audio PG01 rANS pass ${i + 1}/${tot}…`, 58 + Math.round((i / tot) * 26)));
+    const oav7Bytes = new Uint8Array(17 + body.length), odv = new DataView(oav7Bytes.buffer);
+    oav7Bytes.set([79, 65, 86, 55, 3], 0); odv.setUint32(5, n48 >>> 0, true); odv.setUint32(9, n44 >>> 0, true); odv.setUint32(13, body.length >>> 0, true); oav7Bytes.set(body, 17);
+    const kbps = (oav7Bytes.length * 8) / Math.max(n48 / 48000, 1e-6) / 1000; let sumM = 0, sumS = 0; for (let i = 0; i < tTotal; i++) { sumM += nqM[i]; sumS += nqS[i]; }
+    const omniBytes = packOmniAudioV7Container(oav7Bytes, { quality, channels: isMono ? 1 : 2, durationMs: (n48 / 48000) * 1000, origBytes, origFmt, kbps, meanNqM: sumM / Math.max(1, tTotal), meanNqS: sumS / Math.max(1, tTotal) });
+    const encodeMs = performance.now() - t0, audio = await this.decodeOav7(parseOav7Header(oav7Bytes), (m, p) => onStatus(`Preview · ${m}`, 88 + Math.round(((p || 0) / 100) * 12)));
+    return { omniBytes, audio, encodeMs, kbps, provider: this.provider };
+  }
+
+  async encodeVideoToOmni({ framesRgba, width, height, fps = 30, audioLeft = null, audioRight = null, audioSampleRate = 48000 }, { quality = 32, origBytes = 0, origFmt = "" } = {}, onStatus = () => {}, onFrame = () => {}) {
+    if (!framesRgba?.length) throw new Error("encodeVideoToOmni requires at least 1 RGBA frame");
+    const ort = globalThis.ort, t0 = performance.now(), nTotal = framesRgba.length, ew = Math.max(2, (width >>> 1) << 1), eh = Math.max(2, (height >>> 1) << 1);
+    const qp = qualityToDcvcQp(quality), qpT = new ort.Tensor("int64", BigInt64Array.of(BigInt(qp)), [1]), gopFrames = 1 + Math.max(12, Math.min(28, Math.round((fps * 5.3 - 1) / 8))) * 8;
+    const ph = ((eh + 63) >> 6) << 6, pw = ((ew + 63) >> 6) << 6, yh = ph >>> 4, yw = pw >>> 4, zh = ph >>> 6, zw = pw >>> 6, nY = 256 * yh * yw, omvt = await this.loadOmvt(onStatus);
+    const [sEnc, sInit, sStep, sDec, ...v5P] = await Promise.all(["video_dcvc_uf_encoder", "video_dcvc_uf_mem_init", "video_dcvc_uf_mem_step", "video_dcvc_uf_decoder", ...V5_PRIOR_NAMES].map((n) => this.loadSession(n, onStatus, "fp32", true)));
+    const gops = [], frames = [], nGops = Math.ceil(nTotal / gopFrames); let decodeMs = 0;
+    for (let gi = 0; gi < nGops; gi++) {
+      const gStart = gi * gopFrames, gEnd = Math.min(nTotal, gStart + gopFrames), nChunks = Math.ceil(Math.max(0, gEnd - gStart - 1) / 8);
+      const kfEnc = await this.encodeRgbaToOmni(cropRgbaEven(framesRgba[gStart], width, height, ew, eh), ew, eh, { quality, origBytes: ew * eh * 3, origFmt: "rgb", forceFp32: true, forceWasm: true, returnRgb01: true }, (m, p) => onStatus(`GOP ${gi + 1}/${nGops} · ${m}`, p));
+      decodeMs += kfEnc.decodeMs || 0; frames.push(kfEnc.decodedRgba); onFrame({ index: frames.length - 1, total: nTotal, rgba: kfEnc.decodedRgba, width: ew, height: eh }); await yieldUI();
+      if (!nChunks) { gops.push({ i_frame: kfEnc.omniBytes, chunks: [], valids: [], resets: [] }); continue; }
+      const rf = rgbChw01ToYcbcrUnshuffle8(kfEnc.rgb01, kfEnc.rgb01PadW, ew, eh, kfEnc.rgb01PlaneStride), chunks = [], valids = [], resets = [];
+      let mem = (await sInit.run({ ref_feature: new ort.Tensor("float32", rf.data, rf.dims) })).memory;
+      for (let ci = 0; ci < nChunks; ci++) {
+        const fStart = gStart + 1 + ci * 8, fEnd = Math.min(gEnd, fStart + 8), valid = fEnd - fStart, resetMem = ((ci + 1) % 10 === 0) && ((ci + 1) < nChunks);
+        valids.push(valid); resets.push(resetMem); onStatus(`Encoding frames ${frames.length + 1}–${Math.min(nTotal, frames.length + valid)}/${nTotal}…`, Math.round((frames.length / nTotal) * 90));
+        const yc = rgbFramesToYcbcrUnshuffle(Array.from({ length: 8 }, (_, fi) => cropRgbaEven(framesRgba[fi < valid ? fStart + fi : fEnd - 1], width, height, ew, eh)), ew, eh);
+        const encOut = await sEnc.run({ ycbcr: new ort.Tensor("float32", yc.data, yc.dims), memory: mem, qp: qpT }), yData = encOut.y.data, zRaw = encOut.z_hat.data, zHatInt = new Float32Array(zRaw.length), maxZ = omvt.maxZSym;
+        for (let i = 0; i < zRaw.length; i++) { const zi = roundHalfToEven(zRaw[i]); zHatInt[i] = zi < -maxZ ? -maxZ : zi > maxZ ? maxZ : zi; }
+        let ySc = null; const ySteps = new Array(4), sSteps = new Array(4);
+        const { y_hat, ctx } = await this._runVideoV5Prior(v5P, zHatInt, mem, qpT, yh, yw, zh, zw, (si, mk, sc, mn, qDec) => {
+          if (!ySc) { ySc = new Float32Array(nY); for (let i = 0; i < nY; i++) ySc[i] = Math.fround(yData[i] * Math.fround(1.0 / qDec[i])); }
+          const rkA = new Int32Array(mk.length), skA = new Float32Array(mk.length);
+          for (let i = 0; i < mk.length; i++) { const idx = mk[i], r = roundHalfToEven(ySc[idx] - mn[idx]); rkA[i] = r < -127 ? -127 : r > 127 ? 127 : r; skA[i] = sc[idx]; }
+          ySteps[si] = rkA; sSteps[si] = skA; return rkA;
+        });
+        const zB = encodeVideoZHat(zHatInt, qp, zh, zw, omvt), yB = encodeVideoV5Y(ySteps, sSteps), blob = new Uint8Array(13 + zB.length + yB.length), bdv = new DataView(blob.buffer);
+        bdv.setUint16(0, eh, false); bdv.setUint16(2, ew, false); blob[4] = (qp & 0x7f) | 0x80; bdv.setUint32(5, zB.length >>> 0, false); bdv.setUint32(9, yB.length >>> 0, false);
+        blob.set(zB, 13); blob.set(yB, 13 + zB.length); chunks.push(blob);
+        const td0 = performance.now(), { frames_rgb, next_feature, reset_feature } = await sDec.run({ y_hat, ctx, qp: qpT });
+        mem = resetMem ? (await sInit.run({ ref_feature: reset_feature })).memory : (await sStep.run({ memory: mem, ref_feature: next_feature })).next_memory;
+        for (let fi = 0, nF = Math.min(valid, frames_rgb.dims[1]), fW = frames_rgb.dims[4], fPl = frames_rgb.dims[3] * fW; fi < nF; fi++) { const rgba = rgbChwToRgba(frames_rgb.data.subarray(fi * 3 * fPl, (fi + 1) * 3 * fPl), fW, ew, eh, fPl); frames.push(rgba); onFrame({ index: frames.length - 1, total: nTotal, rgba, width: ew, height: eh }); }
+        decodeMs += performance.now() - td0; await yieldUI();
+      }
+      gops.push({ i_frame: kfEnc.omniBytes, chunks, valids, resets });
+    }
+    let audioOmniBytes = null, audio = null;
+    if (audioLeft?.length) { const aRes = await this.encodeAudioToOmni(audioLeft, audioRight, audioSampleRate, { quality, origBytes: audioLeft.length * (audioRight?.length ? 4 : 2), origFmt: "wav" }, (m, p) => onStatus(`Soundtrack · ${m}`, 90 + Math.round(((p || 0) / 100) * 8))); audioOmniBytes = aRes.omniBytes; audio = aRes.audio; }
+    return { omniBytes: packOmniVideoV5Container({ gops, width, height, ew, eh, fps, qp, numFrames: nTotal, gopFrames, quality, origBytes, origFmt, audioOmniBytes }), video: { width: ew, height: eh, fps, frames, audio, decodeMs }, encodeMs: performance.now() - t0, qp, provider: this.provider };
   }
 
   async decodeOav7(oav7, onStatus = () => {}) {
@@ -286,7 +376,7 @@ export class OmniOfflineDecoder {
       useRefiner ? this.loadSession("video_v5_static_refiner", onStatus) : Promise.resolve(null),
     ]);
     const sPrior = (hasV4 || !hasV5) ? await this.loadSession("video_dcvc_uf_prior", onStatus, "fp32", true) : null;
-    const v5P = hasV5 ? await Promise.all(["video_dcvc_uf_prior_v5_common", "video_dcvc_uf_prior_v5_adaptor_1", "video_dcvc_uf_prior_v5_adaptor_2", "video_dcvc_uf_prior_v5_adaptor_3", "video_dcvc_uf_prior_v5_spatial"].map((n) => this.loadSession(n, onStatus, "fp32", true))) : null;
+    const v5P = hasV5 ? await Promise.all(V5_PRIOR_NAMES.map((n) => this.loadSession(n, onStatus, "fp32", true))) : null;
     const frames = [], totalEst = vd.numFrames || vd.gops.reduce((s, g) => s + 1 + (g.valids || []).reduce((a, b) => a + b, 0), 0);
     const qpNormT = new ort.Tensor("float32", Float32Array.of((vd.qp ?? 32) / 63.0), [1]);
     for (let gi = 0; gi < vd.gops.length; gi++) {
@@ -313,20 +403,8 @@ export class OmniOfflineDecoder {
         onStatus(`Decoding frames ${frames.length + 1}–${Math.min(totalEst, frames.length + (gop.valids[ci] || 8))}/${totalEst}…`, Math.round((frames.length / Math.max(1, totalEst)) * 100));
         let y_hat, ctx;
         if (isVideoV5Y(yBytes)) {
-          const [sCom, sA1, sA2, sA3, sSp] = v5P, v5Dec = new VideoV5YDecoder(yBytes), masks = buildDcvcMasks4x(yh, yw), nY = 256 * yh * yw;
-          const com = await sCom.run({ z_hat: new ort.Tensor("float32", zHat, [1, 128, zh, zw]), memory: mem, qp: qpT });
-          const qDec = com.q_dec.data, sc0 = com.scales_0.data, mn0 = com.means_0.data, cpRed = com.cp_red; ctx = com.ctx;
-          const ysf = new Float32Array(nY), m0 = masks[0], s0 = new Float32Array(m0.length);
-          for (let i = 0; i < m0.length; i++) s0[i] = sc0[m0[i]];
-          const r0 = v5Dec.decodeStep(s0); for (let i = 0; i < m0.length; i++) ysf[m0[i]] = r0[i] + mn0[m0[i]];
-          for (let si = 1; si <= 3; si++) {
-            const h = (await [sA1, sA2, sA3][si - 1].run({ y_so_far: new ort.Tensor("float32", ysf, [1, 256, yh, yw]), cp_red: cpRed })).h;
-            const spOut = await sSp.run({ h }), scK = spOut.scales_k.data, mnK = spOut.means_k.data, mk = masks[si], sk = new Float32Array(mk.length);
-            for (let i = 0; i < mk.length; i++) sk[i] = scK[mk[i]];
-            const rk = v5Dec.decodeStep(sk); for (let i = 0; i < mk.length; i++) ysf[mk[i]] = rk[i] + mnK[mk[i]];
-          }
-          for (let i = 0; i < nY; i++) ysf[i] *= qDec[i];
-          y_hat = new ort.Tensor("float32", ysf, [1, 256, yh, yw]);
+          const v5Dec = new VideoV5YDecoder(yBytes);
+          ({ y_hat, ctx } = await this._runVideoV5Prior(v5P, zHat, mem, qpT, yh, yw, zh, zw, (si, mk, sc) => { const sk = new Float32Array(mk.length); for (let i = 0; i < mk.length; i++) sk[i] = sc[mk[i]]; return v5Dec.decodeStep(sk); }));
         } else {
           const rTot = decodeVideoV4Y(yBytes, yh, yw);
           ({ y_hat, ctx } = await sPrior.run({ z_hat: new ort.Tensor("float32", zHat, [1, 128, zh, zw]), r_tot: new ort.Tensor("float32", rTot, [1, 256, yh, yw]), memory: mem, qp: qpT }));

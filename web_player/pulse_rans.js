@@ -2,7 +2,7 @@
  * pulse_rans.js — Bit-Exact Pure-JS OmniImage-V5.5 (PULSE-L `OI5P`) Entropy & rANS Codec.
  */
 import { decompressZstd } from "../adapters/webgpu_player/zstd_msgpack.js";
-import { crc32 } from "./omni_parser.js";
+import { packOmniContainer } from "./constriction_rans.js";
 
 const roundEven = (v) => { const f = Math.floor(v), d = v - f; return d > 0.5 ? f + 1 : d < 0.5 ? f : (f & 1) ? f + 1 : f; };
 const clamp63 = (v) => (v < -63 ? -63 : v > 63 ? 63 : v);
@@ -258,42 +258,10 @@ export async function encodePulseOi5p({ y, zHat, qDec, means0, qp, origW, origH,
   return { oi5pBytes: oi5p, yHat };
 }
 
-function encodeMsgPack(val) {
-  const b = [], utf8 = new TextEncoder(), f64 = new ArrayBuffer(8), fdv = new DataView(f64);
-  const wr = (v) => {
-    if (v == null) b.push(0xc0);
-    else if (typeof v === "boolean") b.push(v ? 0xc3 : 0xc2);
-    else if (typeof v === "number") {
-      if (Number.isInteger(v) && v >= -2147483648 && v <= 4294967295) {
-        if (v >= 0 && v <= 127) b.push(v); else if (v >= -32 && v < 0) b.push(v & 0xff);
-        else if (v >= 0 && v <= 255) b.push(0xcc, v); else if (v >= 0 && v <= 65535) b.push(0xcd, v >>> 8, v & 0xff);
-        else if (v >= 0) b.push(0xce, (v >>> 24) & 0xff, (v >>> 16) & 0xff, (v >>> 8) & 0xff, v & 0xff);
-        else b.push(0xd2, (v >>> 24) & 0xff, (v >>> 16) & 0xff, (v >>> 8) & 0xff, v & 0xff);
-      } else { fdv.setFloat64(0, v, false); b.push(0xcb); for (let i = 0; i < 8; i++) b.push(fdv.getUint8(i)); }
-    } else if (typeof v === "string") {
-      const s = utf8.encode(v);
-      if (s.length < 32) b.push(0xa0 | s.length); else if (s.length < 256) b.push(0xd9, s.length); else b.push(0xda, s.length >>> 8, s.length & 0xff);
-      for (let i = 0; i < s.length; i++) b.push(s[i]);
-    } else {
-      const es = Object.entries(v);
-      if (es.length < 16) b.push(0x80 | es.length); else b.push(0xde, es.length >>> 8, es.length & 0xff);
-      for (const [k, x] of es) { wr(k); wr(x); }
-    }
-  };
-  wr(val); return new Uint8Array(b);
-}
-
 export function packOmniImageV5Container(oi5pBytes, { width, height, quality = 42, pulseQp = 4, origBytes = 0, origFmt = "" }) {
-  const rawH = encodeMsgPack({
+  return packOmniContainer(12, {
     route: 12, media_type: "image", route_name: "IMAGE_PHOTO", quality, w: width, h: height, fps: 0.0, sr: 0, ch: 0, dur: 0,
     orig_sz: origBytes, orig_fmt: origFmt, model: "omni-image-v5.5-e2e-pulse-rans",
     extra: { engine: "omni-image-v5", actual_engine: "OmniImage-V5.5 (Client-Side WebGPU PULSE-L, Pure-JS Zero-Drift rANS)", pure_neural_v5: true, pulse_qp: pulseQp, bpp: Number(((oi5pBytes.length * 8) / Math.max(1, width * height)).toFixed(4)), roi_bytes: 0, used_roi: false, tiled: false, edge_flags: {} },
-  });
-  const hdrZ = new Uint8Array(12 + rawH.length), hdv = new DataView(hdrZ.buffer), bh = (rawH.length << 3) | 1;
-  hdrZ.set([0x28, 0xb5, 0x2f, 0xfd, 0xa0], 0); hdv.setUint32(5, rawH.length, true); hdrZ[9] = bh & 0xff; hdrZ[10] = (bh >>> 8) & 0xff; hdrZ[11] = (bh >>> 16) & 0xff; hdrZ.set(rawH, 12);
-  const total = 11 + hdrZ.length + 8 + oi5pBytes.length + 4, out = new Uint8Array(total), dv = new DataView(out.buffer);
-  out.set([79, 77, 78, 73, 1, 0, 12], 0); dv.setUint32(7, hdrZ.length, false); out.set(hdrZ, 11);
-  const cOff = 11 + hdrZ.length; dv.setUint16(cOff, 1, false); out[cOff + 2] = 1; out[cOff + 3] = 0; dv.setUint32(cOff + 4, oi5pBytes.length, false); out.set(oi5pBytes, cOff + 8);
-  dv.setUint32(total - 4, crc32(out.subarray(0, total - 4)), false);
-  return out;
+  }, [{ chunkType: 1, data: oi5pBytes, compress: false }]);
 }

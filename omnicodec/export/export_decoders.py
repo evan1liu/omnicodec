@@ -48,7 +48,7 @@ MAGIC_OMPE = b"OMPE"
 MAGIC_OMVT = b"OMVT"
 
 WEBGPU_SUPPORTED_OPS: frozenset[str] = frozenset(
-    "Abs Add Cast Clip Concat Constant ConstantOfShape Conv ConvTranspose Cos DepthToSpace Div "
+    "Abs Add ArgMax ArgMin Cast Clip Concat Constant ConstantOfShape Conv ConvTranspose Cos DepthToSpace Div "
     "Equal Erf Exp Expand Flatten Floor Gather Gemm GlobalAveragePool Greater Identity "
     "InstanceNormalization LayerNormalization LeakyRelu Less Log MatMul Max Min Mul Neg Pad Pow "
     "Range Reciprocal ReduceMean ReduceSum Relu Reshape Resize Round Shape Sigmoid Sin Slice "
@@ -199,6 +199,46 @@ class OmniAudioV7DACDecoderWrapper(nn.Module):
         return self.dec(z_sum)
 
 
+class OmniAudioV7DACEncoderWrapper(nn.Module):
+    """Pure System-1 OmniAudio-V7 Descript DAC-44k 9-Book RVQ Encoder (WebGPU-safe ops)."""
+
+    def __init__(self, dac_model: nn.Module) -> None:
+        super().__init__()
+        for m in dac_model.modules():
+            try: torch.nn.utils.remove_weight_norm(m)
+            except ValueError: pass
+        self.enc = dac_model.encoder.eval()
+        for parent in self.enc.modules():
+            for child_name, child in list(parent.named_children()):
+                if type(child).__name__ == "Snake1d":
+                    setattr(parent, child_name, _TraceableSnake1d(child.alpha))
+        self.in_projs = nn.ModuleList([dac_model.quantizer.quantizers[q].in_proj.eval() for q in range(N_BOOKS_CH)])
+        self.out_projs = nn.ModuleList([dac_model.quantizer.quantizers[q].out_proj.eval() for q in range(N_BOOKS_CH - 1)])
+        cbs, cbs_nt, cbs_sq = [], [], []
+        for q in range(N_BOOKS_CH):
+            w = dac_model.quantizer.quantizers[q].codebook.weight.detach().float()
+            wn = F.normalize(w, p=2.0, dim=1)
+            cbs.append(w)
+            cbs_nt.append(wn.transpose(0, 1).contiguous())
+            cbs_sq.append(wn.pow(2).sum(dim=1).view(1, 1, -1))
+        self.register_buffer("codebooks", torch.stack(cbs, dim=0))
+        self.register_buffer("cb_norm_t", torch.stack(cbs_nt, dim=0))
+        self.register_buffer("cb_norm_sq", torch.stack(cbs_sq, dim=0))
+
+    def forward(self, wav: torch.Tensor) -> torch.Tensor:
+        z = self.enc(wav)
+        codes: list[torch.Tensor] = []
+        for q in range(N_BOOKS_CH):
+            z_t = self.in_projs[q](z).transpose(1, 2)
+            z_n = z_t / torch.clamp_min(torch.sqrt((z_t * z_t).sum(dim=-1, keepdim=True)), 1e-12)
+            idx = torch.argmax(2.0 * torch.matmul(z_n, self.cb_norm_t[q]) - self.cb_norm_sq[q], dim=-1)
+            codes.append(idx)
+            if q < N_BOOKS_CH - 1:
+                z = z - self.out_projs[q](F.embedding(idx, self.codebooks[q]).transpose(1, 2))
+        # Tree-stack 9 codebooks (max 3 inputs/Concat -> <=4 WebGPU storage buffers, strictly <= universal spec min 8)
+        return torch.cat([torch.stack(codes[:3], dim=1), torch.stack(codes[3:6], dim=1), torch.stack(codes[6:9], dim=1)], dim=1)
+
+
 class OmniVideoDCVCUFMemInitWrapper(nn.Module):
     def __init__(self, v: OmniVideoDCVCUF) -> None: super().__init__(); self.fa_i = v.feature_adaptor_i
     def forward(self, ref_feature: torch.Tensor) -> torch.Tensor: return self.fa_i(ref_feature)
@@ -295,6 +335,23 @@ class OmniVideoDCVCUFDecoderWrapper(nn.Module):
         # Tree-stack 8 frames (max 4 inputs/Concat -> <=5 WebGPU storage buffers, strictly <= universal spec min 8)
         frames = torch.cat([torch.stack(rgbs[:4], dim=1), torch.stack(rgbs[4:], dim=1)], dim=1) if len(rgbs) > 4 else torch.stack(rgbs, dim=1)
         return frames, feat, last_raw
+
+
+class OmniVideoDCVCUFEncoderWrapper(nn.Module):
+    """Pure System-1 OmniVideo-V5.4 DCVC-UF HT-L 8-Frame Spatiotemporal Encoder."""
+
+    def __init__(self, v: OmniVideoDCVCUF) -> None:
+        super().__init__()
+        self.fe, self.encoder, self.hyper_encoder = v.feature_extractor, v.encoder, v.hyper_encoder
+        self.register_buffer("q_encoder", v.q_encoder.detach().float())
+
+    def forward(self, ycbcr: torch.Tensor, memory: torch.Tensor, qp: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        ctx = self.fe(memory)
+        q_enc = torch.index_select(self.q_encoder, 0, qp)[:, :, None, None]
+        y = self.encoder(ycbcr, ctx, q_enc)
+        z = self.hyper_encoder(y)
+        z_hat = torch.round(z).clamp(-float(DCVC_MAX_Z_SYM), float(DCVC_MAX_Z_SYM))
+        return y, z_hat
 
 
 def _pack_cdf_rows(cdf: np.ndarray, lengths: np.ndarray) -> bytes:
@@ -728,21 +785,22 @@ def _build_jobs(modalities: tuple[str, ...], lightweight: bool, out_root: Path) 
                              inputs=(torch.rand(1, 3, 256, 256), qp_ex), input_names=["rgb01", "qp"], output_names=["y", "z_hat"],
                              dynamic_axes={"rgb01": {0: "batch", 2: "h", 3: "w"}, "y": {0: "batch", 2: "hy", 3: "wy"}, "z_hat": {0: "batch", 2: "hz", 3: "wz"}},
                              peak_value=20.0, checkpoint_path=pulse_ckpt, allow_mlpackage=False, extra_meta={"architecture": "OmniImage-V5.5-PULSE-L-Encoder", "M": m_ch, "z_ch": z_ch, "pad_mult": 64}))
-    if "audio" in modalities:
+    if "audio" in modalities or "audio_encoder" in modalities:
         prior_ckpt, flow_ckpt = (None, None) if lightweight else find_audio_v7_checkpoints()
-        if lightweight: prior, ctx_t = BiHierAudioPriorV7(d_model=32, n_layers=1, n_heads=2).eval(), 16
-        else:
-            if prior_ckpt is None: raise FileNotFoundError("Missing models/omni_audio_v7_prior.pt")
-            ck_p = torch.load(prior_ckpt, map_location="cpu", weights_only=False)
-            prior = BiHierAudioPriorV7(**ck_p.get("cfg", {})).eval(); prior.load_state_dict(ck_p["state_dict"]); ctx_t = 256
-        torch.manual_seed(207)
-        jobs.append(dict(
-            name="audio_v7_prior", modality="audio", model=OmniAudioV7PriorWrapper(prior),
-            inputs=(torch.full((1, TOTAL_BOOKS, ctx_t), VOCAB_SIZE, dtype=torch.long), torch.tensor([2], dtype=torch.long), torch.tensor([1, 2], dtype=torch.long)),
-            input_names=["ctx_codes", "pass_idx", "book_indices"], output_names=["logits"],
-            dynamic_axes={"ctx_codes": {0: "batch", 2: "frames"}, "book_indices": {0: "n_books"}, "logits": {0: "batch", 1: "n_books", 2: "frames"}},
-            peak_value=12.0, checkpoint_path=prior_ckpt, extra_meta={"architecture": "OmniAudio-V7-BiHierPrior", "sample_rate": 48000, "n_books_total": TOTAL_BOOKS, "vocab_size": VOCAB_SIZE},
-        ))
+        if "audio" in modalities:
+            if lightweight: prior, ctx_t = BiHierAudioPriorV7(d_model=32, n_layers=1, n_heads=2).eval(), 16
+            else:
+                if prior_ckpt is None: raise FileNotFoundError("Missing models/omni_audio_v7_prior.pt")
+                ck_p = torch.load(prior_ckpt, map_location="cpu", weights_only=False)
+                prior = BiHierAudioPriorV7(**ck_p.get("cfg", {})).eval(); prior.load_state_dict(ck_p["state_dict"]); ctx_t = 256
+            torch.manual_seed(207)
+            jobs.append(dict(
+                name="audio_v7_prior", modality="audio", model=OmniAudioV7PriorWrapper(prior),
+                inputs=(torch.full((1, TOTAL_BOOKS, ctx_t), VOCAB_SIZE, dtype=torch.long), torch.tensor([2], dtype=torch.long), torch.tensor([1, 2], dtype=torch.long)),
+                input_names=["ctx_codes", "pass_idx", "book_indices"], output_names=["logits"],
+                dynamic_axes={"ctx_codes": {0: "batch", 2: "frames"}, "book_indices": {0: "n_books"}, "logits": {0: "batch", 1: "n_books", 2: "frames"}},
+                peak_value=12.0, checkpoint_path=prior_ckpt, extra_meta={"architecture": "OmniAudio-V7-BiHierPrior", "sample_rate": 48000, "n_books_total": TOTAL_BOOKS, "vocab_size": VOCAB_SIZE},
+            ))
         import dac
         if lightweight:
             dac_m = dac.DAC(encoder_dim=8, encoder_rates=[2, 2], latent_dim=32, decoder_dim=32, decoder_rates=[2, 2], n_codebooks=N_BOOKS_CH, codebook_size=64, codebook_dim=4, sample_rate=44100).eval()
@@ -757,13 +815,24 @@ def _build_jobs(modalities: tuple[str, ...], lightweight: bool, out_root: Path) 
                     dac_m.load_state_dict(dck.get("state_dict", dck), strict=False); break
             codes_ex, nq_ex = torch.randint(0, VOCAB_SIZE, (1, N_BOOKS_CH, 16), dtype=torch.long), torch.ones(1, N_BOOKS_CH, 16)
             nq_ex[:, 6:, :] = 0.0
-        jobs.append(dict(
-            name="audio_v7_dac_decoder", modality="audio", model=OmniAudioV7DACDecoderWrapper(dac_m),
-            inputs=(codes_ex, nq_ex), input_names=["codes", "nq_mask"], output_names=["wav"],
-            dynamic_axes={"codes": {0: "batch", 2: "frames"}, "nq_mask": {0: "batch", 2: "frames"}, "wav": {0: "batch", 2: "samples"}},
-            peak_value=2.0, checkpoint_path=dac_ckpt_p, extra_meta={"architecture": "OmniAudio-V7-DAC44k-VarDepthDecoder", "internal_sample_rate": 44100, "output_sample_rate": 48000, "hop_length": 512},
-        ))
-        if lightweight or flow_ckpt is not None:
+        if "audio" in modalities:
+            jobs.append(dict(
+                name="audio_v7_dac_decoder", modality="audio", model=OmniAudioV7DACDecoderWrapper(dac_m),
+                inputs=(codes_ex, nq_ex), input_names=["codes", "nq_mask"], output_names=["wav"],
+                dynamic_axes={"codes": {0: "batch", 2: "frames"}, "nq_mask": {0: "batch", 2: "frames"}, "wav": {0: "batch", 2: "samples"}},
+                peak_value=2.0, checkpoint_path=dac_ckpt_p, extra_meta={"architecture": "OmniAudio-V7-DAC44k-VarDepthDecoder", "internal_sample_rate": 44100, "output_sample_rate": 48000, "hop_length": 512},
+            ))
+        if "audio_encoder" in modalities:
+            torch.manual_seed(209)
+            wav_ex = torch.randn(1, 1, 64 if lightweight else 8192) * 0.25
+            jobs.append(dict(
+                name="audio_v7_dac_encoder", modality="audio", model=OmniAudioV7DACEncoderWrapper(dac_m),
+                inputs=(wav_ex,), input_names=["wav"], output_names=["codes"],
+                dynamic_axes={"wav": {0: "batch", 2: "samples"}, "codes": {0: "batch", 2: "frames"}},
+                peak_value=float((64 if lightweight else VOCAB_SIZE) - 1), checkpoint_path=dac_ckpt_p, allow_mlpackage=False,
+                extra_meta={"architecture": "OmniAudio-V7-DAC44k-RVQEncoder", "internal_sample_rate": 44100, "n_codebooks": N_BOOKS_CH, "vocab_size": 64 if lightweight else VOCAB_SIZE, "hop_length": 512},
+            ))
+        if "audio" in modalities and (lightweight or flow_ckpt is not None):
             if flow_ckpt is not None:
                 ck_f = torch.load(flow_ckpt, map_location="cpu", weights_only=False)
                 flow = OmniStereoFlowV7(**ck_f.get("cfg", {"base_ch": 64})).eval(); flow.load_state_dict(ck_f["state_dict"])
@@ -776,60 +845,75 @@ def _build_jobs(modalities: tuple[str, ...], lightweight: bool, out_root: Path) 
                 dynamic_axes={"x_t": {0: "batch", 3: "frames"}, "y_dac": {0: "batch", 3: "frames"}, "t": {0: "batch"}, "v_pred": {0: "batch", 3: "frames"}},
                 peak_value=4.0, checkpoint_path=flow_ckpt, extra_meta={"architecture": "OmniAudio-V7-StereoFlow2Step", "sample_rate": 48000, "band_limit_hz": 6000},
             ))
-    if "video" in modalities:
+    if "video" in modalities or "video_encoder" in modalities:
         ckpt = None if lightweight else find_video_dcvc_uf_checkpoint()
         vid = OmniVideoDCVCUF.load_checkpoint(ckpt, device="cpu") if ckpt else OmniVideoDCVCUF("htl").eval()
         vid_struct = str(getattr(vid, "model_structure", "htl")).upper()
         vid_params_m = round(sum(p.numel() for p in vid.parameters()) / 1e6, 2)
-        if not lightweight: sidecars["video_dcvc_uf_tables"] = export_video_z_tables_sidecar(vid, out_root / "video_dcvc_uf_tables.bin.zst")
+        if "video" in modalities and not lightweight: sidecars["video_dcvc_uf_tables"] = export_video_z_tables_sidecar(vid, out_root / "video_dcvc_uf_tables.bin.zst")
         torch.manual_seed(303)
         rf_ex, feat_ex, mem_ex = torch.randn(1, HT_CH_SRC_INTRA, 16, 16), torch.randn(1, HT_CH_D, 16, 16), torch.randn(1, HT_CH_M, 16, 16)
         z_ex, r_ex = torch.randint(-3, 4, (1, HT_CH_Z, 2, 2)).float(), torch.randint(-3, 4, (1, HT_CH_Y, 8, 8)).float()
         y_hat_ex, ctx_ex, qp_ex = torch.randn(1, HT_CH_Y, 4, 4), torch.randn(1, HT_CH_D, 8, 8), torch.tensor([44], dtype=torch.long)
-        if not lightweight:
-            jobs.extend([
-                dict(name="video_dcvc_uf_mem_init", modality="video", model=OmniVideoDCVCUFMemInitWrapper(vid), inputs=(rf_ex,),
-                     input_names=["ref_feature"], output_names=["memory"], dynamic_axes={"ref_feature": {0: "batch", 2: "h8", 3: "w8"}, "memory": {0: "batch", 2: "h8", 3: "w8"}},
-                     peak_value=10.0, checkpoint_path=ckpt, extra_meta={"architecture": f"OmniVideo-V5.4-DCVCUF-{vid_struct}-MemInit"}),
-                dict(name="video_dcvc_uf_mem_step", modality="video", model=OmniVideoDCVCUFMemStepWrapper(vid), inputs=(mem_ex, feat_ex),
-                     input_names=["memory", "ref_feature"], output_names=["next_memory"], dynamic_axes={"memory": {0: "batch", 2: "h8", 3: "w8"}, "ref_feature": {0: "batch", 2: "h8", 3: "w8"}, "next_memory": {0: "batch", 2: "h8", 3: "w8"}},
-                     peak_value=10.0, checkpoint_path=ckpt, extra_meta={"architecture": f"OmniVideo-V5.4-DCVCUF-{vid_struct}-MemStep"}),
-                dict(name="video_dcvc_uf_prior", modality="video", model=OmniVideoDCVCUFPriorWrapper(vid), inputs=(z_ex, r_ex, mem_ex, qp_ex),
-                     input_names=["z_hat", "r_tot", "memory", "qp"], output_names=["y_hat", "ctx"],
-                     dynamic_axes={"z_hat": {0: "batch", 2: "h64", 3: "w64"}, "r_tot": {0: "batch", 2: "h16", 3: "w16"}, "memory": {0: "batch", 2: "h8", 3: "w8"}, "y_hat": {0: "batch", 2: "h16", 3: "w16"}, "ctx": {0: "batch", 2: "h8", 3: "w8"}},
-                     peak_value=10.0, checkpoint_path=ckpt, extra_meta={"architecture": f"OmniVideo-V5.4-DCVCUF-{vid_struct}-ZeroDriftPrior", "force_fp32_recommended": True}, allow_mlpackage=False),
-                dict(name="video_dcvc_uf_prior_v5_common", modality="video", model=OmniVideoDCVCUFPriorV5CommonWrapper(vid), inputs=(z_ex, mem_ex, qp_ex),
-                     input_names=["z_hat", "memory", "qp"], output_names=["q_dec", "scales_0", "means_0", "cp_red", "ctx"],
-                     dynamic_axes={k: {0: "batch", 2: s[0], 3: s[1]} for k, s in (("z_hat", ("h64", "w64")), ("memory", ("h8", "w8")), ("q_dec", ("h16", "w16")), ("scales_0", ("h16", "w16")), ("means_0", ("h16", "w16")), ("cp_red", ("h16", "w16")), ("ctx", ("h8", "w8")))},
-                     peak_value=10.0, checkpoint_path=ckpt, extra_meta={"architecture": f"OmniVideo-V5.4-DCVCUF-{vid_struct}-PGV5Common", "force_fp32_required": True}, allow_mlpackage=False),
-                *[dict(name=f"video_dcvc_uf_prior_v5_adaptor_{si}", modality="video", model=OmniVideoDCVCUFPriorV5AdaptorWrapper(vid, si), inputs=(r_ex, r_ex),
-                       input_names=["y_so_far", "cp_red"], output_names=["h"],
-                       dynamic_axes={k: {0: "batch", 2: "h16", 3: "w16"} for k in ("y_so_far", "cp_red", "h")},
-                       peak_value=10.0, checkpoint_path=ckpt, extra_meta={"architecture": f"OmniVideo-V5.4-DCVCUF-{vid_struct}-PGV5Adaptor{si}", "force_fp32_required": True}, allow_mlpackage=False) for si in (1, 2, 3)],
-                dict(name="video_dcvc_uf_prior_v5_spatial", modality="video", model=OmniVideoDCVCUFPriorV5SpatialWrapper(vid), inputs=(torch.randn(1, HT_CH_Y * 2, 8, 8),),
-                     input_names=["h"], output_names=["scales_k", "means_k"],
-                     dynamic_axes={k: {0: "batch", 2: "h16", 3: "w16"} for k in ("h", "scales_k", "means_k")},
-                     peak_value=10.0, checkpoint_path=ckpt, extra_meta={"architecture": f"OmniVideo-V5.4-DCVCUF-{vid_struct}-PGV5Spatial", "force_fp32_required": True}, allow_mlpackage=False),
-            ])
-        jobs.append(dict(
-            name="video_dcvc_uf_decoder", modality="video", model=OmniVideoDCVCUFDecoderWrapper(vid),
-            inputs=(y_hat_ex, ctx_ex, qp_ex), input_names=["y_hat", "ctx", "qp"], output_names=["frames_rgb", "next_feature", "reset_feature"],
-            dynamic_axes={"y_hat": {0: "batch", 2: "h16", 3: "w16"}, "ctx": {0: "batch", 2: "h8", 3: "w8"}, "frames_rgb": {0: "batch", 3: "h", 4: "w"}, "next_feature": {0: "batch", 2: "h8", 3: "w8"}, "reset_feature": {0: "batch", 2: "h8", 3: "w8"}},
-            peak_value=1.0, checkpoint_path=ckpt, extra_meta={"architecture": f"OmniVideo-V5.4-DCVCUF-{vid_struct}-Decoder", "model_structure": vid_struct.lower(), "params_m": vid_params_m, "frame_delay": HT_FRAME_DELAY},
-        ))
-        v5_ref_p = None if lightweight else next((r / fn for fn in ("omni_video_v5_refiner.pt", "omni_video_v5_refiner_s2.pt") for r in (Path("models"), Path(__file__).resolve().parents[2] / "models") if (r / fn).exists()), None)
-        if lightweight or v5_ref_p is not None:
-            if v5_ref_p is not None:
-                ck_r = torch.load(v5_ref_p, map_location="cpu", weights_only=False)
-                v5_ref = TemporalStaticLockRefinerV5(**ck_r.get("cfg", {"base_ch": 96})).eval(); v5_ref.load_state_dict(ck_r["state_dict"])
-            else: v5_ref = TemporalStaticLockRefinerV5(base_ch=16, non_recursive=True).eval()
-            torch.manual_seed(305)
+        if "video" in modalities:
+            if not lightweight:
+                jobs.extend([
+                    dict(name="video_dcvc_uf_mem_init", modality="video", model=OmniVideoDCVCUFMemInitWrapper(vid), inputs=(rf_ex,),
+                         input_names=["ref_feature"], output_names=["memory"], dynamic_axes={"ref_feature": {0: "batch", 2: "h8", 3: "w8"}, "memory": {0: "batch", 2: "h8", 3: "w8"}},
+                         peak_value=10.0, checkpoint_path=ckpt, extra_meta={"architecture": f"OmniVideo-V5.4-DCVCUF-{vid_struct}-MemInit"}),
+                    dict(name="video_dcvc_uf_mem_step", modality="video", model=OmniVideoDCVCUFMemStepWrapper(vid), inputs=(mem_ex, feat_ex),
+                         input_names=["memory", "ref_feature"], output_names=["next_memory"], dynamic_axes={"memory": {0: "batch", 2: "h8", 3: "w8"}, "ref_feature": {0: "batch", 2: "h8", 3: "w8"}, "next_memory": {0: "batch", 2: "h8", 3: "w8"}},
+                         peak_value=10.0, checkpoint_path=ckpt, extra_meta={"architecture": f"OmniVideo-V5.4-DCVCUF-{vid_struct}-MemStep"}),
+                    dict(name="video_dcvc_uf_prior", modality="video", model=OmniVideoDCVCUFPriorWrapper(vid), inputs=(z_ex, r_ex, mem_ex, qp_ex),
+                         input_names=["z_hat", "r_tot", "memory", "qp"], output_names=["y_hat", "ctx"],
+                         dynamic_axes={"z_hat": {0: "batch", 2: "h64", 3: "w64"}, "r_tot": {0: "batch", 2: "h16", 3: "w16"}, "memory": {0: "batch", 2: "h8", 3: "w8"}, "y_hat": {0: "batch", 2: "h16", 3: "w16"}, "ctx": {0: "batch", 2: "h8", 3: "w8"}},
+                         peak_value=10.0, checkpoint_path=ckpt, extra_meta={"architecture": f"OmniVideo-V5.4-DCVCUF-{vid_struct}-ZeroDriftPrior", "force_fp32_recommended": True}, allow_mlpackage=False),
+                    dict(name="video_dcvc_uf_prior_v5_common", modality="video", model=OmniVideoDCVCUFPriorV5CommonWrapper(vid), inputs=(z_ex, mem_ex, qp_ex),
+                         input_names=["z_hat", "memory", "qp"], output_names=["q_dec", "scales_0", "means_0", "cp_red", "ctx"],
+                         dynamic_axes={k: {0: "batch", 2: s[0], 3: s[1]} for k, s in (("z_hat", ("h64", "w64")), ("memory", ("h8", "w8")), ("q_dec", ("h16", "w16")), ("scales_0", ("h16", "w16")), ("means_0", ("h16", "w16")), ("cp_red", ("h16", "w16")), ("ctx", ("h8", "w8")))},
+                         peak_value=10.0, checkpoint_path=ckpt, extra_meta={"architecture": f"OmniVideo-V5.4-DCVCUF-{vid_struct}-PGV5Common", "force_fp32_required": True}, allow_mlpackage=False),
+                    *[dict(name=f"video_dcvc_uf_prior_v5_adaptor_{si}", modality="video", model=OmniVideoDCVCUFPriorV5AdaptorWrapper(vid, si), inputs=(r_ex, r_ex),
+                           input_names=["y_so_far", "cp_red"], output_names=["h"],
+                           dynamic_axes={k: {0: "batch", 2: "h16", 3: "w16"} for k in ("y_so_far", "cp_red", "h")},
+                           peak_value=10.0, checkpoint_path=ckpt, extra_meta={"architecture": f"OmniVideo-V5.4-DCVCUF-{vid_struct}-PGV5Adaptor{si}", "force_fp32_required": True}, allow_mlpackage=False) for si in (1, 2, 3)],
+                    dict(name="video_dcvc_uf_prior_v5_spatial", modality="video", model=OmniVideoDCVCUFPriorV5SpatialWrapper(vid), inputs=(torch.randn(1, HT_CH_Y * 2, 8, 8),),
+                         input_names=["h"], output_names=["scales_k", "means_k"],
+                         dynamic_axes={k: {0: "batch", 2: "h16", 3: "w16"} for k in ("h", "scales_k", "means_k")},
+                         peak_value=10.0, checkpoint_path=ckpt, extra_meta={"architecture": f"OmniVideo-V5.4-DCVCUF-{vid_struct}-PGV5Spatial", "force_fp32_required": True}, allow_mlpackage=False),
+                ])
             jobs.append(dict(
-                name="video_v5_static_refiner", modality="video", model=OmniVideoV5RefinerWrapper(v5_ref),
-                inputs=(torch.rand(1, 3, 64, 64), torch.rand(1, 3, 64, 64), torch.rand(1, 3, 64, 64), torch.tensor([0.5], dtype=torch.float32)),
-                input_names=["x_dec_t", "x_dec_prev", "x_prev_enh", "qp_norm"], output_names=["x_enh_t"],
-                dynamic_axes={"x_dec_t": {0: "batch", 2: "h", 3: "w"}, "x_dec_prev": {0: "batch", 2: "h", 3: "w"}, "x_prev_enh": {0: "batch", 2: "h", 3: "w"}, "qp_norm": {0: "batch"}, "x_enh_t": {0: "batch", 2: "h", 3: "w"}},
-                peak_value=1.0, checkpoint_path=v5_ref_p, extra_meta={"architecture": "OmniVideo-V5.4-TemporalStaticLockRefiner"},
+                name="video_dcvc_uf_decoder", modality="video", model=OmniVideoDCVCUFDecoderWrapper(vid),
+                inputs=(y_hat_ex, ctx_ex, qp_ex), input_names=["y_hat", "ctx", "qp"], output_names=["frames_rgb", "next_feature", "reset_feature"],
+                dynamic_axes={"y_hat": {0: "batch", 2: "h16", 3: "w16"}, "ctx": {0: "batch", 2: "h8", 3: "w8"}, "frames_rgb": {0: "batch", 3: "h", 4: "w"}, "next_feature": {0: "batch", 2: "h8", 3: "w8"}, "reset_feature": {0: "batch", 2: "h8", 3: "w8"}},
+                peak_value=1.0, checkpoint_path=ckpt, extra_meta={"architecture": f"OmniVideo-V5.4-DCVCUF-{vid_struct}-Decoder", "model_structure": vid_struct.lower(), "params_m": vid_params_m, "frame_delay": HT_FRAME_DELAY},
+            ))
+            v5_ref_p = None if lightweight else next((r / fn for fn in ("omni_video_v5_refiner.pt", "omni_video_v5_refiner_s2.pt") for r in (Path("models"), Path(__file__).resolve().parents[2] / "models") if (r / fn).exists()), None)
+            if lightweight or v5_ref_p is not None:
+                if v5_ref_p is not None:
+                    ck_r = torch.load(v5_ref_p, map_location="cpu", weights_only=False)
+                    v5_ref = TemporalStaticLockRefinerV5(**ck_r.get("cfg", {"base_ch": 96})).eval(); v5_ref.load_state_dict(ck_r["state_dict"])
+                else: v5_ref = TemporalStaticLockRefinerV5(base_ch=16, non_recursive=True).eval()
+                torch.manual_seed(305)
+                jobs.append(dict(
+                    name="video_v5_static_refiner", modality="video", model=OmniVideoV5RefinerWrapper(v5_ref),
+                    inputs=(torch.rand(1, 3, 64, 64), torch.rand(1, 3, 64, 64), torch.rand(1, 3, 64, 64), torch.tensor([0.5], dtype=torch.float32)),
+                    input_names=["x_dec_t", "x_dec_prev", "x_prev_enh", "qp_norm"], output_names=["x_enh_t"],
+                    dynamic_axes={"x_dec_t": {0: "batch", 2: "h", 3: "w"}, "x_dec_prev": {0: "batch", 2: "h", 3: "w"}, "x_prev_enh": {0: "batch", 2: "h", 3: "w"}, "qp_norm": {0: "batch"}, "x_enh_t": {0: "batch", 2: "h", 3: "w"}},
+                    peak_value=1.0, checkpoint_path=v5_ref_p, extra_meta={"architecture": "OmniVideo-V5.4-TemporalStaticLockRefiner"},
+                ))
+        if "video_encoder" in modalities:
+            torch.manual_seed(307)
+            ycbcr_ex = torch.rand(1, HT_FRAME_DELAY * 3, 128, 128) - 0.5
+            mem_enc_ex = torch.randn(1, HT_CH_M, 16, 16) * 0.5
+            qp_enc_ex = torch.tensor([32], dtype=torch.long)
+            jobs.append(dict(
+                name="video_dcvc_uf_encoder", modality="video", model=OmniVideoDCVCUFEncoderWrapper(vid),
+                inputs=(ycbcr_ex, mem_enc_ex, qp_enc_ex), input_names=["ycbcr", "memory", "qp"], output_names=["y", "z_hat"],
+                dynamic_axes={"ycbcr": {0: "batch", 2: "h", 3: "w"}, "memory": {0: "batch", 2: "h8", 3: "w8"},
+                              "y": {0: "batch", 2: "h16", 3: "w16"}, "z_hat": {0: "batch", 2: "h64", 3: "w64"}},
+                peak_value=20.0, checkpoint_path=ckpt, allow_mlpackage=False,
+                extra_meta={"architecture": f"OmniVideo-V5.4-DCVCUF-{vid_struct}-Encoder", "model_structure": vid_struct.lower(),
+                            "frame_delay": HT_FRAME_DELAY, "pad_mult": 64, "max_z_sym": int(DCVC_MAX_Z_SYM)},
             ))
     return jobs, sidecars
 

@@ -76,7 +76,7 @@ export function renderInspector(kvEl, chunksEl, parsed, res) {
   }
   const rows = [
     ["Container", `OMNI v${parsed.version}`], ["CRC-32", `0x${parsed.crc32Hex} (OK)`],
-    ["Route", `${h.mediaType || res.kind} · ${h.routeName || h.route}`], ["Model ID", h.model_id || "—"],
+    ["Route", `${h.mediaType || res.kind} (${h.routeName || h.route})`], ["Model ID", h.model_id || "—"],
     ["Original Format", h.original_format ? h.original_format.toUpperCase() : "—"],
     ["Original → .omni", `${fmtBytes(h.original_size_bytes)} → ${fmtBytes(parsed.fileBytes)}`],
     ["Compression Ratio", parsed.compressionRatio ? `${parsed.compressionRatio.toFixed(2)}×` : "—"],
@@ -86,7 +86,7 @@ export function renderInspector(kvEl, chunksEl, parsed, res) {
   if (ex.pulse_qp !== undefined) rows.push(["PULSE QP", String(ex.pulse_qp)]);
   if (ex.bpp !== undefined) rows.push(["Bits / Pixel", `${ex.bpp} bpp`]);
   if (res.image?.psnrDb) rows.push(["PSNR", `${res.image.psnrDb.toFixed(2)} dB`]);
-  if (parsed.videoSummary) rows.push(["Video GOPs", `${parsed.videoSummary.gopCount} · QP ${parsed.videoSummary.qp}`], ["Soundtrack", parsed.videoSummary.hasAudioTrack ? "48 kHz Stereo OAV7" : "None"]);
+  if (parsed.videoSummary) rows.push(["Video GOPs", `${parsed.videoSummary.gopCount} (QP ${parsed.videoSummary.qp})`], ["Soundtrack", parsed.videoSummary.hasAudioTrack ? "48 kHz Stereo OAV7" : "None"]);
   renderKvRows(kvEl, rows);
   chunksEl.innerHTML = "";
   for (const c of parsed.chunks) {
@@ -99,7 +99,7 @@ export function renderInspector(kvEl, chunksEl, parsed, res) {
 
 export function renderBatchPanel(listEl, countEl, saveBtn, items, activeId, onSelect) {
   const doneCount = items.filter((it) => it.status === "done").length;
-  countEl.textContent = `Batch · ${doneCount} / ${items.length} done`;
+  countEl.textContent = `Batch (${doneCount} / ${items.length} done)`;
   saveBtn.disabled = doneCount === 0;
   listEl.innerHTML = "";
   for (const it of items) {

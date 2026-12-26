@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>OmniPlayer — Offline .omni Player &amp; Photo Encoder</title>
+  <title>OmniPlayer — Offline .omni Player &amp; Encoder</title>
   <link rel="stylesheet" href="./styles.css" />
   <script src="./ort/ort.webgpu.min.js"></script>
 </head>
@@ -15,12 +15,12 @@
     </div>
     <div class="toolbar">
       <span id="runtime-status">Initializing runtime…</span>
-      <div id="toolbar-presets" class="preset-pill hidden" role="group" aria-label="Photo Quality Preset">
+      <div id="toolbar-presets" class="preset-pill hidden" role="group" aria-label="Quality Preset">
         <button type="button" data-preset="max_compression">Max Compression</button>
         <button type="button" data-preset="balanced" class="active">Balanced</button>
         <button type="button" data-preset="highest_quality">Highest Quality</button>
       </div>
-      <button id="open-btn" class="btn ghost hidden" type="button" title="Open .omni or Photos (Cmd/Ctrl+O)">Open Files</button>
+      <button id="open-btn" class="btn ghost hidden" type="button" title="Open Files (Cmd/Ctrl+O)">Open Files</button>
       <button id="inspector-btn" class="btn ghost hidden" type="button" title="Toggle Metadata Inspector (I)">Inspector</button>
       <button id="cache-btn" class="btn ghost" type="button" title="Offline ONNX Weight Cache">Cache</button>
       <button id="export-btn" class="btn hidden" type="button">Export</button>
@@ -33,17 +33,17 @@
       <section id="stage" class="stage">
         <div id="empty-state" class="empty">
           <div class="empty-mark"><span class="dot"></span></div>
-          <h1>Drop <code>.omni</code> media or photos</h1>
+          <h1>Drop <code>.omni</code>, images, audio, or video</h1>
           <p>
-            Plays <code>.omni</code> images, 48 kHz audio, and video — or compresses <code>.png</code> / <code>.jpg</code> / <code>.webp</code> photos to <code>.omni</code> 100% offline.
+            Plays and compresses images, 48 kHz audio, and video 100% locally offline.
           </p>
           <div class="cta-row">
-            <button id="pick-cta" class="btn" type="button">Open .omni or Photos</button>
+            <button id="pick-cta" class="btn" type="button">Open Files</button>
           </div>
           <p id="empty-notice" class="notice hidden"></p>
           <div class="preset-wrap">
-            <span>Photo Quality</span>
-            <div class="preset-pill" role="group" aria-label="Default Photo Quality Preset">
+            <span>Quality</span>
+            <div class="preset-pill" role="group" aria-label="Default Quality Preset">
               <button type="button" data-preset="max_compression">Max Compression</button>
               <button type="button" data-preset="balanced" class="active">Balanced</button>
               <button type="button" data-preset="highest_quality">Highest Quality</button>

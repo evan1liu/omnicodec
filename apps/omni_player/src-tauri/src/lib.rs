@@ -1,6 +1,8 @@
 //! OmniPlayer native desktop backend (macOS RunEvent::Opened, Windows single-instance, binary IPC, safe batch export).
+mod media_decode;
 mod model_cache;
 
+use media_decode::{decode_audio_to_pcm48k, decode_image_to_rgba, decode_video_native};
 use model_cache::{clear_dir_files, fetch_or_load_asset, resolve_cache_dir, resolve_local_override, walk_dir_stats, CacheInfo, ModelCacheState};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,8 +13,15 @@ use tauri::{AppHandle, Emitter, Manager, State};
 #[derive(Default)]
 struct OpenFileState { pending: Mutex<Vec<String>>, frontend_ready: AtomicBool }
 
+const SUPPORTED_INPUT_EXTS: &[&str] = &[
+    "omni", "png", "jpg", "jpeg", "webp", "heic", "heif", "avif", "bmp", "gif", "tif", "tiff",
+    "wav", "mp3", "m4a", "aac", "flac", "ogg", "opus", "aiff", "aif", "caf",
+    "mp4", "mov", "m4v", "mkv", "webm", "avi", "ts", "mts",
+];
+
 fn is_supported_input_arg(arg: &str) -> bool {
-    !arg.starts_with('-') && [".omni", ".png", ".jpg", ".jpeg", ".webp"].iter().any(|e| arg.to_ascii_lowercase().ends_with(e))
+    !arg.starts_with('-') && Path::new(arg).extension().and_then(|e| e.to_str())
+        .is_some_and(|e| SUPPORTED_INPUT_EXTS.contains(&e.to_ascii_lowercase().as_str()))
 }
 
 fn extract_input_paths<I, S>(args: I, cwd: Option<&str>) -> Vec<String>
@@ -91,6 +100,11 @@ fn get_file_name(path: String) -> String {
 }
 
 #[tauri::command]
+fn get_file_size(path: String) -> Result<u64, String> {
+    std::fs::metadata(&path).map(|m| m.len()).map_err(|e| format!("Failed reading metadata for {path}: {e}"))
+}
+
+#[tauri::command]
 async fn save_export_file(request: Request<'_>) -> Result<(), String> {
     let target = req_header(&request, "x-file-path")?;
     tokio::fs::write(&target, raw_body(&request)?).await.map_err(|e| format!("Failed writing {target}: {e}"))
@@ -137,7 +151,7 @@ pub fn run() {
     }));
     let app = builder
         .setup(|app| { queue_or_emit_files(app.handle(), extract_input_paths(std::env::args(), None)); Ok(()) })
-        .invoke_handler(tauri::generate_handler![take_pending_files, read_omni_file, read_local_file, get_file_name, save_export_file, write_file_to_dir, fetch_model_asset, get_cache_info, clear_model_cache, set_custom_models_dir])
+        .invoke_handler(tauri::generate_handler![take_pending_files, read_omni_file, read_local_file, get_file_name, get_file_size, decode_image_to_rgba, decode_audio_to_pcm48k, decode_video_native, save_export_file, write_file_to_dir, fetch_model_asset, get_cache_info, clear_model_cache, set_custom_models_dir])
         .build(tauri::generate_context!())
         .expect("failed to build OmniPlayer");
 
@@ -161,8 +175,10 @@ mod tests {
     }
     #[test]
     fn filters_supported_cli_args() {
-        for ok in ["sample.omni", "/tmp/PHOTO.PNG", "shot.jpeg", "art.webp"] { assert!(is_supported_input_arg(ok)); }
-        for bad in ["--flag.omni", "notes.txt"] { assert!(!is_supported_input_arg(bad)); }
+        for ok in ["sample.omni", "/tmp/PHOTO.PNG", "shot.jpeg", "art.webp", "iphone.HEIC", "a.heif", "b.avif", "c.tif", "d.TIFF", "e.bmp", "f.gif", "t.wav", "s.MP3", "v.m4a", "a.aac", "m.flac", "c.ogg", "n.opus", "s.aiff", "s.aif", "c.caf", "m.mp4", "i.MOV", "f.m4v", "r.mkv", "w.webm", "o.avi", "b.ts", "c.mts"] {
+            assert!(is_supported_input_arg(ok), "should accept {ok}");
+        }
+        for bad in ["--flag.omni", "-v", "notes.txt", "archive.zip", "README"] { assert!(!is_supported_input_arg(bad), "should reject {bad}"); }
     }
     #[test]
     fn write_file_to_dir_rejects_traversal() {

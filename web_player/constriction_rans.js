@@ -1,16 +1,21 @@
 /**
  * constriction_rans.js — Bit-Exact Pure-JS Port of Rust `constriction` 0.5.0
- * `DefaultAnsCoder` (u32 words, u64 state, PRECISION=24) + `Categorical(perfect=False)`
- * (f32 & f64) + OmniVideo-V5.3 `OMVT`/`v4` + OmniAudio-V7 `PG01` CDF & 44.1->48 kHz sinc resampler.
+ * `DefaultAnsCoder` (u32 words, u64 state, PRECISION=24) Encoder & Decoder +
+ * `Categorical(perfect=False)` + OmniVideo-V5.4 `OMVT`/`OVY5` + OmniAudio-V7 `PG01`.
  */
 import { decompressZstd } from "../adapters/webgpu_player/zstd_msgpack.js";
+import { crc32 } from "./omni_parser.js";
 
 export const RANS_PRECISION = 24, RANS_TOTAL = 1 << 24, HT_CH_Y = 256, HT_CH_Z = 128;
-export const PGV5_NUM_BINS = 64, PGV5_SCALE_MIN = 0.11, PGV5_SCALE_MAX = 16.0, PGV5_PHASE_STEP = 7.0 / 2048.0;
+export const PGV5_NUM_BINS = 64, PGV5_SCALE_MIN = 0.11, PGV5_SCALE_MAX = 16.0, PGV5_PHASE_STEP = 7.0 / 2048.0, PGV5_GROUP_SIZE = 512, PGV5_MARGIN = 0.002;
+export const AUDIO_PASS_SCHED = [[[0], "even"], [[0], "odd"], [[1, 2], "all"], [[3, 4, 5], "all"], [[6, 7, 8], "all"], [[9, 10], "all"], [[11, 12, 13], "all"], [[14, 15, 16, 17], "all"]];
 const RANS_MASK = BigInt(RANS_TOTAL - 1), STATE_LOWER = 1n << 32n, _pmfBuf = new Float64Array(1024);
 const _PGV5_LOG_MIN = Math.log(PGV5_SCALE_MIN), _PGV5_LOG_SPAN = Math.log(PGV5_SCALE_MAX) - _PGV5_LOG_MIN, _PGV5_N_SYM = 255, _PGV5_FREE_W = RANS_TOTAL - _PGV5_N_SYM;
 const _PGV5_PHASE_LUT = Float64Array.from({ length: 256 }, (_, k) => (k === 0 ? 0 : (k & 1) ? ((k + 1) >> 1) : -(k >> 1)) * PGV5_PHASE_STEP);
 const _pgv5CdfCache = new Map();
+const _AUDIO_PRESET_SPECS = { ultra_squeeze: [1, 4, 2, -36], extreme_compression: [2, 6, 3, -40], max_compression: [2, 8, 4, -44], balanced: [2, 9, 6, -48], highest_quality: [4, 9, 9, -54] };
+let _fft512Tables = null;
+export const roundHalfToEven = (v) => { const f = Math.floor(v), d = v - f; return d > 0.5 ? f + 1 : d < 0.5 ? f : (f & 1) ? f + 1 : f; };
 
 function _buildCdf(probs, isF32, outCdf) {
   const n = probs.length, freeW = RANS_TOTAL - n, f = isF32 ? Math.fround : (x) => x;
@@ -61,6 +66,15 @@ export class ConstrictionAnsDecoder {
   decodeIID(cdf, count) { const out = new Int32Array(count); for (let i = 0; i < count; i++) out[i] = this.decodeSymbol(cdf); return out; }
 }
 
+export class ConstrictionAnsEncoder {
+  constructor(cap = 4096) { this.words = new Uint32Array(Math.max(16, cap)); this.len = 0; this.state = 0n; }
+  _push(w) { if (this.len >= this.words.length) { const n = new Uint32Array(this.words.length * 2); n.set(this.words); this.words = n; } this.words[this.len++] = w >>> 0; }
+  encodeSymbol(sym, cdf) { const left = cdf[sym], prob = cdf[sym + 1] - left, pB = BigInt(prob); if (prob <= 0) throw new Error(`Invalid symbol ${sym}`); let st = this.state; if ((st >> 40n) >= pB) { this._push(Number(st & 0xffffffffn)); st >>= 32n; } this.state = ((st / pB) << 24n) | (BigInt(left) + (st % pB)); }
+  encodeReverse(syms, cdfsOrSingleCdf) { const a = Array.isArray(cdfsOrSingleCdf); for (let i = syms.length - 1; i >= 0; i--) this.encodeSymbol(syms[i], a ? cdfsOrSingleCdf[i] : cdfsOrSingleCdf); }
+  getCompressedWords() { const ex = this.state === 0n ? 0 : this.state >= STATE_LOWER ? 2 : 1, o = new Uint32Array(this.len + ex); if (this.len) o.set(this.words.subarray(0, this.len), 0); if (ex === 1) o[this.len] = Number(this.state) >>> 0; else if (ex === 2) { o[this.len] = Number(this.state & 0xffffffffn) >>> 0; o[this.len + 1] = Number(this.state >> 32n) >>> 0; } return o; }
+  getCompressedBytes() { const w = this.getCompressedWords(), o = new Uint8Array(w.length * 4), dv = new DataView(o.buffer); for (let i = 0; i < w.length; i++) dv.setUint32(i * 4, w[i], true); return o; }
+}
+
 export function parseOmvtSidecar(zstdBytes) {
   const raw = decompressZstd(zstdBytes instanceof Uint8Array ? zstdBytes : new Uint8Array(zstdBytes));
   const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
@@ -82,6 +96,12 @@ export function decodeVideoZHat(zBytes, qp, zh, zw, omvt) {
   const dec = new ConstrictionAnsDecoder(zBytes), cdfs = omvt.getCdfsForQp(qp), hw = zh * zw, zHat = new Float32Array(omvt.zCh * hw);
   for (let c = 0; c < omvt.zCh; c++) { const cdf = cdfs[c], base = c * hw; for (let i = 0; i < hw; i++) zHat[base + i] = dec.decodeSymbol(cdf) - omvt.maxZSym; }
   return zHat;
+}
+
+export function encodeVideoZHat(zHatFloat32, qp, zh, zw, omvt) {
+  const enc = new ConstrictionAnsEncoder(), cdfs = omvt.getCdfsForQp(qp), hw = zh * zw, maxZ = omvt.maxZSym;
+  for (let c = omvt.zCh - 1; c >= 0; c--) for (let i = hw - 1, cdf = cdfs[c], base = c * hw; i >= 0; i--) { const z = roundHalfToEven(zHatFloat32[base + i]); enc.encodeSymbol((z < -maxZ ? -maxZ : z > maxZ ? maxZ : z) + maxZ, cdf); }
+  return enc.getCompressedBytes();
 }
 
 export function decodeVideoV4Y(yBytes, yh, yw) {
@@ -217,6 +237,43 @@ export function decodeVideoV5Y(yBytes, scalesK) {
   return out;
 }
 
+function _scaleToU(s, lM1) { return ((Math.log(s < PGV5_SCALE_MIN ? PGV5_SCALE_MIN : s > PGV5_SCALE_MAX ? PGV5_SCALE_MAX : s) - _PGV5_LOG_MIN) / _PGV5_LOG_SPAN) * lM1; }
+
+export function pgv5QuantizeEncode(scalesFlat, { numBins = PGV5_NUM_BINS, groupSize = PGV5_GROUP_SIZE, margin = PGV5_MARGIN } = {}) {
+  const n = scalesFlat.length; if (!n) return { bins: new Uint8Array(0), phases: new Uint8Array(0), ovIdx: new Uint32Array(0), ovBins: new Uint8Array(0) };
+  const lM1 = numBins - 1, gs = Math.max(1, groupSize | 0), ng = Math.ceil(n / gs), u = new Float64Array(n), bins = new Uint8Array(n), phases = new Uint8Array(ng), lowSkip = Math.max(0.0, 0.5 - margin), ovIdx = [], ovBins = [];
+  for (let i = 0; i < n; i++) u[i] = _scaleToU(scalesFlat[i], lM1);
+  for (let g = 0; g < ng; g++) {
+    const i0 = g * gs, i1 = Math.min(n, i0 + gs); let need = false, phK = 0; for (let i = i0; i < i1; i++) if (u[i] > lowSkip) { need = true; break; }
+    let ok = !need; if (need) for (let k = 0; k < 256; k++) { const phi = _PGV5_PHASE_LUT[k]; let bad = false; for (let i = i0; i < i1; i++) { const v = u[i] + phi; if (Math.abs((v - Math.floor(v)) - 0.5) < margin) { bad = true; break; } } if (!bad) { phK = k; ok = true; break; } }
+    phases[g] = phK; const phi = _PGV5_PHASE_LUT[phK];
+    for (let i = i0; i < i1; i++) { const v = u[i] + phi, q = Math.floor(v + 0.5), b = q < 0 ? 0 : q > lM1 ? lM1 : q; bins[i] = b; if (!ok && Math.abs((v - Math.floor(v)) - 0.5) < margin) { ovIdx.push(i); ovBins.push(b); } }
+  }
+  return { bins, phases, ovIdx: Uint32Array.from(ovIdx), ovBins: Uint8Array.from(ovBins) };
+}
+export function encodeVideoV5Y(yStepsIn, sStepsIn, { numBins = PGV5_NUM_BINS, groupSize = PGV5_GROUP_SIZE, margin = PGV5_MARGIN, nSteps = null } = {}) {
+  const isA = Array.isArray(yStepsIn), st = isA ? yStepsIn.length : (nSteps == null ? 1 : (nSteps | 0)), c0 = isA ? 0 : ((yStepsIn.length / Math.max(1, st)) | 0);
+  if (isA ? (!Array.isArray(sStepsIn) || sStepsIn.length !== st) : (yStepsIn.length !== sStepsIn.length || (st > 1 && yStepsIn.length % st !== 0))) throw new Error("Invalid OVY5 steps");
+  const ySteps = isA ? yStepsIn : (st <= 1 ? [yStepsIn] : Array.from({ length: st }, (_, i) => yStepsIn.subarray(i * c0, (i + 1) * c0)));
+  const sSteps = isA ? sStepsIn : (st <= 1 ? [sStepsIn] : Array.from({ length: st }, (_, i) => sStepsIn.subarray(i * c0, (i + 1) * c0)));
+  const sl = ySteps[0]?.length || 0, nElems = st * sl, me6 = Math.min(65535, Math.max(0, Math.round(margin * 1e6)));
+  if (st < 1 || st > 15 || ySteps.some((a) => a.length !== sl)) throw new Error(`Invalid OVY5 steps=${st}`);
+  if (!nElems || ySteps.every((ys) => { for (let i = 0; i < sl; i++) if (ys[i] !== 0) return false; return true; })) { const o = new Uint8Array(26), dv = new DataView(o.buffer); o.set([79, 86, 89, 53, numBins, st | 0x10], 0); dv.setUint16(6, groupSize, false); dv.setUint16(8, me6, false); dv.setUint32(10, nElems >>> 0, false); return o; }
+  let sAll = sSteps[0]; if (st > 1) { sAll = new Float64Array(nElems); for (let si = 0; si < st; si++) sAll.set(sSteps[si], si * sl); }
+  const { bins, phases, ovIdx, ovBins } = pgv5QuantizeEncode(sAll, { numBins, groupSize, margin }), cdfs = getPgv5GaussianCdfs(numBins), enc = new ConstrictionAnsEncoder(), counts = new Int32Array(numBins), offsets = new Int32Array(numBins), cur = new Int32Array(numBins), sorted = new Int32Array(sl);
+  for (let si = st - 1; si >= 0; si--) {
+    const bOff = si * sl, ys = ySteps[si]; counts.fill(0); for (let i = 0; i < sl; i++) counts[bins[bOff + i]]++;
+    for (let b = 0, tot = 0; b < numBins; b++) { offsets[b] = cur[b] = tot; tot += counts[b]; }
+    for (let i = 0; i < sl; i++) { const v = ys[i] | 0; sorted[cur[bins[bOff + i]]++] = (v < -127 ? -127 : v > 127 ? 127 : v) + 127; }
+    for (let b = numBins - 1; b >= 0; b--) { const cnt = counts[b]; if (!cnt) continue; const cdf = cdfs[b], s0 = offsets[b]; for (let j = s0 + cnt - 1; j >= s0; j--) enc.encodeSymbol(sorted[j], cdf); }
+  }
+  const phZ = encodeZstdRawFrame(phases); let ovZ = new Uint8Array(0);
+  if (ovIdx.length) { const ovR = new Uint8Array(ovIdx.length * 5), odv = new DataView(ovR.buffer); for (let i = 0, p = 0; i < ovIdx.length; i++) { odv.setUint32(i * 4, (ovIdx[i] - p) >>> 0, true); p = ovIdx[i]; } ovR.set(ovBins, ovIdx.length * 4); ovZ = encodeZstdRawFrame(ovR); }
+  const rans = enc.getCompressedBytes(), out = new Uint8Array(26 + phZ.length + ovZ.length + rans.length), dv = new DataView(out.buffer);
+  out.set([79, 86, 89, 53, numBins, st], 0); dv.setUint16(6, groupSize, false); dv.setUint16(8, me6, false); dv.setUint32(10, nElems >>> 0, false); dv.setUint32(14, phZ.length >>> 0, false); dv.setUint32(18, ovIdx.length >>> 0, false); dv.setUint32(22, ovZ.length >>> 0, false);
+  out.set(phZ, 26); out.set(ovZ, 26 + phZ.length); out.set(rans, 26 + phZ.length + ovZ.length); return out;
+}
+
 export function buildDcvcMasks4x(yh, yw) {
   const hw = yh * yw, c4 = HT_CH_Y >>> 2, xorStep = [0, 3, 2, 1], masks = [];
   for (let si = 0; si < 4; si++) {
@@ -230,20 +287,125 @@ export function buildDcvcMasks4x(yh, yw) {
   return masks;
 }
 
-export async function inflateZlib(bytes) {
-  const ds = new DecompressionStream("deflate"), w = ds.writable.getWriter();
-  w.write(bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes)); w.close();
-  return new Uint8Array(await new Response(ds.readable).arrayBuffer());
+async function _zlibRun(s, bytes) { const src = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes), w = s.writable.getWriter(); return new Uint8Array((await Promise.all([new Response(s.readable).arrayBuffer(), w.write(src).then(() => w.close())]))[0]); }
+export const inflateZlib = (bytes) => _zlibRun(new DecompressionStream("deflate"), bytes);
+export const deflateZlib = (bytes) => _zlibRun(new CompressionStream("deflate"), bytes);
+
+export function encodeZstdRawFrame(rawBytes) {
+  const src = rawBytes instanceof Uint8Array ? rawBytes : new Uint8Array(rawBytes), n = src.length, maxBlk = 131071, nBlks = n ? Math.ceil(n / maxBlk) : 1;
+  const out = new Uint8Array(9 + nBlks * 3 + n), dv = new DataView(out.buffer); out.set([0x28, 0xb5, 0x2f, 0xfd, 0xa0], 0); dv.setUint32(5, n >>> 0, true);
+  for (let b = 0, sOff = 0, dOff = 9; b < nBlks; b++) { const sz = Math.min(maxBlk, n - sOff), bh = ((sz << 3) | (b === nBlks - 1 ? 1 : 0)) >>> 0; out[dOff++] = bh & 0xff; out[dOff++] = (bh >>> 8) & 0xff; out[dOff++] = (bh >>> 16) & 0xff; if (sz) { out.set(src.subarray(sOff, sOff + sz), dOff); sOff += sz; dOff += sz; } }
+  return out;
 }
 
+export function encodeMsgPack(val) {
+  let buf = new Uint8Array(1024), len = 0, dv = new DataView(buf.buffer); const utf8 = new TextEncoder();
+  const grow = (need) => { if (len + need <= buf.length) return; let c = buf.length * 2; while (c < len + need) c *= 2; const n = new Uint8Array(c); n.set(buf.subarray(0, len)); buf = n; dv = new DataView(buf.buffer); };
+  const put1 = (a) => { grow(1); buf[len++] = a; }, putB = (u8) => { grow(u8.length); buf.set(u8, len); len += u8.length; };
+  const putU = (t, v, s) => { grow(1 + s); buf[len++] = t; if (s === 1) buf[len++] = v; else if (s === 2) { dv.setUint16(len, v, false); len += 2; } else { dv.setUint32(len, v >>> 0, false); len += 4; } };
+  const put64 = (v, u) => { grow(9); buf[len++] = u ? 0xcf : 0xd3; if (u) dv.setBigUint64(len, v, false); else dv.setBigInt64(len, v, false); len += 8; };
+  const wr = (v) => {
+    if (v == null) put1(0xc0); else if (typeof v === "boolean") put1(v ? 0xc3 : 0xc2); else if (typeof v === "bigint") put64(v, v >= 0n && v <= 0xffffffffffffffffn);
+    else if (typeof v === "number") {
+      if (Number.isInteger(v) && Number.isSafeInteger(v)) {
+        if (v >= 0 && v <= 127) put1(v); else if (v >= -32 && v < 0) put1(v & 0xff); else if (v >= 0 && v <= 255) putU(0xcc, v, 1); else if (v >= 0 && v <= 65535) putU(0xcd, v, 2); else if (v >= 0 && v <= 4294967295) putU(0xce, v, 4);
+        else if (v >= -128 && v < 0) { grow(2); buf[len++] = 0xd0; dv.setInt8(len++, v); } else if (v >= -32768 && v < 0) { grow(3); buf[len++] = 0xd1; dv.setInt16(len, v, false); len += 2; } else if (v >= -2147483648 && v < 0) { grow(5); buf[len++] = 0xd2; dv.setInt32(len, v | 0, false); len += 4; } else put64(BigInt(v), v >= 0);
+      } else { grow(9); buf[len++] = 0xcb; dv.setFloat64(len, v, false); len += 8; }
+    } else if (typeof v === "string") { const s = utf8.encode(v), n = s.length; if (n < 32) put1(0xa0 | n); else if (n < 256) putU(0xd9, n, 1); else if (n < 65536) putU(0xda, n, 2); else putU(0xdb, n, 4); putB(s); }
+    else if (v instanceof Uint8Array) { const n = v.byteLength; if (n < 256) putU(0xc4, n, 1); else if (n < 65536) putU(0xc5, n, 2); else putU(0xc6, n, 4); putB(v); }
+    else if (Array.isArray(v)) { const n = v.length; if (n < 16) put1(0x90 | n); else if (n < 65536) putU(0xdc, n, 2); else putU(0xdd, n, 4); for (let i = 0; i < n; i++) wr(v[i]); }
+    else { const es = Object.entries(v), n = es.length; if (n < 16) put1(0x80 | n); else if (n < 65536) putU(0xde, n, 2); else putU(0xdf, n, 4); for (let i = 0; i < n; i++) { wr(es[i][0]); wr(es[i][1]); } }
+  };
+  wr(val); return buf.slice(0, len);
+}
+
+export function packOmniContainer(route, headerDict, chunks) {
+  const hdrZ = encodeZstdRawFrame(encodeMsgPack(headerDict)); let bodyLen = 2;
+  const prep = chunks.map(({ chunkType, data, compress = false }) => { const raw = data instanceof Uint8Array ? data : new Uint8Array(data), payload = compress ? encodeZstdRawFrame(raw) : raw; bodyLen += 6 + payload.length; return { chunkType, compFlag: compress ? 1 : 0, payload }; });
+  const total = 11 + hdrZ.length + bodyLen + 4, out = new Uint8Array(total), dv = new DataView(out.buffer);
+  out.set([79, 77, 78, 73, 1, 0, route & 0xff], 0); dv.setUint32(7, hdrZ.length >>> 0, false); out.set(hdrZ, 11);
+  let pos = 11 + hdrZ.length; dv.setUint16(pos, prep.length, false); pos += 2;
+  for (const ch of prep) { out[pos] = ch.chunkType & 0xff; out[pos + 1] = ch.compFlag; dv.setUint32(pos + 2, ch.payload.length >>> 0, false); pos += 6; out.set(ch.payload, pos); pos += ch.payload.length; }
+  dv.setUint32(total - 4, crc32(out.subarray(0, total - 4)), false); return out;
+}
+
+export const packOmniAudioV7Container = (oav7Bytes, { quality = 32, channels = 2, durationMs = 0, origBytes = 0, origFmt = "", kbps = 0, meanNqM = 0, meanNqS = 0, usesPrior = true, usesFlow = true } = {}) => packOmniContainer(21, { route: 21, media_type: "audio", route_name: "AUDIO_MUSIC", quality: Math.round(quality), w: 0, h: 0, fps: 0.0, sr: 48000, ch: channels, dur: Math.round(durationMs), orig_sz: origBytes, orig_fmt: origFmt, model: "omni-audio-v7-bihier-flow-rans", extra: { codec: "omni_audio_v7_flow", actual_engine: "OmniAudio-V7 (Client-Side WebGPU/WASM DAC-44k + 8-Pass BiHier Pure-JS rANS)", orig_channels: channels, kbps: Number(kbps.toFixed(3)), mean_nq_m: Number(meanNqM.toFixed(3)), mean_nq_s: Number(meanNqS.toFixed(3)), used_prior: Boolean(usesPrior), used_flow: Boolean(usesFlow) } }, [{ chunkType: 5, data: oav7Bytes, compress: false }]);
+
+export const packOmniVideoV5Container = ({ gops, width, height, ew, eh, fps = 30, qp = 28, numFrames = 0, gopFrames = 193, quality = 32, origBytes = 0, origFmt = "", audioOmniBytes = null }) => packOmniContainer(32, { route: 32, media_type: "video", route_name: "VIDEO_GENERAL", quality: Math.round(quality), w: width, h: height, fps: Number(fps), sr: 0, ch: 0, dur: Math.round((numFrames / Math.max(1.0, fps)) * 1000.0), orig_sz: origBytes, orig_fmt: origFmt, model: "omni-video-dcvc-uf-htl+omni-image-v5.5+omni-audio-v7", extra: { codec: "omni_video_dcvc_uf", model_structure: "htl", encoded_size: [ew, eh], gop_frames: gopFrames, dcvc_qp: qp, num_frames: numFrames, has_audio: Boolean(audioOmniBytes?.length), actual_engine: "OmniVideo-V5.4 (Client-Side WebGPU/WASM DCVC-UF HT-L + OmniImage-V5.5 + OmniAudio-V7)" } }, audioOmniBytes?.length ? [{ chunkType: 6, data: encodeMsgPack({ gops, ew, eh, qp, num_frames: numFrames }), compress: false }, { chunkType: 8, data: audioOmniBytes, compress: false }] : [{ chunkType: 6, data: encodeMsgPack({ gops, ew, eh, qp, num_frames: numFrames }), compress: false }]);
+
+function _softmaxExp(logits, off, vocab) { let mx = -Infinity, sumE = 0.0; for (let i = 0; i < vocab; i++) if (logits[off + i] > mx) mx = logits[off + i]; for (let i = 0; i < vocab; i++) { const e = Math.exp(logits[off + i] - mx); _pmfBuf[i] = e; sumE += e; } return sumE; }
+
 export function audioLogitsToPgCdf(logits, off, vocab, phaseByte, outCdf) {
-  let mx = -Infinity; for (let i = 0; i < vocab; i++) { const v = logits[off + i]; if (v > mx) mx = v; }
-  let sumE = 0.0; for (let i = 0; i < vocab; i++) { const e = Math.exp(logits[off + i] - mx); _pmfBuf[i] = e; sumE += e; }
-  const phi = phaseByte / 256.0; let sumNz = 0, nTail = 0;
+  const sumE = _softmaxExp(logits, off, vocab), phi = phaseByte / 256.0; let sumNz = 0, nTail = 0;
   for (let i = 0; i < vocab; i++) { const q = Math.floor((_pmfBuf[i] / sumE) * 256.0 + phi + 0.5); if (q >= 2) { _pmfBuf[i] = q; sumNz += q; } else { _pmfBuf[i] = 0; nTail++; } }
   const nt = nTail > 0 ? nTail : 1, rem2 = Math.max(1, 2 * (256 - sumNz));
   for (let i = 0; i < vocab; i++) _pmfBuf[i] = _pmfBuf[i] >= 2 ? 2 * _pmfBuf[i] * nt : rem2;
   return buildCategoricalCdfFastF64(_pmfBuf.subarray(0, vocab), outCdf);
+}
+
+export function computeAdaptiveMsDepths(mid44k, side44k, nFrames, quality = 16, adaptive = true, psychoJnd = true) {
+  const q = Math.trunc(quality), [minM, maxM, maxS, sThresh] = _AUDIO_PRESET_SPECS[q <= 8 ? "ultra_squeeze" : q <= 14 ? "extreme_compression" : q <= 24 ? "max_compression" : q <= 44 ? "balanced" : "highest_quality"];
+  const nqM = new Uint8Array(nFrames).fill(maxM), nqS = new Uint8Array(nFrames).fill(maxS); if (!adaptive || nFrames <= 0) return { nqM, nqS };
+  const smooth5 = (a) => Float64Array.from({ length: a.length }, (_, i) => { let s = 0; for (let d = -2; d <= 2; d++) s += a[i + d < 0 ? 0 : i + d >= a.length ? a.length - 1 : i + d]; return s * 0.2; });
+  const mDb = new Float64Array(nFrames), sDb = new Float64Array(nFrames), dDb = new Float64Array(nFrames), mL = mid44k.length, sL = side44k.length;
+  for (let f = 0; f < nFrames; f++) { let ms = 0, ss = 0; for (let i = 0, b = f * 512; i < 512; i++) { const mv = b + i < mL ? mid44k[b + i] : 0, sv = b + i < sL ? side44k[b + i] : 0; ms += mv * mv; ss += sv * sv; } mDb[f] = 20 * Math.log10(Math.sqrt(ms / 512 + 1e-12)); sDb[f] = 20 * Math.log10(Math.sqrt(ss / 512 + 1e-12)); dDb[f] = sDb[f] - mDb[f]; }
+  const mS = smooth5(mDb), sS = smooth5(sDb), rS = smooth5(dDb);
+  for (let f = 0; f < nFrames; f++) { nqM[f] = mS[f] < -62 ? minM : mS[f] < -48 ? Math.max(minM, 4) : maxM; nqS[f] = (rS[f] < -30 || sS[f] < sThresh) ? 0 : (rS[f] < -22 || sS[f] < sThresh + 4) ? Math.min(maxS, 3) : (rS[f] < -14 || sS[f] < sThresh + 10) ? Math.min(maxS, 5) : maxS; }
+  if (psychoJnd && maxM >= 6) {
+    if (!_fft512Tables) {
+      const win = new Float32Array(512), bitRev = new Uint16Array(512), cosT = new Float64Array(256), sinT = new Float64Array(256);
+      for (let i = 0; i < 512; i++) { win[i] = Math.fround(0.5 - 0.5 * Math.cos((2 * Math.PI * i) / 511)); let r = 0, x = i; for (let b = 0; b < 9; b++) { r = (r << 1) | (x & 1); x >>>= 1; } bitRev[i] = r; }
+      for (let k = 0; k < 256; k++) { const a = (-2 * Math.PI * k) / 512; cosT[k] = Math.cos(a); sinT[k] = Math.sin(a); }
+      _fft512Tables = { win, bitRev, cosT, sinT };
+    }
+    const { win, bitRev, cosT, sinT } = _fft512Tables, re = new Float64Array(512), im = new Float64Array(512), sfm = new Float64Array(nFrames);
+    for (let f = 0; f < nFrames; f++) {
+      for (let i = 0, b = f * 512; i < 512; i++) { const rv = bitRev[i]; re[rv] = (b + i < mL ? mid44k[b + i] : 0) * win[i]; im[rv] = 0; }
+      for (let sz = 2; sz <= 512; sz <<= 1) for (let i = 0, h = sz >>> 1, st = 512 / sz; i < 512; i += sz) for (let j = 0, tw = 0; j < h; j++, tw += st) { const u = i + j, v = u + h, wr = cosT[tw], wi = sinT[tw], tr = wr * re[v] - wi * im[v], ti = wr * im[v] + wi * re[v]; re[v] = re[u] - tr; im[v] = im[u] - ti; re[u] += tr; im[u] += ti; }
+      let lSum = 0, pSum = 0; for (let k = 46; k < 186; k++) { const p = re[k] * re[k] + im[k] * im[k] + 1e-12; lSum += Math.log(p); pSum += p; }
+      sfm[f] = Math.exp(lSum / 140) / (pSum / 140);
+    }
+    const sfmS = smooth5(sfm);
+    for (let f = 0; f < nFrames; f++) { if (sfmS[f] > 0.36) { nqM[f] = Math.min(nqM[f], Math.max(minM, maxM - 2)); nqS[f] = Math.max(0, nqS[f] - 1); } else if (sfmS[f] > 0.25) nqM[f] = Math.min(nqM[f], Math.max(minM, maxM - 1)); }
+  }
+  return { nqM, nqS };
+}
+
+export function findAudioPg01Phases(logitsFloat32, nRows, vocab = 1024) {
+  const nGrp = (nRows + 3) >>> 2, phases = new Uint8Array(nGrp), actU = new Float64Array(4 * vocab), actM = new Float64Array(4 * vocab);
+  for (let gi = 0; gi < nGrp; gi++) {
+    let nAct = 0, found = -1, bestK = 0, bestSc = -1.0;
+    for (let r = gi * 4, r1 = Math.min(nRows, gi * 4 + 4); r < r1; r++) { const sumE = _softmaxExp(logitsFloat32, r * vocab, vocab); for (let i = 0; i < vocab; i++) { const u = (_pmfBuf[i] / sumE) * 256.0; if (u >= 0.49) { actU[nAct] = u; actM[nAct++] = Math.max(5e-5, 1.5e-4 * u); } } }
+    for (let k = 0; k < 256; k++) { const phi = k / 256.0; let bad = false; for (let j = 0; j < nAct; j++) { const v = actU[j] + phi, m = actM[j]; if (v >= 1.5 - m && Math.abs((v - Math.floor(v)) - 0.5) < m) { bad = true; break; } } if (!bad) { found = k; break; } }
+    if (found < 0) for (let k = 0; k < 256; k++) { const phi = k / 256.0; let anyA = false, minSc = Infinity; for (let j = 0; j < nAct; j++) { const v = actU[j] + phi, m = actM[j]; if (v >= 1.5 - m) { anyA = true; const sc = Math.abs((v - Math.floor(v)) - 0.5) / m; if (sc < minSc) minSc = sc; } } if (!anyA) { bestK = k; break; } if (minSc > bestSc) { bestSc = minSc; bestK = k; } }
+    phases[gi] = found >= 0 ? found : bestK;
+  }
+  return phases;
+}
+export async function encodeAudioPg01Body(codes18, nqM, nqS, runPriorPass, onPass = () => {}) {
+  const tTotal = nqM.length, nCh = Math.max(1, Math.ceil(tTotal / 256)), vocab = 1024, ctxBuf = new BigInt64Array(nCh * 4608).fill(1024n), streams = [], phaseParts = [];
+  for (let pIdx = 0; pIdx < AUDIO_PASS_SCHED.length; pIdx++) {
+    onPass(pIdx, AUDIO_PASS_SCHED.length);
+    const [books, parity] = AUDIO_PASS_SCHED[pIdx], step = parity === "all" ? 1 : 2, t0Off = parity === "odd" ? 1 : 0, lgChunks = [];
+    for (let ch = 0; ch < nCh; ch += 8) { const bs = Math.min(8, nCh - ch); lgChunks.push({ ch, bs, data: await runPriorPass(ctxBuf.subarray(ch * 4608, (ch + bs) * 4608), bs, pIdx, books) }); }
+    for (let bi = 0; bi < books.length; bi++) {
+      const b = books[bi], nqArr = b >= 9 ? nqS : nqM, qNeed = b >= 9 ? b - 9 : b, activePos = [];
+      for (let ci = 0; ci < nCh; ci++) for (let tf = t0Off; tf < 256; tf += step) { const gT = ci * 256 + tf; if (gT < tTotal && nqArr[gT] > qNeed) activePos.push([ci, tf, gT]); }
+      if (!activePos.length) continue;
+      const nAct = activePos.length, lgAct = new Float32Array(nAct * vocab), syms = new Int32Array(nAct);
+      for (let r = 0; r < nAct; r++) { const [ci, tf, gT] = activePos[r], blk = lgChunks.find((x) => ci >= x.ch && ci < x.ch + x.bs), lOff = (((ci - blk.ch) * books.length + bi) * 256 + tf) * vocab, sym = Number(codes18[b * tTotal + gT]); lgAct.set(blk.data.subarray(lOff, lOff + vocab), r * vocab); syms[r] = sym < 0 ? 0 : sym >= vocab ? vocab - 1 : sym; ctxBuf[(ci * 18 + b) * 256 + tf] = BigInt(syms[r]); }
+      const ph = findAudioPg01Phases(lgAct, nAct, vocab), sparse = new Array(nAct); phaseParts.push(ph);
+      for (let r = 0; r < nAct; r++) { const sumE = _softmaxExp(lgAct, r * vocab, vocab), phi = ph[r >>> 2] / 256.0, idxTmp = [], qTmp = []; let sumNz = 0, nTail = 0; for (let i = 0; i < vocab; i++) { const q = Math.floor((_pmfBuf[i] / sumE) * 256.0 + phi + 0.5); if (q >= 2) { idxTmp.push(i); qTmp.push(q); sumNz += q; } else nTail++; } sparse[r] = { nzIdx: Uint16Array.from(idxTmp), nzQ: Uint8Array.from(qTmp), sumNz, nTail }; }
+      streams.push({ syms, sparse });
+    }
+  }
+  const coder = new ConstrictionAnsEncoder(), cdfBuf = new Uint32Array(vocab + 1);
+  for (let s = streams.length - 1; s >= 0; s--) for (let r = streams[s].syms.length - 1; r >= 0; r--) { const rec = streams[s].sparse[r], nt = rec.nTail > 0 ? rec.nTail : 1; _pmfBuf.fill(Math.max(1, 2 * (256 - rec.sumNz)), 0, vocab); for (let j = 0; j < rec.nzIdx.length; j++) _pmfBuf[rec.nzIdx[j]] = 2 * rec.nzQ[j] * nt; coder.encodeSymbol(streams[s].syms[r], buildCategoricalCdfFastF64(_pmfBuf.subarray(0, vocab), cdfBuf)); }
+  const depthsRaw = new Uint8Array(2 * tTotal); depthsRaw.set(nqM, 0); depthsRaw.set(nqS, tTotal);
+  const phRaw = new Uint8Array(phaseParts.reduce((a, p) => a + p.length, 0)); for (let i = 0, off = 0; i < phaseParts.length; i++) { phRaw.set(phaseParts[i], off); off += phaseParts[i].length; }
+  const [depthPacked, phPacked] = await Promise.all([deflateZlib(depthsRaw), deflateZlib(phRaw)]), rans = coder.getCompressedBytes(), body = new Uint8Array(12 + depthPacked.length + rans.length + 8 + phPacked.length), dv = new DataView(body.buffer), tOff = 12 + depthPacked.length + rans.length;
+  dv.setUint32(0, tTotal >>> 0, true); dv.setUint32(4, depthPacked.length >>> 0, true); dv.setUint32(8, rans.length >>> 0, true); body.set(depthPacked, 12); body.set(rans, 12 + depthPacked.length); body.set([80, 71, 48, 49], tOff); dv.setUint32(tOff + 4, phPacked.length >>> 0, true); body.set(phPacked, tOff + 8);
+  return body;
 }
 
 export function audioLogitsToV1Cdf(logits, off, vocab, outCdf) {
@@ -254,44 +416,47 @@ export function audioLogitsToV1Cdf(logits, off, vocab, outCdf) {
   return buildCategoricalCdfFastF64(_pmfBuf.subarray(0, vocab), outCdf);
 }
 
-export function rgbToYcbcrUnshuffle8(rgba, w, h) {
-  const ph = ((h + 63) >> 6) << 6, pw = ((w + 63) >> 6) << 6, h8 = ph >>> 3, w8 = pw >>> 3, hw8 = h8 * w8, out = new Float32Array(192 * hw8);
-  for (let py = 0; py < ph; py++) {
-    const sy = py < h ? py : h - 1, by = py >>> 3, dy = py & 7, sRow = sy * w;
-    for (let px = 0; px < pw; px++) {
-      const sx = px < w ? px : w - 1, bx = px >>> 3, dx = px & 7, p = (sRow + sx) * 4;
-      const r = rgba[p] / 255.0, g = rgba[p + 1] / 255.0, b = rgba[p + 2] / 255.0;
-      const y = 0.2126 * r + 0.7152 * g + 0.0722 * b, sub = (dy << 3) + dx, pos = by * w8 + bx;
-      out[sub * hw8 + pos] = y - 0.5; out[(64 + sub) * hw8 + pos] = (b - y) / 1.8556; out[(128 + sub) * hw8 + pos] = (r - y) / 1.5748;
-    }
+function _unshuffleYcbcr8(w, h, readRgb) {
+  const ph = ((h + 63) >> 6) << 6, pw = ((w + 63) >> 6) << 6, h8 = ph >>> 3, w8 = pw >>> 3, hw8 = h8 * w8, out = new Float32Array(192 * hw8), rgb = [0, 0, 0];
+  for (let py = 0; py < ph; py++) for (let px = 0, sy = py < h ? py : h - 1, by = py >>> 3, dy = py & 7; px < pw; px++) {
+    readRgb(sy, px < w ? px : w - 1, rgb);
+    const [r, g, b] = rgb, y = 0.2126 * r + 0.7152 * g + 0.0722 * b, sub = (dy << 3) + (px & 7), pos = by * w8 + (px >>> 3);
+    out[sub * hw8 + pos] = y - 0.5; out[(64 + sub) * hw8 + pos] = (b - y) / 1.8556; out[(128 + sub) * hw8 + pos] = (r - y) / 1.5748;
   }
   return { data: out, dims: [1, 192, h8, w8] };
 }
+export const rgbToYcbcrUnshuffle8 = (rgba, w, h) => _unshuffleYcbcr8(w, h, (sy, sx, o) => { const p = (sy * w + sx) * 4; o[0] = rgba[p] / 255; o[1] = rgba[p + 1] / 255; o[2] = rgba[p + 2] / 255; });
+export const rgbChw01ToYcbcrUnshuffle8 = (rgb, padW, w, h, st) => _unshuffleYcbcr8(w, h, (sy, sx, o) => { const s = sy * padW + sx; o[0] = Math.max(0, Math.min(1, rgb[s])); o[1] = Math.max(0, Math.min(1, rgb[st + s])); o[2] = Math.max(0, Math.min(1, rgb[2 * st + s])); });
 
-export function rgbChw01ToYcbcrUnshuffle8(rgb, padW, w, h, planeStride) {
-  const ph = ((h + 63) >> 6) << 6, pw = ((w + 63) >> 6) << 6, h8 = ph >>> 3, w8 = pw >>> 3, hw8 = h8 * w8, out = new Float32Array(192 * hw8);
-  for (let py = 0; py < ph; py++) {
-    const sy = py < h ? py : h - 1, by = py >>> 3, dy = py & 7, sRow = sy * padW;
-    for (let px = 0; px < pw; px++) {
-      const sx = px < w ? px : w - 1, bx = px >>> 3, dx = px & 7, s = sRow + sx;
-      const r = Math.max(0, Math.min(1, rgb[s])), g = Math.max(0, Math.min(1, rgb[planeStride + s])), b = Math.max(0, Math.min(1, rgb[2 * planeStride + s]));
-      const y = 0.2126 * r + 0.7152 * g + 0.0722 * b, sub = (dy << 3) + dx, pos = by * w8 + bx;
-      out[sub * hw8 + pos] = y - 0.5; out[(64 + sub) * hw8 + pos] = (b - y) / 1.8556; out[(128 + sub) * hw8 + pos] = (r - y) / 1.5748;
+export function rgbFramesToYcbcrUnshuffle(framesRgba, width, height) {
+  const ph = ((height + 63) >> 6) << 6, pw = ((width + 63) >> 6) << 6, pl = ph * pw, out = new Float32Array(24 * pl), nIn = framesRgba.length;
+  if (!nIn) throw new Error("rgbFramesToYcbcrUnshuffle requires at least 1 frame");
+  for (let fi = 0; fi < 8; fi++) {
+    const rgba = framesRgba[fi < nIn ? fi : nIn - 1], yB = fi * 3 * pl, cbB = (fi * 3 + 1) * pl, crB = (fi * 3 + 2) * pl;
+    for (let py = 0; py < ph; py++) for (let px = 0, sR = (py < height ? py : height - 1) * width, dR = py * pw; px < pw; px++) {
+      const p = (sR + (px < width ? px : width - 1)) * 4, r = rgba[p] / 255, g = rgba[p + 1] / 255, b = rgba[p + 2] / 255;
+      const y = 0.2126 * r + 0.7152 * g + 0.0722 * b, cb = 0.5 * (b - y) / 0.9278 + 0.5, cr = 0.5 * (r - y) / 0.7874 + 0.5, d = dR + px;
+      out[yB + d] = (y < 0 ? 0 : y > 1 ? 1 : y) - 0.5; out[cbB + d] = (cb < 0 ? 0 : cb > 1 ? 1 : cb) - 0.5; out[crB + d] = (cr < 0 ? 0 : cr > 1 ? 1 : cr) - 0.5;
     }
   }
-  return { data: out, dims: [1, 192, h8, w8] };
+  return { data: out, dims: [1, 24, ph, pw] };
 }
 
-export function resample44100To48000(src, outLen) {
-  const out = new Float32Array(outLen), ratio = 44100.0 / 48000.0, half = 12, n = src.length;
-  for (let i = 0; i < outLen; i++) {
+export function resampleLinearOrSinc(src, origSr, targetSr, outLen = null) {
+  const n = src.length, tLen = outLen != null ? outLen : (origSr === targetSr ? n : Math.ceil((n * targetSr) / origSr));
+  if (!n || !tLen) return new Float32Array(tLen);
+  if (origSr === targetSr && tLen === n) return src instanceof Float32Array ? src.slice() : Float32Array.from(src);
+  const out = new Float32Array(tLen), ratio = origSr / targetSr, cut = Math.min(1.0, targetSr / origSr), half = 12, rad = Math.ceil(half / cut);
+  for (let i = 0; i < tLen; i++) {
     const pos = i * ratio, c = Math.floor(pos); let acc = 0.0, wsum = 0.0;
-    for (let k = c - half + 1; k <= c + half; k++) {
-      const x = pos - k, ax = Math.abs(x); if (ax >= half) continue;
-      const w = (ax < 1e-8 ? 1.0 : Math.sin(Math.PI * x) / (Math.PI * x)) * (0.5 * (1.0 + Math.cos((Math.PI * x) / half)));
+    for (let k = c - rad + 1; k <= c + rad; k++) {
+      const x = pos - k, ax = Math.abs(x) * cut; if (ax >= half) continue;
+      const sx = Math.PI * x * cut, w = (Math.abs(sx) < 1e-8 ? 1.0 : Math.sin(sx) / sx) * (0.5 * (1.0 + Math.cos((Math.PI * ax) / half)));
       acc += src[k < 0 ? 0 : k >= n ? n - 1 : k] * w; wsum += w;
     }
     out[i] = wsum > 1e-9 ? acc / wsum : 0.0;
   }
   return out;
 }
+export const resample48000To44100 = (src, outLen = Math.ceil((src.length * 147) / 160)) => resampleLinearOrSinc(src, 48000, 44100, outLen);
+export const resample44100To48000 = (src, outLen) => resampleLinearOrSinc(src, 44100, 48000, outLen);

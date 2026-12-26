@@ -13,9 +13,10 @@ for (const e of fs.readdirSync(path.join(appDir, "src"), { withFileTypes: true }
   if (e.isFile()) fs.copyFileSync(path.join(appDir, "src", e.name), path.join(outDir, e.name));
 
 fs.copyFileSync(path.join(repoRoot, "adapters/webgpu_player/zstd_msgpack.js"), path.join(decDir, "zstd_msgpack.js"));
-for (const f of ["omni_parser.js", "omni_decoder.js", "constriction_rans.js", "pulse_rans.js"]) {
-  const txt = fs.readFileSync(path.join(repoRoot, "web_player", f), "utf8").replaceAll("../adapters/webgpu_player/zstd_msgpack.js", "./zstd_msgpack.js");
-  fs.writeFileSync(path.join(decDir, f), txt, "utf8");
+for (const e of fs.readdirSync(path.join(repoRoot, "web_player"), { withFileTypes: true })) {
+  if (!e.isFile() || !e.name.endsWith(".js")) continue;
+  const txt = fs.readFileSync(path.join(repoRoot, "web_player", e.name), "utf8").replaceAll("../adapters/webgpu_player/zstd_msgpack.js", "./zstd_msgpack.js");
+  fs.writeFileSync(path.join(decDir, e.name), txt, "utf8");
 }
 for (const f of ["ort.webgpu.min.js", "ort-wasm-simd-threaded.jsep.mjs", "ort-wasm-simd-threaded.jsep.wasm"])
   fs.copyFileSync(path.join(appDir, "node_modules/onnxruntime-web/dist", f), path.join(ortDir, f));
