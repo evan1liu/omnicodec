@@ -23,4 +23,5 @@ scikit-image>=0.24.0
 huggingface-hub>=0.25.0
 pybind11>=2.11.0
 git+https://github.com/microsoft/GenCodec.git#subdirectory=PULSE
+# omnicodec@main sync: 3778d31
 git+https://github.com/evan1liu/omnicodec.git@main
