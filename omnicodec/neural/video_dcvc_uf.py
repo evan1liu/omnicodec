@@ -645,9 +645,8 @@ class OmniVideoDCVCUF(nn.Module):
         self.q_decoder.data, self.q_feature.data = self.q_decoder.data.float(), self.q_feature.data.float()
 
     def enable_fast_inference(self) -> None:
-        """Enable channels_last + cuDNN auto-tuning while pinning causal modules to IEEE-754 FP32 for PGV5."""
-        dev = next(self.parameters()).device
-        if dev.type != "cuda" or self.training:
+        """Pin causal modules to IEEE-754 FP32 and convert Conv2d weights to channels_last (works on CPU pre-fork & CUDA)."""
+        if self.training:
             return
         self._pin_causal_fp32()
         self.to(memory_format=torch.channels_last)
@@ -668,17 +667,17 @@ class OmniVideoDCVCUF(nn.Module):
 
     @staticmethod
     def _causal_fp32_ctx():
-        """Thread-safe IEEE-754 FP32 (`allow_tf32=False`) with fast cuDNN benchmark (reassociation <1e-5 << 0.002 PGV5 margin)."""
-        return strict_fp32_cuda(True, benchmark=True)
+        """Thread-safe IEEE-754 FP32 (`allow_tf32=False`) with 0ms cuDNN heuristics (`benchmark=False`, `deterministic=False`)."""
+        return strict_fp32_cuda(True, benchmark=False, fast_cudnn=True)
 
     @staticmethod
     @contextlib.contextmanager
     def _fast_noncausal_ctx():
-        """Enable cuDNN benchmark for BF16 non-causal encoder/hyper_encoder/recon_head without mutating global allow_tf32."""
+        """Use 0ms cuDNN heuristic kernels (`benchmark=False`, `deterministic=False`) without mutating global allow_tf32."""
         if not torch.cuda.is_available():
             yield; return
         pb, pd = torch.backends.cudnn.benchmark, torch.backends.cudnn.deterministic
-        torch.backends.cudnn.benchmark, torch.backends.cudnn.deterministic = True, False
+        torch.backends.cudnn.benchmark, torch.backends.cudnn.deterministic = False, False
         try: yield
         finally:
             torch.backends.cudnn.benchmark, torch.backends.cudnn.deterministic = pb, pd

@@ -17,7 +17,7 @@ def same_device(a: Any, b: Any) -> bool:
 
 
 @contextlib.contextmanager
-def strict_fp32_cuda(enabled: bool = True, *, benchmark: bool = False):
+def strict_fp32_cuda(enabled: bool = True, *, benchmark: bool = False, fast_cudnn: bool = False):
     """Thread-safe refcounted IEEE-754 FP32 guard (disables TF32 + CUDA autocast across concurrent threads)."""
     import torch
 
@@ -30,14 +30,15 @@ def strict_fp32_cuda(enabled: bool = True, *, benchmark: bool = False):
             torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = False
         _TF32_DEPTH += 1
     pb = pd = None
-    if benchmark:
+    if benchmark or fast_cudnn:
         pb, pd = torch.backends.cudnn.benchmark, torch.backends.cudnn.deterministic
-        torch.backends.cudnn.benchmark, torch.backends.cudnn.deterministic = True, False
+        use_bench = bool(benchmark) and not bool(os.environ.get("SPACE_ID"))
+        torch.backends.cudnn.benchmark, torch.backends.cudnn.deterministic = use_bench, False
     try:
         with torch.amp.autocast("cuda", enabled=False):
             yield
     finally:
-        if benchmark and pb is not None and pd is not None:
+        if (benchmark or fast_cudnn) and pb is not None and pd is not None:
             torch.backends.cudnn.benchmark, torch.backends.cudnn.deterministic = pb, pd
         with _TF32_LOCK:
             _TF32_DEPTH = max(0, _TF32_DEPTH - 1)

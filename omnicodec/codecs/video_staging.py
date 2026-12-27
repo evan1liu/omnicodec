@@ -76,12 +76,16 @@ def inspect_video_decode_plan(src: str | Path | OmniContainer, staging_root: str
 
 def decode_video_neural_to_staging(omni_path: str | Path, staging_dir: str | Path, use_refiner: bool | None = None) -> dict[str, Any]:
     """Run ONLY neural video + audio decoding to raw staged frames/WAV (ZERO ffmpeg calls)."""
+    from omnicodec.neural._pg_fast import get_pg_fast_lib
+
     t0, st_dir = time.perf_counter(), Path(staging_dir)
     st_dir.mkdir(parents=True, exist_ok=True)
     cont = OmniContainer.load(Path(omni_path))
     _, ew, eh, gops, extra = _unpack_video_omni(cont)
     want_sha8 = str(extra.get("model_sha8") or "").strip()
+    t_ld = time.perf_counter()
     model, loaded_sha8 = vid_mod._get_video_dcvc_uf_model(target_sha8=want_sha8 or None)
+    load_ms = (time.perf_counter() - t_ld) * 1000.0
     if model is None:
         raise FileNotFoundError("models/omni_video_dcvc_uf.pt required to decode an OmniVideo DCVC-UF .omni container.")
     if want_sha8 and loaded_sha8 and loaded_sha8 != want_sha8:
@@ -103,10 +107,14 @@ def decode_video_neural_to_staging(omni_path: str | Path, staging_dir: str | Pat
                 ap = st_dir / "audio.wav"; save_audio_file(ap, wav, sr); return ap
             audio_fut = audio_pool.submit(_dec_a) if audio_pool is not None else None
             audio_wav_seq = None if audio_pool is not None else _dec_a()
+        timings: dict[str, float] = {}
         with frames_p.open("wb", buffering=8 * 1024 * 1024) as f_out:
-            nf_w = vid_mod._decode_video_gops_core(model, gops, ew, eh, cm, extra, stage_pf, f_out.write, use_refiner=use_refiner, report_progress=False)
+            nf_w = vid_mod._decode_video_gops_core(model, gops, ew, eh, cm, extra, stage_pf, f_out.write, use_refiner=use_refiner, report_progress=False, timings=timings)
+        t_aw = time.perf_counter()
         aw = audio_fut.result() if audio_fut is not None else audio_wav_seq
+        audio_ms = (time.perf_counter() - t_aw) * 1000.0
         has_a = bool(aw is not None and aw.exists() and aw.stat().st_size > 44)
+        print(f"[hf_zero] video_phase op=decode load_ms={load_ms:.1f} kf_ms={timings.get('kf_ms', 0.0):.1f} dcvc_ms={timings.get('dcvc_ms', 0.0):.1f} audio_wait_ms={audio_ms:.1f} pg_fast={get_pg_fast_lib() is not None}", flush=True)
     finally:
         if audio_pool is not None:
             audio_pool.shutdown(wait=True)
@@ -199,8 +207,12 @@ def prepare_video_encode_staging(video_path: str | Path, staging_dir: str | Path
 
 def encode_video_neural_from_staging(stage_meta: dict[str, Any], quality: int, staging_dir: str | Path, preview_dir: str | Path | None = None) -> dict[str, Any]:
     """Run ONLY neural video + audio encoding from CPU-staged inputs (optionally emitting zero-extra-pass preview frames)."""
+    from omnicodec.neural._pg_fast import get_pg_fast_lib
+
     t0, st_dir = time.perf_counter(), Path(staging_dir); st_dir.mkdir(parents=True, exist_ok=True)
+    t_ld = time.perf_counter()
     model, model_sha8 = vid_mod._get_video_dcvc_uf_model()
+    load_ms = (time.perf_counter() - t_ld) * 1000.0
     if model is None: raise RuntimeError("Missing models/omni_video_dcvc_uf.pt required for OmniVideo-V5.4 encoding (zero silent AV1 fallback).")
     dev, ew, eh, in_pf = next(model.parameters()).device, int(stage_meta["ew"]), int(stage_meta["eh"]), str(stage_meta.get("in_pix_fmt") or "rgb24")
     cm = stage_meta.get("color_meta") or {}
@@ -237,9 +249,13 @@ def encode_video_neural_from_staging(stage_meta: dict[str, Any], quality: int, s
         else:
             yield from vid_mod._iter_video_gops_stream(Path(stage_meta["src_path"]), ew, eh, int(stage_meta["gop_frames"]), cm, pix_fmt=in_pf)
     prev_f = prev_frames_p.open("wb", buffering=8 * 1024 * 1024) if prev_frames_p is not None else None
+    timings: dict[str, float] = {}
     try:
-        gops_out, n_total, total_chunks, qp = vid_mod._encode_video_gops_core(model, _iter_gops(), ew, eh, int(quality), cm, use_nv12=(in_pf == "nv12"), est_frames=int(stage_meta.get("num_frames") or 1), report_progress=False, in_pix_fmt=in_pf, preview_write_fn=(prev_f.write if prev_f is not None else None), preview_pix_fmt=prev_pf)
+        gops_out, n_total, total_chunks, qp = vid_mod._encode_video_gops_core(model, _iter_gops(), ew, eh, int(quality), cm, use_nv12=(in_pf == "nv12"), est_frames=int(stage_meta.get("num_frames") or 1), report_progress=False, in_pix_fmt=in_pf, preview_write_fn=(prev_f.write if prev_f is not None else None), preview_pix_fmt=prev_pf, timings=timings)
+        t_aw = time.perf_counter()
         audio_omni = audio_fut.result() if audio_fut is not None else audio_omni_seq
+        audio_ms = (time.perf_counter() - t_aw) * 1000.0
+        print(f"[hf_zero] video_phase op=encode load_ms={load_ms:.1f} kf_ms={timings.get('kf_ms', 0.0):.1f} dcvc_ms={timings.get('dcvc_ms', 0.0):.1f} prev_ms={timings.get('prev_ms', 0.0):.1f} audio_wait_ms={audio_ms:.1f} pg_fast={get_pg_fast_lib() is not None}", flush=True)
     finally:
         if prev_f is not None: prev_f.close()
         if audio_pool is not None: audio_pool.shutdown(wait=True)
