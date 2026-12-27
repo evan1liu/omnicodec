@@ -173,7 +173,7 @@
       const mid = String(p.header?.model_id || p.header?.routeName || ""), orig = Number(p.header?.original_size_bytes || 0);
       if (p.crcVerified && p.crc32Hex) { $("s-crc").textContent = `OK (${p.crc32Hex})`; $("s-crc").className = "v ok"; }
       $("s-codec").textContent = /v5\.3/i.test(mid) ? "OmniVideo-V5.3" : "OmniVideo-V5.4";
-      $("s-dims").textContent = `${fr.width}×${fr.height}, ${fr.total}f @ ${(fr.fps || 30).toFixed(0)} fps${fr.hasAudio ? " + 48k" : ""}`;
+      $("s-dims").textContent = `${fr.width}×${fr.height}, ${fr.total}f @ ${(fr.fps || 30).toFixed(0)} fps${fr.hasAudio ? " + 48k" : ""}${fr.isHdr ? ", HDR" : ""}`;
       $("s-size").textContent = `${fmtBytes(orig)} → ${fmtBytes(p.fileBytes)}${p.compressionRatio ? ` (${p.compressionRatio.toFixed(1)}×)` : ""}`;
       $("s-ep").textContent = `${decoder.provider.toUpperCase()} (0 Server Calls)`;
     };
@@ -229,7 +229,7 @@
           statusEl.textContent = "Decoded Audio Offline";
         } else if (res.kind === "video") {
           const v = res.video; mountVideo(v);
-          $("s-dims").textContent = `${v.width}×${v.height}, ${v.frames.length}f @ ${v.fps.toFixed(0)} fps${v.audio ? " + 48k" : ""}`;
+          $("s-dims").textContent = `${v.width}×${v.height}, ${v.frames.length}f @ ${v.fps.toFixed(0)} fps${v.audio ? " + 48k" : ""}${v.isHdr ? ", HDR" : ""}`;
           $("s-time").textContent = `${(v.decodeMs / 1000).toFixed(1)} s`;
           canvas.toBlob((b) => { if (!b) return; dlBtn.href = trackUrl(URL.createObjectURL(b)); dlBtn.download = stemOf(fileName) + "_frame.png"; dlBtn.textContent = "Download Frame PNG"; dlBtn.classList.remove("hidden"); }, "image/png");
           statusEl.textContent = `Decoded ${v.frames.length}f Video${v.audio ? " + Audio" : ""} Offline`;

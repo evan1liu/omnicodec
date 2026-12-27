@@ -241,3 +241,36 @@ def test_download_batch_monotonic_and_error_sanitization():
     assert all(m["m"] != "Preparing video decoder…" for m in out["msgs"][:-1])
     assert out["msgs"][-1]["m"] == "Preparing video decoder…"
     assert "/mnt/vss" not in out["cleanErr"] and "OrtRun" not in out["cleanErr"] and "MapAsync" not in out["cleanErr"]
+
+
+def test_hdr_and_wide_gamut_display_color_management():
+    """Verify HLG/PQ/BT.2020/Display-P3 video & ICC photo detection + BT.2100->sRGB display rendering."""
+    out = _run_node(
+        'import { resolveVideoColorMode, resolveImageIccColorMode } from "./web_player/omni_parser.js";'
+        'import { rgbChwToRgba } from "./web_player/omni_decoder.js";'
+        'function mkIcc(rX, desc) {'
+        '  const b = new Uint8Array(256), dv = new DataView(b.buffer);'
+        '  const w4 = (o, s) => { for (let i = 0; i < 4; i++) b[o + i] = s.charCodeAt(i); };'
+        '  w4(36, "acsp"); dv.setUint32(128, 2, false);'
+        '  w4(132, "rXYZ"); dv.setUint32(136, 160, false); dv.setUint32(140, 20, false);'
+        '  w4(144, "desc"); dv.setUint32(148, 180, false); dv.setUint32(152, 40, false);'
+        '  dv.setInt32(168, Math.round(rX * 65536), false);'
+        '  for (let i = 0; i < desc.length; i++) b[192 + i] = desc.charCodeAt(i);'
+        '  return b;'
+        '}'
+        'const vModes = ['
+        '  resolveVideoColorMode(null),'
+        '  resolveVideoColorMode({ is_hdr: true, is_dovi: true, color_transfer: "arib-std-b67", color_primaries: "bt2020" }),'
+        '  resolveVideoColorMode({ is_hdr: true, color_transfer: "smpte2084", color_primaries: "bt2020" }),'
+        '  resolveVideoColorMode({ is_hdr: false, color_transfer: "bt709", color_primaries: "bt2020" }),'
+        '  resolveVideoColorMode({ is_hdr: false, color_transfer: "iec61966-2-1", color_primaries: "smpte432" }),'
+        '];'
+        'const iModes = [resolveImageIccColorMode(mkIcc(0.4361, "sRGB")), resolveImageIccColorMode(mkIcc(0.5151, "Display P3")), resolveImageIccColorMode(mkIcc(0.6735, "Rec. 2020"))];'
+        'const hlgRed = Array.from(rgbChwToRgba(new Float32Array([0.72, 0.38, 0.30]), 1, 1, 1, 1, 1));'
+        'const gray = Array.from(rgbChwToRgba(new Float32Array([0.5, 0.5, 0.5]), 1, 1, 1, 1, 1));'
+        'console.log(JSON.stringify({ vModes, iModes, hlgRed, gray }));'
+    )
+    assert out["vModes"] == [0, 1, 2, 3, 4]
+    assert out["iModes"] == [0, 4, 3]
+    assert out["hlgRed"][0] > 195 and out["hlgRed"][0] - out["hlgRed"][1] > 110
+    assert abs(out["gray"][0] - out["gray"][1]) <= 1 and abs(out["gray"][1] - out["gray"][2]) <= 1

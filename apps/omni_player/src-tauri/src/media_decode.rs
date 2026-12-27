@@ -195,10 +195,20 @@ fn run_ffmpeg_prefixed(ff: &Path, args: &[&OsStr], hdr_len: usize) -> Result<Vec
     if !st.success() { return Err(format!("{}: {}", ff.display(), String::from_utf8_lossy(&err_buf).trim())); }
     Ok(out)
 }
-fn decode_video_with_prefix(path: &Path, max_frames: Option<u32>, hdr_len: usize) -> Result<(u32, u32, f32, u32, Vec<u8>), String> {
+fn detect_video_color_mode(st: &serde_json::Value) -> (u32, &'static str, &'static str) {
+    let gs = |k| st.get(k).and_then(|v| v.as_str()).unwrap_or("").to_ascii_lowercase();
+    let (cs, cp, ct, cr, pf) = (gs("color_space"), gs("color_primaries"), gs("color_transfer"), gs("color_range"), gs("pix_fmt"));
+    let has_dovi = st.get("side_data_list").and_then(|v| v.as_array()).into_iter().flatten().any(|sd| sd.get("side_data_type").and_then(|v| v.as_str()).unwrap_or("").contains("DOVI"));
+    let is_hdr = pf.contains("10") || pf.contains("12") || ct == "arib-std-b67" || ct == "smpte2084" || cp == "bt2020" || cs.starts_with("bt2020") || has_dovi;
+    let mode = if ct == "smpte2084" { 2 } else if ct == "arib-std-b67" || is_hdr { 1 } else if cp == "bt2020" || cs.starts_with("bt2020") { 3 } else if cp == "smpte432" || cp == "smpte431" { 4 } else { 0 };
+    let mat = if cs.contains("2020") || is_hdr { "bt2020" } else if matches!(cs.as_str(), "smpte170m" | "bt470bg" | "fcc" | "bt601") { "bt601" } else { "bt709" };
+    let rng = if matches!(cr.as_str(), "pc" | "full" | "jpeg") { "full" } else { "tv" };
+    (mode, mat, rng)
+}
+fn decode_video_with_prefix(path: &Path, max_frames: Option<u32>, hdr_len: usize) -> Result<(u32, u32, f32, u32, u32, Vec<u8>), String> {
     let (Some(ff), Some(fp)) = (find_binary("ffmpeg"), find_binary("ffprobe")) else { return Err("ERR_NO_FFMPEG: ffmpeg/ffprobe not found on PATH".into()); };
     let o = OsStr::new;
-    let pj = run_cmd(&fp, &[o("-v"), o("error"), o("-select_streams"), o("v:0"), o("-show_entries"), o("stream=width,height,avg_frame_rate,r_frame_rate,side_data_list:stream_tags=rotate"), o("-of"), o("json"), path.as_os_str()])?;
+    let pj = run_cmd(&fp, &[o("-v"), o("error"), o("-select_streams"), o("v:0"), o("-show_entries"), o("stream=width,height,pix_fmt,color_range,color_space,color_primaries,color_transfer,avg_frame_rate,r_frame_rate,side_data_list:stream_tags=rotate"), o("-of"), o("json"), path.as_os_str()])?;
     let meta: serde_json::Value = serde_json::from_slice(&pj).map_err(|e| format!("ffprobe json: {e}"))?;
     let st = meta.get("streams").and_then(|v| v.as_array()).and_then(|a| a.first()).ok_or("No video stream found")?;
     let (rw, rh) = (st.get("width").and_then(|v| v.as_u64()).unwrap_or(0) as u32, st.get("height").and_then(|v| v.as_u64()).unwrap_or(0) as u32);
@@ -206,23 +216,25 @@ fn decode_video_with_prefix(path: &Path, max_frames: Option<u32>, hdr_len: usize
     let (rot_w, rot_h) = if extract_rotation_degrees(st).abs() % 180 == 90 { (rh, rw) } else { (rw, rh) };
     let (w, h) = ((rot_w & !1).max(2), (rot_h & !1).max(2));
     let fps = st.get("avg_frame_rate").and_then(|v| v.as_str()).and_then(parse_fraction).or_else(|| st.get("r_frame_rate").and_then(|v| v.as_str()).and_then(parse_fraction)).unwrap_or(30.0);
+    let (color_mode, in_mat, in_rng) = detect_video_color_mode(st);
+    let vf = format!("scale=trunc(iw/2)*2:trunc(ih/2)*2:in_color_matrix={in_mat}:in_range={in_rng}:out_range=full:flags=accurate_rnd+full_chroma_int,format=rgba");
     let fb = (w as usize).checked_mul(h as usize).and_then(|n| n.checked_mul(4)).ok_or("Video frame size overflow")?;
     let lim = max_frames.filter(|&m| m > 0).map(|m| m.min((MAX_VIDEO_RGBA_BYTES / fb).max(1) as u32)).unwrap_or((MAX_VIDEO_RGBA_BYTES / fb).max(1) as u32).to_string();
-    let tail = [o("-i"), path.as_os_str(), o("-map"), o("0:v:0"), o("-vf"), o("scale=trunc(iw/2)*2:trunc(ih/2)*2:flags=bicubic,format=rgba"), o("-color_primaries"), o("bt709"), o("-color_trc"), o("bt709"), o("-colorspace"), o("bt709"), o("-frames:v"), o(&lim), o("-f"), o("rawvideo"), o("-pix_fmt"), o("rgba"), o("pipe:1")];
+    let tail = [o("-i"), path.as_os_str(), o("-map"), o("0:v:0"), o("-vf"), o(&vf), o("-frames:v"), o(&lim), o("-f"), o("rawvideo"), o("-pix_fmt"), o("rgba"), o("pipe:1")];
     let hw_args: Vec<&OsStr> = [o("-v"), o("error"), o("-hwaccel"), o("auto")].into_iter().chain(tail).collect();
     let sw_args: Vec<&OsStr> = [o("-v"), o("error")].into_iter().chain(tail).collect();
     let mut raw = run_ffmpeg_prefixed(&ff, &hw_args, hdr_len).or_else(|_| run_ffmpeg_prefixed(&ff, &sw_args, hdr_len))?;
     let n = raw.len().saturating_sub(hdr_len) / fb;
     if n == 0 { return Err("No video frames decoded".into()); }
     raw.truncate(hdr_len + n * fb);
-    Ok((w, h, fps, n as u32, raw))
+    Ok((w, h, fps, n as u32, color_mode, raw))
 }
 #[tauri::command]
 pub async fn decode_video_native(path: String, max_frames: Option<u32>) -> Result<Response, String> {
     let p = validate_input_file(&path)?;
     tokio::task::spawn_blocking(move || {
-        let (w, h, fps, n, mut out) = decode_video_with_prefix(&p, max_frames, 16)?;
-        out[0..4].copy_from_slice(&w.to_le_bytes()); out[4..8].copy_from_slice(&h.to_le_bytes()); out[8..12].copy_from_slice(&fps.to_le_bytes()); out[12..16].copy_from_slice(&n.to_le_bytes());
+        let (w, h, fps, n, color_mode, mut out) = decode_video_with_prefix(&p, max_frames, 20)?;
+        out[0..4].copy_from_slice(&w.to_le_bytes()); out[4..8].copy_from_slice(&h.to_le_bytes()); out[8..12].copy_from_slice(&fps.to_le_bytes()); out[12..16].copy_from_slice(&n.to_le_bytes()); out[16..20].copy_from_slice(&color_mode.to_le_bytes());
         Ok::<Response, String>(Response::new(out))
     }).await.map_err(|e| format!("Video task failed: {e}"))?
 }
@@ -280,8 +292,8 @@ mod tests {
         let (Some(ff), Some(_)) = (find_binary("ffmpeg"), find_binary("ffprobe")) else { return; };
         let (tmp, o) = (TempFile::new("mp4"), OsStr::new);
         run_cmd(&ff, &[o("-y"), o("-v"), o("error"), o("-f"), o("lavfi"), o("-i"), o("testsrc=duration=0.4:size=66x50:rate=10"), o("-pix_fmt"), o("yuv420p"), tmp.0.as_os_str()]).unwrap();
-        let (w, h, fps, n, raw) = decode_video_with_prefix(&tmp.0, None, 0).unwrap();
-        assert_eq!((w, h, n, raw.len()), (66, 50, 4, 4 * 66 * 50 * 4));
+        let (w, h, fps, n, cm, raw) = decode_video_with_prefix(&tmp.0, None, 0).unwrap();
+        assert_eq!((w, h, n, cm, raw.len()), (66, 50, 4, 0, 4 * 66 * 50 * 4));
         assert!((fps - 10.0).abs() < 0.2);
         assert_eq!(decode_video_with_prefix(&tmp.0, Some(2), 0).unwrap().3, 2);
     }

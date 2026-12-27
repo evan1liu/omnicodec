@@ -3,7 +3,7 @@
  * Decodes Images (`OI5P`), Audio (`OAV7`), and Video (`omni_video_dcvc_uf` + `OAV7`)
  * locally with ZERO server decode calls, lazy-loaded & IndexedDB-cached ONNX weights.
  */
-import { parseOav7Header, parseOmniFile } from "./omni_parser.js";
+import { parseOav7Header, parseOmniFile, resolveImageIccColorMode, resolveVideoColorMode } from "./omni_parser.js";
 import { decodePulseYPart, decodePulseZAndScales, encodePulseOi5p, packOmniImageV5Container, parseOmpeSidecar } from "./pulse_rans.js";
 import {
   AUDIO_PASS_SCHED, ConstrictionAnsDecoder, VideoV5YDecoder, audioLogitsToPgCdf, audioLogitsToV1Cdf,
@@ -82,11 +82,49 @@ export function encodeStereoWav16(left, right, sampleRate = 48000) {
   return new Blob([buf], { type: "audio/wav" });
 }
 
-function rgbChwToRgba(rgb, padW, W, H, planeStride) {
+let _colorLuts = null;
+function getColorLuts() {
+  if (_colorLuts) return _colorLuts;
+  const N = 4096, hlg = new Float32Array(N), pq = new Float32Array(N), srgb = new Float32Array(N), toU8 = new Uint8Array(N);
+  const a = 0.17883277, b = 0.28466892, c = 0.55991073, m1 = 0.1593017578125, m2 = 78.84375, c1 = 0.8359375, c2 = 18.8515625, c3 = 18.6875;
+  for (let i = 0; i < N; i++) {
+    const e = i / (N - 1);
+    hlg[i] = e <= 0.5 ? (e * e) / 3.0 : (Math.exp((e - c) / a) + b) / 12.0;
+    const p = Math.pow(e, 1 / m2); pq[i] = Math.pow(Math.max(p - c1, 0) / Math.max(c2 - c3 * p, 1e-7), 1 / m1) * (10000 / 203);
+    srgb[i] = e <= 0.04045 ? e / 12.92 : Math.pow((e + 0.055) / 1.055, 2.4);
+    const enc = e <= 0.0031308 ? 12.92 * e : 1.055 * Math.pow(e, 1 / 2.4) - 0.055;
+    toU8[i] = Math.max(0, Math.min(255, Math.round(enc * 255)));
+  }
+  return (_colorLuts = { hlg, pq, srgb, toU8 });
+}
+
+export function rgbChwToRgba(rgb, padW, W, H, planeStride, colorMode = 0) {
   const rgba = new Uint8ClampedArray(W * H * 4), p2 = planeStride * 2;
+  if (!colorMode) {
+    for (let y = 0; y < H; y++) for (let x = 0, sR = y * padW, dR = y * W * 4; x < W; x++) {
+      const s = sR + x, d = dR + (x << 2), r = rgb[s], g = rgb[planeStride + s], b = rgb[p2 + s];
+      rgba[d] = r <= 0 ? 0 : r >= 1 ? 255 : (r * 255 + 0.5) | 0; rgba[d + 1] = g <= 0 ? 0 : g >= 1 ? 255 : (g * 255 + 0.5) | 0; rgba[d + 2] = b <= 0 ? 0 : b >= 1 ? 255 : (b * 255 + 0.5) | 0; rgba[d + 3] = 255;
+    }
+    return rgba;
+  }
+  const { hlg, pq, srgb, toU8 } = getColorLuts(), inLut = colorMode === 1 ? hlg : colorMode === 2 ? pq : srgb, isP3 = colorMode === 4;
   for (let y = 0; y < H; y++) for (let x = 0, sR = y * padW, dR = y * W * 4; x < W; x++) {
-    const s = sR + x, d = dR + (x << 2), r = rgb[s], g = rgb[planeStride + s], b = rgb[p2 + s];
-    rgba[d] = r <= 0 ? 0 : r >= 1 ? 255 : (r * 255 + 0.5) | 0; rgba[d + 1] = g <= 0 ? 0 : g >= 1 ? 255 : (g * 255 + 0.5) | 0; rgba[d + 2] = b <= 0 ? 0 : b >= 1 ? 255 : (b * 255 + 0.5) | 0; rgba[d + 3] = 255;
+    const s = sR + x, d = dR + (x << 2);
+    const r0 = rgb[s], g0 = rgb[planeStride + s], b0 = rgb[p2 + s];
+    let lr = inLut[r0 <= 0 ? 0 : r0 >= 1 ? 4095 : (r0 * 4095 + 0.5) | 0], lg = inLut[g0 <= 0 ? 0 : g0 >= 1 ? 4095 : (g0 * 4095 + 0.5) | 0], lb = inLut[b0 <= 0 ? 0 : b0 >= 1 ? 4095 : (b0 * 4095 + 0.5) | 0];
+    if (colorMode === 1) {
+      const ys = Math.max(1e-7, 0.2627 * lr + 0.6780 * lg + 0.0593 * lb), sc = Math.pow(ys, 0.2) * 3.6, yd = ys * sc, tm = sc * (1 + yd / 12.96) / (1 + yd);
+      lr *= tm; lg *= tm; lb *= tm;
+    } else if (colorMode === 2) {
+      const yd = Math.max(1e-7, 0.2627 * lr + 0.6780 * lg + 0.0593 * lb), tm = (1 + yd / 24.265) / (1 + yd);
+      lr *= tm; lg *= tm; lb *= tm;
+    }
+    let sr, sg, sb;
+    if (isP3) { sr = 1.2249401 * lr - 0.2249401 * lg; sg = -0.0420569 * lr + 1.0420569 * lg; sb = -0.0196376 * lr - 0.0786361 * lg + 1.0982737 * lb; }
+    else { sr = 1.6604910 * lr - 0.5876411 * lg - 0.0728499 * lb; sg = -0.1245505 * lr + 1.1328999 * lg - 0.0083494 * lb; sb = -0.0181508 * lr - 0.1005789 * lg + 1.1187297 * lb; }
+    const mn = sr < sg ? (sr < sb ? sr : sb) : (sg < sb ? sg : sb);
+    if (mn < 0) { const y7 = Math.max(0, Math.min(1, 0.2126 * sr + 0.7152 * sg + 0.0722 * sb)), a = y7 / Math.max(1e-6, y7 - mn); sr = y7 + a * (sr - y7); sg = y7 + a * (sg - y7); sb = y7 + a * (sb - y7); }
+    rgba[d] = toU8[sr <= 0 ? 0 : sr >= 1 ? 4095 : (sr * 4095 + 0.5) | 0]; rgba[d + 1] = toU8[sg <= 0 ? 0 : sg >= 1 ? 4095 : (sg * 4095 + 0.5) | 0]; rgba[d + 2] = toU8[sb <= 0 ? 0 : sb >= 1 ? 4095 : (sb * 4095 + 0.5) | 0]; rgba[d + 3] = 255;
   }
   return rgba;
 }
@@ -217,7 +255,7 @@ export class OmniOfflineDecoder {
   async _decodeNativeVideoChunk(_gopId, _chunkInfo) { return null; }
   async _closeNativeVideoGop(_gopId) {}
 
-  async decodeOi5pToRgba(oi5p, onStatus = () => {}, { forceFp32 = false, forceWasm = false, returnRgb01 = false } = {}) {
+  async decodeOi5pToRgba(oi5p, onStatus = () => {}, { forceFp32 = false, forceWasm = false, returnRgb01 = false, colorMode = 0 } = {}) {
     const ort = globalThis.ort, t0 = performance.now();
     const imgP = forceFp32 ? "fp32" : (this.precision === "auto" ? (this.hasWebGPU && this.hasF16 ? "fp16" : "fp32") : this.precision);
     const hintH = (oi5p.origH + 63) & ~63, hintW = (oi5p.origW + 63) & ~63;
@@ -240,7 +278,7 @@ export class OmniOfflineDecoder {
     }
     const yHatT = new ort.Tensor("float32", yHat, [1, oi5p.cy, oi5p.yh, oi5p.yw]), outRgb = await sDec.run({ y_hat: yHatT, qp: qpT }); dropT(yHatT, qpT);
     const padW = outRgb.rgb01.dims[3], planeStride = outRgb.rgb01.dims[2] * padW;
-    const res = { width: oi5p.origW, height: oi5p.origH, rgba: rgbChwToRgba(outRgb.rgb01.data, padW, oi5p.origW, oi5p.origH, planeStride), decodeMs: performance.now() - t0, provider: this.provider };
+    const res = { width: oi5p.origW, height: oi5p.origH, rgba: rgbChwToRgba(outRgb.rgb01.data, padW, oi5p.origW, oi5p.origH, planeStride, colorMode), decodeMs: performance.now() - t0, provider: this.provider, colorMode };
     if (returnRgb01) { res.rgb01 = new Float32Array(outRgb.rgb01.data); res.rgb01PadW = padW; res.rgb01PlaneStride = planeStride; }
     dropT(outRgb.rgb01); return res;
   }
@@ -259,7 +297,7 @@ export class OmniOfflineDecoder {
     return { y_hat: new ort.Tensor("float32", ysf, [1, 256, yh, yw]), ctx: com.ctx };
   }
 
-  async encodeRgbaToOmni(rgba, width, height, { quality = 42, origBytes = 0, origFmt = "", forceFp32 = false, forceWasm = false, returnRgb01 = false } = {}, onStatus = () => {}) {
+  async encodeRgbaToOmni(rgba, width, height, { quality = 42, origBytes = 0, origFmt = "", forceFp32 = false, forceWasm = false, returnRgb01 = false, colorMode = 0 } = {}, onStatus = () => {}) {
     const ort = globalThis.ort, t0 = performance.now(), qp = qualityToPulseQp(quality, width, height);
     const imgP = forceFp32 ? "fp32" : (this.precision === "auto" ? (this.hasWebGPU && this.hasF16 ? "fp16" : "fp32") : this.precision);
     const [tables, sEnc, s1, s2, sDec] = await this._withDownloadBatch("photo encoder", onStatus, (st) => Promise.all([this.loadOmpe(st), ...["image_pulse_encoder", "image_pulse_em_step1", "image_pulse_em_step2", "image_pulse_decoder"].map((n) => this.loadSession(n, st, imgP, forceWasm))]));
@@ -282,9 +320,9 @@ export class OmniOfflineDecoder {
     onStatus("Preparing preview…", 88);
     const td0 = performance.now(), yHatT = new ort.Tensor("float32", yHat, [1, cy, yh, yw]), outRgb = await sDec.run({ y_hat: yHatT, qp: qpT }); dropT(yHatT, qpT);
     const rgb01PadW = outRgb.rgb01.dims[3], rgb01PlaneStride = outRgb.rgb01.dims[2] * rgb01PadW;
-    const decodedRgba = rgbChwToRgba(outRgb.rgb01.data, rgb01PadW, width, height, rgb01PlaneStride), decodeMs = performance.now() - td0;
+    const rawDecoded = rgbChwToRgba(outRgb.rgb01.data, rgb01PadW, width, height, rgb01PlaneStride), decodedRgba = colorMode ? rgbChwToRgba(outRgb.rgb01.data, rgb01PadW, width, height, rgb01PlaneStride, colorMode) : rawDecoded, decodeMs = performance.now() - td0;
     let mse = 0; const nPix = width * height;
-    for (let i = 0; i < nPix * 4; i += 4) for (let c = 0; c < 3; c++) { const d = rgba[i + c] - decodedRgba[i + c]; mse += d * d; }
+    for (let i = 0; i < nPix * 4; i += 4) for (let c = 0; c < 3; c++) { const d = rgba[i + c] - rawDecoded[i + c]; mse += d * d; }
     const psnrDb = mse > 0 ? 10 * Math.log10((255 * 255 * 3 * nPix) / mse) : 99.9;
     const res = { omniBytes, decodedRgba, width, height, qp, psnrDb, encodeMs, decodeMs, provider: this.provider, layerBreakdown: { HEADER: omniBytes.length - oi5pBytes.length - 4, BASE_SCAFFOLD: oi5pBytes.length } };
     if (returnRgb01) { res.rgb01 = new Float32Array(outRgb.rgb01.data); res.rgb01PadW = rgb01PadW; res.rgb01PlaneStride = rgb01PlaneStride; }
@@ -356,7 +394,7 @@ export class OmniOfflineDecoder {
     return { omniBytes, audio, encodeMs, kbps, provider: this.provider };
   }
 
-  async encodeVideoToOmni({ framesRgba, width, height, fps = 30, audioLeft = null, audioRight = null, audioSampleRate = 48000 }, { quality = 32, origBytes = 0, origFmt = "" } = {}, onStatus = () => {}, onFrame = () => {}) {
+  async encodeVideoToOmni({ framesRgba, width, height, fps = 30, audioLeft = null, audioRight = null, audioSampleRate = 48000, colorMeta = null }, { quality = 32, origBytes = 0, origFmt = "" } = {}, onStatus = () => {}, onFrame = () => {}) {
     if (!framesRgba?.length) throw new Error("encodeVideoToOmni requires at least 1 RGBA frame");
     const ort = globalThis.ort, t0 = performance.now(), nTotal = framesRgba.length, ew = Math.max(2, (width >>> 1) << 1), eh = Math.max(2, (height >>> 1) << 1);
     const qp = qualityToDcvcQp(quality), qpT = new ort.Tensor("int64", BigInt64Array.of(BigInt(qp)), [1]), gopFrames = 1 + Math.max(12, Math.min(28, Math.round((fps * 5.3 - 1) / 8))) * 8;
@@ -367,10 +405,10 @@ export class OmniOfflineDecoder {
       this.loadOmvt(st), this.loadSession("video_dcvc_uf_encoder", st, null, vidForceWasm, vidDimHints),
       ...["video_dcvc_uf_mem_init", "video_dcvc_uf_mem_step", "video_dcvc_uf_decoder", ...V5_PRIOR_NAMES].map((n) => this.loadSession(n, st, "fp32", vidForceWasm, vidDimHints)),
     ]));
-    const gops = [], frames = [], nGops = Math.ceil(nTotal / gopFrames); let decodeMs = 0;
+    const gops = [], frames = [], nGops = Math.ceil(nTotal / gopFrames), colorMode = resolveVideoColorMode(colorMeta); let decodeMs = 0;
     for (let gi = 0; gi < nGops; gi++) {
       const gStart = gi * gopFrames, gEnd = Math.min(nTotal, gStart + gopFrames), nChunks = Math.ceil(Math.max(0, gEnd - gStart - 1) / 8);
-      const kfEnc = await this.encodeRgbaToOmni(cropRgbaEven(framesRgba[gStart], width, height, ew, eh), ew, eh, { quality, origBytes: ew * eh * 3, origFmt: "rgb", forceFp32: true, forceWasm: vidForceWasm, returnRgb01: true }, (_, p) => onStatus(`Compressing video keyframe (${gi + 1}/${nGops})…`, p));
+      const kfEnc = await this.encodeRgbaToOmni(cropRgbaEven(framesRgba[gStart], width, height, ew, eh), ew, eh, { quality, origBytes: ew * eh * 3, origFmt: "rgb", forceFp32: true, forceWasm: vidForceWasm, returnRgb01: true, colorMode }, (_, p) => onStatus(`Compressing video keyframe (${gi + 1}/${nGops})…`, p));
       decodeMs += kfEnc.decodeMs || 0; frames.push(kfEnc.decodedRgba); onFrame({ index: frames.length - 1, total: nTotal, rgba: kfEnc.decodedRgba, width: ew, height: eh, fps }); await yieldUI();
       if (!nChunks) { gops.push({ i_frame: kfEnc.omniBytes, chunks: [], valids: [], resets: [] }); continue; }
       const rf = rgbChw01ToYcbcrUnshuffle8(kfEnc.rgb01, kfEnc.rgb01PadW, ew, eh, kfEnc.rgb01PlaneStride), chunks = [], valids = [], resets = [], rfT = new ort.Tensor("float32", rf.data, rf.dims);
@@ -396,7 +434,7 @@ export class OmniOfflineDecoder {
         const td0 = performance.now(), { frames_rgb, next_feature, reset_feature } = await sDec.run({ y_hat, ctx, qp: qpT }), prevMem = mem; dropT(y_hat, ctx);
         mem = resetMem ? (await sInit.run({ ref_feature: reset_feature })).memory : (await sStep.run({ memory: mem, ref_feature: next_feature })).next_memory;
         dropT(prevMem, next_feature, reset_feature);
-        for (let fi = 0, nF = Math.min(valid, frames_rgb.dims[1]), fW = frames_rgb.dims[4], fPl = frames_rgb.dims[3] * fW; fi < nF; fi++) { const rgba = rgbChwToRgba(frames_rgb.data.subarray(fi * 3 * fPl, (fi + 1) * 3 * fPl), fW, ew, eh, fPl); frames.push(rgba); onFrame({ index: frames.length - 1, total: nTotal, rgba, width: ew, height: eh, fps }); }
+        for (let fi = 0, nF = Math.min(valid, frames_rgb.dims[1]), fW = frames_rgb.dims[4], fPl = frames_rgb.dims[3] * fW; fi < nF; fi++) { const rgba = rgbChwToRgba(frames_rgb.data.subarray(fi * 3 * fPl, (fi + 1) * 3 * fPl), fW, ew, eh, fPl, colorMode); frames.push(rgba); onFrame({ index: frames.length - 1, total: nTotal, rgba, width: ew, height: eh, fps }); }
         dropT(frames_rgb); decodeMs += performance.now() - td0; await yieldUI();
       }
       dropT(mem); gops.push({ i_frame: kfEnc.omniBytes, chunks, valids, resets });
@@ -404,7 +442,7 @@ export class OmniOfflineDecoder {
     dropT(qpT);
     let audioOmniBytes = null, audio = null;
     if (audioLeft?.length) { const aRes = await this.encodeAudioToOmni(audioLeft, audioRight, audioSampleRate, { quality, origBytes: audioLeft.length * (audioRight?.length ? 4 : 2), origFmt: "wav" }, (_, p) => onStatus("Compressing audio track…", 90 + Math.round(((p || 0) / 100) * 8))); audioOmniBytes = aRes.omniBytes; audio = aRes.audio; }
-    return { omniBytes: packOmniVideoV5Container({ gops, width, height, ew, eh, fps, qp, numFrames: nTotal, gopFrames, quality, origBytes, origFmt, audioOmniBytes }), video: { width: ew, height: eh, fps, frames, audio, decodeMs }, encodeMs: performance.now() - t0, qp, provider: this.provider };
+    return { omniBytes: packOmniVideoV5Container({ gops, width, height, ew, eh, fps, qp, numFrames: nTotal, gopFrames, quality, origBytes, origFmt, audioOmniBytes, colorMeta }), video: { width: ew, height: eh, fps, frames, audio, decodeMs, colorMeta, isHdr: Boolean(colorMeta?.is_hdr) }, encodeMs: performance.now() - t0, qp, provider: this.provider };
   }
 
   async decodeOav7(oav7, onStatus = () => {}) {
@@ -455,9 +493,9 @@ export class OmniOfflineDecoder {
   }
 
   async decodeVideo(parsed, onStatus = () => {}, onFrame = () => {}, { useRefiner = false } = {}) {
-    const ort = globalThis.ort, t0 = performance.now(), vd = parsed.videoData;
+    const ort = globalThis.ort, t0 = performance.now(), vd = parsed.videoData, colorMode = resolveVideoColorMode(vd.colorMeta);
     const totalEst = vd.numFrames || vd.gops.reduce((s, g) => s + 1 + (g.valids || []).reduce((a, b) => a + b, 0), 0);
-    onFrame({ type: "meta", parsed, width: vd.ew, height: vd.eh, fps: vd.fps, total: totalEst, hasAudio: Boolean(vd.audioOmniBytes) });
+    onFrame({ type: "meta", parsed, width: vd.ew, height: vd.eh, fps: vd.fps, total: totalEst, hasAudio: Boolean(vd.audioOmniBytes), isHdr: Boolean(vd.colorMeta?.is_hdr), colorMeta: vd.colorMeta });
     let hasV5 = false, hasV4 = false, maxPh = ((vd.eh + 63) >> 6) << 6, maxPw = ((vd.ew + 63) >> 6) << 6;
     for (const g of vd.gops) for (const bl of (g.chunks || [])) {
       if (!bl || bl.byteLength < 13) { hasV4 = true; continue; }
@@ -488,7 +526,7 @@ export class OmniOfflineDecoder {
       const gop = vd.gops[gi];
       const kfMsg = gi === 0 ? "Opening video…" : `Decoding video (${frames.length}/${totalEst} frames)…`;
       onStatus(kfMsg, Math.round((frames.length / Math.max(1, totalEst)) * 100));
-      const kfImg = await this.decodeOi5pToRgba(parseOmniFile(gop.i_frame).imageOi5p, (m, p) => onStatus(m && /^(Downloading|Preparing) /i.test(m) ? m : kfMsg, p), { forceFp32: hasV5, forceWasm: vidForceWasm, returnRgb01: hasV5 });
+      const kfImg = await this.decodeOi5pToRgba(parseOmniFile(gop.i_frame).imageOi5p, (m, p) => onStatus(m && /^(Downloading|Preparing) /i.test(m) ? m : kfMsg, p), { forceFp32: hasV5, forceWasm: vidForceWasm, returnRgb01: hasV5, colorMode });
       const W = kfImg.width, H = kfImg.height, hw = W * H;
       frames.push(kfImg.rgba); onFrame({ index: frames.length - 1, total: totalEst, rgba: kfImg.rgba, width: W, height: H, fps: vd.fps }); await yieldUI();
       if (gi === 0 && vd.audioOmniBytes && !audioDecoded) await decodeAudioTrack();
@@ -510,7 +548,7 @@ export class OmniOfflineDecoder {
             const zHat = decodeVideoZHat(blob.subarray(13, 13 + zLen), qp, zh, zw, omvt), yBytes = blob.subarray(13 + zLen, 13 + zLen + yLen);
             const valid = gop.valids[ci] || 8;
             onStatus(`Decoding video (${Math.min(totalEst, frames.length + valid)}/${totalEst} frames)…`, Math.round((frames.length / Math.max(1, totalEst)) * 100));
-            const chunkFrames = await this._decodeNativeVideoChunk(nativeGop, { oh, ow, qp, valid, resetMem: Boolean(gop.resets[ci]), skipMem: ci + 1 >= gop.chunks.length, yh, yw, zh, zw, zHat, yBytes });
+            const chunkFrames = await this._decodeNativeVideoChunk(nativeGop, { oh, ow, qp, valid, resetMem: Boolean(gop.resets[ci]), skipMem: ci + 1 >= gop.chunks.length, colorMode, yh, yw, zh, zw, zHat, yBytes });
             for (let fi = 0; fi < (chunkFrames?.length || 0); fi++) {
               const rgba = chunkFrames[fi]; frames.push(rgba); onFrame({ index: frames.length - 1, total: totalEst, rgba, width: ow, height: oh, fps: vd.fps });
             }
@@ -550,8 +588,8 @@ export class OmniOfflineDecoder {
             const rOutT = (await sRef.run({ x_dec_t: t1, x_dec_prev: t2, x_prev_enh: t3, qp_norm: qpNormT })).x_enh_t; dropT(t1, t2, t3);
             const rOut = rOutT.data, enh = new Float32Array(3 * oh * ow);
             for (let c = 0; c < 3; c++) for (let y = 0; y < oh; y++) for (let x = 0; x < ow; x++) { const v = rOut[c * rPl + y * pw4 + x]; enh[c * oh * ow + y * ow + x] = v < 0 ? 0 : v > 1 ? 1 : v; }
-            dropT(rOutT); prevDec = cur; prevEnh = enh; rgba = rgbChwToRgba(enh, ow, ow, oh, oh * ow);
-          } else rgba = rgbChwToRgba(fData.subarray(base, base + 3 * fPl), fW, ow, oh, fPl);
+            dropT(rOutT); prevDec = cur; prevEnh = enh; rgba = rgbChwToRgba(enh, ow, ow, oh, oh * ow, colorMode);
+          } else rgba = rgbChwToRgba(fData.subarray(base, base + 3 * fPl), fW, ow, oh, fPl, colorMode);
           frames.push(rgba); onFrame({ index: frames.length - 1, total: totalEst, rgba, width: ow, height: oh, fps: vd.fps });
         }
         dropT(frames_rgb); await yieldUI();
@@ -560,13 +598,13 @@ export class OmniOfflineDecoder {
     }
     dropT(qpNormT);
     if (vd.audioOmniBytes && !audioDecoded) await decodeAudioTrack();
-    return { width: vd.ew, height: vd.eh, fps: vd.fps, frames, audio, decodeMs: performance.now() - t0 };
+    return { width: vd.ew, height: vd.eh, fps: vd.fps, frames, audio, decodeMs: performance.now() - t0, isHdr: Boolean(vd.colorMeta?.is_hdr), colorMeta: vd.colorMeta };
   }
 
   async decodeOmniBuffer(bytes, onStatus = () => {}, onFrame = () => {}, opts = {}) {
     const parsed = parseOmniFile(bytes);
     const run = async () => {
-      if (parsed.imageOi5p) return { kind: "image", parsed, image: await this.decodeOi5pToRgba(parsed.imageOi5p, onStatus) };
+      if (parsed.imageOi5p) return { kind: "image", parsed, image: await this.decodeOi5pToRgba(parsed.imageOi5p, onStatus, { colorMode: resolveImageIccColorMode(parsed.iccProfile) }) };
       if (parsed.audioOav7) return { kind: "audio", parsed, audio: await this.decodeOav7(parsed.audioOav7, onStatus) };
       if (parsed.videoData) return { kind: "video", parsed, video: await this.decodeVideo(parsed, onStatus, onFrame, opts) };
       return { kind: "unknown", parsed };

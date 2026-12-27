@@ -121,14 +121,16 @@ async function extractVideoFramesBrowser(blob, onStatus = () => {}, maxFrames = 
   } finally { v.pause(); v.removeAttribute("src"); v.load(); URL.revokeObjectURL(url); }
 }
 
+const colorMetaFromMode = (m) => m === 1 ? { is_hdr: true, color_transfer: "arib-std-b67", color_primaries: "bt2020", color_space: "bt2020nc", color_range: "tv" } : m === 2 ? { is_hdr: true, color_transfer: "smpte2084", color_primaries: "bt2020", color_space: "bt2020nc", color_range: "tv" } : m === 3 ? { is_hdr: false, color_transfer: "bt709", color_primaries: "bt2020", color_space: "bt2020nc", color_range: "tv" } : m === 4 ? { is_hdr: false, color_transfer: "iec61966-2-1", color_primaries: "smpte432", color_space: "bt709", color_range: "tv" } : null;
+
 async function decodeVideoSource({ path, bytes, name }, onStatus = () => {}, maxFrames = null) {
   const tauri = getTauri();
   if (path && tauri?.core?.invoke) {
     try {
       const buf = toBuf(await tauri.core.invoke("decode_video_native", { path, maxFrames })), dv = new DataView(buf);
-      const width = dv.getUint32(0, true), height = dv.getUint32(4, true), fps = dv.getFloat32(8, true), n = dv.getUint32(12, true), stride = width * height * 4;
-      const framesRgba = Array.from({ length: n }, (_, i) => new Uint8ClampedArray(buf, 16 + i * stride, stride));
-      return { framesRgba, width, height, fps };
+      const width = dv.getUint32(0, true), height = dv.getUint32(4, true), fps = dv.getFloat32(8, true), n = dv.getUint32(12, true), colorMode = dv.getUint32(16, true), stride = width * height * 4;
+      const framesRgba = Array.from({ length: n }, (_, i) => new Uint8ClampedArray(buf, 20 + i * stride, stride));
+      return { framesRgba, width, height, fps, colorMeta: colorMetaFromMode(colorMode) };
     } catch (err) {
       if (!String(err).includes("ERR_NO_FFMPEG")) throw err;
       bytes = bytes || await readPathBytes(path);
@@ -219,11 +221,11 @@ export class DesktopOmniDecoder extends OmniOfflineDecoder {
     dv.setUint32(o, h8 >>> 0, true); o += 4; dv.setUint32(o, w8 >>> 0, true); o += 4; dv.setUint32(o, rfU8.byteLength >>> 0, true); o += 4; req.set(rfU8, o);
     return await tauri.core.invoke("native_video_gop_open", req);
   }
-  async _decodeNativeVideoChunk(gopId, { oh, ow, qp, valid, resetMem, skipMem = false, yh, yw, zh, zw, zHat, yBytes }) {
+  async _decodeNativeVideoChunk(gopId, { oh, ow, qp, valid, resetMem, skipMem = false, colorMode = 0, yh, yw, zh, zw, zHat, yBytes }) {
     const tauri = getTauri(), zU8 = new Uint8Array(zHat.buffer, zHat.byteOffset, zHat.byteLength), yU8 = yBytes instanceof Uint8Array ? yBytes : new Uint8Array(yBytes);
     const req = new Uint8Array(36 + zU8.byteLength + yU8.byteLength), dv = new DataView(req.buffer); let o = 0;
     dv.setUint32(o, gopId >>> 0, true); o += 4; dv.setUint16(o, oh, true); o += 2; dv.setUint16(o, ow, true); o += 2;
-    req[o++] = qp & 0x7f; req[o++] = valid & 0xff; req[o++] = resetMem ? 1 : 0; req[o++] = skipMem ? 1 : 0;
+    req[o++] = qp & 0x7f; req[o++] = valid & 0xff; req[o++] = resetMem ? 1 : 0; req[o++] = (skipMem ? 1 : 0) | ((colorMode & 7) << 1);
     dv.setUint32(o, yh >>> 0, true); o += 4; dv.setUint32(o, yw >>> 0, true); o += 4; dv.setUint32(o, zh >>> 0, true); o += 4; dv.setUint32(o, zw >>> 0, true); o += 4;
     dv.setUint32(o, zU8.byteLength >>> 0, true); o += 4; req.set(zU8, o); o += zU8.byteLength;
     dv.setUint32(o, yU8.byteLength >>> 0, true); o += 4; req.set(yU8, o);
@@ -284,10 +286,10 @@ export class DesktopOmniDecoder extends OmniOfflineDecoder {
   async encodeVideoFileToOmni(entry, { preset = "balanced", quality = null, maxFrames = null } = {}, onStatus = () => {}, onFrame = () => {}) {
     const q = quality ?? (PRESET_QUALITIES[preset]?.video ?? 32), origBytes = entry.origBytes || entry.bytes?.byteLength || 0;
     onStatus(`Reading video from ${entry.name}…`, 6);
-    const { framesRgba, width, height, fps } = await decodeVideoSource(entry, onStatus, maxFrames);
+    const { framesRgba, width, height, fps, colorMeta = null } = await decodeVideoSource(entry, onStatus, maxFrames);
     let audioLeft = null, audioRight = null, audioSampleRate = 48000;
     try { const a = await decodeAudioSource(entry); if (a?.left?.length) { audioLeft = a.left; audioRight = a.right; audioSampleRate = a.sampleRate; } } catch {}
-    const enc = await this.encodeVideoToOmni({ framesRgba, width, height, fps, audioLeft, audioRight, audioSampleRate }, { quality: q, origBytes, origFmt: extOf(entry.name) }, onStatus, onFrame);
+    const enc = await this.encodeVideoToOmni({ framesRgba, width, height, fps, audioLeft, audioRight, audioSampleRate, colorMeta }, { quality: q, origBytes, origFmt: extOf(entry.name) }, onStatus, onFrame);
     return { kind: "video", encoded: true, omniBytes: enc.omniBytes, parsed: parseOmniFile(enc.omniBytes), origBytes, quality: q, encodeMs: enc.encodeMs, qp: enc.qp, video: enc.video };
   }
 }

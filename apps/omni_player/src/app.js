@@ -40,7 +40,7 @@ function applyVideoMeta(fr) {
   const mid = String(p.header?.model_id || p.header?.routeName || ""), orig = Number(p.header?.original_size_bytes || 0);
   if (p.crcVerified && p.crc32Hex) { $("s-crc").textContent = `OK (${p.crc32Hex})`; $("s-crc").className = "v ok"; }
   $("s-codec").textContent = /v5\.3/i.test(mid) ? "OmniVideo-V5.3" : "OmniVideo-V5.4";
-  $("s-dims").textContent = `${fr.width}×${fr.height}, ${fr.total}f @ ${(fr.fps || 30).toFixed(0)} fps${fr.hasAudio ? " + 48k" : ""}`;
+  $("s-dims").textContent = `${fr.width}×${fr.height}, ${fr.total}f @ ${(fr.fps || 30).toFixed(0)} fps${fr.hasAudio ? " + 48k" : ""}${fr.isHdr ? ", HDR" : ""}`;
   $("s-size").textContent = `${fmtBytes(orig)} → ${fmtBytes(p.fileBytes)}${p.compressionRatio ? ` (${p.compressionRatio.toFixed(1)}×)` : ""}`;
   $("s-ep").textContent = decoder.provider === "native" ? "Native Engine (Offline)" : decoder.provider === "webgpu" ? "GPU Accelerated (Offline)" : "Local Offline";
 }
@@ -134,7 +134,7 @@ function presentResult(res, fileName, localSrc = null) {
     activeKind = "video"; const v = res.video; viewport.classList.remove("hidden");
     vidCtrl.mount(v);
     if (!reuseStream) requestAnimationFrame(() => zoom.setPreset("fit"));
-    $("s-dims").textContent = `${v.width}×${v.height}, ${v.frames.length}f @ ${v.fps.toFixed(0)} fps${v.audio ? " + 48k" : ""}`;
+    $("s-dims").textContent = `${v.width}×${v.height}, ${v.frames.length}f @ ${v.fps.toFixed(0)} fps${v.audio ? " + 48k" : ""}${v.isHdr ? ", HDR" : ""}`;
     $("s-time").textContent = `${((res.encoded && res.encodeMs ? res.encodeMs : v.decodeMs) / 1000).toFixed(1)} s`;
     statusEl.textContent = res.encoded ? `Compressed ${fileName} → ${fmtBytes(parsed.fileBytes)}${ratio} (${v.frames.length} frames)` : `Opened ${v.frames.length}-frame video${v.audio ? " with audio" : ""}`;
   }

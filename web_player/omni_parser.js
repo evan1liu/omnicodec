@@ -51,6 +51,38 @@ export function parseOav7Header(blob) {
   };
 }
 
+export function resolveVideoColorMode(cm) {
+  if (!cm || typeof cm !== "object") return 0;
+  const tr = String(cm.color_transfer || "").toLowerCase(), pr = String(cm.color_primaries || "").toLowerCase(), cs = String(cm.color_space || "").toLowerCase();
+  if (tr === "smpte2084") return 2;
+  if (tr === "arib-std-b67" || cm.is_hdr || cm.is_dovi) return 1;
+  if (pr === "bt2020" || cs.startsWith("bt2020")) return 3;
+  if (pr === "smpte432" || pr === "smpte431" || pr.includes("p3")) return 4;
+  return 0;
+}
+
+export function resolveImageIccColorMode(icc) {
+  if (!icc || icc.byteLength < 132) return 0;
+  const dv = new DataView(icc.buffer, icc.byteOffset, icc.byteLength);
+  if (readAscii(icc, 36, 4) !== "acsp") return 0;
+  const nTags = Math.min(128, dv.getUint32(128, false));
+  let rX = 0, desc = "";
+  for (let i = 0; i < nTags && 132 + (i + 1) * 12 <= icc.byteLength; i++) {
+    const o = 132 + i * 12, sig = readAscii(icc, o, 4), off = dv.getUint32(o + 4, false), sz = dv.getUint32(o + 8, false);
+    if (off + sz > icc.byteLength) continue;
+    if (sig === "rXYZ" && sz >= 20) rX = dv.getInt32(off + 8, false) / 65536;
+    else if (sig === "desc" && sz >= 12) {
+      for (let k = off, end = Math.min(icc.byteLength, off + Math.min(sz, 256)); k < end; k++) { const c = icc[k]; if (c >= 32 && c <= 126) desc += String.fromCharCode(c); }
+    }
+  }
+  const d = desc.toLowerCase();
+  if (d.includes("2084") || d.includes("pq")) return 2;
+  if (d.includes("hlg") || d.includes("std-b67")) return 1;
+  if (rX > 0.60 || d.includes("2020")) return 3;
+  if ((rX > 0.48 && rX < 0.56) || d.includes("display p3") || d.includes("dci-p3")) return 4;
+  return 0;
+}
+
 export function parseOmniFile(input) {
   const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
   if (bytes.length < 17) throw new Error("File too small to be a valid .omni container");
@@ -85,19 +117,20 @@ export function parseOmniFile(input) {
     cache.set(idx, data); return data;
   };
   const getChunkByType = (t) => { const e = chunks.find((c) => c.chunkType === t); return e ? readChunk(e.index) : null; };
-  const baseChunk = getChunkByType(1), audChunk = getChunkByType(5), vidChunk = getChunkByType(6);
+  const baseChunk = getChunkByType(1), audChunk = getChunkByType(5), vidChunk = getChunkByType(6), iccProfile = getChunkByType(13);
   const imageOi5p = baseChunk && readAscii(baseChunk, 0, 4) === "OI5P" ? parseOi5pHeader(baseChunk) : null;
   const audioOav7 = audChunk && readAscii(audChunk, 0, 4) === "OAV7" ? parseOav7Header(audChunk) : null;
   let videoSummary = null, videoData = null;
   if (vidChunk && header.extra?.codec === "omni_video_dcvc_uf") {
     const rec = decodeMsgPack(vidChunk), gops = Array.isArray(rec.gops) ? rec.gops : [], audioOmniBytes = getChunkByType(8);
-    videoData = { ew: rec.ew || header.width, eh: rec.eh || header.height, qp: rec.qp ?? header.extra.dcvc_qp ?? 32, numFrames: rec.num_frames || 0, fps: Number(header.fps || 30), gops, audioOmniBytes };
-    videoSummary = { encodedWidth: videoData.ew, encodedHeight: videoData.eh, qp: videoData.qp, numFrames: videoData.numFrames, gopCount: gops.length, hasAudioTrack: Boolean(audioOmniBytes), firstKeyframeOmni: gops[0]?.i_frame || null };
+    const colorMeta = header.extra?.color_meta || null;
+    videoData = { ew: rec.ew || header.width, eh: rec.eh || header.height, qp: rec.qp ?? header.extra.dcvc_qp ?? 32, numFrames: rec.num_frames || 0, fps: Number(header.fps || 30), gops, audioOmniBytes, colorMeta };
+    videoSummary = { encodedWidth: videoData.ew, encodedHeight: videoData.eh, qp: videoData.qp, numFrames: videoData.numFrames, gopCount: gops.length, hasAudioTrack: Boolean(audioOmniBytes), isHdr: Boolean(colorMeta?.is_hdr), firstKeyframeOmni: gops[0]?.i_frame || null };
   }
   const origBytes = header.original_size_bytes;
   return {
     version, flags, fileBytes: bytes.length, crc32Hex: actualCrc.toString(16).padStart(8, "0"), crcVerified: true,
-    header, chunks, readChunk, getChunkByType, imageOi5p, audioOav7, videoSummary, videoData,
+    header, chunks, readChunk, getChunkByType, iccProfile, imageOi5p, audioOav7, videoSummary, videoData,
     compressionRatio: origBytes > 0 ? origBytes / bytes.length : null,
   };
 }

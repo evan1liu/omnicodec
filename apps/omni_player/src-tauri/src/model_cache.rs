@@ -31,7 +31,7 @@ fn ensure_pure4d_cache_migrated(root: &Path) {
 
 fn http_client() -> Result<&'static reqwest::Client, String> {
     if let Some(c) = HTTP_CLIENT.get() { return Ok(c); }
-    let c = reqwest::Client::builder().user_agent("OmniPlayer/1.0.2").connect_timeout(Duration::from_secs(20)).pool_max_idle_per_host(8).build().map_err(|e| e.to_string())?;
+    let c = reqwest::Client::builder().user_agent("OmniPlayer/1.0.3").connect_timeout(Duration::from_secs(20)).pool_max_idle_per_host(8).build().map_err(|e| e.to_string())?;
     let _ = HTTP_CLIENT.set(c);
     Ok(HTTP_CLIENT.get().expect("client initialized"))
 }

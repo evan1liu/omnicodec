@@ -1,6 +1,6 @@
 [package]
 name = "omni-player"
-version = "1.0.2"
+version = "1.0.3"
 description = "OmniPlayer — Lightweight native offline .omni media player for macOS and Windows"
 authors = ["OmniCodec"]
 edition = "2024"
