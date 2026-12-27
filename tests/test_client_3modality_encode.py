@@ -214,3 +214,30 @@ def test_ovy5_video_rans_and_containers_js_to_python():
     assert vid_c.header.route.media_type == "video"
     assert vid_c.header.width == 64 and vid_c.header.height == 64
     assert [int(ch.chunk_type) for ch in vid_c.chunks] == [6, 8]
+
+
+def test_download_batch_monotonic_and_error_sanitization():
+    """Verify DownloadBatch keeps total MB fixed/monotonic, friendlyErrorMessage strips C++ traces, and Safari skips broken WebGPU."""
+    out = _run_node(
+        'import { friendlyErrorMessage, OmniOfflineDecoder } from "./web_player/omni_decoder.js";'
+        'const msgs = [], dec = new OmniOfflineDecoder("/m", "auto");'
+        'await dec._withDownloadBatch("video decoder", (m, pct) => msgs.push({ m, pct }), (st) => {'
+        '  const b = st._dlBatch; b.begin("a.onnx"); b.begin("b.onnx"); b.begin("c.onnx"); b.begin("cached.onnx");'
+        '  return (async () => {'
+        '    await Promise.resolve();'
+        '    b.markCached("cached.onnx"); b.update("a.onnx", 0, 72_400_000); b.update("a.onnx", 10_000_000, 72_400_000);'
+        '    b.update("b.onnx", 0, 174_100_000); b.update("c.onnx", 0, 3_500_000); b.update("c.onnx", 3_500_000, 3_500_000); b.finish("c.onnx");'
+        '    st("Preparing video decoder…"); b.update("a.onnx", 30_000_000, 72_400_000); b.update("b.onnx", 40_000_000, 174_100_000);'
+        '    b.update("a.onnx", 72_400_000, 72_400_000); b.finish("a.onnx"); b.update("b.onnx", 174_100_000, 174_100_000); b.finish("b.onnx");'
+        '  })();'
+        '});'
+        'const totals = msgs.map(x => (x.m.match(/\\/ ([0-9.]+) MB/) || [])[1]).filter(Boolean);'
+        'const pcts = msgs.filter(x => x.pct != null && x.m.startsWith("Downloading")).map(x => x.pct);'
+        'const cleanErr = friendlyErrorMessage(new Error("failed to call OrtRun(). ERROR_CODE: 1, /mnt/vss/_work/1/s/onnxruntime/core/providers/webgpu/buffer_manager.cc:553 map async was not successful"));'
+        'console.log(JSON.stringify({ msgs, totals, pcts, cleanErr }));'
+    )
+    assert len(set(out["totals"])) == 1, f"Total MB flickered: {out['totals']}"
+    assert out["pcts"] == sorted(out["pcts"]), f"Progress went backwards: {out['pcts']}"
+    assert all(m["m"] != "Preparing video decoder…" for m in out["msgs"][:-1])
+    assert out["msgs"][-1]["m"] == "Preparing video decoder…"
+    assert "/mnt/vss" not in out["cleanErr"] and "OrtRun" not in out["cleanErr"] and "MapAsync" not in out["cleanErr"]

@@ -2,7 +2,7 @@
  * app.js — OmniPlayer native desktop controller: offline 3-modality .omni player,
  * local offline image/audio/video encoder (3 unified presets), and multi-file batch queue.
  */
-import { DesktopOmniDecoder, PRESET_QUALITIES, getTauri } from "./desktop_decoder.js";
+import { DesktopOmniDecoder, PRESET_QUALITIES, friendlyErrorMessage, getTauri } from "./desktop_decoder.js";
 import { createZoomController, drawFrame, drawWaveform, fmtBytes, fmtSec, renderBatchPanel, renderInspector, renderKvRows, rgbaToPngBytes, saveBatchToFolder } from "./player_ui.js";
 
 const $ = (id) => document.getElementById(id);
@@ -90,6 +90,7 @@ function startVideoLoop() {
 }
 
 function pushLiveVideoFrame(fr) {
+  if (fr?.reset) { stopPlayback(); viewport.classList.add("hidden"); vidBar.classList.add("hidden"); progWrap.classList.remove("top"); return; }
   if (!vidState || !vidState.streaming) {
     activeKind = "video"; empty.classList.add("hidden"); viewport.classList.remove("hidden"); vidBar.classList.remove("hidden");
     vidMute.classList.add("hidden"); progWrap.classList.add("top");
@@ -198,7 +199,7 @@ async function processEntry(entry, showLiveFrames) {
       const ratio = res.parsed.compressionRatio ? ` (${res.parsed.compressionRatio.toFixed(1)}×)` : "";
       const localSrc = { path: entry.path, bytes: entry.bytes, name: entry.name, origBytes: origSize };
       return { status: "done", res, localSrc, exportSpec: buildExportSpec(res, entry.name), summary: `${fmtBytes(origSize)} → ${fmtBytes(res.parsed.fileBytes)}${ratio}` };
-    } catch (err) { return { status: "error", summary: err.message || String(err) }; }
+    } catch (err) { return { status: "error", summary: friendlyErrorMessage(err) }; }
   }
   if (ext !== "omni") return { status: "warn", summary: `Unsupported file type (.${ext || "unknown"}) — drop .omni, image, audio, or video` };
   let crcHex = null;
@@ -213,7 +214,7 @@ async function processEntry(entry, showLiveFrames) {
     }
     const dim = res.kind === "image" ? `${res.image.width}×${res.image.height}` : res.kind === "audio" ? `${res.audio.durationSec.toFixed(1)}s stereo` : `${res.video.frames.length}f video`;
     return { status: "done", res, exportSpec: buildExportSpec(res, entry.name), summary: `Opened (${dim})` };
-  } catch (err) { return { status: "error", crcHex, summary: err.message || String(err) }; }
+  } catch (err) { return { status: "error", crcHex, summary: friendlyErrorMessage(err) }; }
 }
 
 const syncBatchUI = () => {

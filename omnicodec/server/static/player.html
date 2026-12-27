@@ -116,7 +116,7 @@
     </section>
   </main>
   <script type="module">
-    import { OmniOfflineDecoder, PRESET_QUALITIES } from "/player/omni_decoder.js";
+    import { OmniOfflineDecoder, PRESET_QUALITIES, friendlyErrorMessage } from "/player/omni_decoder.js";
     import { parseOmniFile } from "/player/omni_parser.js";
     const $ = (id) => document.getElementById(id);
     const stage = $("stage"), canvas = $("canvas"), empty = $("empty-state"), audioWrap = $("audio-wrap"), audioEl = $("audio-el");
@@ -189,6 +189,7 @@
     }
 
     function pushLiveVideoFrame(fr) {
+      if (fr?.reset) { stopPlayback(); canvas.style.display = "none"; vidBar.classList.add("hidden"); progWrap.classList.remove("top"); return; }
       if (!vidState || !vidState.streaming) {
         empty.classList.add("hidden"); vidMute.classList.add("hidden"); progWrap.classList.add("top");
         vidState = { width: fr.width, height: fr.height, fps: fr.fps || 30, frames: [fr.rgba], totalEst: fr.total || 1, streaming: true, curIdx: 0, playing: true, t0: performance.now(), audioEl: null };
@@ -276,7 +277,7 @@
           statusEl.textContent = msg; $("empty-notice").textContent = msg; $("empty-notice").classList.remove("hidden"); empty.classList.remove("hidden"); $("open-btn").classList.add("hidden");
         }
       } catch (err) {
-        const msg = err.message || String(err); clearProgress(); if (!crcHex) { $("s-crc").textContent = "FAILED"; $("s-crc").className = "v"; }
+        const msg = friendlyErrorMessage(err); clearProgress(); if (!crcHex) { $("s-crc").textContent = "FAILED"; $("s-crc").className = "v"; }
         statusEl.textContent = msg; $("empty-notice").textContent = msg; $("empty-notice").classList.remove("hidden"); empty.classList.remove("hidden"); $("open-btn").classList.add("hidden");
       }
     }
@@ -363,7 +364,7 @@
         dlBtn.href = trackUrl(URL.createObjectURL(new Blob([enc.omniBytes], { type: "application/vnd.omnicodec.omni" }))); dlBtn.download = stemOf(file.name) + ".omni"; dlBtn.textContent = "Download .omni"; dlBtn.classList.remove("hidden");
         statusEl.textContent = `Encoded ${file.name} Offline`;
       } catch (err) {
-        const msg = err.message || String(err); clearProgress(); statusEl.textContent = msg; $("empty-notice").textContent = msg; $("empty-notice").classList.remove("hidden");
+        const msg = friendlyErrorMessage(err); clearProgress(); statusEl.textContent = msg; $("empty-notice").textContent = msg; $("empty-notice").classList.remove("hidden");
         empty.classList.remove("hidden"); $("open-btn").classList.add("hidden"); presetBar.classList.add("hidden");
       }
     }

@@ -83,6 +83,7 @@ pub async fn ensure_asset_on_disk(app: &AppHandle, state: &ModelCacheState, rel_
     if !resp.status().is_success() { return Err(format!("Failed downloading {label} (HTTP {})", resp.status())); }
 
     let total = resp.content_length().unwrap_or(0);
+    let _ = app.emit("model-download-progress", DownloadProgress { rel_path: rel_path.into(), label: label.into(), loaded: 0, total, pct: 0 });
     let tmp = cached.with_extension("download.tmp");
     let mut file = tokio::fs::File::create(&tmp).await.map_err(|e| e.to_string())?;
     let (mut stream, mut loaded, mut last_emit) = (resp.bytes_stream(), 0u64, Instant::now() - Duration::from_secs(1));
@@ -100,6 +101,7 @@ pub async fn ensure_asset_on_disk(app: &AppHandle, state: &ModelCacheState, rel_
     file.flush().await.map_err(|e| e.to_string())?;
     drop(file);
     tokio::fs::rename(&tmp, &cached).await.map_err(|e| format!("Cache commit error: {e}"))?;
+    let _ = app.emit("model-download-progress", DownloadProgress { rel_path: rel_path.into(), label: label.into(), loaded, total: total.max(loaded), pct: 100 });
     Ok(cached)
 }
 

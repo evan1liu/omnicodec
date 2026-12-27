@@ -2,11 +2,11 @@
  * desktop_decoder.js — Tauri offline wrapper around synced `web_player/omni_decoder.js`.
  * Routes model assets through Rust disk cache and decodes all image, audio, and video inputs locally.
  */
-import { OmniOfflineDecoder, PRESET_QUALITIES, friendlyAssetLabel } from "./decoder/omni_decoder.js";
+import { OmniOfflineDecoder, PRESET_QUALITIES, friendlyAssetLabel, friendlyErrorMessage } from "./decoder/omni_decoder.js";
 import { parseOmniFile } from "./decoder/omni_parser.js";
 import { decodeMetaPriorPrefix, PulseRansDecoder } from "./decoder/pulse_rans.js";
 
-export { PRESET_QUALITIES };
+export { PRESET_QUALITIES, friendlyErrorMessage };
 export const HF_MODELS_BASE = "https://huggingface.co/evan1liu/omnicodec-weights/resolve/main/exported_decoders";
 export const getTauri = () => (typeof window !== "undefined" && window.__TAURI__ ? window.__TAURI__ : null);
 
@@ -163,15 +163,22 @@ export class DesktopOmniDecoder extends OmniOfflineDecoder {
     return res;
   }
   async _withDlProgress(relPath, label, onStatus, fn) {
-    const tauri = getTauri(), nice = friendlyAssetLabel(label || relPath); let unlisten = null;
+    const tauri = getTauri(), nice = friendlyAssetLabel(label || relPath), batch = onStatus?._dlBatch || null;
+    if (batch) batch.begin(relPath);
+    let unlisten = null, sawNet = false, finished = false;
     try {
       if (tauri?.event?.listen) unlisten = await tauri.event.listen("model-download-progress", ({ payload: p }) => {
         if (!p || p.relPath !== relPath) return;
-        onStatus(p.total > 0 ? `Downloading ${nice} (${(p.loaded / 1048576).toFixed(1)} / ${(p.total / 1048576).toFixed(1)} MB, ${p.pct}%)` : `Downloading ${nice} (${(p.loaded / 1048576).toFixed(1)} MB)…`, p.total > 0 ? p.pct : null);
+        sawNet = true;
+        if (batch) { batch.update(relPath, p.loaded, p.total); if (p.pct >= 100 && !finished) { finished = true; batch.finish(relPath); } }
+        else onStatus(p.total > 0 ? `Downloading ${nice} (${(p.loaded / 1048576).toFixed(1)} / ${(p.total / 1048576).toFixed(1)} MB, ${Math.min(99, p.pct)}%)` : `Downloading ${nice} (${(p.loaded / 1048576).toFixed(1)} MB)…`, p.total > 0 ? Math.min(99, p.pct) : null);
       });
-      onStatus(`Loading ${nice}…`, null);
+      if (!batch) onStatus(`Loading ${nice}…`, null);
       return await fn();
-    } finally { if (typeof unlisten === "function") unlisten(); }
+    } finally {
+      if (typeof unlisten === "function") unlisten();
+      if (batch && !finished) { if (sawNet) batch.finish(relPath); else batch.markCached(relPath); }
+    }
   }
   async _fetchCached(relPath, onStatus = () => {}, label = relPath) {
     const tauri = getTauri();
