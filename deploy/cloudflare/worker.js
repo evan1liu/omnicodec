@@ -192,7 +192,7 @@ export default {
       const rel = url.pathname.slice("/api/player/models/".length).replace(/^\/+/, "");
       if (hasUnsafePath(rel)) return new Response("Invalid path", { status: 400 });
       const weightsBase = (env.OMNI_WEIGHTS_BASE_URL || "https://huggingface.co/evan1liu/omnicodec-weights/resolve/main/exported_decoders").replace(/\/+$/, "");
-      const resp = await fetch(`${weightsBase}/${rel}`, { method: request.method, headers: { "User-Agent": "OmniCodecEdge/1.0" }, redirect: "follow", cf: { cacheTtl: 604800, cacheEverything: true } });
+      const resp = await fetch(`${weightsBase}/${rel}${url.search}`, { method: request.method, headers: { "User-Agent": "OmniCodecEdge/1.0" }, redirect: "follow", cf: { cacheTtl: 604800, cacheEverything: true } });
       const outHeaders = new Headers();
       for (const h of ["content-type", "content-length", "etag", "last-modified"]) {
         const v = resp.headers.get(h);

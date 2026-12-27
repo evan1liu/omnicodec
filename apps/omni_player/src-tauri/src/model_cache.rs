@@ -9,10 +9,29 @@ use tokio::io::AsyncWriteExt;
 
 pub const HF_MODELS_BASE: &str = "https://huggingface.co/evan1liu/omnicodec-weights/resolve/main/exported_decoders";
 static HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+static CACHE_MIGRATED: OnceLock<()> = OnceLock::new();
+
+fn ensure_pure4d_cache_migrated(root: &Path) {
+    CACHE_MIGRATED.get_or_init(|| {
+        let marker = root.join(".pure4d_v1");
+        if marker.is_file() { return; }
+        if let Ok(rd) = std::fs::read_dir(root) {
+            for e in rd.flatten() {
+                if let Some(name) = e.file_name().to_str() {
+                    if name.starts_with("video_dcvc_uf_") && e.path().is_dir() {
+                        let _ = std::fs::remove_dir_all(e.path());
+                    }
+                }
+            }
+        }
+        let _ = std::fs::create_dir_all(root);
+        let _ = std::fs::write(&marker, b"pure4d_v1\n");
+    });
+}
 
 fn http_client() -> Result<&'static reqwest::Client, String> {
     if let Some(c) = HTTP_CLIENT.get() { return Ok(c); }
-    let c = reqwest::Client::builder().user_agent("OmniPlayer/1.0.1").connect_timeout(Duration::from_secs(20)).pool_max_idle_per_host(8).build().map_err(|e| e.to_string())?;
+    let c = reqwest::Client::builder().user_agent("OmniPlayer/1.0.2").connect_timeout(Duration::from_secs(20)).pool_max_idle_per_host(8).build().map_err(|e| e.to_string())?;
     let _ = HTTP_CLIENT.set(c);
     Ok(HTTP_CLIENT.get().expect("client initialized"))
 }
@@ -74,7 +93,9 @@ pub async fn ensure_asset_on_disk(app: &AppHandle, state: &ModelCacheState, rel_
         let cand = root.join(&safe_rel);
         if cand.is_file() { return Ok(cand); }
     }
-    let cached = resolve_cache_dir(app)?.join(&safe_rel);
+    let cache_root = resolve_cache_dir(app)?;
+    ensure_pure4d_cache_migrated(&cache_root);
+    let cached = cache_root.join(&safe_rel);
     if cached.is_file() { return Ok(cached); }
     if let Some(parent) = cached.parent() { tokio::fs::create_dir_all(parent).await.map_err(|e| e.to_string())?; }
 

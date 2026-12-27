@@ -50,6 +50,13 @@ main { flex: 1; min-height: 0; display: flex; flex-direction: column; padding: 1
 .zoom-bar, .vid-bar { position: absolute; bottom: 16px; left: 50%; transform: translateX(-50%); display: flex; align-items: center; gap: 7px; background: rgba(9, 9, 11, 0.9); border: 1px solid var(--border-hi); border-radius: 10px; padding: 6px 11px; backdrop-filter: blur(10px); font-size: 12px; font-variant-numeric: tabular-nums; }
 .vid-bar { width: min(720px, calc(100% - 32px)); padding: 8px 12px; }
 .vid-bar input[type="range"], .audio-controls input[type="range"] { flex: 1; accent-color: var(--accent-hi); cursor: pointer; }
+#vid-scrub { --played: var(--accent-hi); --buffered: rgba(147, 197, 253, 0.38); --track: #272b38; -webkit-appearance: none; appearance: none; height: 6px; border-radius: 999px; background: var(--track); outline: none; }
+#vid-scrub::-webkit-slider-runnable-track { height: 6px; border-radius: 999px; background: transparent; }
+#vid-scrub::-webkit-slider-thumb { -webkit-appearance: none; appearance: none; width: 14px; height: 14px; border-radius: 50%; background: var(--played); border: 2px solid #f4f4f5; margin-top: -4px; box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45); transition: transform 0.1s ease; }
+#vid-scrub:hover::-webkit-slider-thumb, #vid-scrub:active::-webkit-slider-thumb { transform: scale(1.15); }
+#vid-scrub::-moz-range-track { height: 6px; border-radius: 999px; background: transparent; }
+#vid-scrub::-moz-range-thumb { width: 14px; height: 14px; border-radius: 50%; background: var(--played); border: 2px solid #f4f4f5; box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45); transition: transform 0.1s ease; }
+#vid-scrub:hover::-moz-range-thumb, #vid-scrub:active::-moz-range-thumb { transform: scale(1.15); }
 .zoom-pct { min-width: 58px; text-align: center; color: var(--muted); font-weight: 600; }
 .vid-meta { color: var(--muted); white-space: nowrap; }
 .audio-wrap { width: min(720px, calc(100% - 48px)); display: flex; flex-direction: column; align-items: center; gap: 14px; padding: 22px; background: rgba(9, 9, 11, 0.65); border: 1px solid var(--border); border-radius: 14px; }

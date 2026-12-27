@@ -185,16 +185,19 @@ export class DesktopOmniDecoder extends OmniOfflineDecoder {
     if (!tauri?.core?.invoke) return super._fetchCached(relPath, onStatus, label);
     return this._withDlProgress(relPath, label, onStatus, async () => new Uint8Array(toBuf(await tauri.core.invoke("fetch_model_asset", { relPath, label }))));
   }
-  async loadSession(name, onStatus = () => {}, precOverride = null, forceWasm = false) {
+  async loadSession(name, onStatus = () => {}, precOverride = null, forceWasm = false, dimHints = null) {
     const tauri = getTauri();
     if (this.useNativeOrt && tauri?.core?.invoke) {
-      const preferGpu = name === "audio_v7_dac_decoder" || name === "audio_v7_dac_encoder";
+      const preferGpu = name === "audio_v7_dac_decoder" || name === "audio_v7_dac_encoder" || name.startsWith("video_dcvc_uf_") || name.startsWith("image_pulse_");
+      const strictFp32 = name.startsWith("video_dcvc_uf_") || name.startsWith("image_pulse_") || name === "audio_v7_prior";
       const suf = preferGpu ? "webgpu.onnx" : this._resolveSuffix(name, precOverride === "fp16" ? "fp32" : precOverride);
-      const relPath = `${name}/${name}.${suf}`, cacheKey = `native:${relPath}:${preferGpu}`;
+      const dTag = dimHints ? Object.entries(dimHints).sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => `${k}=${v}`).join(",") : "";
+      const relPath = `${name}/${name}.${suf}`, cacheKey = `native:${relPath}:${preferGpu}:${strictFp32}:${dTag}`;
       if (this.sessions.has(cacheKey)) return this.sessions.get(cacheKey);
       try {
-        const key = await this._withDlProgress(relPath, name, onStatus, () => tauri.core.invoke("native_ort_load", { relPath, label: friendlyAssetLabel(name), preferGpu }));
-        const sess = { run: async (feeds) => unpackOrtRes(toBuf(await tauri.core.invoke("native_ort_run", packOrtReq(key, feeds)))) };
+        const key = await this._withDlProgress(relPath, name, onStatus, () => tauri.core.invoke("native_ort_load", { relPath, label: friendlyAssetLabel(name), preferGpu, dimOverrides: dimHints || null, strictFp32 }));
+        const sess = { _nativeKey: key, run: async (feeds) => unpackOrtRes(toBuf(await tauri.core.invoke("native_ort_run", packOrtReq(key, feeds)))) };
+        if (dTag) for (const k of Array.from(this.sessions.keys())) if (k.startsWith(`native:${relPath}:`) && k !== cacheKey) this.sessions.delete(k);
         this.sessions.set(cacheKey, sess); return sess;
       } catch { this.useNativeOrt = false; }
     }
@@ -204,6 +207,32 @@ export class DesktopOmniDecoder extends OmniOfflineDecoder {
       if (!forceWasm) { this.provider = "cpu"; return super.loadSession(name, onStatus, name.startsWith("image_pulse_") || name === "audio_v7_prior" ? "fp32" : "int8", true); }
       throw err;
     }
+  }
+  async _openNativeVideoGop({ sInit, sStep, sDec, v5P }, rfData, h8, w8) {
+    const tauri = getTauri();
+    if (!this.useNativeOrt || !tauri?.core?.invoke || !sInit?._nativeKey || !sStep?._nativeKey || !sDec?._nativeKey || !v5P?.every((s) => s?._nativeKey)) return null;
+    const keys = [sInit._nativeKey, sStep._nativeKey, sDec._nativeKey, ...v5P.map((s) => s._nativeKey)].map((k) => UTF8_ENC.encode(k));
+    const rfU8 = new Uint8Array(rfData.buffer, rfData.byteOffset, rfData.byteLength);
+    let sz = 12 + rfU8.byteLength; for (const kb of keys) sz += 2 + kb.length;
+    const req = new Uint8Array(sz), dv = new DataView(req.buffer); let o = 0;
+    for (const kb of keys) { dv.setUint16(o, kb.length, true); o += 2; req.set(kb, o); o += kb.length; }
+    dv.setUint32(o, h8 >>> 0, true); o += 4; dv.setUint32(o, w8 >>> 0, true); o += 4; dv.setUint32(o, rfU8.byteLength >>> 0, true); o += 4; req.set(rfU8, o);
+    return await tauri.core.invoke("native_video_gop_open", req);
+  }
+  async _decodeNativeVideoChunk(gopId, { oh, ow, qp, valid, resetMem, skipMem = false, yh, yw, zh, zw, zHat, yBytes }) {
+    const tauri = getTauri(), zU8 = new Uint8Array(zHat.buffer, zHat.byteOffset, zHat.byteLength), yU8 = yBytes instanceof Uint8Array ? yBytes : new Uint8Array(yBytes);
+    const req = new Uint8Array(36 + zU8.byteLength + yU8.byteLength), dv = new DataView(req.buffer); let o = 0;
+    dv.setUint32(o, gopId >>> 0, true); o += 4; dv.setUint16(o, oh, true); o += 2; dv.setUint16(o, ow, true); o += 2;
+    req[o++] = qp & 0x7f; req[o++] = valid & 0xff; req[o++] = resetMem ? 1 : 0; req[o++] = skipMem ? 1 : 0;
+    dv.setUint32(o, yh >>> 0, true); o += 4; dv.setUint32(o, yw >>> 0, true); o += 4; dv.setUint32(o, zh >>> 0, true); o += 4; dv.setUint32(o, zw >>> 0, true); o += 4;
+    dv.setUint32(o, zU8.byteLength >>> 0, true); o += 4; req.set(zU8, o); o += zU8.byteLength;
+    dv.setUint32(o, yU8.byteLength >>> 0, true); o += 4; req.set(yU8, o);
+    const buf = toBuf(await tauri.core.invoke("native_video_chunk_decode", req)), rdv = new DataView(buf), nF = rdv.getUint32(0, true), stride = oh * ow * 4;
+    return Array.from({ length: nF }, (_, i) => new Uint8ClampedArray(buf, 4 + i * stride, stride));
+  }
+  async _closeNativeVideoGop(gopId) {
+    const tauri = getTauri();
+    if (gopId != null && tauri?.core?.invoke) try { await tauri.core.invoke("native_video_gop_close", { gopId }); } catch {}
   }
   async _decodePulseZAndScales(stream, qp, cz, zh, zw, tables) {
     const tauri = getTauri();

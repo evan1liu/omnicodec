@@ -50,6 +50,13 @@
     .prog-fill { height:100%; width:0%; background:var(--accent); transition:width 0.15s ease; }
     .vid-bar { display:flex; align-items:center; gap:10px; width:min(680px, 100%); background:#0c0d12; border:1px solid var(--border); border-radius:10px; padding:8px 12px; font-size:12px; font-variant-numeric:tabular-nums; }
     .vid-bar input[type="range"] { flex:1; accent-color:var(--accent); cursor:pointer; }
+    #vid-scrub { --played:var(--accent); --buffered:rgba(165,180,252,0.38); --track:#272b38; -webkit-appearance:none; appearance:none; height:6px; border-radius:999px; background:var(--track); outline:none; }
+    #vid-scrub::-webkit-slider-runnable-track { height:6px; border-radius:999px; background:transparent; }
+    #vid-scrub::-webkit-slider-thumb { -webkit-appearance:none; appearance:none; width:14px; height:14px; border-radius:50%; background:var(--played); border:2px solid #f4f4f5; margin-top:-4px; box-shadow:0 1px 4px rgba(0,0,0,0.45); transition:transform 0.1s ease; }
+    #vid-scrub:hover::-webkit-slider-thumb, #vid-scrub:active::-webkit-slider-thumb { transform:scale(1.15); }
+    #vid-scrub::-moz-range-track { height:6px; border-radius:999px; background:transparent; }
+    #vid-scrub::-moz-range-thumb { width:14px; height:14px; border-radius:50%; background:var(--played); border:2px solid #f4f4f5; box-shadow:0 1px 4px rgba(0,0,0,0.45); transition:transform 0.1s ease; }
+    #vid-scrub:hover::-moz-range-thumb, #vid-scrub:active::-moz-range-thumb { transform:scale(1.15); }
     .audio-wrap { width:min(680px, 100%); display:flex; flex-direction:column; align-items:center; gap:14px; }
     .audio-title { font-size:16px; font-weight:600; letter-spacing:-0.01em; }
     #wave-canvas { width:100%; height:112px; border-radius:10px; background:#0c0d12; border:1px solid var(--border); cursor:pointer; }
@@ -116,7 +123,7 @@
     </section>
   </main>
   <script type="module">
-    import { OmniOfflineDecoder, PRESET_QUALITIES, friendlyErrorMessage } from "/player/omni_decoder.js";
+    import { OmniOfflineDecoder, PRESET_QUALITIES, createStreamVideoPlayer, friendlyErrorMessage } from "/player/omni_decoder.js";
     import { parseOmniFile } from "/player/omni_parser.js";
     const $ = (id) => document.getElementById(id);
     const stage = $("stage"), canvas = $("canvas"), empty = $("empty-state"), audioWrap = $("audio-wrap"), audioEl = $("audio-el");
@@ -132,16 +139,8 @@
     const isImageFile = (f) => /^image\//i.test(f.type || "") || /\.(png|jpe?g|webp|bmp|gif|avif|heic|heif|tiff?)$/i.test(f.name || "");
     const isAudioFile = (f) => /^audio\//i.test(f.type || "") || (!/^video\//i.test(f.type || "") && /\.(wav|mp3|flac|m4a|aac|ogg|opus|aiff?|caf)$/i.test(f.name || ""));
     const isVideoFile = (f) => /^video\//i.test(f.type || "") || /\.(mp4|mov|m4v|mkv|webm|avi|ts|mts)$/i.test(f.name || "");
-    let selectedPreset = "balanced", activeLocalSource = null, batchItems = [], vidState = null, rafId = 0, wavePeaks = null, activeUrls = [];
+    let selectedPreset = "balanced", activeLocalSource = null, batchItems = [], wavePeaks = null, activeUrls = [];
     const trackUrl = (u) => { activeUrls.push(u); return u; };
-    const stopPlayback = () => {
-      if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
-      if (vidState?.audioEl) { vidState.audioEl.pause(); vidState.audioEl.src = ""; }
-      audioEl.pause(); audioEl.removeAttribute("src");
-      for (const u of activeUrls.splice(0)) URL.revokeObjectURL(u);
-      vidState = null; wavePeaks = null;
-    };
-
     const setProgress = (msg, pct = null) => {
       statusEl.textContent = msg; progLbl.textContent = msg; progWrap.classList.remove("hidden");
       if (pct !== null && Number.isFinite(pct)) progFill.style.width = `${Math.max(4, Math.min(100, pct))}%`;
@@ -169,73 +168,36 @@
     audioEl.ontimeupdate = () => { if (wavePeaks && audioEl.duration) drawWaveform(wavePeaks, audioEl.currentTime / audioEl.duration); };
     waveCanvas.onclick = (e) => { if (!audioEl.duration) return; const r = waveCanvas.getBoundingClientRect(); audioEl.currentTime = ((e.clientX - r.left) / r.width) * audioEl.duration; };
 
-    function startVideoLoop() {
-      if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
-      if (!vidState) return;
-      const tick = () => {
-        if (!vidState || !vidState.playing) { rafId = 0; return; }
-        const { frames, fps, audioEl: aEl, width, height, streaming } = vidState, dur = frames.length / fps, totDur = Math.max(frames.length, vidState.totalEst || 0) / fps;
-        let t = aEl && !aEl.paused ? aEl.currentTime : (performance.now() - vidState.t0) / 1000;
-        if (streaming) {
-          const maxT = Math.max(0, (frames.length - 1) / fps);
-          if (t > maxT) { t = maxT; vidState.t0 = performance.now() - t * 1000; }
-        } else if (t >= dur) { t = 0; vidState.t0 = performance.now(); if (aEl) { aEl.currentTime = 0; aEl.play().catch(() => {}); } }
-        const idx = Math.min(frames.length - 1, Math.floor(t * fps));
-        if (idx !== vidState.curIdx) { vidState.curIdx = idx; drawFrame(frames[idx], width, height); vidScrub.value = String(idx); }
-        vidTime.textContent = `${fmtSec(t)} / ${fmtSec(totDur)}`;
-        rafId = requestAnimationFrame(tick);
-      };
-      rafId = requestAnimationFrame(tick);
-    }
-
-    function pushLiveVideoFrame(fr) {
-      if (fr?.reset) { stopPlayback(); canvas.style.display = "none"; vidBar.classList.add("hidden"); progWrap.classList.remove("top"); return; }
-      if (!vidState || !vidState.streaming) {
-        empty.classList.add("hidden"); vidMute.classList.add("hidden"); progWrap.classList.add("top");
-        vidState = { width: fr.width, height: fr.height, fps: fr.fps || 30, frames: [fr.rgba], totalEst: fr.total || 1, streaming: true, curIdx: 0, playing: true, t0: performance.now(), audioEl: null };
-        drawFrame(fr.rgba, fr.width, fr.height); vidScrub.max = "0"; vidScrub.value = "0"; vidPlay.textContent = "Pause"; vidBar.classList.remove("hidden"); startVideoLoop();
-      } else {
-        vidState.frames.push(fr.rgba); if (fr.total) vidState.totalEst = Math.max(vidState.totalEst, fr.total);
-        vidScrub.max = String(vidState.frames.length - 1);
-      }
-    }
-
-    vidPlay.onclick = () => {
-      if (!vidState) return;
-      vidState.playing = !vidState.playing;
-      vidPlay.textContent = vidState.playing ? "Pause" : "Play";
-      if (vidState.playing) {
-        vidState.t0 = performance.now() - (vidState.curIdx / vidState.fps) * 1000;
-        if (vidState.audioEl) { vidState.audioEl.currentTime = vidState.curIdx / vidState.fps; vidState.audioEl.play().catch(() => {}); }
-        startVideoLoop();
-      } else if (vidState.audioEl) vidState.audioEl.pause();
+    const applyVideoMeta = (fr) => {
+      const p = fr?.parsed; if (!p) return;
+      const mid = String(p.header?.model_id || p.header?.routeName || ""), orig = Number(p.header?.original_size_bytes || 0);
+      if (p.crcVerified && p.crc32Hex) { $("s-crc").textContent = `OK (${p.crc32Hex})`; $("s-crc").className = "v ok"; }
+      $("s-codec").textContent = /v5\.3/i.test(mid) ? "OmniVideo-V5.3" : "OmniVideo-V5.4";
+      $("s-dims").textContent = `${fr.width}×${fr.height}, ${fr.total}f @ ${(fr.fps || 30).toFixed(0)} fps${fr.hasAudio ? " + 48k" : ""}`;
+      $("s-size").textContent = `${fmtBytes(orig)} → ${fmtBytes(p.fileBytes)}${p.compressionRatio ? ` (${p.compressionRatio.toFixed(1)}×)` : ""}`;
+      $("s-ep").textContent = `${decoder.provider.toUpperCase()} (0 Server Calls)`;
     };
-    vidScrub.oninput = () => {
-      if (!vidState) return;
-      const idx = Number(vidScrub.value); vidState.curIdx = idx;
-      drawFrame(vidState.frames[idx], vidState.width, vidState.height);
-      const t = idx / vidState.fps; vidState.t0 = performance.now() - t * 1000;
-      if (vidState.audioEl) vidState.audioEl.currentTime = t;
-      vidTime.textContent = `${fmtSec(t)} / ${fmtSec(vidState.frames.length / vidState.fps)}`;
+    const vidCtrl = createStreamVideoPlayer({
+      vidScrub, vidPlay, vidTime, vidMute, vidBar, draw: drawFrame, fmtSec, onStatus: setProgress, onMeta: applyVideoMeta,
+      createBlobUrl: (blob) => trackUrl(URL.createObjectURL(blob)),
+      onStartStream: () => { empty.classList.add("hidden"); progWrap.classList.add("top"); },
+      onReset: () => { stopPlayback(); canvas.style.display = "none"; vidBar.classList.add("hidden"); progWrap.classList.remove("top"); },
+    });
+    const stopPlayback = () => {
+      vidCtrl.stop();
+      audioEl.pause(); audioEl.removeAttribute("src");
+      for (const u of activeUrls.splice(0)) URL.revokeObjectURL(u);
+      wavePeaks = null;
     };
-    vidMute.onclick = () => { if (!vidState?.audioEl) return; vidState.audioEl.muted = !vidState.audioEl.muted; vidMute.textContent = vidState.audioEl.muted ? "Unmute" : "Mute"; };
+    vidPlay.onclick = () => vidCtrl.togglePlay();
+    vidScrub.oninput = () => vidCtrl.seek(Number(vidScrub.value));
+    vidMute.onclick = () => vidCtrl.toggleMute();
 
     function mountAudio(a, fileName) {
       wavePeaks = a.peaks; const wavUrl = trackUrl(URL.createObjectURL(a.wavBlob));
       audioEl.src = wavUrl; $("audio-title").textContent = fileName; drawWaveform(wavePeaks, 0); audioWrap.classList.remove("hidden"); return wavUrl;
     }
-    function mountVideo(v) {
-      const reuse = vidState?.streaming && vidState.width === v.width && vidState.height === v.height;
-      const keepIdx = reuse ? Math.min(v.frames.length - 1, vidState.curIdx) : 0, keepPlay = reuse ? vidState.playing : true;
-      drawFrame(v.frames[keepIdx], v.width, v.height);
-      let syncAudio = null;
-      if (v.audio) { syncAudio = new Audio(trackUrl(URL.createObjectURL(v.audio.wavBlob))); syncAudio.preload = "auto"; vidMute.textContent = "Mute"; vidMute.classList.remove("hidden"); }
-      else vidMute.classList.add("hidden");
-      vidState = { ...v, totalEst: v.frames.length, streaming: false, curIdx: keepIdx, playing: keepPlay, t0: performance.now() - (keepIdx / v.fps) * 1000, audioEl: syncAudio };
-      vidScrub.max = String(Math.max(0, v.frames.length - 1)); vidScrub.value = String(keepIdx); vidPlay.textContent = keepPlay ? "Pause" : "Play"; vidBar.classList.remove("hidden");
-      if (syncAudio) { syncAudio.currentTime = keepIdx / v.fps; if (keepPlay) syncAudio.play().catch(() => {}); }
-      if (keepPlay) startVideoLoop();
-    }
+    const mountVideo = (v) => vidCtrl.mount(v);
 
     async function handleBytes(u8, fileName = "decoded.omni") {
       stopPlayback();
@@ -243,7 +205,7 @@
       let crcHex = null;
       try {
         setProgress(`Opening ${fileName}…`, 6);
-        const res = await decoder.decodeOmniBuffer(u8, setProgress, pushLiveVideoFrame);
+        const res = await decoder.decodeOmniBuffer(u8, vidCtrl.onDecodeStatus, vidCtrl.pushFrame);
         clearProgress();
         const { parsed } = res;
         if (parsed?.crcVerified && parsed.crc32Hex) { crcHex = parsed.crc32Hex; $("s-crc").textContent = `OK (${crcHex})`; $("s-crc").className = "v ok"; }
@@ -355,7 +317,7 @@
           const { framesRgba, width, height, fps } = await extractVideoFrames(file);
           let audioLeft = null, audioRight = null, audioSampleRate = 48000;
           try { const a = await decodeAudioFileToPcm(file); if (a.left?.length) { audioLeft = a.left; audioRight = a.right; audioSampleRate = a.sampleRate; } } catch {}
-          enc = await decoder.encodeVideoToOmni({ framesRgba, width, height, fps, audioLeft, audioRight, audioSampleRate }, { quality: q, origBytes: file.size, origFmt: extOf(file.name) }, setProgress, pushLiveVideoFrame);
+          enc = await decoder.encodeVideoToOmni({ framesRgba, width, height, fps, audioLeft, audioRight, audioSampleRate }, { quality: q, origBytes: file.size, origFmt: extOf(file.name) }, setProgress, vidCtrl.pushFrame);
           mountVideo(enc.video); codecLbl = `OmniVideo-V5.4 (q=${q})`; dimsLbl = `${enc.video.width}×${enc.video.height}, ${enc.video.frames.length}f @ ${enc.video.fps.toFixed(0)} fps${enc.video.audio ? " + 48k" : ""}`; timeLbl = `${(enc.encodeMs / 1000).toFixed(1)} s`;
         }
         const parsed = parseOmniFile(enc.omniBytes), ratio = file.size / Math.max(1, enc.omniBytes.byteLength); clearProgress();

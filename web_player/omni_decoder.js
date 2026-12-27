@@ -13,7 +13,7 @@ import {
   rgbChw01ToYcbcrUnshuffle8, rgbFramesToYcbcrUnshuffle, rgbToYcbcrUnshuffle8, roundHalfToEven,
 } from "./constriction_rans.js";
 
-const IDB_NAME = "omnicodec_offline_decoders_v4", IDB_STORE = "artifacts", ROI_GAINS = [0.74, 0.94, 1.16, 1.48], PASS_SCHED = AUDIO_PASS_SCHED;
+const IDB_NAME = "omnicodec_offline_decoders_v5", IDB_STORE = "artifacts", ROI_GAINS = [0.74, 0.94, 1.16, 1.48], PASS_SCHED = AUDIO_PASS_SCHED;
 const V5_PRIOR_NAMES = ["video_dcvc_uf_prior_v5_common", "video_dcvc_uf_prior_v5_adaptor_1", "video_dcvc_uf_prior_v5_adaptor_2", "video_dcvc_uf_prior_v5_adaptor_3", "video_dcvc_uf_prior_v5_spatial"];
 const yieldUI = () => new Promise((r) => setTimeout(r, 0));
 export const PRESET_QUALITIES = { max_compression: { image: 24, audio: 16, video: 16 }, balanced: { image: 42, audio: 32, video: 32 }, highest_quality: { image: 75, audio: 55, video: 65 } };
@@ -156,7 +156,8 @@ export class OmniOfflineDecoder {
 
   async _fetchCached(relPath, onStatus = () => {}, label = relPath) {
     const batch = onStatus?._dlBatch || null; batch?.begin(relPath);
-    const key = `${this.modelsBaseUrl}/${relPath}`, cached = await idbGet(key);
+    const ver = relPath.startsWith("video_dcvc_uf_") && relPath.endsWith(".onnx") ? "?v=pure4d1" : "";
+    const key = `${this.modelsBaseUrl}/${relPath}${ver}`, cached = await idbGet(key);
     if (cached) { batch?.markCached(relPath); return new Uint8Array(cached); }
     const nice = friendlyAssetLabel(label || relPath);
     try {
@@ -191,7 +192,7 @@ export class OmniOfflineDecoder {
     return p === "fp16" ? "fp16.onnx" : p === "int8" ? "int8_dynamic.onnx" : "webgpu.onnx";
   }
 
-  async loadSession(name, onStatus = () => {}, precOverride = null, forceWasm = false) {
+  async loadSession(name, onStatus = () => {}, precOverride = null, forceWasm = false, _dimHints = null) {
     const suf = this._resolveSuffix(name, precOverride), cacheKey = `${name}:${suf}:${forceWasm}`;
     if (this.sessions.has(cacheKey)) return this.sessions.get(cacheKey);
     const ort = globalThis.ort; if (!ort) throw new Error("Media runtime is not loaded");
@@ -212,11 +213,16 @@ export class OmniOfflineDecoder {
   async _encodeVideoV5Y(ySteps, sSteps) { return encodeVideoV5Y(ySteps, sSteps); }
   async _createVideoV5Decoder(yBytes) { return new VideoV5YDecoder(yBytes); }
   async _encodeAudioPg01(codes18, nqM, nqS, runPriorPass, onPass) { return encodeAudioPg01Body(codes18, nqM, nqS, runPriorPass, onPass); }
+  async _openNativeVideoGop(_sessions, _rfData, _h8, _w8) { return null; }
+  async _decodeNativeVideoChunk(_gopId, _chunkInfo) { return null; }
+  async _closeNativeVideoGop(_gopId) {}
 
   async decodeOi5pToRgba(oi5p, onStatus = () => {}, { forceFp32 = false, forceWasm = false, returnRgb01 = false } = {}) {
     const ort = globalThis.ort, t0 = performance.now();
     const imgP = forceFp32 ? "fp32" : (this.precision === "auto" ? (this.hasWebGPU && this.hasF16 ? "fp16" : "fp32") : this.precision);
-    const [tables, s1, s2, sDec] = await this._withDownloadBatch("photo decoder", onStatus, (st) => Promise.all([this.loadOmpe(st), ...["image_pulse_em_step1", "image_pulse_em_step2", "image_pulse_decoder"].map((n) => this.loadSession(n, st, imgP, forceWasm))]));
+    const hintH = (oi5p.origH + 63) & ~63, hintW = (oi5p.origW + 63) & ~63;
+    const imgDimHints = { batch: 1, h: hintH, w: hintW, hy: oi5p.yh, wy: oi5p.yw, hz: oi5p.zh, wz: oi5p.zw };
+    const [tables, s1, s2, sDec] = await this._withDownloadBatch("photo decoder", onStatus, (st) => Promise.all([this.loadOmpe(st), ...["image_pulse_em_step1", "image_pulse_em_step2", "image_pulse_decoder"].map((n) => this.loadSession(n, st, imgP, forceWasm, imgDimHints))]));
     onStatus("Decoding image…");
     const { zNchw, part0, part1, dec } = await this._decodePulseZAndScales(oi5p.stream, oi5p.qp, oi5p.cz, oi5p.zh, oi5p.zw, tables);
     const qpT = new ort.Tensor("int64", BigInt64Array.from([BigInt(oi5p.qp)]), [1]), zT = new ort.Tensor("float32", zNchw, [1, oi5p.cz, oi5p.zh, oi5p.zw]);
@@ -356,9 +362,10 @@ export class OmniOfflineDecoder {
     const qp = qualityToDcvcQp(quality), qpT = new ort.Tensor("int64", BigInt64Array.of(BigInt(qp)), [1]), gopFrames = 1 + Math.max(12, Math.min(28, Math.round((fps * 5.3 - 1) / 8))) * 8;
     const ph = ((eh + 63) >> 6) << 6, pw = ((ew + 63) >> 6) << 6, yh = ph >>> 4, yw = pw >>> 4, zh = ph >>> 6, zw = pw >>> 6, nY = 256 * yh * yw;
     const estOutBytes = 8 * 3 * ph * pw * 4, vidForceWasm = !this.hasWebGPU || estOutBytes > this.gpuLimits.maxBinding * 0.85 || estOutBytes * 2 > this.gpuLimits.maxBuffer * 0.85;
+    const vidDimHints = { batch: 1, h: ph, w: pw, h8: ph >>> 3, w8: pw >>> 3, h16: ph >>> 4, w16: pw >>> 4, h64: ph >>> 6, w64: pw >>> 6 };
     const [omvt, sEnc, sInit, sStep, sDec, ...v5P] = await this._withDownloadBatch("video encoder", onStatus, (st) => Promise.all([
-      this.loadOmvt(st), this.loadSession("video_dcvc_uf_encoder", st, null, vidForceWasm),
-      ...["video_dcvc_uf_mem_init", "video_dcvc_uf_mem_step", "video_dcvc_uf_decoder", ...V5_PRIOR_NAMES].map((n) => this.loadSession(n, st, "fp32", vidForceWasm)),
+      this.loadOmvt(st), this.loadSession("video_dcvc_uf_encoder", st, null, vidForceWasm, vidDimHints),
+      ...["video_dcvc_uf_mem_init", "video_dcvc_uf_mem_step", "video_dcvc_uf_decoder", ...V5_PRIOR_NAMES].map((n) => this.loadSession(n, st, "fp32", vidForceWasm, vidDimHints)),
     ]));
     const gops = [], frames = [], nGops = Math.ceil(nTotal / gopFrames); let decodeMs = 0;
     for (let gi = 0; gi < nGops; gi++) {
@@ -449,6 +456,8 @@ export class OmniOfflineDecoder {
 
   async decodeVideo(parsed, onStatus = () => {}, onFrame = () => {}, { useRefiner = false } = {}) {
     const ort = globalThis.ort, t0 = performance.now(), vd = parsed.videoData;
+    const totalEst = vd.numFrames || vd.gops.reduce((s, g) => s + 1 + (g.valids || []).reduce((a, b) => a + b, 0), 0);
+    onFrame({ type: "meta", parsed, width: vd.ew, height: vd.eh, fps: vd.fps, total: totalEst, hasAudio: Boolean(vd.audioOmniBytes) });
     let hasV5 = false, hasV4 = false, maxPh = ((vd.eh + 63) >> 6) << 6, maxPw = ((vd.ew + 63) >> 6) << 6;
     for (const g of vd.gops) for (const bl of (g.chunks || [])) {
       if (!bl || bl.byteLength < 13) { hasV4 = true; continue; }
@@ -458,21 +467,31 @@ export class OmniOfflineDecoder {
     }
     const vPrec = hasV5 ? "fp32" : null, estOutBytes = 8 * 3 * maxPh * maxPw * 4;
     const vidForceWasm = !this.hasWebGPU || estOutBytes > this.gpuLimits.maxBinding * 0.85 || estOutBytes * 2 > this.gpuLimits.maxBuffer * 0.85;
+    const vidDimHints = { batch: 1, h: maxPh, w: maxPw, h8: maxPh >>> 3, w8: maxPw >>> 3, h16: maxPh >>> 4, w16: maxPw >>> 4, h64: maxPh >>> 6, w64: maxPw >>> 6 };
     const [omvt, sInit, sStep, sDec, sRef, sPrior, v5P] = await this._withDownloadBatch("video decoder", onStatus, (st) => Promise.all([
-      this.loadOmvt(st), this.loadSession("video_dcvc_uf_mem_init", st, vPrec, vidForceWasm),
-      this.loadSession("video_dcvc_uf_mem_step", st, vPrec, vidForceWasm), this.loadSession("video_dcvc_uf_decoder", st, vPrec, vidForceWasm),
-      useRefiner ? this.loadSession("video_v5_static_refiner", st, null, vidForceWasm) : Promise.resolve(null),
-      (hasV4 || !hasV5) ? this.loadSession("video_dcvc_uf_prior", st, "fp32", true) : Promise.resolve(null),
-      hasV5 ? Promise.all(V5_PRIOR_NAMES.map((n) => this.loadSession(n, st, "fp32", vidForceWasm))) : Promise.resolve(null),
+      this.loadOmvt(st), this.loadSession("video_dcvc_uf_mem_init", st, vPrec, vidForceWasm, vidDimHints),
+      this.loadSession("video_dcvc_uf_mem_step", st, vPrec, vidForceWasm, vidDimHints), this.loadSession("video_dcvc_uf_decoder", st, vPrec, vidForceWasm, vidDimHints),
+      useRefiner ? this.loadSession("video_v5_static_refiner", st, null, vidForceWasm, vidDimHints) : Promise.resolve(null),
+      (hasV4 || !hasV5) ? this.loadSession("video_dcvc_uf_prior", st, "fp32", true, vidDimHints) : Promise.resolve(null),
+      hasV5 ? Promise.all(V5_PRIOR_NAMES.map((n) => this.loadSession(n, st, "fp32", vidForceWasm, vidDimHints))) : Promise.resolve(null),
     ]));
-    const frames = [], totalEst = vd.numFrames || vd.gops.reduce((s, g) => s + 1 + (g.valids || []).reduce((a, b) => a + b, 0), 0);
-    const qpNormT = new ort.Tensor("float32", Float32Array.of((vd.qp ?? 32) / 63.0), [1]);
+    const frames = [], qpNormT = new ort.Tensor("float32", Float32Array.of((vd.qp ?? 32) / 63.0), [1]);
+    let audio = null, audioDecoded = false;
+    const decodeAudioTrack = async () => {
+      audioDecoded = true;
+      const ap = parseOmniFile(vd.audioOmniBytes);
+      if (ap.audioOav7) audio = await this.decodeOav7(ap.audioOav7, (m, p) => onStatus(m && /^(Downloading|Preparing) /i.test(m) ? m : "Decoding audio track…", p));
+      onFrame({ type: "audio", audio });
+      await yieldUI();
+    };
     for (let gi = 0; gi < vd.gops.length; gi++) {
       const gop = vd.gops[gi];
-      onStatus(gi === 0 ? "Opening video…" : `Decoding video (${frames.length}/${totalEst} frames)…`, Math.round((frames.length / Math.max(1, totalEst)) * 100));
-      const kfImg = await this.decodeOi5pToRgba(parseOmniFile(gop.i_frame).imageOi5p, onStatus, { forceFp32: hasV5, forceWasm: vidForceWasm, returnRgb01: hasV5 });
+      const kfMsg = gi === 0 ? "Opening video…" : `Decoding video (${frames.length}/${totalEst} frames)…`;
+      onStatus(kfMsg, Math.round((frames.length / Math.max(1, totalEst)) * 100));
+      const kfImg = await this.decodeOi5pToRgba(parseOmniFile(gop.i_frame).imageOi5p, (m, p) => onStatus(m && /^(Downloading|Preparing) /i.test(m) ? m : kfMsg, p), { forceFp32: hasV5, forceWasm: vidForceWasm, returnRgb01: hasV5 });
       const W = kfImg.width, H = kfImg.height, hw = W * H;
       frames.push(kfImg.rgba); onFrame({ index: frames.length - 1, total: totalEst, rgba: kfImg.rgba, width: W, height: H, fps: vd.fps }); await yieldUI();
+      if (gi === 0 && vd.audioOmniBytes && !audioDecoded) await decodeAudioTrack();
       if (!(gop.chunks || []).length) continue;
       let prevDec = null, prevEnh = null;
       if (sRef) {
@@ -480,7 +499,27 @@ export class OmniOfflineDecoder {
         for (let i = 0; i < hw; i++) { prevDec[i] = kfImg.rgba[i * 4] / 255; prevDec[hw + i] = kfImg.rgba[i * 4 + 1] / 255; prevDec[2 * hw + i] = kfImg.rgba[i * 4 + 2] / 255; }
         prevEnh = prevDec;
       }
-      const rf = (hasV5 && kfImg.rgb01) ? rgbChw01ToYcbcrUnshuffle8(kfImg.rgb01, kfImg.rgb01PadW, W, H, kfImg.rgb01PlaneStride) : rgbToYcbcrUnshuffle8(kfImg.rgba, W, H), rfT = new ort.Tensor("float32", rf.data, rf.dims);
+      const rf = (hasV5 && kfImg.rgb01) ? rgbChw01ToYcbcrUnshuffle8(kfImg.rgb01, kfImg.rgb01PadW, W, H, kfImg.rgb01PlaneStride) : rgbToYcbcrUnshuffle8(kfImg.rgba, W, H);
+      const nativeGop = (!sRef && hasV5 && !hasV4) ? await this._openNativeVideoGop({ sInit, sStep, sDec, v5P }, rf.data, rf.dims[2], rf.dims[3]) : null;
+      if (nativeGop != null) {
+        try {
+          for (let ci = 0; ci < gop.chunks.length; ci++) {
+            const blob = gop.chunks[ci], dv = new DataView(blob.buffer, blob.byteOffset, blob.byteLength);
+            const oh = dv.getUint16(0, false), ow = dv.getUint16(2, false), qp = blob[4] & 0x7f, zLen = dv.getUint32(5, false), yLen = dv.getUint32(9, false);
+            const ph = ((oh + 63) >> 6) << 6, pw = ((ow + 63) >> 6) << 6, yh = ph >>> 4, yw = pw >>> 4, zh = ph >>> 6, zw = pw >>> 6;
+            const zHat = decodeVideoZHat(blob.subarray(13, 13 + zLen), qp, zh, zw, omvt), yBytes = blob.subarray(13 + zLen, 13 + zLen + yLen);
+            const valid = gop.valids[ci] || 8;
+            onStatus(`Decoding video (${Math.min(totalEst, frames.length + valid)}/${totalEst} frames)…`, Math.round((frames.length / Math.max(1, totalEst)) * 100));
+            const chunkFrames = await this._decodeNativeVideoChunk(nativeGop, { oh, ow, qp, valid, resetMem: Boolean(gop.resets[ci]), skipMem: ci + 1 >= gop.chunks.length, yh, yw, zh, zw, zHat, yBytes });
+            for (let fi = 0; fi < (chunkFrames?.length || 0); fi++) {
+              const rgba = chunkFrames[fi]; frames.push(rgba); onFrame({ index: frames.length - 1, total: totalEst, rgba, width: ow, height: oh, fps: vd.fps });
+            }
+            await yieldUI();
+          }
+        } finally { await this._closeNativeVideoGop(nativeGop); }
+        continue;
+      }
+      const rfT = new ort.Tensor("float32", rf.data, rf.dims);
       let mem = (await sInit.run({ ref_feature: rfT })).memory; dropT(rfT);
       for (let ci = 0; ci < gop.chunks.length; ci++) {
         const blob = gop.chunks[ci], dv = new DataView(blob.buffer, blob.byteOffset, blob.byteLength);
@@ -498,7 +537,7 @@ export class OmniOfflineDecoder {
           ({ y_hat, ctx } = await sPrior.run({ z_hat: zT, r_tot: rT, memory: mem, qp: qpT })); dropT(zT, rT);
         }
         const { frames_rgb, next_feature, reset_feature } = await sDec.run({ y_hat, ctx, qp: qpT }), prevMem = mem; dropT(y_hat, ctx, qpT);
-        mem = gop.resets[ci] ? (await sInit.run({ ref_feature: reset_feature })).memory : (await sStep.run({ memory: mem, ref_feature: next_feature })).next_memory;
+        mem = ci + 1 >= gop.chunks.length ? null : (gop.resets[ci] ? (await sInit.run({ ref_feature: reset_feature })).memory : (await sStep.run({ memory: mem, ref_feature: next_feature })).next_memory);
         dropT(prevMem, next_feature, reset_feature);
         const fData = frames_rgb.data, nF = Math.min(gop.valids[ci] || 8, frames_rgb.dims[1]), fH = frames_rgb.dims[3], fW = frames_rgb.dims[4], fPl = fH * fW;
         const ph4 = ((oh + 3) >> 2) << 2, pw4 = ((ow + 3) >> 2) << 2, rPl = ph4 * pw4;
@@ -520,8 +559,7 @@ export class OmniOfflineDecoder {
       dropT(mem);
     }
     dropT(qpNormT);
-    let audio = null;
-    if (vd.audioOmniBytes) { const ap = parseOmniFile(vd.audioOmniBytes); if (ap.audioOav7) audio = await this.decodeOav7(ap.audioOav7, (_, p) => onStatus("Decoding audio track…", p)); }
+    if (vd.audioOmniBytes && !audioDecoded) await decodeAudioTrack();
     return { width: vd.ew, height: vd.eh, fps: vd.fps, frames, audio, decodeMs: performance.now() - t0 };
   }
 
@@ -544,4 +582,132 @@ export class OmniOfflineDecoder {
       throw err;
     }
   }
+}
+
+export function createStreamVideoPlayer({ vidScrub, vidPlay, vidTime, vidFrame = null, vidMute, vidBar, draw, fmtSec, onStatus, onMeta = () => {}, onStartStream = () => {}, onReset = () => {}, createBlobUrl }) {
+  let st = null, meta = null, pendAud = null, rafId = 0;
+  const updateScrubTrack = () => {
+    if (!st) { vidScrub.style.background = ""; return; }
+    const maxI = Math.max(1, Number(vidScrub.max) || 1), tot = Math.max(st.frames.length, st.totalEst || 1);
+    const p = Math.max(0, Math.min(100, (st.curIdx / maxI) * 100));
+    const b = st.streaming ? Math.max(p, Math.min(100, (st.frames.length / tot) * 100)) : 100;
+    vidScrub.style.background = `linear-gradient(to right, var(--played) 0% ${p.toFixed(2)}%, var(--buffered) ${p.toFixed(2)}% ${b.toFixed(2)}%, var(--track) ${b.toFixed(2)}% 100%)`;
+  };
+  const render = (idx) => {
+    if (!st?.frames.length) return;
+    const c = Math.max(0, Math.min(st.frames.length - 1, idx)), tot = Math.max(st.frames.length, st.totalEst || 1);
+    st.curIdx = c; draw(st.frames[c], st.width, st.height);
+    vidScrub.value = String(c); vidTime.textContent = `${fmtSec(c / st.fps)} / ${fmtSec(tot / st.fps)}`;
+    if (vidFrame) vidFrame.textContent = st.streaming ? `${c + 1} / ${st.frames.length} (of ${tot})` : `${c + 1} / ${st.frames.length}`;
+    updateScrubTrack();
+  };
+  const bufLabel = () => (!st.autoStarted ? (st.frames.length >= st.startBuf && st.hasAudio && !st.audioEl ? "Preparing synced audio…" : `Buffering first second (${Math.min(st.frames.length, st.startBuf)} / ${st.startBuf} frames)…`) : "Buffering next frames…");
+  const loop = () => {
+    if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+    const tick = () => {
+      if (!st?.playing) { rafId = 0; return; }
+      const { frames, fps, audioEl: aEl, streaming } = st, dur = frames.length / fps, totDur = Math.max(frames.length, st.totalEst || 1) / fps;
+      let t = aEl && !aEl.paused && !aEl.ended ? aEl.currentTime : (performance.now() - st.t0) / 1000;
+      if (streaming) {
+        const idx = Math.max(0, Math.floor(t * fps));
+        if (idx >= frames.length - 1) {
+          const last = frames.length - 1;
+          if (last !== st.curIdx) render(last); else updateScrubTrack();
+          st.playing = false; st.buffering = true;
+          if (aEl) { aEl.pause(); aEl.currentTime = last / fps; }
+          onStatus("Buffering next frames…", Math.round((frames.length / Math.max(1, st.totalEst)) * 100));
+          rafId = 0; return;
+        }
+        if (idx !== st.curIdx) render(idx); else vidTime.textContent = `${fmtSec(t)} / ${fmtSec(totDur)}`;
+      } else {
+        if (t >= dur) { t = 0; st.t0 = performance.now(); if (aEl) { aEl.currentTime = 0; aEl.play().catch(() => {}); } }
+        const idx = Math.max(0, Math.min(frames.length - 1, Math.floor(t * fps)));
+        if (idx !== st.curIdx) render(idx); else vidTime.textContent = `${fmtSec(t)} / ${fmtSec(totDur)}`;
+      }
+      rafId = requestAnimationFrame(tick);
+    };
+    rafId = requestAnimationFrame(tick);
+  };
+  const begin = () => {
+    if (!st) return;
+    st.autoStarted = true; st.buffering = false; st.userPaused = false; st.playing = true; vidPlay.textContent = "Pause";
+    const t = st.curIdx / st.fps; st.t0 = performance.now() - t * 1000;
+    if (st.audioEl) { st.audioEl.currentTime = t; st.audioEl.play().catch(() => {}); }
+    loop();
+  };
+  const attachAudio = (audio) => {
+    if (!st) return;
+    if (audio?.wavBlob) {
+      const aEl = new Audio(createBlobUrl(audio.wavBlob)); aEl.preload = "auto";
+      st.audioEl = aEl; st.audioReady = true; vidMute.textContent = "Mute"; vidMute.classList.remove("hidden");
+      if (st.playing && !st.buffering) { aEl.currentTime = st.curIdx / st.fps; aEl.play().catch(() => {}); }
+    } else { st.hasAudio = false; st.audioReady = true; }
+  };
+  const maybeAdvance = () => {
+    if (!st?.streaming || st.userPaused) return;
+    const pct = Math.round((st.frames.length / Math.max(1, st.totalEst)) * 100);
+    if (!st.autoStarted) {
+      if (st.frames.length >= st.startBuf && (!st.hasAudio || st.audioEl)) { begin(); onStatus(`Decoding video (${st.frames.length}/${st.totalEst} frames)…`, pct); }
+      else onStatus(bufLabel(), pct);
+    } else if (st.buffering && st.frames.length - 1 - st.curIdx >= Math.min(8, Math.max(1, st.totalEst - 1 - st.curIdx))) {
+      begin(); onStatus(`Decoding video (${st.frames.length}/${st.totalEst} frames)…`, pct);
+    }
+  };
+  const togglePlay = () => {
+    if (!st) return;
+    if (st.playing || (st.buffering && st.autoStarted)) { st.playing = false; st.buffering = false; st.userPaused = true; vidPlay.textContent = "Play"; st.audioEl?.pause(); return; }
+    if (st.streaming && st.curIdx >= st.frames.length - 1) { st.autoStarted = true; st.userPaused = false; st.buffering = true; st.playing = false; vidPlay.textContent = "Pause"; onStatus("Buffering next frames…", Math.round((st.frames.length / Math.max(1, st.totalEst)) * 100)); return; }
+    begin();
+  };
+  const seek = (idx) => {
+    if (!st) return;
+    render(Math.max(0, Math.min(st.frames.length - 1, idx)));
+    const t = st.curIdx / st.fps; st.t0 = performance.now() - t * 1000;
+    if (st.audioEl) st.audioEl.currentTime = t;
+    if (st.streaming && st.buffering && st.autoStarted && !st.userPaused && st.curIdx < st.frames.length - 1) begin();
+  };
+  const step = (d) => { if (!st) return; if (st.playing || (st.buffering && st.autoStarted)) togglePlay(); else st.userPaused = true; seek(st.curIdx + d); };
+  const toggleMute = () => { if (!st?.audioEl) return; st.audioEl.muted = !st.audioEl.muted; vidMute.textContent = st.audioEl.muted ? "Unmute" : "Mute"; };
+  const stop = () => {
+    if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+    if (st?.audioEl) { st.audioEl.pause(); st.audioEl.src = ""; }
+    st = null; meta = null; pendAud = null; vidScrub.style.background = "";
+  };
+  const onDecodeStatus = (msg, pct = null) => { onStatus(st?.streaming && st.buffering && /^Decoding video\b/.test(String(msg || "")) ? bufLabel() : msg, pct); };
+  const pushFrame = (fr) => {
+    if (fr?.reset) { onReset(); return; }
+    if (fr?.type === "meta") { meta = fr; onMeta(fr); return; }
+    if (fr?.type === "audio") { if (st?.streaming) { attachAudio(fr.audio); maybeAdvance(); } else pendAud = { audio: fr.audio || null }; return; }
+    if (!st || !st.streaming) {
+      const fps = fr.fps || meta?.fps || 30, totalEst = Math.max(1, fr.total || meta?.total || 1);
+      const startBuf = Math.min(totalEst, Math.max(9, Math.ceil(fps))), hasAudio = Boolean(meta?.hasAudio);
+      vidMute.classList.add("hidden"); vidBar.classList.remove("hidden");
+      st = { width: fr.width, height: fr.height, fps, frames: [fr.rgba], totalEst, startBuf, streaming: true, hasAudio, audioReady: !hasAudio, curIdx: 0, playing: false, autoStarted: false, buffering: true, userPaused: false, t0: performance.now(), audioEl: null };
+      if (pendAud) { attachAudio(pendAud.audio); pendAud = null; }
+      vidScrub.max = String(Math.max(1, totalEst - 1)); vidPlay.textContent = "Play";
+      render(0); onStartStream(fr); maybeAdvance();
+    } else {
+      st.frames.push(fr.rgba);
+      if (fr.total && fr.total > st.totalEst) { st.totalEst = fr.total; st.startBuf = Math.min(st.totalEst, Math.max(9, Math.ceil(st.fps))); vidScrub.max = String(Math.max(1, st.totalEst - 1)); }
+      if (vidFrame) vidFrame.textContent = `${st.curIdx + 1} / ${st.frames.length} (of ${Math.max(st.frames.length, st.totalEst)})`;
+      updateScrubTrack(); maybeAdvance();
+    }
+  };
+  const mount = (v) => {
+    const reuse = Boolean(st?.streaming && st.width === v.width && st.height === v.height), existingAudio = reuse ? st.audioEl : null;
+    const syncAudio = existingAudio || (v.audio ? Object.assign(new Audio(createBlobUrl(v.audio.wavBlob)), { preload: "auto" }) : null);
+    if (syncAudio) { vidMute.textContent = syncAudio.muted ? "Unmute" : "Mute"; vidMute.classList.remove("hidden"); } else vidMute.classList.add("hidden");
+    const keepIdx = reuse ? Math.min(v.frames.length - 1, st.curIdx) : 0, wasPlaying = reuse && st.playing && !st.buffering;
+    const keepPlay = reuse ? (!st.userPaused && (st.playing || st.buffering)) : true, keepT0 = wasPlaying ? st.t0 : performance.now() - (keepIdx / v.fps) * 1000;
+    st = { ...v, totalEst: v.frames.length, startBuf: v.frames.length, streaming: false, hasAudio: Boolean(syncAudio), audioReady: true, curIdx: keepIdx, playing: keepPlay, autoStarted: true, buffering: false, userPaused: reuse ? Boolean(st.userPaused) : false, t0: keepT0, audioEl: syncAudio };
+    vidScrub.max = String(Math.max(1, v.frames.length - 1)); vidPlay.textContent = keepPlay ? "Pause" : "Play"; vidBar.classList.remove("hidden");
+    render(keepIdx);
+    if (syncAudio) {
+      if (!existingAudio || (!wasPlaying && keepPlay)) syncAudio.currentTime = keepIdx / v.fps;
+      if (keepPlay && syncAudio.paused) syncAudio.play().catch(() => {}); else if (!keepPlay && !syncAudio.paused) syncAudio.pause();
+    }
+    if (keepPlay) loop();
+    return reuse;
+  };
+  return { getState: () => st, canReuse: (v) => Boolean(st?.streaming && st.width === v.width && st.height === v.height), updateScrubTrack, stop, onDecodeStatus, pushFrame, mount, togglePlay, seek, step, toggleMute };
 }

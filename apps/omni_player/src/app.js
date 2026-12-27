@@ -3,6 +3,7 @@
  * local offline image/audio/video encoder (3 unified presets), and multi-file batch queue.
  */
 import { DesktopOmniDecoder, PRESET_QUALITIES, friendlyErrorMessage, getTauri } from "./desktop_decoder.js";
+import { createStreamVideoPlayer } from "./decoder/omni_decoder.js";
 import { createZoomController, drawFrame, drawWaveform, fmtBytes, fmtSec, renderBatchPanel, renderInspector, renderKvRows, rgbaToPngBytes, saveBatchToFolder } from "./player_ui.js";
 
 const $ = (id) => document.getElementById(id);
@@ -22,23 +23,40 @@ const VIDEO_EXTS = new Set(["mp4", "mov", "m4v", "mkv", "webm", "avi", "ts", "mt
 
 const tauri = getTauri(), decoder = new DesktopOmniDecoder("auto");
 let selectedPreset = "balanced", activeKind = null, activeExport = null, activeLocalSrc = null;
-let vidState = null, rafId = 0, wavePeaks = null, activeBlobUrl = null, busy = false, batchItems = [], activeItemId = null, nextId = 1;
+let wavePeaks = null, activeBlobUrl = null, busy = false, batchItems = [], activeItemId = null, nextId = 1;
 const zoom = createZoomController(viewport, canvas, $("zoom-pct"), () => activeKind);
 
 const fileExt = (n) => (n.includes(".") ? n.split(".").pop().toLowerCase() : "");
 const fileStem = (n) => n.replace(/\.[^.]+$/, "");
+const setActiveBlobUrl = (blob) => { if (activeBlobUrl) URL.revokeObjectURL(activeBlobUrl); activeBlobUrl = URL.createObjectURL(blob); return activeBlobUrl; };
 const setProgress = (msg, pct = null) => {
   statusEl.textContent = msg; progLbl.textContent = msg; progWrap.classList.remove("hidden");
   if (pct !== null && Number.isFinite(pct)) progFill.style.width = `${Math.max(4, Math.min(100, pct))}%`;
 };
 const clearProgress = () => { progWrap.classList.add("hidden"); progWrap.classList.remove("top"); progFill.style.width = "0%"; };
 
+function applyVideoMeta(fr) {
+  const p = fr?.parsed; if (!p) return;
+  const mid = String(p.header?.model_id || p.header?.routeName || ""), orig = Number(p.header?.original_size_bytes || 0);
+  if (p.crcVerified && p.crc32Hex) { $("s-crc").textContent = `OK (${p.crc32Hex})`; $("s-crc").className = "v ok"; }
+  $("s-codec").textContent = /v5\.3/i.test(mid) ? "OmniVideo-V5.3" : "OmniVideo-V5.4";
+  $("s-dims").textContent = `${fr.width}×${fr.height}, ${fr.total}f @ ${(fr.fps || 30).toFixed(0)} fps${fr.hasAudio ? " + 48k" : ""}`;
+  $("s-size").textContent = `${fmtBytes(orig)} → ${fmtBytes(p.fileBytes)}${p.compressionRatio ? ` (${p.compressionRatio.toFixed(1)}×)` : ""}`;
+  $("s-ep").textContent = decoder.provider === "native" ? "Native Engine (Offline)" : decoder.provider === "webgpu" ? "GPU Accelerated (Offline)" : "Local Offline";
+}
+
+const vidCtrl = createStreamVideoPlayer({
+  vidScrub, vidPlay, vidTime, vidFrame, vidMute, vidBar, fmtSec, onStatus: setProgress, onMeta: applyVideoMeta,
+  draw: (rgba, w, h) => drawFrame(canvas, rgba, w, h), createBlobUrl: setActiveBlobUrl,
+  onStartStream: () => { activeKind = "video"; empty.classList.add("hidden"); viewport.classList.remove("hidden"); progWrap.classList.add("top"); requestAnimationFrame(() => zoom.setPreset("fit")); },
+  onReset: () => { stopPlayback(); viewport.classList.add("hidden"); vidBar.classList.add("hidden"); progWrap.classList.remove("top"); },
+});
+
 function stopPlayback() {
-  if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
-  if (vidState?.audioEl) { vidState.audioEl.pause(); vidState.audioEl.src = ""; }
+  vidCtrl.stop();
   audioEl.pause(); audioEl.removeAttribute("src");
   if (activeBlobUrl) { URL.revokeObjectURL(activeBlobUrl); activeBlobUrl = null; }
-  vidState = null; wavePeaks = null; activeExport = null; activeKind = null;
+  wavePeaks = null; activeExport = null; activeKind = null;
 }
 
 function resetToEmpty(keepCrc = false, notice = "", isErr = false) {
@@ -61,77 +79,23 @@ audScrub.oninput = () => { if (audioEl.duration) { audioEl.currentTime = (Number
 audMute.onclick = () => { audioEl.muted = !audioEl.muted; audMute.textContent = audioEl.muted ? "Unmute" : "Mute"; };
 waveCanvas.onclick = (e) => { if (!audioEl.duration) return; const r = waveCanvas.getBoundingClientRect(); audioEl.currentTime = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)) * audioEl.duration; updateAudioUI(); };
 
-function renderVideoFrame(idx) {
-  if (!vidState || !vidState.frames.length) return;
-  const c = Math.max(0, Math.min(vidState.frames.length - 1, idx)), tot = Math.max(vidState.frames.length, vidState.totalEst || 0);
-  vidState.curIdx = c; drawFrame(canvas, vidState.frames[c], vidState.width, vidState.height);
-  vidScrub.value = String(c); vidTime.textContent = `${fmtSec(c / vidState.fps)} / ${fmtSec(tot / vidState.fps)}`;
-  vidFrame.textContent = vidState.streaming ? `${c + 1} / ${vidState.frames.length} (of ${tot})` : `${c + 1} / ${vidState.frames.length}`;
-}
-
-function startVideoLoop() {
-  if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
-  const tick = () => {
-    if (!vidState?.playing) { rafId = 0; return; }
-    const { frames, fps, audioEl: aEl, streaming } = vidState, dur = frames.length / fps, totDur = Math.max(frames.length, vidState.totalEst || 0) / fps;
-    let t = aEl && !aEl.paused ? aEl.currentTime : (performance.now() - vidState.t0) / 1000;
-    if (streaming) {
-      const maxT = Math.max(0, (frames.length - 1) / fps);
-      if (t > maxT) { t = maxT; vidState.t0 = performance.now() - t * 1000; }
-    } else if (t >= dur) {
-      t = 0; vidState.t0 = performance.now();
-      if (aEl) { aEl.currentTime = 0; aEl.play().catch(() => {}); }
-    }
-    const idx = Math.min(frames.length - 1, Math.floor(t * fps));
-    if (idx !== vidState.curIdx) renderVideoFrame(idx); else vidTime.textContent = `${fmtSec(t)} / ${fmtSec(totDur)}`;
-    rafId = requestAnimationFrame(tick);
-  };
-  rafId = requestAnimationFrame(tick);
-}
-
-function pushLiveVideoFrame(fr) {
-  if (fr?.reset) { stopPlayback(); viewport.classList.add("hidden"); vidBar.classList.add("hidden"); progWrap.classList.remove("top"); return; }
-  if (!vidState || !vidState.streaming) {
-    activeKind = "video"; empty.classList.add("hidden"); viewport.classList.remove("hidden"); vidBar.classList.remove("hidden");
-    vidMute.classList.add("hidden"); progWrap.classList.add("top");
-    vidState = { width: fr.width, height: fr.height, fps: fr.fps || 30, frames: [fr.rgba], totalEst: fr.total || 1, streaming: true, curIdx: 0, playing: true, t0: performance.now(), audioEl: null };
-    vidScrub.max = "0"; vidPlay.textContent = "Pause";
-    renderVideoFrame(0); requestAnimationFrame(() => zoom.setPreset("fit")); startVideoLoop();
-  } else {
-    vidState.frames.push(fr.rgba); if (fr.total) vidState.totalEst = Math.max(vidState.totalEst, fr.total);
-    vidScrub.max = String(vidState.frames.length - 1);
-    vidFrame.textContent = `${vidState.curIdx + 1} / ${vidState.frames.length} (of ${Math.max(vidState.frames.length, vidState.totalEst)})`;
-  }
-}
-
-function toggleVideoPlay() {
-  if (!vidState) return;
-  vidState.playing = !vidState.playing; vidPlay.textContent = vidState.playing ? "Pause" : "Play";
-  if (vidState.playing) {
-    vidState.t0 = performance.now() - (vidState.curIdx / vidState.fps) * 1000;
-    if (vidState.audioEl) { vidState.audioEl.currentTime = vidState.curIdx / vidState.fps; vidState.audioEl.play().catch(() => {}); }
-    startVideoLoop();
-  } else vidState.audioEl?.pause();
-}
-
-const seekVideoFrame = (idx) => { if (!vidState) return; renderVideoFrame(idx); const t = vidState.curIdx / vidState.fps; vidState.t0 = performance.now() - t * 1000; if (vidState.audioEl) vidState.audioEl.currentTime = t; };
-vidPlay.onclick = toggleVideoPlay;
-$("vid-prev").onclick = () => { if (vidState) { if (vidState.playing) toggleVideoPlay(); seekVideoFrame(vidState.curIdx - 1); } };
-$("vid-next").onclick = () => { if (vidState) { if (vidState.playing) toggleVideoPlay(); seekVideoFrame(vidState.curIdx + 1); } };
-vidScrub.oninput = () => seekVideoFrame(Number(vidScrub.value));
-vidMute.onclick = () => { if (!vidState?.audioEl) return; vidState.audioEl.muted = !vidState.audioEl.muted; vidMute.textContent = vidState.audioEl.muted ? "Unmute" : "Mute"; };
+vidPlay.onclick = () => vidCtrl.togglePlay();
+$("vid-prev").onclick = () => vidCtrl.step(-1);
+$("vid-next").onclick = () => vidCtrl.step(1);
+vidScrub.oninput = () => vidCtrl.seek(Number(vidScrub.value));
+vidMute.onclick = () => vidCtrl.toggleMute();
 
 function buildExportSpec(res, fileName) {
   const stem = fileStem(fileName);
   if (res.encoded && res.omniBytes) return { label: "Save .omni", defaultName: `${stem}.omni`, ext: "omni", filterName: "OmniCodec Media", getBytes: async () => res.omniBytes };
   if (res.kind === "image") return { label: "Export PNG", defaultName: `${stem}.png`, ext: "png", filterName: "PNG Image", getBytes: () => rgbaToPngBytes(res.image.rgba, res.image.width, res.image.height) };
   if (res.kind === "audio") return { label: "Export WAV", defaultName: `${stem}.wav`, ext: "wav", filterName: "WAV Audio", getBytes: async () => new Uint8Array(await res.audio.wavBlob.arrayBuffer()) };
-  if (res.kind === "video") return { label: "Export Frame PNG", defaultName: `${stem}_frame.png`, ext: "png", filterName: "PNG Image", getBytes: () => rgbaToPngBytes(res.video.frames[vidState?.curIdx || 0], res.video.width, res.video.height) };
+  if (res.kind === "video") return { label: "Export Frame PNG", defaultName: `${stem}_frame.png`, ext: "png", filterName: "PNG Image", getBytes: () => rgbaToPngBytes(res.video.frames[vidCtrl.getState()?.curIdx || 0], res.video.width, res.video.height) };
   return null;
 }
 
 function presentResult(res, fileName, localSrc = null) {
-  const reuseStream = res.kind === "video" && vidState?.streaming && vidState.width === res.video.width && vidState.height === res.video.height;
+  const reuseStream = res.kind === "video" && vidCtrl.canReuse(res.video);
   if (!reuseStream) stopPlayback();
   activeLocalSrc = localSrc;
   empty.classList.add("hidden"); openBtn.classList.remove("hidden"); inspectorBtn.classList.remove("hidden");
@@ -159,7 +123,7 @@ function presentResult(res, fileName, localSrc = null) {
     statusEl.textContent = res.encoded ? `Compressed ${fileName} → ${fmtBytes(parsed.fileBytes)}${ratio} (${img.psnrDb.toFixed(1)} dB)` : `Opened ${img.width}×${img.height} image`;
   } else if (res.kind === "audio") {
     activeKind = "audio"; const a = res.audio; wavePeaks = a.peaks;
-    activeBlobUrl = URL.createObjectURL(a.wavBlob); audioEl.src = activeBlobUrl; audioEl.muted = false;
+    audioEl.src = setActiveBlobUrl(a.wavBlob); audioEl.muted = false;
     $("audio-title").textContent = fileName; $("audio-sub").textContent = `48 kHz Stereo, ${a.durationSec.toFixed(2)}s`;
     drawWaveform(waveCanvas, wavePeaks, 0); audTime.textContent = `0:00 / ${fmtSec(a.durationSec)}`; audScrub.value = "0"; audPlay.textContent = "Play"; audMute.textContent = "Mute";
     audioWrap.classList.remove("hidden");
@@ -168,17 +132,10 @@ function presentResult(res, fileName, localSrc = null) {
     statusEl.textContent = res.encoded ? `Compressed ${fileName} → ${fmtBytes(parsed.fileBytes)}${ratio}${res.kbps ? ` (${res.kbps.toFixed(0)} kbps)` : ""}` : "Opened 48 kHz stereo audio";
   } else if (res.kind === "video") {
     activeKind = "video"; const v = res.video; viewport.classList.remove("hidden");
-    let syncAudio = null;
-    if (v.audio) { activeBlobUrl = URL.createObjectURL(v.audio.wavBlob); syncAudio = new Audio(activeBlobUrl); syncAudio.preload = "auto"; vidMute.textContent = "Mute"; vidMute.classList.remove("hidden"); }
-    else vidMute.classList.add("hidden");
-    const keepIdx = reuseStream ? Math.min(v.frames.length - 1, vidState.curIdx) : 0, keepPlay = reuseStream ? vidState.playing : true;
-    vidState = { ...v, totalEst: v.frames.length, streaming: false, curIdx: keepIdx, playing: keepPlay, t0: performance.now() - (keepIdx / v.fps) * 1000, audioEl: syncAudio };
-    vidScrub.max = String(Math.max(0, v.frames.length - 1)); vidPlay.textContent = keepPlay ? "Pause" : "Play"; vidBar.classList.remove("hidden");
-    renderVideoFrame(keepIdx); if (!reuseStream) requestAnimationFrame(() => zoom.setPreset("fit"));
+    vidCtrl.mount(v);
+    if (!reuseStream) requestAnimationFrame(() => zoom.setPreset("fit"));
     $("s-dims").textContent = `${v.width}×${v.height}, ${v.frames.length}f @ ${v.fps.toFixed(0)} fps${v.audio ? " + 48k" : ""}`;
     $("s-time").textContent = `${((res.encoded && res.encodeMs ? res.encodeMs : v.decodeMs) / 1000).toFixed(1)} s`;
-    if (syncAudio) { syncAudio.currentTime = keepIdx / v.fps; if (keepPlay) syncAudio.play().catch(() => {}); }
-    if (keepPlay) startVideoLoop();
     statusEl.textContent = res.encoded ? `Compressed ${fileName} → ${fmtBytes(parsed.fileBytes)}${ratio} (${v.frames.length} frames)` : `Opened ${v.frames.length}-frame video${v.audio ? " with audio" : ""}`;
   }
 }
@@ -187,7 +144,7 @@ const isMediaSourceExt = (ext) => PHOTO_EXTS.has(ext) || AUDIO_EXTS.has(ext) || 
 
 async function processEntry(entry, showLiveFrames) {
   const ext = fileExt(entry.name);
-  const drawLive = showLiveFrames ? pushLiveVideoFrame : () => {};
+  const drawLive = showLiveFrames ? vidCtrl.pushFrame : () => {};
   if (isMediaSourceExt(ext)) {
     try {
       const res = PHOTO_EXTS.has(ext)
@@ -206,7 +163,7 @@ async function processEntry(entry, showLiveFrames) {
   try {
     const u8 = entry.bytes || new Uint8Array(await tauri.core.invoke("read_local_file", { path: entry.path }));
     setProgress(`Opening ${entry.name}…`, 6);
-    const res = await decoder.decodeOmniBuffer(u8, setProgress, drawLive);
+    const res = await decoder.decodeOmniBuffer(u8, vidCtrl.onDecodeStatus, drawLive);
     if (res.parsed?.crcVerified) crcHex = res.parsed.crc32Hex;
     if (res.kind === "unknown") {
       const mid = String(res.parsed?.header?.model_id || res.parsed?.header?.routeName || "unknown");
@@ -335,7 +292,7 @@ window.addEventListener("keydown", (e) => {
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "o") { e.preventDefault(); pickFiles(); return; }
   if (e.key === "Escape" && !cacheModal.classList.contains("hidden")) { cacheModal.classList.add("hidden"); return; }
   if (e.target && ["INPUT", "TEXTAREA"].includes(e.target.tagName)) return;
-  if (e.code === "Space" && activeKind === "video") { e.preventDefault(); toggleVideoPlay(); }
+  if (e.code === "Space" && activeKind === "video") { e.preventDefault(); vidCtrl.togglePlay(); }
   else if (e.code === "Space" && activeKind === "audio") { e.preventDefault(); audPlay.click(); }
   else if (e.key.toLowerCase() === "i" && !inspectorBtn.classList.contains("hidden")) inspectorBtn.click();
   else if (activeKind === "image") { if (e.key === "0") zoom.setPreset("fit"); else if (e.key === "1") zoom.setPreset("fixed", 1); else if (e.key === "2") zoom.setPreset("fixed", 2); else if (e.key === "4") zoom.setPreset("fixed", 4); }
