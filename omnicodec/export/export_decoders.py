@@ -29,6 +29,9 @@ from omnicodec.neural.audio_v7_flow import OmniStereoFlowV7
 from omnicodec.neural.audio_v7_prior import N_BOOKS_CH, TOTAL_BOOKS, VOCAB_SIZE, BiHierAudioPriorV7
 from omnicodec.neural.image_v5_pulse_roi import ensure_pulse_importable
 from omnicodec.neural.video_dcvc_uf import (
+    _KB,
+    _KG,
+    _KR,
     DCVC_MAX_Z_SYM,
     HT_CH_D,
     HT_CH_M,
@@ -36,9 +39,12 @@ from omnicodec.neural.video_dcvc_uf import (
     HT_CH_Y,
     HT_CH_Z,
     HT_FRAME_DELAY,
+    DepthConvBlock,
     OmniVideoDCVCUF,
+    ResidualBlockWithStride2,
+    WSiLU,
+    WSiLUChunkAdd,
     find_video_dcvc_uf_checkpoint,
-    ycbcr_to_rgb,
 )
 from omnicodec.neural.video_v5_refiner import TemporalStaticLockRefinerV5
 
@@ -239,6 +245,81 @@ class OmniAudioV7DACEncoderWrapper(nn.Module):
         return torch.cat([torch.stack(codes[:3], dim=1), torch.stack(codes[3:6], dim=1), torch.stack(codes[6:9], dim=1)], dim=1)
 
 
+class _Pure4DWSiLUChunkAdd(nn.Module):
+    """Pure-4D equivalent of `WSiLUChunkAdd` for row-permuted `DepthConvBlock.ffn[0]`.
+
+    Replaces 5D `Reshape` + `Shape/Gather/Concat/ReduceSum` with a single opset-17 4D `Split`
+    (`axis=1`, explicit `[c, c, c, c]` input, zero opset-18 `num_outputs`) + balanced `Add` tree,
+    keeping CoreML & WebGPU in a single 4D GPU partition (both static and dynamic shapes).
+    """
+
+    def __init__(self, out_ch: int) -> None:
+        super().__init__()
+        self.wsilu = WSiLU()
+        self.c = int(out_ch)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        a, b, c, d = torch.split(self.wsilu(x), self.c, dim=1)
+        return (a + b) + (c + d)
+
+
+class _Pure4DResidualBlockWithStride2(nn.Module):
+    """Pure-4D equivalent of `ResidualBlockWithStride2` (0.0 bit-exact diff).
+
+    Folds 6D `F.pixel_unshuffle(x, 2)` + 1x1 `Conv2d(in_ch*4, out_ch)` into a single pure-4D
+    stride-2 2x2 `Conv2d(in_ch, out_ch, 2, stride=2)`, eliminating 6D `Reshape/Transpose` breaks.
+    """
+
+    def __init__(self, blk: ResidualBlockWithStride2) -> None:
+        super().__init__()
+        out_ch, in_ch4 = int(blk.down.out_channels), int(blk.down.in_channels)
+        if in_ch4 % 4 != 0:
+            raise ValueError(f"Expected ResidualBlockWithStride2.down.in_channels % 4 == 0, got {in_ch4}")
+        in_ch = in_ch4 // 4
+        conv2x2 = nn.Conv2d(in_ch, out_ch, kernel_size=2, stride=2, bias=(blk.down.bias is not None))
+        with torch.no_grad():
+            conv2x2.weight.copy_(blk.down.weight.detach().reshape(out_ch, in_ch, 2, 2))
+            if blk.down.bias is not None and conv2x2.bias is not None:
+                conv2x2.bias.copy_(blk.down.bias.detach())
+        self.down = conv2x2
+        self.conv = blk.conv
+        self.shortcut = blk.shortcut
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.conv(self.down(x))
+
+
+def _convert_dcvc_to_pure_4d(vid: OmniVideoDCVCUF) -> OmniVideoDCVCUF:
+    """Rewrite CPU export `OmniVideoDCVCUF` in-place into pure-4D ONNX-friendly modules (never mutates checkpoints)."""
+    with torch.no_grad():
+        for m in vid.modules():
+            if isinstance(m, DepthConvBlock) and len(m.ffn) >= 2 and isinstance(m.ffn[0], nn.Conv2d) and isinstance(m.ffn[1], WSiLUChunkAdd):
+                conv = m.ffn[0]
+                c_out = int(conv.out_channels)
+                if c_out % 4 != 0:
+                    raise ValueError(f"Expected DepthConvBlock.ffn[0].out_channels % 4 == 0, got {c_out}")
+                perm = torch.arange(c_out, device=conv.weight.device).view(c_out // 4, 4).t().reshape(-1)
+                conv.weight.copy_(conv.weight.index_select(0, perm))
+                if conv.bias is not None:
+                    conv.bias.copy_(conv.bias.index_select(0, perm))
+                m.ffn[1] = _Pure4DWSiLUChunkAdd(c_out // 4)
+        for parent in list(vid.modules()):
+            for child_name, child in list(parent.named_children()):
+                if isinstance(child, ResidualBlockWithStride2):
+                    setattr(parent, child_name, _Pure4DResidualBlockWithStride2(child))
+    return vid
+
+
+def _ycbcr192_to_rgb_pre_shuffle(raw: torch.Tensor) -> torch.Tensor:
+    """Bit-exact BT.709 `ycbcr_to_rgb(raw + 0.5, clamp=True)` at H/8 x W/8 on (64, 64, 64) Y/Cb/Cr groups BEFORE PixelShuffle(8)."""
+    y_m, cb_m, cr_m = torch.split(raw.float(), 64, dim=1)
+    y = y_m + 0.5
+    r = y + (2.0 - 2.0 * _KR) * cr_m
+    b = y + (2.0 - 2.0 * _KB) * cb_m
+    g = (y - _KR * r - _KB * b) / _KG
+    return torch.cat((r, g, b), dim=1).clamp(0.0, 1.0)
+
+
 class OmniVideoDCVCUFMemInitWrapper(nn.Module):
     def __init__(self, v: OmniVideoDCVCUF) -> None: super().__init__(); self.fa_i = v.feature_adaptor_i
     def forward(self, ref_feature: torch.Tensor) -> torch.Tensor: return self.fa_i(ref_feature)
@@ -284,7 +365,7 @@ class OmniVideoDCVCUFPriorV5CommonWrapper(nn.Module):
     def forward(self, z_hat: torch.Tensor, memory: torch.Tensor, qp: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         ctx = self.fe(memory)
         cp = self.ypf(self.hdec(z_hat), self.tpe(memory, torch.index_select(self.q_feature, 0, qp)[:, :, None, None]))
-        qstep, scales_0, means_0 = cp.chunk(3, dim=1)
+        qstep, scales_0, means_0 = torch.split(cp, HT_CH_Y, dim=1)
         return torch.clamp_min(qstep, 0.5), scales_0, means_0, self.yred(cp), ctx
 
 
@@ -309,7 +390,7 @@ class OmniVideoDCVCUFPriorV5SpatialWrapper(nn.Module):
 
     def forward(self, h: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         out = self.sp(h)
-        return (torch.full_like(out, 0.11), out) if self.is_hts else out.chunk(2, dim=1)
+        return (torch.full_like(out, 0.11), out) if self.is_hts else torch.split(out, HT_CH_Y, dim=1)
 
 
 class OmniVideoDCVCUFDecoderWrapper(nn.Module):
@@ -326,11 +407,11 @@ class OmniVideoDCVCUFDecoderWrapper(nn.Module):
             for i in range(HT_FRAME_DELAY):
                 if i % 2 == 0: common = self.recon_head.conv1[i // 2](feat)
                 last_raw = self.recon_head.conv2[i](common)
-                rgbs.append(ycbcr_to_rgb(F.pixel_shuffle(last_raw, 8) + 0.5, clamp=True))
+                rgbs.append(F.pixel_shuffle(_ycbcr192_to_rgb_pre_shuffle(last_raw), 8))
         else:
             for i in range(HT_FRAME_DELAY):
                 last_raw = self.recon_head.conv[i](feat)
-                rgbs.append(ycbcr_to_rgb(F.pixel_shuffle(last_raw, 8) + 0.5, clamp=True))
+                rgbs.append(F.pixel_shuffle(_ycbcr192_to_rgb_pre_shuffle(last_raw), 8))
         assert last_raw is not None
         # Tree-stack 8 frames (max 4 inputs/Concat -> <=5 WebGPU storage buffers, strictly <= universal spec min 8)
         frames = torch.cat([torch.stack(rgbs[:4], dim=1), torch.stack(rgbs[4:], dim=1)], dim=1) if len(rgbs) > 4 else torch.stack(rgbs, dim=1)
@@ -847,7 +928,7 @@ def _build_jobs(modalities: tuple[str, ...], lightweight: bool, out_root: Path) 
             ))
     if "video" in modalities or "video_encoder" in modalities:
         ckpt = None if lightweight else find_video_dcvc_uf_checkpoint()
-        vid = OmniVideoDCVCUF.load_checkpoint(ckpt, device="cpu") if ckpt else OmniVideoDCVCUF("htl").eval()
+        vid = _convert_dcvc_to_pure_4d(OmniVideoDCVCUF.load_checkpoint(ckpt, device="cpu") if ckpt else OmniVideoDCVCUF("htl").eval())
         vid_struct = str(getattr(vid, "model_structure", "htl")).upper()
         vid_params_m = round(sum(p.numel() for p in vid.parameters()) / 1e6, 2)
         if "video" in modalities and not lightweight: sidecars["video_dcvc_uf_tables"] = export_video_z_tables_sidecar(vid, out_root / "video_dcvc_uf_tables.bin.zst")
