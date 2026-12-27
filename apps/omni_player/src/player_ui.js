@@ -32,7 +32,7 @@ export function createZoomController(viewport, canvas, zoomPctEl, getKind) {
   const st = { mode: "fit", scale: 1, tx: 0, ty: 0, dragging: false, sx: 0, sy: 0, ox: 0, oy: 0 };
   const fitScale = () => {
     if (!canvas.width || !canvas.height) return 1;
-    return Math.min(Math.max(120, viewport.clientWidth - 36) / canvas.width, Math.max(120, viewport.clientHeight - (getKind() === "video" ? 88 : 68)) / canvas.height, 1);
+    return Math.min(Math.max(120, viewport.clientWidth - 36) / canvas.width, Math.max(120, viewport.clientHeight - (getKind() === "video" ? 136 : 68)) / canvas.height, 1);
   };
   const apply = () => {
     const s = st.mode === "fit" ? fitScale() : st.scale; st.scale = s;

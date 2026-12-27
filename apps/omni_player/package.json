@@ -1,6 +1,6 @@
 {
   "name": "omni-player",
-  "version": "0.1.0",
+  "version": "1.0.1",
   "private": true,
   "type": "module",
   "description": "OmniPlayer — Lightweight native offline .omni media player for macOS and Windows",
