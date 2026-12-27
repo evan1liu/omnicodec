@@ -14,7 +14,7 @@
       <span id="file-pill" class="file-pill hidden"></span>
     </div>
     <div class="toolbar">
-      <span id="runtime-status">Initializing runtime…</span>
+      <span id="runtime-status">Starting up…</span>
       <div id="toolbar-presets" class="preset-pill hidden" role="group" aria-label="Quality Preset">
         <button type="button" data-preset="max_compression">Max Compression</button>
         <button type="button" data-preset="balanced" class="active">Balanced</button>
@@ -22,7 +22,7 @@
       </div>
       <button id="open-btn" class="btn ghost hidden" type="button" title="Open Files (Cmd/Ctrl+O)">Open Files</button>
       <button id="inspector-btn" class="btn ghost hidden" type="button" title="Toggle Metadata Inspector (I)">Inspector</button>
-      <button id="cache-btn" class="btn ghost" type="button" title="Offline ONNX Weight Cache">Cache</button>
+      <button id="cache-btn" class="btn ghost" type="button" title="Offline Model Cache">Cache</button>
       <button id="export-btn" class="btn hidden" type="button">Export</button>
       <input id="file-input" type="file" multiple />
     </div>
@@ -123,8 +123,8 @@
 
   <div id="cache-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Offline Weight Cache">
     <div class="modal">
-      <div class="modal-head"><h3>Offline Weight Cache</h3><button id="cache-close" class="btn ghost sm" type="button">Close</button></div>
-      <p class="modal-note">ONNX encoder &amp; decoder weights download once from Hugging Face and stay cached locally for 100% airplane-mode offline use.</p>
+      <div class="modal-head"><h3>Offline Model Cache</h3><button id="cache-close" class="btn ghost sm" type="button">Close</button></div>
+      <p class="modal-note">Encoder and decoder models download once and stay cached locally for 100% offline use.</p>
       <div id="cache-kv" class="kv-list"></div>
       <div class="modal-actions">
         <button id="cache-pick-dir" class="btn ghost sm" type="button">Use Local Folder…</button>

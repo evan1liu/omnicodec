@@ -6,7 +6,8 @@ export const fmtSec = (s) => (!Number.isFinite(s) || s < 0 ? "0:00" : `${Math.fl
 
 export function drawFrame(canvas, rgba, w, h) {
   if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
-  (canvas.getContext("2d", { colorSpace: "display-p3" }) || canvas.getContext("2d")).putImageData(new ImageData(rgba, w, h), 0, 0);
+  const ctx = canvas._omniCtx || (canvas._omniCtx = canvas.getContext("2d", { colorSpace: "display-p3" }) || canvas.getContext("2d"));
+  ctx.putImageData(new ImageData(rgba, w, h), 0, 0);
 }
 
 export async function rgbaToPngBytes(rgba, w, h) {
@@ -17,7 +18,7 @@ export async function rgbaToPngBytes(rgba, w, h) {
 }
 
 export function drawWaveform(waveCanvas, peaks, frac = 0) {
-  const ctx = waveCanvas.getContext("2d"), W = waveCanvas.width, H = waveCanvas.height, mid = H / 2, bw = W / peaks.length;
+  const ctx = waveCanvas._omniCtx || (waveCanvas._omniCtx = waveCanvas.getContext("2d")), W = waveCanvas.width, H = waveCanvas.height, mid = H / 2, bw = W / peaks.length;
   let maxP = 0.12; for (let i = 0; i < peaks.length; i++) if (peaks[i] > maxP) maxP = peaks[i];
   ctx.clearRect(0, 0, W, H);
   for (let i = 0; i < peaks.length; i++) {

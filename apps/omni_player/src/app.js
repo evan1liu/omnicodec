@@ -31,7 +31,7 @@ const setProgress = (msg, pct = null) => {
   statusEl.textContent = msg; progLbl.textContent = msg; progWrap.classList.remove("hidden");
   if (pct !== null && Number.isFinite(pct)) progFill.style.width = `${Math.max(4, Math.min(100, pct))}%`;
 };
-const clearProgress = () => { progWrap.classList.add("hidden"); progFill.style.width = "0%"; };
+const clearProgress = () => { progWrap.classList.add("hidden"); progWrap.classList.remove("top"); progFill.style.width = "0%"; };
 
 function stopPlayback() {
   if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
@@ -62,24 +62,45 @@ audMute.onclick = () => { audioEl.muted = !audioEl.muted; audMute.textContent = 
 waveCanvas.onclick = (e) => { if (!audioEl.duration) return; const r = waveCanvas.getBoundingClientRect(); audioEl.currentTime = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)) * audioEl.duration; updateAudioUI(); };
 
 function renderVideoFrame(idx) {
-  if (!vidState) return;
-  const c = Math.max(0, Math.min(vidState.frames.length - 1, idx));
+  if (!vidState || !vidState.frames.length) return;
+  const c = Math.max(0, Math.min(vidState.frames.length - 1, idx)), tot = Math.max(vidState.frames.length, vidState.totalEst || 0);
   vidState.curIdx = c; drawFrame(canvas, vidState.frames[c], vidState.width, vidState.height);
-  vidScrub.value = String(c); vidTime.textContent = `${fmtSec(c / vidState.fps)} / ${fmtSec(vidState.frames.length / vidState.fps)}`;
-  vidFrame.textContent = `f${c + 1}/${vidState.frames.length}`;
+  vidScrub.value = String(c); vidTime.textContent = `${fmtSec(c / vidState.fps)} / ${fmtSec(tot / vidState.fps)}`;
+  vidFrame.textContent = vidState.streaming ? `${c + 1} / ${vidState.frames.length} (of ${tot})` : `${c + 1} / ${vidState.frames.length}`;
 }
 
 function startVideoLoop() {
+  if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
   const tick = () => {
-    if (!vidState?.playing) return;
-    const { frames, fps, audioEl: aEl } = vidState, dur = frames.length / fps;
+    if (!vidState?.playing) { rafId = 0; return; }
+    const { frames, fps, audioEl: aEl, streaming } = vidState, dur = frames.length / fps, totDur = Math.max(frames.length, vidState.totalEst || 0) / fps;
     let t = aEl && !aEl.paused ? aEl.currentTime : (performance.now() - vidState.t0) / 1000;
-    if (t >= dur) { t = 0; vidState.t0 = performance.now(); if (aEl) { aEl.currentTime = 0; aEl.play().catch(() => {}); } }
+    if (streaming) {
+      const maxT = Math.max(0, (frames.length - 1) / fps);
+      if (t > maxT) { t = maxT; vidState.t0 = performance.now() - t * 1000; }
+    } else if (t >= dur) {
+      t = 0; vidState.t0 = performance.now();
+      if (aEl) { aEl.currentTime = 0; aEl.play().catch(() => {}); }
+    }
     const idx = Math.min(frames.length - 1, Math.floor(t * fps));
-    if (idx !== vidState.curIdx) renderVideoFrame(idx); else vidTime.textContent = `${fmtSec(t)} / ${fmtSec(dur)}`;
+    if (idx !== vidState.curIdx) renderVideoFrame(idx); else vidTime.textContent = `${fmtSec(t)} / ${fmtSec(totDur)}`;
     rafId = requestAnimationFrame(tick);
   };
   rafId = requestAnimationFrame(tick);
+}
+
+function pushLiveVideoFrame(fr) {
+  if (!vidState || !vidState.streaming) {
+    activeKind = "video"; empty.classList.add("hidden"); viewport.classList.remove("hidden"); vidBar.classList.remove("hidden");
+    vidMute.classList.add("hidden"); progWrap.classList.add("top");
+    vidState = { width: fr.width, height: fr.height, fps: fr.fps || 30, frames: [fr.rgba], totalEst: fr.total || 1, streaming: true, curIdx: 0, playing: true, t0: performance.now(), audioEl: null };
+    vidScrub.max = "0"; vidPlay.textContent = "Pause";
+    renderVideoFrame(0); requestAnimationFrame(() => zoom.setPreset("fit")); startVideoLoop();
+  } else {
+    vidState.frames.push(fr.rgba); if (fr.total) vidState.totalEst = Math.max(vidState.totalEst, fr.total);
+    vidScrub.max = String(vidState.frames.length - 1);
+    vidFrame.textContent = `${vidState.curIdx + 1} / ${vidState.frames.length} (of ${Math.max(vidState.frames.length, vidState.totalEst)})`;
+  }
 }
 
 function toggleVideoPlay() {
@@ -109,9 +130,11 @@ function buildExportSpec(res, fileName) {
 }
 
 function presentResult(res, fileName, localSrc = null) {
-  stopPlayback(); activeLocalSrc = localSrc;
+  const reuseStream = res.kind === "video" && vidState?.streaming && vidState.width === res.video.width && vidState.height === res.video.height;
+  if (!reuseStream) stopPlayback();
+  activeLocalSrc = localSrc;
   empty.classList.add("hidden"); openBtn.classList.remove("hidden"); inspectorBtn.classList.remove("hidden");
-  for (const el of [viewport, zoomBar, vidBar, audioWrap, exportBtn]) el.classList.add("hidden");
+  for (const el of reuseStream ? [zoomBar, audioWrap, exportBtn] : [viewport, zoomBar, vidBar, audioWrap, exportBtn]) el.classList.add("hidden");
   toolbarPresets.classList.toggle("hidden", !localSrc);
   filePill.textContent = fileName; filePill.classList.remove("hidden"); document.title = `${fileName} — OmniPlayer`;
 
@@ -121,7 +144,7 @@ function presentResult(res, fileName, localSrc = null) {
   $("s-codec").textContent = res.kind === "image" ? imgLbl : res.kind === "audio" ? "OmniAudio-V7" : res.kind === "video" ? (/v5\.3/i.test(mid) ? "OmniVideo-V5.3" : "OmniVideo-V5.4") : mid;
   const orig = Number(parsed.header.original_size_bytes || res.origBytes || 0), ratio = parsed.compressionRatio ? ` (${parsed.compressionRatio.toFixed(1)}×)` : "";
   $("s-size").textContent = `${fmtBytes(orig)} → ${fmtBytes(parsed.fileBytes)}${ratio}`;
-  $("s-ep").textContent = `${decoder.provider.toUpperCase()} (Local Offline)`;
+  $("s-ep").textContent = decoder.provider === "native" ? "Native Engine (Offline)" : decoder.provider === "webgpu" ? "GPU Accelerated (Offline)" : "Local Offline";
   renderInspector($("meta-kv"), $("meta-chunks"), parsed, res);
 
   activeExport = buildExportSpec(res, fileName);
@@ -132,7 +155,7 @@ function presentResult(res, fileName, localSrc = null) {
     viewport.classList.remove("hidden"); drawFrame(canvas, img.rgba, img.width, img.height); zoomBar.classList.remove("hidden");
     requestAnimationFrame(() => zoom.setPreset("fit"));
     $("s-dims").textContent = `${img.width}×${img.height}`; $("s-time").textContent = `${img.decodeMs.toFixed(0)} ms`;
-    statusEl.textContent = res.encoded ? `Encoded ${fileName} → ${fmtBytes(parsed.fileBytes)}${ratio} (${img.psnrDb.toFixed(1)} dB)` : `Decoded ${img.width}×${img.height} image offline`;
+    statusEl.textContent = res.encoded ? `Compressed ${fileName} → ${fmtBytes(parsed.fileBytes)}${ratio} (${img.psnrDb.toFixed(1)} dB)` : `Opened ${img.width}×${img.height} image`;
   } else if (res.kind === "audio") {
     activeKind = "audio"; const a = res.audio; wavePeaks = a.peaks;
     activeBlobUrl = URL.createObjectURL(a.wavBlob); audioEl.src = activeBlobUrl; audioEl.muted = false;
@@ -141,19 +164,21 @@ function presentResult(res, fileName, localSrc = null) {
     audioWrap.classList.remove("hidden");
     $("s-dims").textContent = `48 kHz Stereo, ${a.durationSec.toFixed(2)}s`;
     $("s-time").textContent = `${((res.encoded && res.encodeMs ? res.encodeMs : a.decodeMs) / 1000).toFixed(2)} s`;
-    statusEl.textContent = res.encoded ? `Encoded ${fileName} → ${fmtBytes(parsed.fileBytes)}${ratio}${res.kbps ? ` (${res.kbps.toFixed(0)} kbps)` : ""}` : "Decoded 48 kHz stereo audio offline";
+    statusEl.textContent = res.encoded ? `Compressed ${fileName} → ${fmtBytes(parsed.fileBytes)}${ratio}${res.kbps ? ` (${res.kbps.toFixed(0)} kbps)` : ""}` : "Opened 48 kHz stereo audio";
   } else if (res.kind === "video") {
     activeKind = "video"; const v = res.video; viewport.classList.remove("hidden");
     let syncAudio = null;
     if (v.audio) { activeBlobUrl = URL.createObjectURL(v.audio.wavBlob); syncAudio = new Audio(activeBlobUrl); syncAudio.preload = "auto"; vidMute.textContent = "Mute"; vidMute.classList.remove("hidden"); }
     else vidMute.classList.add("hidden");
-    vidState = { ...v, curIdx: 0, playing: true, t0: performance.now(), audioEl: syncAudio };
-    vidScrub.max = String(Math.max(0, v.frames.length - 1)); vidPlay.textContent = "Pause"; vidBar.classList.remove("hidden");
-    renderVideoFrame(0); requestAnimationFrame(() => zoom.setPreset("fit"));
+    const keepIdx = reuseStream ? Math.min(v.frames.length - 1, vidState.curIdx) : 0, keepPlay = reuseStream ? vidState.playing : true;
+    vidState = { ...v, totalEst: v.frames.length, streaming: false, curIdx: keepIdx, playing: keepPlay, t0: performance.now() - (keepIdx / v.fps) * 1000, audioEl: syncAudio };
+    vidScrub.max = String(Math.max(0, v.frames.length - 1)); vidPlay.textContent = keepPlay ? "Pause" : "Play"; vidBar.classList.remove("hidden");
+    renderVideoFrame(keepIdx); if (!reuseStream) requestAnimationFrame(() => zoom.setPreset("fit"));
     $("s-dims").textContent = `${v.width}×${v.height}, ${v.frames.length}f @ ${v.fps.toFixed(0)} fps${v.audio ? " + 48k" : ""}`;
     $("s-time").textContent = `${((res.encoded && res.encodeMs ? res.encodeMs : v.decodeMs) / 1000).toFixed(1)} s`;
-    syncAudio?.play().catch(() => {}); startVideoLoop();
-    statusEl.textContent = res.encoded ? `Encoded ${fileName} → ${fmtBytes(parsed.fileBytes)}${ratio} (${v.frames.length}f)` : `Decoded ${v.frames.length}f video${v.audio ? " + audio" : ""} offline`;
+    if (syncAudio) { syncAudio.currentTime = keepIdx / v.fps; if (keepPlay) syncAudio.play().catch(() => {}); }
+    if (keepPlay) startVideoLoop();
+    statusEl.textContent = res.encoded ? `Compressed ${fileName} → ${fmtBytes(parsed.fileBytes)}${ratio} (${v.frames.length} frames)` : `Opened ${v.frames.length}-frame video${v.audio ? " with audio" : ""}`;
   }
 }
 
@@ -161,7 +186,7 @@ const isMediaSourceExt = (ext) => PHOTO_EXTS.has(ext) || AUDIO_EXTS.has(ext) || 
 
 async function processEntry(entry, showLiveFrames) {
   const ext = fileExt(entry.name);
-  const drawLive = showLiveFrames ? (fr) => { viewport.classList.remove("hidden"); drawFrame(canvas, fr.rgba, fr.width, fr.height); zoom.setPreset("fit"); } : () => {};
+  const drawLive = showLiveFrames ? pushLiveVideoFrame : () => {};
   if (isMediaSourceExt(ext)) {
     try {
       const res = PHOTO_EXTS.has(ext)
@@ -179,7 +204,7 @@ async function processEntry(entry, showLiveFrames) {
   let crcHex = null;
   try {
     const u8 = entry.bytes || new Uint8Array(await tauri.core.invoke("read_local_file", { path: entry.path }));
-    setProgress(`Verifying CRC-32 (${entry.name})…`, 6);
+    setProgress(`Opening ${entry.name}…`, 6);
     const res = await decoder.decodeOmniBuffer(u8, setProgress, drawLive);
     if (res.parsed?.crcVerified) crcHex = res.parsed.crc32Hex;
     if (res.kind === "unknown") {
@@ -187,7 +212,7 @@ async function processEntry(entry, showLiveFrames) {
       return { status: "warn", crcHex, parsed: res.parsed, summary: `Unsupported legacy pre-v1.0 format (${mid}) — re-encode with OmniCodec v1.0` };
     }
     const dim = res.kind === "image" ? `${res.image.width}×${res.image.height}` : res.kind === "audio" ? `${res.audio.durationSec.toFixed(1)}s stereo` : `${res.video.frames.length}f video`;
-    return { status: "done", res, exportSpec: buildExportSpec(res, entry.name), summary: `Decoded (${dim})` };
+    return { status: "done", res, exportSpec: buildExportSpec(res, entry.name), summary: `Opened (${dim})` };
   } catch (err) { return { status: "error", crcHex, summary: err.message || String(err) }; }
 }
 
@@ -200,14 +225,18 @@ async function runInputs(entries) {
   if (!entries.length || busy) return;
   busy = true;
   const isBatch = entries.length > 1;
-  emptyNotice.classList.add("hidden");
+  stopPlayback(); emptyNotice.classList.add("hidden"); empty.classList.add("hidden");
+  for (const el of [viewport, zoomBar, vidBar, audioWrap, exportBtn, inspectorBtn, inspectorEl]) el.classList.add("hidden");
+  openBtn.classList.remove("hidden");
+  filePill.textContent = isBatch ? `${entries.length} files` : entries[0].name; filePill.classList.remove("hidden");
+  document.title = `${entries[0].name} — OmniPlayer`;
+  toolbarPresets.classList.toggle("hidden", isBatch || !isMediaSourceExt(fileExt(entries[0].name)));
   batchItems = entries.map((e) => ({ id: nextId++, ...e, mode: isMediaSourceExt(fileExt(e.name)) ? "ENCODE" : fileExt(e.name) === "omni" ? "DECODE" : "SKIP", status: "queued", summary: "Queued" }));
-  activeItemId = null;
-  if (isBatch) { empty.classList.add("hidden"); openBtn.classList.remove("hidden"); syncBatchUI(); }
+  activeItemId = null; syncBatchUI();
   let shownFirst = false;
   try {
     for (const it of batchItems) {
-      it.status = "working"; it.summary = it.mode === "ENCODE" ? "Encoding…" : it.mode === "DECODE" ? "Decoding…" : "Checking…";
+      it.status = "working"; it.summary = it.mode === "ENCODE" ? "Compressing…" : it.mode === "DECODE" ? "Opening…" : "Checking…";
       syncBatchUI();
       const out = await processEntry(it, !isBatch);
       Object.assign(it, out); syncBatchUI();

@@ -31,6 +31,8 @@ export function parseOmpeSidecar(zstdBytes) {
   let off = 24; const outCh = M * upFactor * upFactor;
   const readI32 = (n) => { const a = new Int32Array(n); for (let i = 0; i < n; i++, off += 4) a[i] = dv.getInt32(off, true); return a; };
   const inputDivisor = readI32(zCh), weightQ = new Int8Array(raw.buffer, raw.byteOffset + off, outCh * zCh).slice(); off += outCh * zCh;
+  const weightQT = new Int8Array(zCh * outCh);
+  for (let o = 0; o < outCh; o++) for (let c = 0, wRow = o * zCh; c < zCh; c++) weightQT[c * outCh + o] = weightQ[wRow + c];
   const multiplier = readI32(outCh), affineBias = Array.from({ length: qpNum }, () => readI32(outCh));
   const imLen = dv.getUint32(off, true); off += 4;
   const imProbs = Array.from({ length: qpNum }, () => { const a = new Uint16Array(imLen); for (let i = 0; i < imLen; i++, off += 2) a[i] = dv.getUint16(off, true); return a; });
@@ -38,7 +40,7 @@ export function parseOmpeSidecar(zstdBytes) {
   const yBlk = unpackCdfBlock(raw, off, yCdfRows), yCdfs = yBlk.cdfs; off = yBlk.off;
   const zRows = dv.getUint16(off, true); off += 2;
   const zCdfs = []; for (let q = 0; q < qpNum; q++) { const b = unpackCdfBlock(raw, off, zRows); zCdfs.push(b.cdfs); off = b.off; }
-  return { qpNum, M, zCh, upFactor, inputClip, bankCount, skipCutoff, imShift, yCdfRows, inputDivisor, weightQ, multiplier, affineBias, imProbs, metaPriorCdfs, yCdfs, zCdfs };
+  return { qpNum, M, zCh, upFactor, inputClip, bankCount, skipCutoff, imShift, yCdfRows, inputDivisor, weightQ, weightQT, multiplier, affineBias, imProbs, metaPriorCdfs, yCdfs, zCdfs };
 }
 
 export function decodeMetaPriorPrefix(stream, zh, zw, qp, tables) {
@@ -112,21 +114,23 @@ export class PulseRansDecoder {
 }
 
 export function computePulseScales(zNhwc, qp, cz, zh, zw, tables) {
-  const nPos = zh * zw, clip = tables.inputClip, div = tables.inputDivisor, wq = tables.weightQ, mult = tables.multiplier, bias = tables.affineBias[qp], zq = new Int8Array(nPos * cz);
-  for (let p = 0; p < nPos; p++) for (let c = 0; c < cz; c++) {
-    const v = zNhwc[p * cz + c], d = div[c], mag = v < 0 ? -v : v; let q = (mag / d) | 0;
-    const r2 = (mag - q * d) * 2; if (r2 > d || (r2 === d && (q & 1) === 1)) q++;
-    const s = v < 0 ? -q : q; zq[p * cz + c] = s < -clip ? -clip : s > clip ? clip : s;
+  const nPos = zh * zw, clip = tables.inputClip, div = tables.inputDivisor, mult = tables.multiplier, bias = tables.affineBias[qp], zq = new Int8Array(nPos * cz);
+  for (let p = 0; p < nPos; p++) for (let c = 0, base = p * cz; c < cz; c++) {
+    const v = zNhwc[base + c]; if (v === 0) continue;
+    const d = div[c], mag = v < 0 ? -v : v; let q = (mag / d) | 0;
+    const r2 = (mag - q * d) << 1; if (r2 > d || (r2 === d && (q & 1) === 1)) q++;
+    const s = v < 0 ? -q : q; zq[base + c] = s < -clip ? -clip : s > clip ? clip : s;
   }
-  const M = tables.M, half = M >>> 1, up = tables.upFactor, yh = zh * up, yw = zw * up, outCh = M * up * up;
-  const part0 = new Uint8Array(yh * yw * half), part1 = new Uint8Array(yh * yw * half);
-  for (let zy = 0; zy < zh; zy++) for (let zx = 0; zx < zw; zx++) {
-    const zOff = (zy * zw + zx) * cz;
+  const M = tables.M, half = M >>> 1, up = tables.upFactor, yh = zh * up, yw = zw * up, outCh = M * up * up, ywH = yw * half;
+  const wqT = tables.weightQT || (() => { const t = new Int8Array(cz * outCh); for (let o = 0; o < outCh; o++) for (let c = 0; c < cz; c++) t[c * outCh + o] = tables.weightQ[o * cz + c]; return (tables.weightQT = t); })();
+  const part0 = new Uint8Array(yh * ywH), part1 = new Uint8Array(yh * ywH), acc = new Int32Array(outCh);
+  for (let zy = 0; zy < zh; zy++) for (let zx = 0, yBase = (zy << 2) * ywH; zx < zw; zx++) {
+    const zOff = (zy * zw + zx) * cz, xBase = yBase + (zx << 2) * half; acc.fill(0);
+    for (let c = 0; c < cz; c++) { const zv = zq[zOff + c]; if (zv === 0) continue; for (let o = 0, wR = c * outCh; o < outCh; o++) acc[o] += zv * wqT[wR + o]; }
     for (let o = 0; o < outCh; o++) {
-      let acc = 0; const wOff = o * cz; for (let c = 0; c < cz; c++) acc += zq[zOff + c] * wq[wOff + c];
-      let b = (Math.imul(acc, mult[o]) + bias[o] + 512) >> 18; b = b < 0 ? 0 : b > 63 ? 63 : b;
-      const sub = o & 15, cFull = o >>> 4, yy = (zy << 2) + (sub >>> 2), xx = (zx << 2) + (sub & 3), even = ((yy + xx) & 1) === 0, dst = (yy * yw + xx) * half;
-      if (cFull < half) (even ? part0 : part1)[dst + cFull] = b; else (even ? part1 : part0)[dst + cFull - half] = b;
+      let b = (Math.imul(acc[o], mult[o]) + bias[o] + 512) >> 18; b = b < 0 ? 0 : b > 63 ? 63 : b;
+      const sub = o & 15, cFull = o >>> 4, dy = sub >>> 2, dx = sub & 3, dst = xBase + dy * ywH + dx * half;
+      if (cFull < half) (((dy + dx) & 1) === 0 ? part0 : part1)[dst + cFull] = b; else (((dy + dx) & 1) === 0 ? part1 : part0)[dst + cFull - half] = b;
     }
   }
   return { part0, part1 };

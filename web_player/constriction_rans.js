@@ -12,28 +12,23 @@ export const AUDIO_PASS_SCHED = [[[0], "even"], [[0], "odd"], [[1, 2], "all"], [
 const RANS_MASK = BigInt(RANS_TOTAL - 1), STATE_LOWER = 1n << 32n, _pmfBuf = new Float64Array(1024);
 const _PGV5_LOG_MIN = Math.log(PGV5_SCALE_MIN), _PGV5_LOG_SPAN = Math.log(PGV5_SCALE_MAX) - _PGV5_LOG_MIN, _PGV5_N_SYM = 255, _PGV5_FREE_W = RANS_TOTAL - _PGV5_N_SYM;
 const _PGV5_PHASE_LUT = Float64Array.from({ length: 256 }, (_, k) => (k === 0 ? 0 : (k & 1) ? ((k + 1) >> 1) : -(k >> 1)) * PGV5_PHASE_STEP);
-const _pgv5CdfCache = new Map();
+const _pgv5CdfCache = new Map(), _dcvcMaskCache = new Map(), _polyphaseCache = new Map();
 const _AUDIO_PRESET_SPECS = { ultra_squeeze: [1, 4, 2, -36], extreme_compression: [2, 6, 3, -40], max_compression: [2, 8, 4, -44], balanced: [2, 9, 6, -48], highest_quality: [4, 9, 9, -54] };
 let _fft512Tables = null;
 export const roundHalfToEven = (v) => { const f = Math.floor(v), d = v - f; return d > 0.5 ? f + 1 : d < 0.5 ? f : (f & 1) ? f + 1 : f; };
 
-function _buildCdf(probs, isF32, outCdf) {
-  const n = probs.length, freeW = RANS_TOTAL - n, f = isF32 ? Math.fround : (x) => x;
-  let norm = 0.0;
-  for (let i = 0; i < n; i++) norm = f(norm + f(probs[i]));
-  const scale = f(f(freeW) / norm), cdf = outCdf && outCdf.length === n + 1 ? outCdf : new Uint32Array(n + 1);
-  let cum = 0.0;
-  for (let i = 0; i < n; i++) {
-    let left = Math.trunc(f(cum * scale)) + i;
-    const maxL = RANS_TOTAL - (n - i);
-    cdf[i] = (left < i ? i : left > maxL ? maxL : left) >>> 0;
-    cum = f(cum + f(probs[i]));
-  }
-  cdf[n] = RANS_TOTAL;
-  return cdf;
+export function buildCategoricalCdfFastF64(probs, outCdf = null) {
+  const n = probs.length, freeW = RANS_TOTAL - n, cdf = outCdf && outCdf.length === n + 1 ? outCdf : new Uint32Array(n + 1);
+  let norm = 0.0, cum = 0.0; for (let i = 0; i < n; i++) norm += probs[i];
+  for (let i = 0, sc = freeW / norm; i < n; i++) { const l = Math.trunc(cum * sc) + i, mx = RANS_TOTAL - (n - i); cdf[i] = (l < i ? i : l > mx ? mx : l) >>> 0; cum += probs[i]; }
+  cdf[n] = RANS_TOTAL; return cdf;
 }
-export const buildCategoricalCdfFastF64 = (probs, outCdf = null) => _buildCdf(probs, false, outCdf);
-export const buildCategoricalCdfFastF32 = (probs, outCdf = null) => _buildCdf(probs, true, outCdf);
+export function buildCategoricalCdfFastF32(probs, outCdf = null) {
+  const n = probs.length, freeW = RANS_TOTAL - n, fr = Math.fround, cdf = outCdf && outCdf.length === n + 1 ? outCdf : new Uint32Array(n + 1);
+  let norm = 0.0, cum = 0.0; for (let i = 0; i < n; i++) norm = fr(norm + fr(probs[i]));
+  for (let i = 0, sc = fr(fr(freeW) / norm); i < n; i++) { const l = Math.trunc(fr(cum * sc)) + i, mx = RANS_TOTAL - (n - i); cdf[i] = (l < i ? i : l > mx ? mx : l) >>> 0; cum = fr(cum + fr(probs[i])); }
+  cdf[n] = RANS_TOTAL; return cdf;
+}
 
 export class ConstrictionAnsDecoder {
   constructor(input) {
@@ -197,30 +192,29 @@ export class VideoV5YDecoder {
     } else { this.ovIdx = new Uint32Array(0); this.ovBins = new Uint8Array(0); }
     this.coder = new ConstrictionAnsDecoder(b.subarray(off + ovLen));
     this.cdfs = getPgv5GaussianCdfs(this.numBins);
+    this._bins = null; this._decoded = null; this._counts = new Int32Array(this.numBins); this._offsets = new Int32Array(this.numBins);
   }
   decodeStep(scalesStep) {
     const n = scalesStep.length;
     if (this.pos + n > this.nElems) throw new Error(`OVY5 overflow: ${this.pos}+${n} > ${this.nElems}`);
     const out = new Float32Array(n);
     if (this.allZero || !n || !this.coder) { this.pos += n; return out; }
-    const L = this.numBins, lM1 = L - 1, gs = this.groupSize, p0 = this.pos, bins = new Uint8Array(n), counts = new Int32Array(L);
-    for (let i = 0; i < n; i++) {
-      let s = scalesStep[i]; if (s < PGV5_SCALE_MIN) s = PGV5_SCALE_MIN; else if (s > PGV5_SCALE_MAX) s = PGV5_SCALE_MAX;
-      const u = ((Math.log(s) - _PGV5_LOG_MIN) / _PGV5_LOG_SPAN) * lM1;
-      let q = Math.floor(u + _PGV5_PHASE_LUT[this.phases[Math.floor((p0 + i) / gs)]] + 0.5);
-      bins[i] = q < 0 ? 0 : q > lM1 ? lM1 : q;
+    const L = this.numBins, lM1 = L - 1, gs = this.groupSize, p0 = this.pos, invSpan = lM1 / _PGV5_LOG_SPAN;
+    if (!this._bins || this._bins.length < n) { this._bins = new Uint8Array(n); this._decoded = new Int32Array(n); }
+    const bins = this._bins, counts = this._counts, offsets = this._offsets, decoded = this._decoded, phases = this.phases;
+    for (let i = 0; i < n;) {
+      const gp = p0 + i, g = (gp / gs) | 0, i1 = Math.min(n, i + gs - (gp - g * gs)), phiH = _PGV5_PHASE_LUT[phases[g]] + 0.5;
+      for (; i < i1; i++) { let s = scalesStep[i]; s = s < PGV5_SCALE_MIN ? PGV5_SCALE_MIN : s > PGV5_SCALE_MAX ? PGV5_SCALE_MAX : s; const q = Math.floor((Math.log(s) - _PGV5_LOG_MIN) * invSpan + phiH); bins[i] = q < 0 ? 0 : q > lM1 ? lM1 : q; }
     }
     if (this.ovIdx.length) {
       let lo = 0, hi = this.ovIdx.length;
       while (lo < hi) { const mid = (lo + hi) >>> 1; if (this.ovIdx[mid] < p0) lo = mid + 1; else hi = mid; }
       for (let j = lo; j < this.ovIdx.length && this.ovIdx[j] < p0 + n; j++) bins[this.ovIdx[j] - p0] = this.ovBins[j];
     }
-    this.pos += n;
-    for (let i = 0; i < n; i++) counts[bins[i]]++;
-    const offsets = new Int32Array(L), decoded = new Int32Array(n); let tot = 0;
-    for (let b = 0; b < L; b++) { offsets[b] = tot; tot += counts[b]; }
+    this.pos += n; counts.fill(0); for (let j = 0; j < n; j++) counts[bins[j]]++;
+    for (let b = 0, tot = 0; b < L; b++) { offsets[b] = tot; tot += counts[b]; }
     for (let b = 0; b < L; b++) { const c = counts[b]; if (!c) continue; const cdf = this.cdfs[b], base = offsets[b]; for (let j = 0; j < c; j++) decoded[base + j] = this.coder.decodeSymbol(cdf) - 127; }
-    for (let i = 0; i < n; i++) out[i] = decoded[offsets[bins[i]]++];
+    for (let j = 0; j < n; j++) out[j] = decoded[offsets[bins[j]]++];
     return out;
   }
 }
@@ -241,13 +235,16 @@ function _scaleToU(s, lM1) { return ((Math.log(s < PGV5_SCALE_MIN ? PGV5_SCALE_M
 
 export function pgv5QuantizeEncode(scalesFlat, { numBins = PGV5_NUM_BINS, groupSize = PGV5_GROUP_SIZE, margin = PGV5_MARGIN } = {}) {
   const n = scalesFlat.length; if (!n) return { bins: new Uint8Array(0), phases: new Uint8Array(0), ovIdx: new Uint32Array(0), ovBins: new Uint8Array(0) };
-  const lM1 = numBins - 1, gs = Math.max(1, groupSize | 0), ng = Math.ceil(n / gs), u = new Float64Array(n), bins = new Uint8Array(n), phases = new Uint8Array(ng), lowSkip = Math.max(0.0, 0.5 - margin), ovIdx = [], ovBins = [];
-  for (let i = 0; i < n; i++) u[i] = _scaleToU(scalesFlat[i], lM1);
+  const lM1 = numBins - 1, gs = Math.max(1, groupSize | 0), ng = Math.ceil(n / gs), invSpan = lM1 / _PGV5_LOG_SPAN, lowSkip = Math.max(0.0, 0.5 - margin);
+  const u = new Float64Array(n), bins = new Uint8Array(n), phases = new Uint8Array(ng), actU = new Float64Array(gs), ovIdx = [], ovBins = [];
+  for (let i = 0; i < n; i++) { let s = scalesFlat[i]; s = s < PGV5_SCALE_MIN ? PGV5_SCALE_MIN : s > PGV5_SCALE_MAX ? PGV5_SCALE_MAX : s; u[i] = (Math.log(s) - _PGV5_LOG_MIN) * invSpan; }
   for (let g = 0; g < ng; g++) {
-    const i0 = g * gs, i1 = Math.min(n, i0 + gs); let need = false, phK = 0; for (let i = i0; i < i1; i++) if (u[i] > lowSkip) { need = true; break; }
-    let ok = !need; if (need) for (let k = 0; k < 256; k++) { const phi = _PGV5_PHASE_LUT[k]; let bad = false; for (let i = i0; i < i1; i++) { const v = u[i] + phi; if (Math.abs((v - Math.floor(v)) - 0.5) < margin) { bad = true; break; } } if (!bad) { phK = k; ok = true; break; } }
-    phases[g] = phK; const phi = _PGV5_PHASE_LUT[phK];
-    for (let i = i0; i < i1; i++) { const v = u[i] + phi, q = Math.floor(v + 0.5), b = q < 0 ? 0 : q > lM1 ? lM1 : q; bins[i] = b; if (!ok && Math.abs((v - Math.floor(v)) - 0.5) < margin) { ovIdx.push(i); ovBins.push(b); } }
+    const i0 = g * gs, i1 = Math.min(n, i0 + gs); let nAct = 0, phK = 0;
+    for (let i = i0; i < i1; i++) if (u[i] > lowSkip) actU[nAct++] = u[i];
+    let ok = nAct === 0;
+    if (!ok) for (let k = 0; k < 256; k++) { const phi = _PGV5_PHASE_LUT[k]; let bad = false; for (let j = 0; j < nAct; j++) { const v = actU[j] + phi; if (Math.abs((v - Math.floor(v)) - 0.5) < margin) { bad = true; break; } } if (!bad) { phK = k; ok = true; break; } }
+    phases[g] = phK; const phi = _PGV5_PHASE_LUT[phK], phiH = phi + 0.5;
+    for (let i = i0; i < i1; i++) { const ui = u[i], q = Math.floor(ui + phiH), b = q < 0 ? 0 : q > lM1 ? lM1 : q; bins[i] = b; if (!ok && Math.abs(((ui + phi) - Math.floor(ui + phi)) - 0.5) < margin) { ovIdx.push(i); ovBins.push(b); } }
   }
   return { bins, phases, ovIdx: Uint32Array.from(ovIdx), ovBins: Uint8Array.from(ovBins) };
 }
@@ -275,6 +272,8 @@ export function encodeVideoV5Y(yStepsIn, sStepsIn, { numBins = PGV5_NUM_BINS, gr
 }
 
 export function buildDcvcMasks4x(yh, yw) {
+  const key = `${yh}x${yw}`;
+  if (_dcvcMaskCache.has(key)) return _dcvcMaskCache.get(key);
   const hw = yh * yw, c4 = HT_CH_Y >>> 2, xorStep = [0, 3, 2, 1], masks = [];
   for (let si = 0; si < 4; si++) {
     const idx = new Int32Array(c4 * hw); let p = 0;
@@ -284,6 +283,7 @@ export function buildDcvcMasks4x(yh, yw) {
     }
     masks.push(idx.subarray(0, p));
   }
+  _dcvcMaskCache.set(key, masks);
   return masks;
 }
 
@@ -371,32 +371,53 @@ export function computeAdaptiveMsDepths(mid44k, side44k, nFrames, quality = 16, 
   return { nqM, nqS };
 }
 
+function _findPg01PhaseFromActive(actU, actM, nAct) {
+  if (!nAct) return 0;
+  for (let k = 0; k < 256; k++) { const phi = k / 256.0; let bad = false; for (let j = 0; j < nAct; j++) { const v = actU[j] + phi, m = actM[j]; if (v >= 1.5 - m && Math.abs((v - Math.floor(v)) - 0.5) < m) { bad = true; break; } } if (!bad) return k; }
+  let bestK = 0, bestSc = -1.0;
+  for (let k = 0; k < 256; k++) { const phi = k / 256.0; let anyA = false, minSc = Infinity; for (let j = 0; j < nAct; j++) { const v = actU[j] + phi, m = actM[j]; if (v >= 1.5 - m) { anyA = true; const sc = Math.abs((v - Math.floor(v)) - 0.5) / m; if (sc < minSc) minSc = sc; } } if (!anyA) return k; if (minSc > bestSc) { bestSc = minSc; bestK = k; } }
+  return bestK;
+}
 export function findAudioPg01Phases(logitsFloat32, nRows, vocab = 1024) {
   const nGrp = (nRows + 3) >>> 2, phases = new Uint8Array(nGrp), actU = new Float64Array(4 * vocab), actM = new Float64Array(4 * vocab);
   for (let gi = 0; gi < nGrp; gi++) {
-    let nAct = 0, found = -1, bestK = 0, bestSc = -1.0;
-    for (let r = gi * 4, r1 = Math.min(nRows, gi * 4 + 4); r < r1; r++) { const sumE = _softmaxExp(logitsFloat32, r * vocab, vocab); for (let i = 0; i < vocab; i++) { const u = (_pmfBuf[i] / sumE) * 256.0; if (u >= 0.49) { actU[nAct] = u; actM[nAct++] = Math.max(5e-5, 1.5e-4 * u); } } }
-    for (let k = 0; k < 256; k++) { const phi = k / 256.0; let bad = false; for (let j = 0; j < nAct; j++) { const v = actU[j] + phi, m = actM[j]; if (v >= 1.5 - m && Math.abs((v - Math.floor(v)) - 0.5) < m) { bad = true; break; } } if (!bad) { found = k; break; } }
-    if (found < 0) for (let k = 0; k < 256; k++) { const phi = k / 256.0; let anyA = false, minSc = Infinity; for (let j = 0; j < nAct; j++) { const v = actU[j] + phi, m = actM[j]; if (v >= 1.5 - m) { anyA = true; const sc = Math.abs((v - Math.floor(v)) - 0.5) / m; if (sc < minSc) minSc = sc; } } if (!anyA) { bestK = k; break; } if (minSc > bestSc) { bestSc = minSc; bestK = k; } }
-    phases[gi] = found >= 0 ? found : bestK;
+    let nAct = 0;
+    for (let r = gi * 4, r1 = Math.min(nRows, gi * 4 + 4); r < r1; r++) { const invS = 256.0 / _softmaxExp(logitsFloat32, r * vocab, vocab); for (let i = 0; i < vocab; i++) { const u = _pmfBuf[i] * invS; if (u >= 0.49) { actU[nAct] = u; actM[nAct++] = Math.max(5e-5, 1.5e-4 * u); } } }
+    phases[gi] = _findPg01PhaseFromActive(actU, actM, nAct);
   }
   return phases;
 }
 export async function encodeAudioPg01Body(codes18, nqM, nqS, runPriorPass, onPass = () => {}) {
   const tTotal = nqM.length, nCh = Math.max(1, Math.ceil(tTotal / 256)), vocab = 1024, ctxBuf = new BigInt64Array(nCh * 4608).fill(1024n), streams = [], phaseParts = [];
+  const actCi = new Int32Array(tTotal), actTf = new Int32Array(tTotal), actGt = new Int32Array(tTotal), gActU = new Float64Array(4 * vocab), gActM = new Float64Array(4 * vocab), rLen = new Int32Array(4);
+  const rIdx = Array.from({ length: 4 }, () => new Uint16Array(vocab)), rU = Array.from({ length: 4 }, () => new Float64Array(vocab));
   for (let pIdx = 0; pIdx < AUDIO_PASS_SCHED.length; pIdx++) {
     onPass(pIdx, AUDIO_PASS_SCHED.length);
     const [books, parity] = AUDIO_PASS_SCHED[pIdx], step = parity === "all" ? 1 : 2, t0Off = parity === "odd" ? 1 : 0, lgChunks = [];
     for (let ch = 0; ch < nCh; ch += 8) { const bs = Math.min(8, nCh - ch); lgChunks.push({ ch, bs, data: await runPriorPass(ctxBuf.subarray(ch * 4608, (ch + bs) * 4608), bs, pIdx, books) }); }
     for (let bi = 0; bi < books.length; bi++) {
-      const b = books[bi], nqArr = b >= 9 ? nqS : nqM, qNeed = b >= 9 ? b - 9 : b, activePos = [];
-      for (let ci = 0; ci < nCh; ci++) for (let tf = t0Off; tf < 256; tf += step) { const gT = ci * 256 + tf; if (gT < tTotal && nqArr[gT] > qNeed) activePos.push([ci, tf, gT]); }
-      if (!activePos.length) continue;
-      const nAct = activePos.length, lgAct = new Float32Array(nAct * vocab), syms = new Int32Array(nAct);
-      for (let r = 0; r < nAct; r++) { const [ci, tf, gT] = activePos[r], blk = lgChunks.find((x) => ci >= x.ch && ci < x.ch + x.bs), lOff = (((ci - blk.ch) * books.length + bi) * 256 + tf) * vocab, sym = Number(codes18[b * tTotal + gT]); lgAct.set(blk.data.subarray(lOff, lOff + vocab), r * vocab); syms[r] = sym < 0 ? 0 : sym >= vocab ? vocab - 1 : sym; ctxBuf[(ci * 18 + b) * 256 + tf] = BigInt(syms[r]); }
-      const ph = findAudioPg01Phases(lgAct, nAct, vocab), sparse = new Array(nAct); phaseParts.push(ph);
-      for (let r = 0; r < nAct; r++) { const sumE = _softmaxExp(lgAct, r * vocab, vocab), phi = ph[r >>> 2] / 256.0, idxTmp = [], qTmp = []; let sumNz = 0, nTail = 0; for (let i = 0; i < vocab; i++) { const q = Math.floor((_pmfBuf[i] / sumE) * 256.0 + phi + 0.5); if (q >= 2) { idxTmp.push(i); qTmp.push(q); sumNz += q; } else nTail++; } sparse[r] = { nzIdx: Uint16Array.from(idxTmp), nzQ: Uint8Array.from(qTmp), sumNz, nTail }; }
-      streams.push({ syms, sparse });
+      const b = books[bi], nqArr = b >= 9 ? nqS : nqM, qNeed = b >= 9 ? b - 9 : b; let nAct = 0;
+      for (let ci = 0; ci < nCh; ci++) for (let tf = t0Off; tf < 256; tf += step) { const gT = ci * 256 + tf; if (gT < tTotal && nqArr[gT] > qNeed) { actCi[nAct] = ci; actTf[nAct] = tf; actGt[nAct++] = gT; } }
+      if (!nAct) continue;
+      const syms = new Int32Array(nAct), nGrp = (nAct + 3) >>> 2, ph = new Uint8Array(nGrp), sparse = new Array(nAct);
+      for (let r = 0; r < nAct; r++) { const s = Number(codes18[b * tTotal + actGt[r]]), cl = s < 0 ? 0 : s >= vocab ? vocab - 1 : s; syms[r] = cl; ctxBuf[(actCi[r] * 18 + b) * 256 + actTf[r]] = BigInt(cl); }
+      for (let gi = 0; gi < nGrp; gi++) {
+        const r0 = gi * 4, r1 = Math.min(nAct, r0 + 4); let gN = 0;
+        for (let r = r0; r < r1; r++) {
+          const ci = actCi[r], blk = lgChunks[ci >>> 3], lOff = (((ci - blk.ch) * books.length + bi) * 256 + actTf[r]) * vocab, invS = 256.0 / _softmaxExp(blk.data, lOff, vocab), sl = r - r0; let cnt = 0;
+          for (let i = 0; i < vocab; i++) { const u = _pmfBuf[i] * invS; if (u >= 0.49) { rIdx[sl][cnt] = i; rU[sl][cnt++] = u; gActU[gN] = u; gActM[gN++] = Math.max(5e-5, 1.5e-4 * u); } }
+          rLen[sl] = cnt;
+        }
+        const pb = _findPg01PhaseFromActive(gActU, gActM, gN), phiH = pb / 256.0 + 0.5; ph[gi] = pb;
+        for (let r = r0; r < r1; r++) {
+          const sl = r - r0, cnt = rLen[sl], ia = rIdx[sl], ua = rU[sl]; let nz = 0, sumNz = 0;
+          for (let j = 0; j < cnt; j++) if (Math.floor(ua[j] + phiH) >= 2) nz++;
+          const nzIdx = new Uint16Array(nz), nzQ = new Uint8Array(nz);
+          for (let j = 0, w = 0; j < cnt; j++) { const q = Math.floor(ua[j] + phiH); if (q >= 2) { nzIdx[w] = ia[j]; nzQ[w++] = q; sumNz += q; } }
+          sparse[r] = { nzIdx, nzQ, sumNz, nTail: vocab - nz };
+        }
+      }
+      phaseParts.push(ph); streams.push({ syms, sparse });
     }
   }
   const coder = new ConstrictionAnsEncoder(), cdfBuf = new Uint32Array(vocab + 1);
@@ -442,19 +463,27 @@ export function rgbFramesToYcbcrUnshuffle(framesRgba, width, height) {
   return { data: out, dims: [1, 24, ph, pw] };
 }
 
+function _getPolyphaseTable(origSr, targetSr) {
+  const key = `${origSr}->${targetSr}`; if (_polyphaseCache.has(key)) return _polyphaseCache.get(key);
+  let a = Math.abs(origSr | 0), b = Math.abs(targetSr | 0); while (b) { const t = a % b; a = b; b = t; }
+  const g = a || 1, up = targetSr / g, down = origSr / g, exact = up <= 1024, nPh = exact ? up : 256, cut = Math.min(1.0, targetSr / origSr), rad = Math.ceil(12 / cut), taps = rad * 2, table = new Float32Array(nPh * taps);
+  for (let p = 0; p < nPh; p++) {
+    const frac = p / nPh, row = p * taps; let ws = 0.0;
+    for (let t = 0; t < taps; t++) { const x = frac - (t - rad + 1), ax = Math.abs(x) * cut; let w = 0.0; if (ax < 12) { const sx = Math.PI * x * cut; w = (Math.abs(sx) < 1e-8 ? 1.0 : Math.sin(sx) / sx) * (0.5 * (1.0 + Math.cos((Math.PI * ax) / 12))); } table[row + t] = w; ws += w; }
+    for (let t = 0, inv = ws > 1e-9 ? 1.0 / ws : 0.0; t < taps; t++) table[row + t] *= inv;
+  }
+  const spec = { exact, up, down, nPh, rad, taps, table }; _polyphaseCache.set(key, spec); return spec;
+}
 export function resampleLinearOrSinc(src, origSr, targetSr, outLen = null) {
   const n = src.length, tLen = outLen != null ? outLen : (origSr === targetSr ? n : Math.ceil((n * targetSr) / origSr));
   if (!n || !tLen) return new Float32Array(tLen);
   if (origSr === targetSr && tLen === n) return src instanceof Float32Array ? src.slice() : Float32Array.from(src);
-  const out = new Float32Array(tLen), ratio = origSr / targetSr, cut = Math.min(1.0, targetSr / origSr), half = 12, rad = Math.ceil(half / cut);
-  for (let i = 0; i < tLen; i++) {
-    const pos = i * ratio, c = Math.floor(pos); let acc = 0.0, wsum = 0.0;
-    for (let k = c - rad + 1; k <= c + rad; k++) {
-      const x = pos - k, ax = Math.abs(x) * cut; if (ax >= half) continue;
-      const sx = Math.PI * x * cut, w = (Math.abs(sx) < 1e-8 ? 1.0 : Math.sin(sx) / sx) * (0.5 * (1.0 + Math.cos((Math.PI * ax) / half)));
-      acc += src[k < 0 ? 0 : k >= n ? n - 1 : k] * w; wsum += w;
-    }
-    out[i] = wsum > 1e-9 ? acc / wsum : 0.0;
+  const { exact, up, down, nPh, rad, taps, table } = _getPolyphaseTable(origSr, targetSr), out = new Float32Array(tLen), ratio = origSr / targetSr, maxK = n - 1, safeLo = rad - 1, safeHi = n - rad - 1;
+  for (let i = 0, num = 0, c = 0; i < tLen; i++) {
+    const pos = exact ? 0 : i * ratio, ci = exact ? c : Math.floor(pos), pOff = (exact ? num : Math.min(nPh - 1, Math.round((pos - ci) * nPh))) * taps, base = ci - safeLo; let acc = 0.0;
+    if (ci >= safeLo && ci <= safeHi) { for (let t = 0; t < taps; t++) acc += src[base + t] * table[pOff + t]; }
+    else { for (let t = 0; t < taps; t++) { const k = base + t; acc += src[k < 0 ? 0 : k > maxK ? maxK : k] * table[pOff + t]; } }
+    out[i] = acc; if (exact) { num += down; if (num >= up) { const st = (num / up) | 0; c += st; num -= st * up; } }
   }
   return out;
 }

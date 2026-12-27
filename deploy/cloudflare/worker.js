@@ -192,16 +192,16 @@ export default {
       const rel = url.pathname.slice("/api/player/models/".length).replace(/^\/+/, "");
       if (hasUnsafePath(rel)) return new Response("Invalid path", { status: 400 });
       const weightsBase = (env.OMNI_WEIGHTS_BASE_URL || "https://huggingface.co/evan1liu/omnicodec-weights/resolve/main/exported_decoders").replace(/\/+$/, "");
-      const resp = await fetch(`${weightsBase}/${rel}`, { method: request.method, headers: { "User-Agent": "OmniCodecEdge/1.0" }, redirect: "follow" });
+      const resp = await fetch(`${weightsBase}/${rel}`, { method: request.method, headers: { "User-Agent": "OmniCodecEdge/1.0" }, redirect: "follow", cf: { cacheTtl: 604800, cacheEverything: true } });
       const outHeaders = new Headers();
       for (const h of ["content-type", "content-length", "etag", "last-modified"]) {
         const v = resp.headers.get(h);
         if (v) outHeaders.set(h, v);
       }
       if (!outHeaders.has("content-type")) outHeaders.set("Content-Type", "application/octet-stream");
-      outHeaders.set("Cache-Control", "public, max-age=604800");
+      outHeaders.set("Cache-Control", "public, max-age=604800, immutable");
       outHeaders.set("Access-Control-Allow-Origin", "*");
-      outHeaders.set("Cross-Origin-Resource-Policy", "same-origin");
+      outHeaders.set("Cross-Origin-Resource-Policy", "cross-origin");
       return new Response(request.method === "HEAD" ? null : resp.body, { status: resp.status, headers: outHeaders });
     }
     const rawPlayerRef = (env.OMNI_PLAYER_REF || OMNI_PLAYER_REF).trim();
@@ -222,7 +222,7 @@ export default {
           "Content-Type": "text/javascript; charset=utf-8",
           "Cache-Control": "public, max-age=300",
           "X-Content-Type-Options": "nosniff",
-          "Cross-Origin-Resource-Policy": "same-origin",
+          "Cross-Origin-Resource-Policy": "cross-origin",
         },
       });
     }

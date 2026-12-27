@@ -1,6 +1,6 @@
 //! Cross-platform native image, audio, and video decoders for OmniPlayer local offline encoding.
 use image::{metadata::Orientation, DynamicImage, ImageDecoder, ImageFormat, ImageReader};
-use std::{f64::consts::PI, ffi::OsStr, fs::File, path::{Path, PathBuf}, process::Command, sync::atomic::{AtomicU64, Ordering}};
+use std::{f64::consts::PI, ffi::OsStr, fs::File, io::Read, path::{Path, PathBuf}, process::{Command, Stdio}, sync::atomic::{AtomicU64, Ordering}};
 use symphonia::core::{audio::SampleBuffer, codecs::{CODEC_TYPE_NULL, DecoderOptions}, errors::Error as SymErr, formats::FormatOptions, io::MediaSourceStream, meta::MetadataOptions, probe::Hint};
 use tauri::ipc::Response;
 
@@ -74,19 +74,32 @@ pub fn resample_channel(input: &[f32], in_sr: u32, out_sr: u32) -> Vec<f32> {
     if input.is_empty() || in_sr == 0 || out_sr == 0 { return Vec::new(); }
     if in_sr == out_sr { return input.iter().map(|&v| clean_s(v)).collect(); }
     let out_len = (((input.len() as u128) * (out_sr as u128) + (in_sr as u128 / 2)) / (in_sr as u128)).max(1) as usize;
-    let (ratio, cutoff, max_i) = (in_sr as f64 / out_sr as f64, (out_sr as f64 / in_sr as f64).min(1.0), (input.len() - 1) as isize);
-    let rad = (16.0 / cutoff).min(64.0);
-    (0..out_len).map(|i| {
-        let (c, mut acc, mut ws) = ((i as f64 + 0.5) * ratio - 0.5, 0.0f64, 0.0f64);
-        for j in ((c - rad).ceil() as isize)..=((c + rad).floor() as isize) {
-            let (d, x) = (j as f64 - c, (j as f64 - c) * cutoff);
-            let w = (if x.abs() < 1e-9 { 1.0 } else { (PI * x).sin() / (PI * x) }) * 0.5 * (1.0 + (PI * d / rad).cos());
-            acc += clean_s(input[j.clamp(0, max_i) as usize]) as f64 * w; ws += w;
+    let (mut a, mut b) = (in_sr, out_sr); while b != 0 { let t = a % b; a = b; b = t; }
+    let (up, down) = ((out_sr / a.max(1)) as usize, (in_sr / a.max(1)) as usize);
+    let (exact, n_ph, ratio, cutoff) = (up <= 1024, if up <= 1024 { up } else { 256 }, in_sr as f64 / out_sr as f64, (out_sr as f64 / in_sr as f64).min(1.0));
+    let rad = ((12.0 / cutoff).ceil() as usize).clamp(12, 48); let taps = rad * 2;
+    let mut tbl = vec![0.0f32; n_ph * taps];
+    for p in 0..n_ph {
+        let (frac, row, mut ws) = (p as f64 / n_ph as f64, p * taps, 0.0f64);
+        for t in 0..taps {
+            let x = frac - (t as isize - rad as isize + 1) as f64; let ax = x.abs() * cutoff;
+            let w = if ax < 12.0 { let sx = PI * x * cutoff; (if sx.abs() < 1e-8 { 1.0 } else { sx.sin() / sx }) * 0.5 * (1.0 + (PI * ax / 12.0).cos()) } else { 0.0 };
+            tbl[row + t] = w as f32; ws += w;
         }
-        if ws.abs() > 1e-9 { clean_s((acc / ws) as f32) } else { 0.0 }
-    }).collect()
+        let inv = if ws > 1e-9 { (1.0 / ws) as f32 } else { 0.0 }; for t in 0..taps { tbl[row + t] *= inv; }
+    }
+    let clean: Vec<f32> = input.iter().map(|&v| clean_s(v)).collect();
+    let (n, safe_lo, safe_hi, mut out, mut num, mut c) = (clean.len() as isize, (rad - 1) as isize, clean.len() as isize - rad as isize - 1, vec![0.0f32; out_len], 0usize, 0isize);
+    for (i, slot) in out.iter_mut().enumerate() {
+        let (ci, p) = if exact { (c, num) } else { let pos = i as f64 * ratio; let fl = pos.floor(); (fl as isize, (((pos - fl) * n_ph as f64).round() as usize).min(n_ph - 1)) };
+        let (w, mut acc) = (&tbl[p * taps..(p + 1) * taps], 0.0f32);
+        if ci >= safe_lo && ci <= safe_hi { let s = &clean[(ci - safe_lo) as usize..(ci - safe_lo) as usize + taps]; for t in 0..taps { acc += s[t] * w[t]; } }
+        else { let base = ci - safe_lo; for t in 0..taps { acc += clean[(base + t as isize).clamp(0, n - 1) as usize] * w[t]; } }
+        *slot = clean_s(acc); if exact { num += down; if num >= up { c += (num / up) as isize; num %= up; } }
+    }
+    out
 }
-fn decode_audio_symphonia(path: &Path) -> Result<(Vec<f32>, Vec<f32>), String> {
+fn decode_audio_symphonia_raw(path: &Path) -> Result<(u32, Vec<f32>, Vec<f32>), String> {
     let mss = MediaSourceStream::new(Box::new(File::open(path).map_err(|e| format!("open: {e}"))?), Default::default());
     let mut hint = Hint::new(); let ext = ext_lower(path); if !ext.is_empty() { hint.with_extension(&ext); }
     let mut probed = symphonia::default::get_probe().format(&hint, mss, &FormatOptions::default(), &MetadataOptions::default()).map_err(|e| format!("probe: {e}"))?;
@@ -124,16 +137,22 @@ fn decode_audio_symphonia(path: &Path) -> Result<(Vec<f32>, Vec<f32>), String> {
         }
     }
     if left.is_empty() { return Err("Decoded audio contains zero samples".into()); }
-    Ok((resample_channel(&left, sr, TARGET_SAMPLE_RATE), resample_channel(&right, sr, TARGET_SAMPLE_RATE)))
+    Ok((sr, left, right))
 }
-pub fn decode_audio_path_to_pcm48k(path: &Path) -> Result<(Vec<f32>, Vec<f32>), String> {
+pub fn decode_audio_path_native(path: &Path, preserve_44k: bool) -> Result<(u32, Vec<f32>, Vec<f32>), String> {
     let (mut errs, o) = (Vec::new(), OsStr::new);
-    match decode_audio_symphonia(path) { Ok(r) => return Ok(r), Err(e) => errs.push(format!("symphonia: {e}")) }
+    match decode_audio_symphonia_raw(path) {
+        Ok((sr, l, r)) => {
+            let dst_sr = if preserve_44k && sr == 44_100 { 44_100 } else { TARGET_SAMPLE_RATE };
+            return Ok((dst_sr, resample_channel(&l, sr, dst_sr), resample_channel(&r, sr, dst_sr)));
+        }
+        Err(e) => errs.push(format!("symphonia: {e}")),
+    }
     #[cfg(target_os = "macos")]
-    { let tmp = TempFile::new("wav"); match run_cmd(Path::new("/usr/bin/afconvert"), &[o("-f"), o("WAVE"), o("-d"), o("LEF32@48000"), o("-c"), o("2"), path.as_os_str(), tmp.0.as_os_str()]).and_then(|_| decode_audio_symphonia(&tmp.0)) { Ok(r) => return Ok(r), Err(e) => errs.push(e) } }
+    { let tmp = TempFile::new("wav"); match run_cmd(Path::new("/usr/bin/afconvert"), &[o("-f"), o("WAVE"), o("-d"), o("LEF32@48000"), o("-c"), o("2"), path.as_os_str(), tmp.0.as_os_str()]).and_then(|_| decode_audio_symphonia_raw(&tmp.0)) { Ok((sr, l, r)) => return Ok((TARGET_SAMPLE_RATE, resample_channel(&l, sr, TARGET_SAMPLE_RATE), resample_channel(&r, sr, TARGET_SAMPLE_RATE))), Err(e) => errs.push(e) } }
     if let Some(ff) = find_binary("ffmpeg") {
         match run_cmd(&ff, &[o("-v"), o("error"), o("-i"), path.as_os_str(), o("-vn"), o("-ac"), o("2"), o("-ar"), o("48000"), o("-f"), o("f32le"), o("pipe:1")]) {
-            Ok(b) if b.len() >= 8 => { let (mut l, mut r) = (Vec::with_capacity(b.len() / 8), Vec::with_capacity(b.len() / 8)); for c in b.chunks_exact(8) { l.push(clean_s(f32::from_le_bytes([c[0], c[1], c[2], c[3]]))); r.push(clean_s(f32::from_le_bytes([c[4], c[5], c[6], c[7]]))); } return Ok((l, r)); }
+            Ok(b) if b.len() >= 8 => { let (mut l, mut r) = (Vec::with_capacity(b.len() / 8), Vec::with_capacity(b.len() / 8)); for c in b.chunks_exact(8) { l.push(clean_s(f32::from_le_bytes([c[0], c[1], c[2], c[3]]))); r.push(clean_s(f32::from_le_bytes([c[4], c[5], c[6], c[7]]))); } return Ok((TARGET_SAMPLE_RATE, l, r)); }
             Ok(_) => errs.push("ffmpeg: empty audio".into()), Err(e) => errs.push(e),
         }
     }
@@ -143,11 +162,11 @@ pub fn decode_audio_path_to_pcm48k(path: &Path) -> Result<(Vec<f32>, Vec<f32>), 
 pub async fn decode_audio_to_pcm48k(path: String) -> Result<Response, String> {
     let p = validate_input_file(&path)?;
     tokio::task::spawn_blocking(move || {
-        let (l, r) = decode_audio_path_to_pcm48k(&p)?;
+        let (sr, l, r) = decode_audio_path_native(&p, true)?;
         let n = l.len().min(r.len());
         let n_u32 = u32::try_from(n).map_err(|_| "Audio exceeds max sample count")?;
         let mut out = Vec::with_capacity(8 + n * 8);
-        out.extend_from_slice(&TARGET_SAMPLE_RATE.to_le_bytes()); out.extend_from_slice(&n_u32.to_le_bytes());
+        out.extend_from_slice(&sr.to_le_bytes()); out.extend_from_slice(&n_u32.to_le_bytes());
         for &v in l[..n].iter().chain(&r[..n]) { out.extend_from_slice(&v.to_le_bytes()); }
         Ok::<Response, String>(Response::new(out))
     }).await.map_err(|e| format!("Audio task failed: {e}"))?
@@ -163,7 +182,20 @@ pub fn extract_rotation_degrees(s: &serde_json::Value) -> i32 {
     for it in s.get("side_data_list").and_then(|v| v.as_array()).into_iter().flatten() { if let Some(v) = it.get("rotation") { if let Some(f) = v.as_f64().or_else(|| v.as_str().and_then(|x| x.trim().parse().ok())) { return f.round() as i32; } } }
     0
 }
-pub fn decode_video_path_native(path: &Path, max_frames: Option<u32>) -> Result<(u32, u32, f32, u32, Vec<u8>), String> {
+fn run_ffmpeg_prefixed(ff: &Path, args: &[&OsStr], hdr_len: usize) -> Result<Vec<u8>, String> {
+    let mut cmd = Command::new(ff);
+    #[cfg(target_os = "windows")]
+    { use std::os::windows::process::CommandExt; cmd.creation_flags(0x0800_0000); }
+    let mut child = cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("{}: {e}", ff.display()))?;
+    let mut out = vec![0u8; hdr_len];
+    if let Some(mut so) = child.stdout.take() { so.read_to_end(&mut out).map_err(|e| format!("ffmpeg read: {e}"))?; }
+    let mut err_buf = Vec::new();
+    if let Some(mut se) = child.stderr.take() { let _ = se.read_to_end(&mut err_buf); }
+    let st = child.wait().map_err(|e| format!("ffmpeg wait: {e}"))?;
+    if !st.success() { return Err(format!("{}: {}", ff.display(), String::from_utf8_lossy(&err_buf).trim())); }
+    Ok(out)
+}
+fn decode_video_with_prefix(path: &Path, max_frames: Option<u32>, hdr_len: usize) -> Result<(u32, u32, f32, u32, Vec<u8>), String> {
     let (Some(ff), Some(fp)) = (find_binary("ffmpeg"), find_binary("ffprobe")) else { return Err("ERR_NO_FFMPEG: ffmpeg/ffprobe not found on PATH".into()); };
     let o = OsStr::new;
     let pj = run_cmd(&fp, &[o("-v"), o("error"), o("-select_streams"), o("v:0"), o("-show_entries"), o("stream=width,height,avg_frame_rate,r_frame_rate,side_data_list:stream_tags=rotate"), o("-of"), o("json"), path.as_os_str()])?;
@@ -176,18 +208,21 @@ pub fn decode_video_path_native(path: &Path, max_frames: Option<u32>) -> Result<
     let fps = st.get("avg_frame_rate").and_then(|v| v.as_str()).and_then(parse_fraction).or_else(|| st.get("r_frame_rate").and_then(|v| v.as_str()).and_then(parse_fraction)).unwrap_or(30.0);
     let fb = (w as usize).checked_mul(h as usize).and_then(|n| n.checked_mul(4)).ok_or("Video frame size overflow")?;
     let lim = max_frames.filter(|&m| m > 0).map(|m| m.min((MAX_VIDEO_RGBA_BYTES / fb).max(1) as u32)).unwrap_or((MAX_VIDEO_RGBA_BYTES / fb).max(1) as u32).to_string();
-    let mut raw = run_cmd(&ff, &[o("-v"), o("error"), o("-i"), path.as_os_str(), o("-map"), o("0:v:0"), o("-vf"), o("scale=trunc(iw/2)*2:trunc(ih/2)*2:flags=bicubic,format=rgba"), o("-color_primaries"), o("bt709"), o("-color_trc"), o("bt709"), o("-colorspace"), o("bt709"), o("-frames:v"), o(&lim), o("-f"), o("rawvideo"), o("-pix_fmt"), o("rgba"), o("pipe:1")])?;
-    let n = raw.len() / fb;
+    let tail = [o("-i"), path.as_os_str(), o("-map"), o("0:v:0"), o("-vf"), o("scale=trunc(iw/2)*2:trunc(ih/2)*2:flags=bicubic,format=rgba"), o("-color_primaries"), o("bt709"), o("-color_trc"), o("bt709"), o("-colorspace"), o("bt709"), o("-frames:v"), o(&lim), o("-f"), o("rawvideo"), o("-pix_fmt"), o("rgba"), o("pipe:1")];
+    let hw_args: Vec<&OsStr> = [o("-v"), o("error"), o("-hwaccel"), o("auto")].into_iter().chain(tail).collect();
+    let sw_args: Vec<&OsStr> = [o("-v"), o("error")].into_iter().chain(tail).collect();
+    let mut raw = run_ffmpeg_prefixed(&ff, &hw_args, hdr_len).or_else(|_| run_ffmpeg_prefixed(&ff, &sw_args, hdr_len))?;
+    let n = raw.len().saturating_sub(hdr_len) / fb;
     if n == 0 { return Err("No video frames decoded".into()); }
-    raw.truncate(n * fb); Ok((w, h, fps, n as u32, raw))
+    raw.truncate(hdr_len + n * fb);
+    Ok((w, h, fps, n as u32, raw))
 }
 #[tauri::command]
 pub async fn decode_video_native(path: String, max_frames: Option<u32>) -> Result<Response, String> {
     let p = validate_input_file(&path)?;
     tokio::task::spawn_blocking(move || {
-        let (w, h, fps, n, raw) = decode_video_path_native(&p, max_frames)?;
-        let mut out = Vec::with_capacity(16 + raw.len());
-        out.extend_from_slice(&w.to_le_bytes()); out.extend_from_slice(&h.to_le_bytes()); out.extend_from_slice(&fps.to_le_bytes()); out.extend_from_slice(&n.to_le_bytes()); out.extend_from_slice(&raw);
+        let (w, h, fps, n, mut out) = decode_video_with_prefix(&p, max_frames, 16)?;
+        out[0..4].copy_from_slice(&w.to_le_bytes()); out[4..8].copy_from_slice(&h.to_le_bytes()); out[8..12].copy_from_slice(&fps.to_le_bytes()); out[12..16].copy_from_slice(&n.to_le_bytes());
         Ok::<Response, String>(Response::new(out))
     }).await.map_err(|e| format!("Video task failed: {e}"))?
 }
@@ -234,7 +269,7 @@ mod tests {
         let mut f = File::create(&tmp.0).unwrap();
         for b in [b"RIFF".as_slice(), &(36 + sz).to_le_bytes(), b"WAVE", b"fmt ", &16u32.to_le_bytes(), &1u16.to_le_bytes(), &1u16.to_le_bytes(), &44_100u32.to_le_bytes(), &88_200u32.to_le_bytes(), &2u16.to_le_bytes(), &16u16.to_le_bytes(), b"data", &sz.to_le_bytes()] { f.write_all(b).unwrap(); }
         for &s in &sine { f.write_all(&((s * 32767.0).round() as i16).to_le_bytes()).unwrap(); }
-        let (l, r) = decode_audio_path_to_pcm48k(&tmp.0).unwrap();
+        let (_, l, r) = decode_audio_path_native(&tmp.0, false).unwrap();
         assert_eq!((l.len(), r.len()), (4_800, 4_800)); assert_eq!(l, r);
         let mse: f64 = (400..4_400).map(|i| { let t = (i as f64 + 0.5) / 48_000.0 - 0.5 / 44_100.0; (l[i] as f64 - (2.0 * PI * 440.0 * t).sin() * 0.8).powi(2) }).sum::<f64>() / 4_000.0;
         assert!(mse.sqrt() < 0.01, "RMS error {}", mse.sqrt());
@@ -245,9 +280,9 @@ mod tests {
         let (Some(ff), Some(_)) = (find_binary("ffmpeg"), find_binary("ffprobe")) else { return; };
         let (tmp, o) = (TempFile::new("mp4"), OsStr::new);
         run_cmd(&ff, &[o("-y"), o("-v"), o("error"), o("-f"), o("lavfi"), o("-i"), o("testsrc=duration=0.4:size=66x50:rate=10"), o("-pix_fmt"), o("yuv420p"), tmp.0.as_os_str()]).unwrap();
-        let (w, h, fps, n, raw) = decode_video_path_native(&tmp.0, None).unwrap();
+        let (w, h, fps, n, raw) = decode_video_with_prefix(&tmp.0, None, 0).unwrap();
         assert_eq!((w, h, n, raw.len()), (66, 50, 4, 4 * 66 * 50 * 4));
         assert!((fps - 10.0).abs() < 0.2);
-        assert_eq!(decode_video_path_native(&tmp.0, Some(2)).unwrap().3, 2);
+        assert_eq!(decode_video_with_prefix(&tmp.0, Some(2), 0).unwrap().3, 2);
     }
 }

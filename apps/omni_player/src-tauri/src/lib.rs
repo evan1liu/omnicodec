@@ -1,9 +1,13 @@
 //! OmniPlayer native desktop backend (macOS RunEvent::Opened, Windows single-instance, binary IPC, safe batch export).
+mod fast_codec;
 mod media_decode;
 mod model_cache;
+mod native_ort;
 
+use fast_codec::{fast_ovy5_encode, fast_ovy5_open, fast_ovy5_step, fast_pulse_scales};
 use media_decode::{decode_audio_to_pcm48k, decode_image_to_rgba, decode_video_native};
 use model_cache::{clear_dir_files, fetch_or_load_asset, resolve_cache_dir, resolve_local_override, walk_dir_stats, CacheInfo, ModelCacheState};
+use native_ort::{native_ort_load, native_ort_run};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -151,7 +155,7 @@ pub fn run() {
     }));
     let app = builder
         .setup(|app| { queue_or_emit_files(app.handle(), extract_input_paths(std::env::args(), None)); Ok(()) })
-        .invoke_handler(tauri::generate_handler![take_pending_files, read_omni_file, read_local_file, get_file_name, get_file_size, decode_image_to_rgba, decode_audio_to_pcm48k, decode_video_native, save_export_file, write_file_to_dir, fetch_model_asset, get_cache_info, clear_model_cache, set_custom_models_dir])
+        .invoke_handler(tauri::generate_handler![take_pending_files, read_omni_file, read_local_file, get_file_name, get_file_size, decode_image_to_rgba, decode_audio_to_pcm48k, decode_video_native, save_export_file, write_file_to_dir, fetch_model_asset, get_cache_info, clear_model_cache, set_custom_models_dir, native_ort_load, native_ort_run, fast_pulse_scales, fast_ovy5_encode, fast_ovy5_open, fast_ovy5_step])
         .build(tauri::generate_context!())
         .expect("failed to build OmniPlayer");
 

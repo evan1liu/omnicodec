@@ -18,6 +18,6 @@ for (const e of fs.readdirSync(path.join(repoRoot, "web_player"), { withFileType
   const txt = fs.readFileSync(path.join(repoRoot, "web_player", e.name), "utf8").replaceAll("../adapters/webgpu_player/zstd_msgpack.js", "./zstd_msgpack.js");
   fs.writeFileSync(path.join(decDir, e.name), txt, "utf8");
 }
-for (const f of ["ort.webgpu.min.js", "ort-wasm-simd-threaded.jsep.mjs", "ort-wasm-simd-threaded.jsep.wasm"])
+for (const f of ["ort.webgpu.min.js", "ort-wasm-simd-threaded.asyncify.mjs", "ort-wasm-simd-threaded.asyncify.wasm"])
   fs.copyFileSync(path.join(appDir, "node_modules/onnxruntime-web/dist", f), path.join(ortDir, f));
 console.log(`Synced OmniPlayer assets -> ${outDir}`);

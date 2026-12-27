@@ -2,12 +2,20 @@
 use futures_util::StreamExt;
 use serde::Serialize;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::io::AsyncWriteExt;
 
 pub const HF_MODELS_BASE: &str = "https://huggingface.co/evan1liu/omnicodec-weights/resolve/main/exported_decoders";
+static HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+
+fn http_client() -> Result<&'static reqwest::Client, String> {
+    if let Some(c) = HTTP_CLIENT.get() { return Ok(c); }
+    let c = reqwest::Client::builder().user_agent("OmniPlayer/0.2.0").connect_timeout(Duration::from_secs(20)).pool_max_idle_per_host(8).build().map_err(|e| e.to_string())?;
+    let _ = HTTP_CLIENT.set(c);
+    Ok(HTTP_CLIENT.get().expect("client initialized"))
+}
 
 #[derive(Default)]
 pub struct ModelCacheState { pub custom_dir: Mutex<Option<PathBuf>> }
@@ -60,31 +68,28 @@ pub fn clear_dir_files(root: &Path) -> Result<u64, String> {
     Ok(bytes)
 }
 
-pub async fn fetch_or_load_asset(app: &AppHandle, state: &ModelCacheState, rel_path: &str, label: &str) -> Result<Vec<u8>, String> {
+pub async fn ensure_asset_on_disk(app: &AppHandle, state: &ModelCacheState, rel_path: &str, label: &str) -> Result<PathBuf, String> {
     let safe_rel = sanitize_rel_path(rel_path)?;
     if let Some(root) = resolve_local_override(state) {
         let cand = root.join(&safe_rel);
-        if cand.is_file() { return tokio::fs::read(&cand).await.map_err(|e| format!("Read {}: {e}", cand.display())); }
+        if cand.is_file() { return Ok(cand); }
     }
     let cached = resolve_cache_dir(app)?.join(&safe_rel);
-    if cached.is_file() { return tokio::fs::read(&cached).await.map_err(|e| format!("Read {}: {e}", cached.display())); }
+    if cached.is_file() { return Ok(cached); }
     if let Some(parent) = cached.parent() { tokio::fs::create_dir_all(parent).await.map_err(|e| e.to_string())?; }
 
     let url = format!("{HF_MODELS_BASE}/{}", safe_rel.to_string_lossy().replace('\\', "/"));
-    let client = reqwest::Client::builder().user_agent("OmniPlayer/0.1.0").connect_timeout(Duration::from_secs(20)).build().map_err(|e| e.to_string())?;
-    let resp = client.get(&url).send().await.map_err(|e| format!("Offline/network error fetching {label}: {e}"))?;
+    let resp = http_client()?.get(&url).send().await.map_err(|e| format!("Offline/network error fetching {label}: {e}"))?;
     if !resp.status().is_success() { return Err(format!("Failed downloading {label} (HTTP {})", resp.status())); }
 
     let total = resp.content_length().unwrap_or(0);
     let tmp = cached.with_extension("download.tmp");
     let mut file = tokio::fs::File::create(&tmp).await.map_err(|e| e.to_string())?;
-    let mut bytes = Vec::with_capacity(if total > 0 && total < 512 * 1024 * 1024 { total as usize } else { 65536 });
     let (mut stream, mut loaded, mut last_emit) = (resp.bytes_stream(), 0u64, Instant::now() - Duration::from_secs(1));
 
     while let Some(chunk_res) = stream.next().await {
         let chunk = chunk_res.map_err(|e| { let _ = std::fs::remove_file(&tmp); format!("Stream error {label}: {e}") })?;
         file.write_all(&chunk).await.map_err(|e| format!("Cache write error {label}: {e}"))?;
-        bytes.extend_from_slice(&chunk);
         loaded += chunk.len() as u64;
         if last_emit.elapsed() >= Duration::from_millis(80) || (total > 0 && loaded >= total) {
             last_emit = Instant::now();
@@ -95,7 +100,12 @@ pub async fn fetch_or_load_asset(app: &AppHandle, state: &ModelCacheState, rel_p
     file.flush().await.map_err(|e| e.to_string())?;
     drop(file);
     tokio::fs::rename(&tmp, &cached).await.map_err(|e| format!("Cache commit error: {e}"))?;
-    Ok(bytes)
+    Ok(cached)
+}
+
+pub async fn fetch_or_load_asset(app: &AppHandle, state: &ModelCacheState, rel_path: &str, label: &str) -> Result<Vec<u8>, String> {
+    let path = ensure_asset_on_disk(app, state, rel_path, label).await?;
+    tokio::fs::read(&path).await.map_err(|e| format!("Read {}: {e}", path.display()))
 }
 
 #[cfg(test)]

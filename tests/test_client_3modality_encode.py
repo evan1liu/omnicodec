@@ -56,9 +56,19 @@ def test_no_restrictive_file_picker_filters_and_all_3_modalities_present():
         "apps/omni_player/src/index.html",
         "apps/omni_player/src/app.js",
         "apps/omni_player/src/player_ui.js",
+        "apps/omni_player/src/desktop_decoder.js",
+        "web_player/omni_decoder.js",
     ]:
         txt = (ROOT / rel).read_text(encoding="utf-8")
         assert "\u00b7" not in txt, f"Middle-dot found in {rel}"
+
+    for rel in ["web_player/omni_decoder.js", "apps/omni_player/src/app.js", "apps/omni_player/src/desktop_decoder.js"]:
+        txt = (ROOT / rel).read_text(encoding="utf-8")
+        for bad in ("Decoding PULSE rANS", "Audio PG01 rANS", "OVY5 chunk", "WASM SIMD Ready"):
+            assert bad not in txt, f"Jargon status string {bad!r} found in {rel}"
+    assert 'empty.classList.add("hidden")' in app_js.split("async function runInputs")[1].split("let shownFirst")[0], (
+        "runInputs must immediately hide #empty-state for single-file and batch drops"
+    )
 
     lib_rs = (ROOT / "apps/omni_player/src-tauri/src/lib.rs").read_text(encoding="utf-8")
     for ext in ("heic", "heif", "avif", "mov", "mp4", "mkv", "webm", "wav", "mp3", "m4a", "flac", "opus"):

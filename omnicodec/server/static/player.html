@@ -43,7 +43,8 @@
     .notice { margin:14px 0 0; padding:8px 12px; border-radius:8px; background:rgba(251,191,36,0.1); border:1px solid rgba(251,191,36,0.35); color:#fde68a; font-size:12.5px; line-height:1.45; }
     .cta-row { display:flex; gap:10px; justify-content:center; flex-wrap:wrap; }
     #canvas { max-width:100%; max-height:66vh; border-radius:8px; display:none; box-shadow:0 16px 48px rgba(0,0,0,0.45); }
-    .prog-wrap { position:absolute; bottom:18px; left:50%; transform:translateX(-50%); width:min(440px, 88%); background:rgba(9,9,11,0.88); border:1px solid var(--border); border-radius:10px; padding:10px 14px; backdrop-filter:blur(8px); }
+    .prog-wrap { position:absolute; bottom:18px; left:50%; transform:translateX(-50%); width:min(440px, 88%); background:rgba(9,9,11,0.88); border:1px solid var(--border); border-radius:10px; padding:10px 14px; backdrop-filter:blur(8px); z-index:20; }
+    .prog-wrap.top { top:14px; bottom:auto; }
     .prog-lbl { font-size:12px; color:var(--text); margin-bottom:6px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; font-variant-numeric:tabular-nums; }
     .prog-track { height:4px; background:#232630; border-radius:999px; overflow:hidden; }
     .prog-fill { height:100%; width:0%; background:var(--accent); transition:width 0.15s ease; }
@@ -62,13 +63,13 @@
     @media (max-width:860px) { .info-bar { grid-template-columns:repeat(3, minmax(0,1fr)); } }
     @media (max-width:720px) { header { padding:0 14px; } #runtime-status { display:none; } }
   </style>
-  <script crossorigin="anonymous" src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.21.0/dist/ort.webgpu.min.js"></script>
+  <script crossorigin="anonymous" src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.24.3/dist/ort.webgpu.min.js"></script>
 </head>
 <body>
   <header>
     <a class="brand" href="/"><span class="dot"></span><span>.omni Offline Player</span></a>
     <div class="toolbar">
-      <span id="runtime-status">Initializing WebGPU…</span>
+      <span id="runtime-status">Starting up…</span>
       <div id="preset-bar" class="preset-pill hidden" role="group" aria-label="Quality">
         <button type="button" data-preset="max_compression">Max</button>
         <button type="button" data-preset="balanced" class="active">Balanced</button>
@@ -145,17 +146,18 @@
       statusEl.textContent = msg; progLbl.textContent = msg; progWrap.classList.remove("hidden");
       if (pct !== null && Number.isFinite(pct)) progFill.style.width = `${Math.max(4, Math.min(100, pct))}%`;
     };
-    const clearProgress = () => { progWrap.classList.add("hidden"); progFill.style.width = "0%"; };
+    const clearProgress = () => { progWrap.classList.add("hidden"); progWrap.classList.remove("top"); progFill.style.width = "0%"; };
 
+    let canvasCtx = null, waveCtx = null;
     const drawFrame = (rgba, w, h) => {
       if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
-      const ctx = canvas.getContext("2d", { colorSpace: "display-p3" }) || canvas.getContext("2d");
+      const ctx = canvasCtx || (canvasCtx = canvas.getContext("2d", { colorSpace: "display-p3" }) || canvas.getContext("2d"));
       ctx.putImageData(new ImageData(rgba, w, h), 0, 0);
       canvas.style.display = "block";
     };
 
     const drawWaveform = (peaks, frac = 0) => {
-      const ctx = waveCanvas.getContext("2d"), W = waveCanvas.width, H = waveCanvas.height, mid = H / 2, bw = W / peaks.length;
+      const ctx = waveCtx || (waveCtx = waveCanvas.getContext("2d")), W = waveCanvas.width, H = waveCanvas.height, mid = H / 2, bw = W / peaks.length;
       let maxP = 0.15; for (let i = 0; i < peaks.length; i++) if (peaks[i] > maxP) maxP = peaks[i];
       ctx.clearRect(0, 0, W, H);
       for (let i = 0; i < peaks.length; i++) {
@@ -168,18 +170,33 @@
     waveCanvas.onclick = (e) => { if (!audioEl.duration) return; const r = waveCanvas.getBoundingClientRect(); audioEl.currentTime = ((e.clientX - r.left) / r.width) * audioEl.duration; };
 
     function startVideoLoop() {
+      if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
       if (!vidState) return;
       const tick = () => {
-        if (!vidState || !vidState.playing) return;
-        const { frames, fps, audioEl: aEl, width, height } = vidState, dur = frames.length / fps;
-        let t = aEl ? aEl.currentTime : (performance.now() - vidState.t0) / 1000;
-        if (t >= dur) { t = 0; vidState.t0 = performance.now(); if (aEl) { aEl.currentTime = 0; aEl.play().catch(() => {}); } }
+        if (!vidState || !vidState.playing) { rafId = 0; return; }
+        const { frames, fps, audioEl: aEl, width, height, streaming } = vidState, dur = frames.length / fps, totDur = Math.max(frames.length, vidState.totalEst || 0) / fps;
+        let t = aEl && !aEl.paused ? aEl.currentTime : (performance.now() - vidState.t0) / 1000;
+        if (streaming) {
+          const maxT = Math.max(0, (frames.length - 1) / fps);
+          if (t > maxT) { t = maxT; vidState.t0 = performance.now() - t * 1000; }
+        } else if (t >= dur) { t = 0; vidState.t0 = performance.now(); if (aEl) { aEl.currentTime = 0; aEl.play().catch(() => {}); } }
         const idx = Math.min(frames.length - 1, Math.floor(t * fps));
         if (idx !== vidState.curIdx) { vidState.curIdx = idx; drawFrame(frames[idx], width, height); vidScrub.value = String(idx); }
-        vidTime.textContent = `${fmtSec(t)} / ${fmtSec(dur)}`;
+        vidTime.textContent = `${fmtSec(t)} / ${fmtSec(totDur)}`;
         rafId = requestAnimationFrame(tick);
       };
       rafId = requestAnimationFrame(tick);
+    }
+
+    function pushLiveVideoFrame(fr) {
+      if (!vidState || !vidState.streaming) {
+        empty.classList.add("hidden"); vidMute.classList.add("hidden"); progWrap.classList.add("top");
+        vidState = { width: fr.width, height: fr.height, fps: fr.fps || 30, frames: [fr.rgba], totalEst: fr.total || 1, streaming: true, curIdx: 0, playing: true, t0: performance.now(), audioEl: null };
+        drawFrame(fr.rgba, fr.width, fr.height); vidScrub.max = "0"; vidScrub.value = "0"; vidPlay.textContent = "Pause"; vidBar.classList.remove("hidden"); startVideoLoop();
+      } else {
+        vidState.frames.push(fr.rgba); if (fr.total) vidState.totalEst = Math.max(vidState.totalEst, fr.total);
+        vidScrub.max = String(vidState.frames.length - 1);
+      }
     }
 
     vidPlay.onclick = () => {
@@ -207,13 +224,16 @@
       audioEl.src = wavUrl; $("audio-title").textContent = fileName; drawWaveform(wavePeaks, 0); audioWrap.classList.remove("hidden"); return wavUrl;
     }
     function mountVideo(v) {
-      drawFrame(v.frames[0], v.width, v.height);
+      const reuse = vidState?.streaming && vidState.width === v.width && vidState.height === v.height;
+      const keepIdx = reuse ? Math.min(v.frames.length - 1, vidState.curIdx) : 0, keepPlay = reuse ? vidState.playing : true;
+      drawFrame(v.frames[keepIdx], v.width, v.height);
       let syncAudio = null;
       if (v.audio) { syncAudio = new Audio(trackUrl(URL.createObjectURL(v.audio.wavBlob))); syncAudio.preload = "auto"; vidMute.textContent = "Mute"; vidMute.classList.remove("hidden"); }
       else vidMute.classList.add("hidden");
-      vidState = { ...v, curIdx: 0, playing: true, t0: performance.now(), audioEl: syncAudio };
-      vidScrub.max = String(Math.max(0, v.frames.length - 1)); vidScrub.value = "0"; vidPlay.textContent = "Pause"; vidBar.classList.remove("hidden");
-      if (syncAudio) syncAudio.play().catch(() => {}); startVideoLoop();
+      vidState = { ...v, totalEst: v.frames.length, streaming: false, curIdx: keepIdx, playing: keepPlay, t0: performance.now() - (keepIdx / v.fps) * 1000, audioEl: syncAudio };
+      vidScrub.max = String(Math.max(0, v.frames.length - 1)); vidScrub.value = String(keepIdx); vidPlay.textContent = keepPlay ? "Pause" : "Play"; vidBar.classList.remove("hidden");
+      if (syncAudio) { syncAudio.currentTime = keepIdx / v.fps; if (keepPlay) syncAudio.play().catch(() => {}); }
+      if (keepPlay) startVideoLoop();
     }
 
     async function handleBytes(u8, fileName = "decoded.omni") {
@@ -221,8 +241,8 @@
       empty.classList.add("hidden"); $("empty-notice").classList.add("hidden"); $("open-btn").classList.remove("hidden"); audioWrap.classList.add("hidden"); vidBar.classList.add("hidden"); canvas.style.display = "none"; dlBtn.classList.add("hidden");
       let crcHex = null;
       try {
-        setProgress("Verifying CRC-32 & parsing container…", 6);
-        const res = await decoder.decodeOmniBuffer(u8, setProgress, (fr) => drawFrame(fr.rgba, fr.width, fr.height));
+        setProgress(`Opening ${fileName}…`, 6);
+        const res = await decoder.decodeOmniBuffer(u8, setProgress, pushLiveVideoFrame);
         clearProgress();
         const { parsed } = res;
         if (parsed?.crcVerified && parsed.crc32Hex) { crcHex = parsed.crc32Hex; $("s-crc").textContent = `OK (${crcHex})`; $("s-crc").className = "v ok"; }
@@ -284,13 +304,30 @@
         await new Promise((res, rej) => { const fin = (fn) => { v.onloadeddata = v.oncanplay = v.onerror = null; fn(); }; v.onloadeddata = v.oncanplay = () => { if (v.readyState >= 2) fin(res); }; v.onerror = () => fin(() => rej(new Error("Browser could not decode this video format"))); if (v.readyState >= 2) fin(res); });
         const width = v.videoWidth & ~1, height = v.videoHeight & ~1, dur = v.duration;
         if (width < 2 || height < 2 || !Number.isFinite(dur) || dur <= 0) throw new Error("Invalid video metadata");
-        const fps = 30, total = Math.min(maxFrames, Math.max(1, Math.round(dur * fps))), cv = document.createElement("canvas"); cv.width = width; cv.height = height;
+        const cv = document.createElement("canvas"); cv.width = width; cv.height = height;
         const ctx = cv.getContext("2d", { willReadFrequently: true }), framesRgba = [];
+        if (typeof v.requestVideoFrameCallback === "function") {
+          try {
+            await new Promise((res, rej) => {
+              let done = false; const fin = (fn) => { if (done) return; done = true; v.onended = v.onerror = null; fn(); };
+              const onFr = (_, meta) => {
+                if (done) return;
+                ctx.drawImage(v, 0, 0, width, height); framesRgba.push(ctx.getImageData(0, 0, width, height).data);
+                if (framesRgba.length % 4 === 1) setProgress(`Reading video (${framesRgba.length} frames)…`, 6 + Math.min(14, Math.round((meta.mediaTime / dur) * 14)));
+                if (framesRgba.length >= maxFrames || v.ended) { v.pause(); fin(res); } else v.requestVideoFrameCallback(onFr);
+              };
+              v.onended = () => fin(res); v.onerror = () => fin(() => rej(new Error("Video playback failed")));
+              v.currentTime = 0; v.requestVideoFrameCallback(onFr); v.play().catch(rej);
+            });
+            if (framesRgba.length > 0) return { framesRgba, width, height, fps: Math.max(1, Math.min(60, Math.round(framesRgba.length / Math.max(0.1, dur)))) };
+          } catch { framesRgba.length = 0; v.pause(); }
+        }
+        const fps = 30, total = Math.min(maxFrames, Math.max(1, Math.round(dur * fps)));
         for (let i = 0; i < total; i++) {
           const t = Math.min(Math.max(0, dur - 0.002), i / fps);
           if (Math.abs(v.currentTime - t) >= 1e-4 || v.readyState < 2) await new Promise((res, rej) => { let d = false; const fin = (fn) => { if (d) return; d = true; clearTimeout(tm); v.onseeked = v.onerror = null; fn(); }; const tm = setTimeout(() => fin(res), 4000); v.onseeked = () => fin(res); v.onerror = () => fin(() => rej(new Error("Video seek failed"))); v.currentTime = t; });
-          ctx.drawImage(v, 0, 0, width, height); framesRgba.push(new Uint8ClampedArray(ctx.getImageData(0, 0, width, height).data));
-          if (i % 4 === 0 || i + 1 === total) setProgress(`Extracting frame ${i + 1}/${total}…`, 6 + Math.round(((i + 1) / total) * 14));
+          ctx.drawImage(v, 0, 0, width, height); framesRgba.push(ctx.getImageData(0, 0, width, height).data);
+          if (i % 4 === 0 || i + 1 === total) setProgress(`Reading video (${i + 1}/${total} frames)…`, 6 + Math.round(((i + 1) / total) * 14));
         }
         return { framesRgba, width, height, fps };
       } finally { v.pause(); v.removeAttribute("src"); v.load(); URL.revokeObjectURL(url); }
@@ -313,11 +350,11 @@
           enc = await decoder.encodeAudioToOmni(left, right, sampleRate, { quality: q, origBytes: file.size, origFmt: extOf(file.name) }, setProgress);
           mountAudio(enc.audio, file.name); codecLbl = `OmniAudio-V7 (q=${q})`; dimsLbl = `48 kHz Stereo, ${enc.audio.durationSec.toFixed(2)}s`; timeLbl = `${(enc.encodeMs / 1000).toFixed(2)} s`;
         } else {
-          setProgress(`Decoding ${file.name} frames…`, 6);
+          setProgress(`Reading ${file.name}…`, 6);
           const { framesRgba, width, height, fps } = await extractVideoFrames(file);
           let audioLeft = null, audioRight = null, audioSampleRate = 48000;
           try { const a = await decodeAudioFileToPcm(file); if (a.left?.length) { audioLeft = a.left; audioRight = a.right; audioSampleRate = a.sampleRate; } } catch {}
-          enc = await decoder.encodeVideoToOmni({ framesRgba, width, height, fps, audioLeft, audioRight, audioSampleRate }, { quality: q, origBytes: file.size, origFmt: extOf(file.name) }, setProgress, (fr) => drawFrame(fr.rgba, fr.width, fr.height));
+          enc = await decoder.encodeVideoToOmni({ framesRgba, width, height, fps, audioLeft, audioRight, audioSampleRate }, { quality: q, origBytes: file.size, origFmt: extOf(file.name) }, setProgress, pushLiveVideoFrame);
           mountVideo(enc.video); codecLbl = `OmniVideo-V5.4 (q=${q})`; dimsLbl = `${enc.video.width}×${enc.video.height}, ${enc.video.frames.length}f @ ${enc.video.fps.toFixed(0)} fps${enc.video.audio ? " + 48k" : ""}`; timeLbl = `${(enc.encodeMs / 1000).toFixed(1)} s`;
         }
         const parsed = parseOmniFile(enc.omniBytes), ratio = file.size / Math.max(1, enc.omniBytes.byteLength); clearProgress();
@@ -333,6 +370,7 @@
 
     async function handleFile(file) {
       if (!file) return;
+      empty.classList.add("hidden"); $("empty-notice").classList.add("hidden"); $("open-btn").classList.remove("hidden");
       const head = new Uint8Array(await file.slice(0, 8).arrayBuffer());
       if (isOmniBytes(head, file.name)) { activeLocalSource = null; presetBar.classList.add("hidden"); await handleBytes(new Uint8Array(await file.arrayBuffer()), file.name); }
       else if (isImageFile(file)) await encodeLocalFile(file, "image", selectedPreset);
