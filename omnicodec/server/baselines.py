@@ -149,9 +149,9 @@ def build_video_baselines(
     def _encode_vid(fmt: str) -> tuple[str, Path, str] | None:
         out_p = job_dir / f"baseline_{fmt}.mp4"
         if fmt == "h264":
-            trials = ([(["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "24", "-b:v", "0"], "Standard (CQ 24)")] if use_cuda else []) + [(["-c:v", "libx264", "-preset", "veryfast", "-crf", "23"], "Standard (CRF 23)")]
+            trials = ([(["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "24", "-b:v", "0"], "Standard (CQ 24)")] if use_cuda else []) + [(["-c:v", "libx264", "-preset", "ultrafast", "-threads", "4", "-crf", "23"], "Standard (CRF 23)")]
         else:
-            trials = ([(["-c:v", "hevc_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "28", "-b:v", "0", "-tag:v", "hvc1"], "Standard (CQ 28)")] if use_cuda else []) + [(["-c:v", "libx265", "-preset", "fast", "-crf", "26", "-tag:v", "hvc1"], "Standard (CRF 26)")]
+            trials = ([(["-c:v", "hevc_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "28", "-b:v", "0", "-tag:v", "hvc1"], "Standard (CQ 28)")] if use_cuda else []) + [(["-c:v", "libx265", "-preset", "ultrafast", "-x265-params", "log-level=error:pools=4", "-crf", "26", "-tag:v", "hvc1"], "Standard (CRF 26)")]
         for v_args, setting in trials:
             if _run_ffmpeg(base_in + v_args + a_args + [str(out_p)], timeout=180) and out_p.exists() and out_p.stat().st_size > 0:
                 return fmt, out_p, setting

@@ -873,7 +873,12 @@ async def api_inspect_job(job_id: str, request: Request) -> JSONResponse:
     in_path = job_dir / meta["in_name"]
     omni_path = job_dir / meta["omni_name"]
     payload = dict(meta["payload"])
-    full_payload = await _build_inspection_payload(safe_job, job_dir, in_path, omni_path, payload, req_headers=dict(request.headers))
+    try:
+        full_payload = await _build_inspection_payload(safe_job, job_dir, in_path, omni_path, payload, req_headers=dict(request.headers))
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Preview build failed: {exc}") from exc
     return JSONResponse(full_payload)
 
 
@@ -1133,8 +1138,18 @@ async def _build_inspection_payload(
 
     elif media_type == "video":
         decoded_path = job_dir / ("decoded.mov" if payload.get("extra", {}).get("has_qt_hdr_meta") else "decoded.mp4")
-        if decoded_path.exists() and decoded_path.stat().st_size > 0 and payload.get("decode_seconds") is not None:
-            vid_dec_s = float(payload["decode_seconds"])
+        prev_stage_p = job_dir / "_preview_stage" / "preview_stage.json"
+        if decoded_path.exists() and decoded_path.stat().st_size > 0 and not prev_stage_p.exists():
+            vid_dec_s = float(payload.get("decode_seconds") or 0.0)
+        elif prev_stage_p.exists():
+            import shutil as _shutil
+            from omnicodec.codecs.video_staging import mux_staged_video_to_file
+
+            t0 = time.perf_counter()
+            st_meta = json.loads(prev_stage_p.read_text(encoding="utf-8"))
+            await run_in_threadpool(mux_staged_video_to_file, st_meta, decoded_path)
+            vid_dec_s = round(time.perf_counter() - t0, 3)
+            _shutil.rmtree(prev_stage_p.parent, ignore_errors=True)
         elif _run_gpu_decompress_request is not None:
             t0 = time.perf_counter()
             ret = await run_in_threadpool(_run_gpu_decompress_request, req_headers or {}, omni_path, decoded_path, 1.0)

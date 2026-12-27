@@ -12,13 +12,15 @@ CUDA/MPS/CPU using vectorized Rust `constriction` Categorical rANS.
 
 from __future__ import annotations
 
-import math, struct, warnings, zlib
+import ctypes, math, struct, warnings, zlib
 
 import constriction
 import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+from omnicodec.neural._pg_fast import get_pg_fast_lib, same_device, strict_fp32_cuda
 
 VOCAB_SIZE = 1024
 N_BOOKS_CH = 9
@@ -74,6 +76,8 @@ class BiHierAudioPriorV7(nn.Module):
         self.blocks = nn.ModuleList([_RelPosBlock(d_model, n_heads) for _ in range(n_layers)])
         self.out_norm = nn.LayerNorm(d_model)
         self.heads = nn.ModuleList([nn.Linear(d_model, VOCAB_SIZE) for _ in range(TOTAL_BOOKS)])
+        self._pass0_cache: tuple[tuple[str, int], torch.Tensor] | None = None
+        self._mask_emb_sum_cache: tuple[str, torch.Tensor] | None = None
 
     @staticmethod
     def _parity_slice(parity: str) -> slice:
@@ -95,17 +99,27 @@ class BiHierAudioPriorV7(nn.Module):
 
     def forward_pass(self, ctx_codes: torch.Tensor, pass_idx: int) -> dict[int, torch.Tensor]:
         bsz, _, t_len = ctx_codes.shape
-        h = self.pass_emb.weight[pass_idx].view(1, 1, self.d_model).expand(bsz, t_len, self.d_model).clone()
-        for b in range(TOTAL_BOOKS):
-            h = h + self.tok_emb[b](ctx_codes[:, b, :])
-        if t_len <= CHUNK_FRAMES:
-            h = h + self.pos_emb[:, :t_len, :]
+        if (not self.training) and pass_idx == 0 and t_len <= CHUNK_FRAMES:
+            ckey = (str(ctx_codes.device), t_len)
+            if self._pass0_cache is None or self._pass0_cache[0] != ckey:
+                base = self.pass_emb.weight[0].view(1, 1, self.d_model) + sum(self.tok_emb[b].weight[VOCAB_SIZE] for b in range(TOTAL_BOOKS)).view(1, 1, self.d_model)
+                h0 = self.in_norm(base + self.pos_emb[:, :t_len, :])
+                for blk in self.blocks: h0 = blk(h0)
+                self._pass0_cache = (ckey, self.heads[0](self.out_norm(h0)).detach())
+            return {0: self._pass0_cache[1].expand(bsz, -1, -1)}
+        if not self.training:
+            dkey = str(ctx_codes.device)
+            if self._mask_emb_sum_cache is None or self._mask_emb_sum_cache[0] != dkey:
+                self._mask_emb_sum_cache = (dkey, sum(self.tok_emb[b].weight[VOCAB_SIZE] for b in range(TOTAL_BOOKS)).view(1, 1, self.d_model).detach())
+            h = (self.pass_emb.weight[pass_idx].view(1, 1, self.d_model) + self._mask_emb_sum_cache[1]).expand(bsz, t_len, self.d_model).clone()
+            for b in sorted({bk for pi in range(pass_idx) for bk in PASS_SCHEDULE[pi][0]}):
+                h = h + (self.tok_emb[b](ctx_codes[:, b, :]) - self.tok_emb[b].weight[VOCAB_SIZE].view(1, 1, self.d_model))
         else:
-            pos = F.interpolate(self.pos_emb.transpose(1, 2), size=t_len, mode="linear", align_corners=False)
-            h = h + pos.transpose(1, 2)
+            h = self.pass_emb.weight[pass_idx].view(1, 1, self.d_model).expand(bsz, t_len, self.d_model).clone()
+            for b in range(TOTAL_BOOKS): h = h + self.tok_emb[b](ctx_codes[:, b, :])
+        h = h + (self.pos_emb[:, :t_len, :] if t_len <= CHUNK_FRAMES else F.interpolate(self.pos_emb.transpose(1, 2), size=t_len, mode="linear", align_corners=False).transpose(1, 2))
         h = self.in_norm(h)
-        for blk in self.blocks:
-            h = blk(h)
+        for blk in self.blocks: h = blk(h)
         h = self.out_norm(h)
         return {b: self.heads[b](h) for b in PASS_SCHEDULE[pass_idx][0]}
 
@@ -168,22 +182,42 @@ class BiHierAudioPriorV7(nn.Module):
         return phases
 
     @classmethod
-    def _logits_to_pg_pmfs(cls, logits_2d: np.ndarray, group_phases: np.ndarray) -> np.ndarray:
-        p = cls._softmax64(logits_2d)
+    def _encode_pg_pmfs(cls, logits_2d: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        lg_c = np.ascontiguousarray(logits_2d, dtype=np.float32); n, v = int(lg_c.shape[0]), int(lg_c.shape[1])
+        n_grp, lib = (n + PG_GROUP - 1) // PG_GROUP, get_pg_fast_lib()
+        if lib is not None and n > 0:
+            ph, pmfs = np.empty(n_grp, np.uint8), np.empty((n, v), np.float64)
+            fb = int(lib.pg01_encode_pmfs_f32(lg_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), n, v, PG_SCALE, PG_GROUP, PG_REL_MARGIN, PG_ABS_MARGIN, ph.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)), pmfs.ctypes.data_as(ctypes.POINTER(ctypes.c_double))))
+            if fb > 0: warnings.warn(f"PG01 guard-phase fallback used for {fb}/{n_grp} groups.", RuntimeWarning, stacklevel=2)
+            return ph, pmfs
+        p = cls._softmax64(lg_c); ph = cls._find_guard_phases(p)
+        return ph, cls._pg_pmfs_from_probs(p, ph)
+
+    @staticmethod
+    def _pg_pmfs_from_probs(p: np.ndarray, group_phases: np.ndarray) -> np.ndarray:
         row_phi = np.repeat(group_phases.astype(np.float64) / 256.0, PG_GROUP)[: p.shape[0], None]
-        q = np.floor(p * float(PG_SCALE) + row_phi + 0.5).astype(np.int64)
-        q = np.where(q >= 2, q, 0)
-        n_tail = np.maximum(1, (q == 0).sum(axis=-1, keepdims=True))
-        rem2 = np.maximum(1, 2 * (PG_SCALE - q.sum(axis=-1, keepdims=True)))
-        # Exact integer weights (<= 2^20 << 2^53) guarantee 0-ULP identical sums across Python/Rust/JS
-        arr = np.where(q >= 2, 2 * q * n_tail, rem2).astype(np.float64)
-        return np.ascontiguousarray(arr, dtype=np.float64)
+        q = np.where((q0 := np.floor(p * float(PG_SCALE) + row_phi + 0.5).astype(np.int64)) >= 2, q0, 0)
+        n_tail, rem2 = np.maximum(1, (q == 0).sum(axis=-1, keepdims=True)), np.maximum(1, 2 * (PG_SCALE - q.sum(axis=-1, keepdims=True)))
+        return np.ascontiguousarray(np.where(q >= 2, 2 * q * n_tail, rem2), dtype=np.float64)
+
+    @classmethod
+    def _logits_to_pg_pmfs(cls, logits_2d: np.ndarray, group_phases: np.ndarray) -> np.ndarray:
+        lg_c = np.ascontiguousarray(logits_2d, dtype=np.float32); n, v = int(lg_c.shape[0]), int(lg_c.shape[1])
+        lib = get_pg_fast_lib()
+        if lib is not None and n > 0:
+            ph_c, pmfs = np.ascontiguousarray(group_phases, np.uint8), np.empty((n, v), np.float64)
+            lib.pg01_decode_pmfs_f32(lg_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), n, v, PG_SCALE, PG_GROUP, ph_c.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)), pmfs.ctypes.data_as(ctypes.POINTER(ctypes.c_double)))
+            return pmfs
+        return cls._pg_pmfs_from_probs(cls._softmax64(lg_c), group_phases)
 
     def _canonical_device_ctx(self, device: torch.device | None, canonical_cpu: bool) -> tuple[torch.device, torch.device | None]:
         cur = next(self.parameters()).device
-        if canonical_cpu and cur.type != "cpu":
-            self.to(device="cpu", dtype=torch.float32); return torch.device("cpu"), cur
-        return (torch.device("cpu") if canonical_cpu else (device or cur)), None
+        req = torch.device("cpu") if canonical_cpu else (device or cur)
+        target = req if req.type == "cuda" else torch.device("cpu")
+        if not same_device(cur, target):
+            self.to(device=target, dtype=torch.float32); self._pass0_cache = self._mask_emb_sum_cache = None
+            return next(self.parameters()).device, cur
+        return cur, None
 
     @staticmethod
     def build_active_mask(nq_m: np.ndarray, nq_s: np.ndarray) -> np.ndarray:
@@ -211,15 +245,14 @@ class BiHierAudioPriorV7(nn.Module):
         return {b: torch.cat(parts[b], dim=0) for b in books}
 
     @torch.no_grad()
-    def compress_codes(
-        self, codes_18xT: np.ndarray, nq_m: np.ndarray, nq_s: np.ndarray, device: torch.device | None = None, *, canonical_cpu: bool = True
-    ) -> bytes:
+    def compress_codes(self, codes_18xT: np.ndarray, nq_m: np.ndarray, nq_s: np.ndarray, device: torch.device | None = None, *, canonical_cpu: bool = False) -> bytes:
         """Vectorized Rust rANS bit-exact encoding of `[18, T]` Mid/Side RVQ codes."""
         self.eval()
         run_dev, restore_dev = self._canonical_device_ctx(device, canonical_cpu)
-        try: return self._compress_codes_impl(codes_18xT, nq_m, nq_s, run_dev)
+        try:
+            with strict_fp32_cuda(run_dev.type == "cuda"): return self._compress_codes_impl(codes_18xT, nq_m, nq_s, run_dev)
         finally:
-            if restore_dev is not None: self.to(restore_dev)
+            if restore_dev is not None: self.to(restore_dev); self._pass0_cache = self._mask_emb_sum_cache = None
 
     def _compress_codes_impl(self, codes_18xT: np.ndarray, nq_m: np.ndarray, nq_s: np.ndarray, device: torch.device) -> bytes:
         t_total = int(codes_18xT.shape[1])
@@ -240,29 +273,26 @@ class BiHierAudioPriorV7(nn.Module):
             for b in books:
                 lg, tgt, msk = logits_map[b][:, sl], c_t[:, b, sl], m_t[:, b, sl]
                 if bool(msk.any()):
-                    lg_np = lg[msk].float().cpu().numpy()
-                    ph = self._find_guard_phases(self._softmax64(lg_np))
+                    ph, pmfs = self._encode_pg_pmfs(lg[msk].float().cpu().numpy())
                     phase_parts.append(ph)
-                    streams.append((tgt[msk].numpy().astype(np.int32), self._logits_to_pg_pmfs(lg_np, ph)))
+                    streams.append((tgt[msk].numpy().astype(np.int32), pmfs))
 
         coder, fam = constriction.stream.stack.AnsCoder(), constriction.stream.model.Categorical(perfect=False)
-        for syms, pmfs in reversed(streams):
-            coder.encode_reverse(syms, fam, pmfs)
-        depth_packed = zlib.compress(np.stack([nq_m.astype(np.uint8), nq_s.astype(np.uint8)], axis=0).tobytes(), 9)
+        for syms, pmfs in reversed(streams): coder.encode_reverse(syms, fam, pmfs)
+        depth_packed = zlib.compress(np.stack([nq_m.astype(np.uint8), nq_s.astype(np.uint8)], axis=0).tobytes(), 1)
         rans_bytes = coder.get_compressed().tobytes()
-        phase_packed = zlib.compress(np.concatenate(phase_parts).tobytes() if phase_parts else b"", 9)
+        phase_packed = zlib.compress(np.concatenate(phase_parts).tobytes() if phase_parts else b"", 1)
         return struct.pack("<III", t_total, len(depth_packed), len(rans_bytes)) + depth_packed + rans_bytes + PG_MAGIC + struct.pack("<I", len(phase_packed)) + phase_packed
 
     @torch.no_grad()
-    def decompress_codes(
-        self, blob: bytes, device: torch.device | None = None, *, canonical_cpu: bool = True
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    def decompress_codes(self, blob: bytes, device: torch.device | None = None, *, canonical_cpu: bool = False) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Vectorized Rust rANS bit-exact decoding returning `(codes_18xT, nq_m, nq_s)`."""
         self.eval()
         run_dev, restore_dev = self._canonical_device_ctx(device, canonical_cpu)
-        try: return self._decompress_codes_impl(blob, run_dev)
+        try:
+            with strict_fp32_cuda(run_dev.type == "cuda"): return self._decompress_codes_impl(blob, run_dev)
         finally:
-            if restore_dev is not None: self.to(restore_dev)
+            if restore_dev is not None: self.to(restore_dev); self._pass0_cache = self._mask_emb_sum_cache = None
 
     def _decompress_codes_impl(self, blob: bytes, device: torch.device) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         t_total, d_len, r_len = struct.unpack("<III", blob[:12])

@@ -327,3 +327,58 @@ def test_ovy5_end_to_end_pytorch_to_standalone_ort_parity(tmp_path) -> None:
     psnr = float("inf") if mse == 0.0 else 10.0 * math.log10((255.0 ** 2) / mse)
     assert max_abs <= 2, f"OVY5 PyTorch->Standalone ORT max_abs_diff={max_abs}/255 (PSNR={psnr:.2f} dB)"
     assert psnr >= 70.0, f"OVY5 PyTorch->Standalone ORT PSNR too low: {psnr:.2f} dB"
+
+
+def test_speedup_invariants_pg_fast_p010_and_preview_recon() -> None:
+    """Verify C++ _pg_fast 0-ULP parity, GPU p010le converter (even+odd H), return_recon_ycbcr, & same_device."""
+    import numpy as np
+    from omnicodec.neural._pg_fast import get_pg_fast_lib, same_device
+    from omnicodec.neural.audio_v7_prior import BiHierAudioPriorV7
+    from omnicodec.neural.video_fast_gpu import p010le_batch_to_dcvc_ycbcr
+    from omnicodec.neural.video_rans import VideoV5YDecoder, encode_zd_video_y_v5, pgv5_quantize_encode
+
+    assert get_pg_fast_lib() is not None, "Expected native C++ _pg_fast library to compile"
+    assert same_device(torch.device("cuda:0"), torch.device("cuda"))
+    assert not same_device(torch.device("cuda:0"), torch.device("cpu"))
+
+    # 1. C++ PGV5 (float32) vs pure-NumPy PGV5 (float64 input bypasses C++ path) 0-ULP parity
+    rng = np.random.default_rng(7)
+    s32 = np.exp(rng.uniform(-2.0, 2.0, size=2048)).astype(np.float32)
+    b_cpp, p_cpp, ovi_cpp, ovb_cpp = pgv5_quantize_encode(s32)
+    b_np, p_np, ovi_np, ovb_np = pgv5_quantize_encode(s32.astype(np.float64))
+    assert np.array_equal(b_cpp, b_np) and np.array_equal(p_cpp, p_np)
+    assert np.array_equal(ovi_cpp, ovi_np) and np.array_equal(ovb_cpp, ovb_np)
+    syms = rng.integers(-20, 21, size=2048, dtype=np.int8)
+    blob = encode_zd_video_y_v5(syms, s32)
+    assert np.array_equal(VideoV5YDecoder(blob).decode_step(s32).astype(np.int8), syms)
+    assert np.array_equal(VideoV5YDecoder(blob).decode_step(s32.astype(np.float64)).astype(np.int8), syms)
+
+    # 2. C++ PG01 vs pure-NumPy PG01 exact parity
+    logits = rng.standard_normal((16, 1024)).astype(np.float32)
+    ph_cpp, pmf_cpp = BiHierAudioPriorV7._encode_pg_pmfs(logits)
+    pmf_dec = BiHierAudioPriorV7._logits_to_pg_pmfs(logits, ph_cpp)
+    p64 = BiHierAudioPriorV7._softmax64(logits)
+    ph_np = BiHierAudioPriorV7._find_guard_phases(p64)
+    pmf_np = BiHierAudioPriorV7._pg_pmfs_from_probs(p64, ph_np)
+    assert np.array_equal(ph_cpp, ph_np) and np.array_equal(pmf_cpp, pmf_dec) and np.array_equal(pmf_cpp, pmf_np)
+
+    # 3. GPU p010le converter: even 16x16 & odd-height 17x16 neutral gray + saturated BT.2020 color
+    for oh in (16, 17):
+        ch = (oh + 1) // 2
+        p010 = np.full((2, oh + ch, 16), 502 << 6, dtype=np.uint16)
+        p010[:, oh:, :] = 512 << 6
+        ycbcr = p010le_batch_to_dcvc_ycbcr(torch.from_numpy(p010.view(np.int16)), oh, 16, full_range=False, matrix="bt2020")
+        assert ycbcr.shape == (2, 3, 64, 64)
+        assert float(ycbcr[:, 0, :oh, :16].abs().max()) < 2e-3 and float(ycbcr[:, 1:, :oh, :16].abs().max()) < 1e-3
+
+    # 4. return_recon_ycbcr parity with decompress_chunk_batch
+    torch.manual_seed(23)
+    m = OmniVideoDCVCUF("htl").eval()
+    kf = torch.rand(1, 3, 64, 64)
+    frs = torch.stack([torch.clamp(kf[0] + 0.01 * i, 0.0, 1.0) for i in range(1, HT_FRAME_DELAY + 1)], dim=0).unsqueeze(0)
+    m.set_keyframe_rgb(kf)
+    blobs, recons = m.compress_chunk_batch(frs, qp=36, return_recon_ycbcr=True)
+    m.set_keyframe_rgb(kf)
+    decs = m.decompress_chunk_batch(blobs)
+    assert recons.shape == (1, HT_FRAME_DELAY, 3, 64, 64)
+    assert max(float((ycbcr_to_rgb(recons[0:1, i] + 0.5, clamp=True)[:, :, :64, :64] - decs[0][i]).abs().max()) for i in range(HT_FRAME_DELAY)) < 1e-5

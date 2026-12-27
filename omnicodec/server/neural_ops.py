@@ -80,7 +80,10 @@ def run_neural_op(spec: dict[str, Any]) -> dict[str, Any]:
         if op == "video_encode":
             from omnicodec.codecs.video_staging import encode_video_neural_from_staging
 
-            return encode_video_neural_from_staging(spec["stage_meta"], int(spec.get("quality", 32)), Path(spec["staging_dir"]))
+            return encode_video_neural_from_staging(
+                spec["stage_meta"], int(spec.get("quality", 32)), Path(spec["staging_dir"]),
+                preview_dir=spec.get("preview_dir"),
+            )
 
         if op == "video_decode":
             if spec.get("staged", True):

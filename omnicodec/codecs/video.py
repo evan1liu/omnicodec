@@ -43,6 +43,7 @@ from omnicodec.codecs.image_photo import (
 )
 from omnicodec.container import ChunkType, OmniContainer, OmniHeader, OmniRoute
 from omnicodec.metrics import get_device
+from omnicodec.neural._pg_fast import same_device
 from omnicodec.router import RouteDecision, probe_video, route_video
 
 _VIDEO_UF_CACHE: dict[str, Any] = {"path": None, "mtime": 0.0, "sha8": "", "model": None}
@@ -293,19 +294,22 @@ def _file_sha8(path: Path) -> str:
     return h.hexdigest()[:8]
 
 
-def _get_video_dcvc_uf_model(target_sha8: str | None = None) -> tuple[Any | None, str]:
+def _get_video_dcvc_uf_model(target_sha8: str | None = None, target_device: Any | None = None) -> tuple[Any | None, str]:
     from omnicodec.neural.video_dcvc_uf import OmniVideoDCVCUF, find_video_dcvc_uf_checkpoint
 
+    dev = target_device if target_device is not None else get_device()
     if target_sha8 and target_sha8 in _VIDEO_UF_ARCHIVE:
-        return _VIDEO_UF_ARCHIVE[target_sha8], target_sha8
+        m = _VIDEO_UF_ARCHIVE[target_sha8]
+        if not same_device(next(m.parameters()).device, dev):
+            m.to(dev); m.enable_fast_inference()
+        return m, target_sha8
     arch_dir = Path(tempfile.gettempdir()) / "omnicodec_ckpt_archive"
     if target_sha8:
         arch_p = arch_dir / f"omni_video_dcvc_uf_{target_sha8}.pt"
         if arch_p.exists() and arch_p.stat().st_size > 20_000_000:
-            m = OmniVideoDCVCUF.load_checkpoint(arch_p, device=get_device())
+            m = OmniVideoDCVCUF.load_checkpoint(arch_p, device=dev)
             m.enable_fast_inference()
-            if len(_VIDEO_UF_ARCHIVE) >= 2:
-                _VIDEO_UF_ARCHIVE.clear()
+            if len(_VIDEO_UF_ARCHIVE) >= 2: _VIDEO_UF_ARCHIVE.clear()
             _VIDEO_UF_ARCHIVE[target_sha8] = m
             return m, target_sha8
 
@@ -315,23 +319,24 @@ def _get_video_dcvc_uf_model(target_sha8: str | None = None) -> tuple[Any | None
     mt = p.stat().st_mtime
     if _VIDEO_UF_CACHE["path"] != str(p) or _VIDEO_UF_CACHE["mtime"] != mt:
         sha8 = _file_sha8(p)
-        try:
-            arch_dir.mkdir(parents=True, exist_ok=True)
-            dst = arch_dir / f"omni_video_dcvc_uf_{sha8}.pt"
-            if not dst.exists():
-                shutil.copy2(p, dst)
-            # Keep up to 24 archived snapshots so older in-session .omni videos still decode cleanly!
-            snaps = sorted(arch_dir.glob("omni_video_dcvc_uf_*.pt"), key=lambda q: q.stat().st_mtime, reverse=True)
-            for old in snaps[24:]:
-                old.unlink(missing_ok=True)
-        except Exception:
-            pass
-        m = OmniVideoDCVCUF.load_checkpoint(p, device=get_device())
+        if not os.environ.get("SPACE_ID"):
+            try:
+                arch_dir.mkdir(parents=True, exist_ok=True)
+                dst = arch_dir / f"omni_video_dcvc_uf_{sha8}.pt"
+                if not dst.exists(): shutil.copy2(p, dst)
+                snaps = sorted(arch_dir.glob("omni_video_dcvc_uf_*.pt"), key=lambda q: q.stat().st_mtime, reverse=True)
+                for old in snaps[24:]: old.unlink(missing_ok=True)
+            except Exception:
+                pass
+        m = OmniVideoDCVCUF.load_checkpoint(p, device=dev)
         m.enable_fast_inference()
         _VIDEO_UF_CACHE.update({"path": str(p), "mtime": mt, "sha8": sha8, "model": m})
-        if len(_VIDEO_UF_ARCHIVE) >= 2:
-            _VIDEO_UF_ARCHIVE.clear()
+        if len(_VIDEO_UF_ARCHIVE) >= 2: _VIDEO_UF_ARCHIVE.clear()
         _VIDEO_UF_ARCHIVE[sha8] = m
+    elif _VIDEO_UF_CACHE["model"] is not None:
+        m = _VIDEO_UF_CACHE["model"]
+        if not same_device(next(m.parameters()).device, dev):
+            m.to(dev); m.enable_fast_inference()
     return _VIDEO_UF_CACHE["model"], str(_VIDEO_UF_CACHE["sha8"])
 
 
@@ -428,13 +433,13 @@ def _iter_video_gops_stream(
     in_mat = ffmpeg_swscale_matrix(str(cm.get("color_space") or "bt709"))
     in_rng = ffmpeg_swscale_range(str(cm.get("color_range") or "tv"))
     if pix_fmt == "nv12":
-        frame_bytes = ew * eh * 3 // 2
-        vf_str = f"scale={ew}:{eh},format=nv12"
-        shape_tail = (eh * 3 // 2, ew)
+        frame_bytes, vf_str, shape_tail, dt = ew * eh * 3 // 2, f"scale={ew}:{eh},format=nv12", (eh * 3 // 2, ew), np.uint8
+    elif pix_fmt == "p010le":
+        frame_bytes, vf_str, shape_tail, dt = ew * eh * 3, f"scale={ew}:{eh},format=p010le", (eh * 3 // 2, ew), np.uint16
     else:
         frame_bytes = ew * eh * 3
         vf_str = f"scale={ew}:{eh}:in_color_matrix={in_mat}:in_range={in_rng}:out_range=full:flags=accurate_rnd+full_chroma_int,format=rgb24"
-        shape_tail = (eh, ew, 3)
+        shape_tail, dt = (eh, ew, 3), np.uint8
     cmd = ["ffmpeg", "-v", "error", "-threads", "0", "-i", str(orig_p), "-vf", vf_str, "-vsync", "0", "-f", "rawvideo", "-pix_fmt", pix_fmt, "pipe:1"]
     stderr_f = tempfile.TemporaryFile(mode="w+b")
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=stderr_f)
@@ -442,6 +447,10 @@ def _iter_video_gops_stream(
     read_bytes = max(frame_bytes * 8, min(64 * 1024 * 1024, frame_bytes * gop_frames))
     cur: list[np.ndarray] = []
     saw_blank, rem, yielded_any, natural_eof = False, b"", False, False
+    def _luma_s(fr: np.ndarray) -> np.ndarray:
+        if pix_fmt == "nv12": return fr[:eh:8, ::8].astype(np.float32)
+        if pix_fmt == "p010le": return (fr[:eh:8, ::8] >> 8).astype(np.float32)
+        return fr[::8, ::8].astype(np.float32)
     try:
         while True:
             buf = proc.stdout.read(read_bytes)
@@ -451,18 +460,16 @@ def _iter_video_gops_stream(
             data = rem + buf if rem else buf
             n_full = len(data) // frame_bytes
             if n_full > 0:
-                arr = np.frombuffer(data[: n_full * frame_bytes], dtype=np.uint8).reshape(n_full, *shape_tail).copy()
+                arr = np.frombuffer(data[: n_full * frame_bytes], dtype=dt).reshape(n_full, *shape_tail).copy()
                 for i in range(n_full):
                     fr = arr[i]
-                    a_s = (fr[:eh:8, ::8] if pix_fmt == "nv12" else fr[::8, ::8]).astype(np.float32)
+                    a_s = _luma_s(fr)
                     a_std = float(a_s.std())
-                    # Hardware-agnostic scene-cut, fade-from-blank, & dissolve scene-replacement keyframe split!
                     if len(cur) >= 9:
-                        b_s = (cur[-1][:eh:8, ::8] if pix_fmt == "nv12" else cur[-1][::8, ::8]).astype(np.float32)
-                        k_s = (cur[0][:eh:8, ::8] if pix_fmt == "nv12" else cur[0][::8, ::8]).astype(np.float32)
-                        mad_prev = float(np.abs(a_s - b_s).mean())
-                        mad_kf = float(np.abs(a_s - k_s).mean())
-                        hard_cut = mad_prev > 35.0 or (mad_prev > 4.0 and float(np.percentile(np.abs(a_s - b_s), 98)) > 75.0)
+                        b_s, k_s = _luma_s(cur[-1]), _luma_s(cur[0])
+                        diff_prev = np.abs(a_s - b_s)
+                        mad_prev, mad_kf = float(diff_prev.mean()), float(np.abs(a_s - k_s).mean())
+                        hard_cut = mad_prev > 35.0 or (mad_prev > 4.0 and float((diff_prev > 75.0).mean()) > 0.02)
                         fade_in = saw_blank and a_std > 16.0 and mad_prev < 12.0 and len(cur) >= 16
                         scene_repl = False
                         if (not hard_cut) and (not fade_in) and len(cur) >= 25 and mad_kf > 18.0 and mad_prev < 10.0:
@@ -505,80 +512,100 @@ def _iter_video_gops_stream(
 
 def _encode_video_gops_core(
     model: Any, gop_iter: Any, ew: int, eh: int, quality: int, color_meta: dict[str, Any],
-    use_nv12: bool, est_frames: int = 1, report_progress: bool = True,
+    use_nv12: bool, est_frames: int = 1, report_progress: bool = True, in_pix_fmt: str | None = None,
+    preview_write_fn: Callable[[bytes], Any] | None = None, preview_pix_fmt: str | None = None,
 ) -> tuple[list[dict[str, Any]], int, int, int]:
     """Shared neural GOP encoder used by streaming `encode_video_dcvc_uf` and decoupled staging."""
-    from omnicodec.neural.video_dcvc_uf import HT_FRAME_DELAY, quality_to_dcvc_qp
+    from omnicodec.neural.video_dcvc_uf import HT_FRAME_DELAY, quality_to_dcvc_qp, ycbcr_to_rgb
+    from omnicodec.neural.video_fast_gpu import dcvc_ycbcr_to_nv12_bytes, nv12_batch_to_dcvc_ycbcr, p010le_batch_to_dcvc_ycbcr
 
     dev, qp = next(model.parameters()).device, quality_to_dcvc_qp(int(quality))
+    pf = in_pix_fmt or ("nv12" if use_nv12 else "rgb24")
+    in_mat = ffmpeg_swscale_matrix(str(color_meta.get("color_space") or ("bt2020nc" if color_meta.get("is_hdr") else "bt709")))
     batch_gops = _optimal_gop_batch(dev, ew, eh, compiled=bool(getattr(model, "_compiled", False)))
     nv12_full = ffmpeg_swscale_range(str(color_meta.get("color_range") or "tv")) == "full"
     gops_out: list[dict[str, Any]] = []
     n_total, total_chunks, est_total_chunks = 0, 0, max(1, (int(est_frames) + HT_FRAME_DELAY - 1) // HT_FRAME_DELAY)
     rans_pool, pending_gop, eof, it = ThreadPoolExecutor(max_workers=12), None, False, iter(gop_iter)
+    def _to_yc_batch(arr_np: np.ndarray) -> torch.Tensor:
+        if pf == "nv12":
+            return nv12_batch_to_dcvc_ycbcr(torch.from_numpy(arr_np).to(dev, non_blocking=True), eh, ew, full_range=nv12_full, dtype=torch.float32)
+        if pf == "p010le":
+            return p010le_batch_to_dcvc_ycbcr(torch.from_numpy(arr_np.view(np.int16)).to(dev, non_blocking=True), eh, ew, full_range=nv12_full, matrix=in_mat, dtype=torch.float32)
+        raise RuntimeError(f"Unsupported YUV pix_fmt: {pf}")
     try:
         while not eof or pending_gop is not None:
             cur_frames: list[list[np.ndarray]] = []
             if pending_gop is not None:
                 cur_frames.append(pending_gop); pending_gop = None
             while len(cur_frames) < batch_gops and not eof:
-                try:
-                    nxt = next(it)
-                except StopIteration:
-                    eof = True; break
+                try: nxt = next(it)
+                except StopIteration: eof = True; break
                 if cur_frames:
                     c0 = (max(0, len(cur_frames[0]) - 1) + HT_FRAME_DELAY - 1) // HT_FRAME_DELAY
                     cn = (max(0, len(nxt) - 1) + HT_FRAME_DELAY - 1) // HT_FRAME_DELAY
-                    if cn != c0:
-                        pending_gop = nxt; break
+                    if cn != c0: pending_gop = nxt; break
                 cur_frames.append(nxt)
-            if not cur_frames:
-                break
+            if not cur_frames: break
             b_sz = len(cur_frames)
             n_total += sum(len(gf) for gf in cur_frames)
             g0_chunks = (max(0, len(cur_frames[0]) - 1) + HT_FRAME_DELAY - 1) // HT_FRAME_DELAY
-            if use_nv12:
-                from omnicodec.neural.video_dcvc_uf import ycbcr_to_rgb
-                from omnicodec.neural.video_fast_gpu import nv12_batch_to_dcvc_ycbcr
-                kf_nv = torch.from_numpy(np.stack([gf[0] for gf in cur_frames], axis=0)).to(dev, non_blocking=True)
-                kf_yc = nv12_batch_to_dcvc_ycbcr(kf_nv, eh, ew, full_range=nv12_full, dtype=torch.float32)[:, :, :eh, :ew]
+            if pf in {"nv12", "p010le"}:
+                kf_yc = _to_yc_batch(np.stack([gf[0] for gf in cur_frames], axis=0))[:, :, :eh, :ew]
                 kf_rgb_np = ycbcr_to_rgb(kf_yc + 0.5, clamp=True).mul_(255.0).round().clamp_(0, 255).to(torch.uint8).permute(0, 2, 3, 1).cpu().numpy()
                 kf_in_list = [kf_rgb_np[bi] for bi in range(b_sz)]
             else:
                 kf_in_list = [gf[0] for gf in cur_frames]
             kf_bytes_b, kf_rec_t = encode_video_keyframes_batch(kf_in_list, quality=int(quality), r_pool=rans_pool)
+            kf_rec_dev = kf_rec_t.to(dev, non_blocking=True)
             if g0_chunks > 0:
-                model.set_keyframe_rgb(kf_rec_t.to(dev, non_blocking=True))
+                model.set_keyframe_rgb(kf_rec_dev)
+            prev_bufs: list[list[bytes]] = [[] for _ in range(b_sz)]
+            if preview_write_fn is not None and preview_pix_fmt:
+                for bi in range(b_sz):
+                    if preview_pix_fmt in {"nv12", "p010le"}:
+                        fb0 = _gpu_rgb_to_yuv_frames(kf_rec_dev[bi : bi + 1], color_meta, preview_pix_fmt)
+                    else:
+                        fb0 = kf_rec_dev[bi].detach().float().mul(255.0).round().clamp(0, 255).to(torch.uint8).permute(1, 2, 0).contiguous().cpu().numpy().tobytes()
+                    preview_write_fn(fb0) if b_sz == 1 else prev_bufs[bi].append(fb0)
             per_gop_futs: list[list[Any]] = [[] for _ in range(b_sz)]
             per_gop_valids: list[list[int]] = [[] for _ in range(b_sz)]
             per_gop_resets: list[list[bool]] = [[] for _ in range(b_sz)]
+            want_prev = preview_write_fn is not None and bool(preview_pix_fmt)
             for c_idx in range(g0_chunks):
-                batch_np = np.empty((b_sz, HT_FRAME_DELAY, eh * 3 // 2, ew) if use_nv12 else (b_sz, HT_FRAME_DELAY, eh, ew, 3), dtype=np.uint8)
+                dt_b = np.uint16 if pf == "p010le" else np.uint8
+                batch_np = np.empty((b_sz, HT_FRAME_DELAY, eh * 3 // 2, ew) if pf in {"nv12", "p010le"} else (b_sz, HT_FRAME_DELAY, eh, ew, 3), dtype=dt_b)
                 for bi, gf in enumerate(cur_frames):
                     f_start, f_end = 1 + c_idx * HT_FRAME_DELAY, min(len(gf), 1 + (c_idx + 1) * HT_FRAME_DELAY)
                     valid = f_end - f_start
                     per_gop_valids[bi].append(valid)
-                    for fi in range(valid):
-                        batch_np[bi, fi] = gf[f_start + fi]
-                    for fi in range(valid, HT_FRAME_DELAY):
-                        batch_np[bi, fi] = gf[f_end - 1]
+                    for fi in range(valid): batch_np[bi, fi] = gf[f_start + fi]
+                    for fi in range(valid, HT_FRAME_DELAY): batch_np[bi, fi] = gf[f_end - 1]
                 reset_mem = (c_idx + 1) % 10 == 0 and (c_idx + 1) < g0_chunks
-                for bi in range(b_sz):
-                    per_gop_resets[bi].append(reset_mem)
-                if use_nv12:
-                    from omnicodec.neural.video_fast_gpu import nv12_batch_to_dcvc_ycbcr
-                    nv_t = torch.from_numpy(batch_np.reshape(b_sz * HT_FRAME_DELAY, eh * 3 // 2, ew)).to(dev, non_blocking=True)
-                    yc_flat = nv12_batch_to_dcvc_ycbcr(nv_t, eh, ew, full_range=nv12_full, dtype=torch.float16 if getattr(model, "_fast_fp16", False) else torch.float32)
-                    futs = model.compress_chunk_batch(None, qp=qp, reset_feature_memory=reset_mem, r_pool=rans_pool, ycbcr_pre=(yc_flat.reshape(b_sz, HT_FRAME_DELAY * 3, yc_flat.shape[2], yc_flat.shape[3]), eh, ew))
+                for bi in range(b_sz): per_gop_resets[bi].append(reset_mem)
+                if pf in {"nv12", "p010le"}:
+                    yc_flat = _to_yc_batch(batch_np.reshape(b_sz * HT_FRAME_DELAY, eh * 3 // 2, ew))
+                    out_c = model.compress_chunk_batch(None, qp=qp, reset_feature_memory=reset_mem, r_pool=rans_pool, ycbcr_pre=(yc_flat.reshape(b_sz, HT_FRAME_DELAY * 3, yc_flat.shape[2], yc_flat.shape[3]), eh, ew), return_recon_ycbcr=want_prev)
                 else:
                     batch_t = torch.from_numpy(batch_np).to(dev, non_blocking=True).permute(0, 1, 4, 2, 3).float().mul_(1.0 / 255.0)
-                    futs = model.compress_chunk_batch(batch_t, qp=qp, reset_feature_memory=reset_mem, r_pool=rans_pool)
-                for bi in range(b_sz):
-                    per_gop_futs[bi].append(futs[bi])
+                    out_c = model.compress_chunk_batch(batch_t, qp=qp, reset_feature_memory=reset_mem, r_pool=rans_pool, return_recon_ycbcr=want_prev)
+                futs, rec_yc = out_c if want_prev else (out_c, None)
+                if want_prev and rec_yc is not None:
+                    for bi in range(b_sz):
+                        if (valid := per_gop_valids[bi][-1]) > 0:
+                            if preview_pix_fmt == "nv12" and not color_meta.get("is_hdr") and in_mat == "bt709":
+                                fb = dcvc_ycbcr_to_nv12_bytes(rec_yc[bi, :valid], eh, ew, full_range=nv12_full)
+                            else:
+                                rgb_v = ycbcr_to_rgb(rec_yc[bi, :valid].float() + 0.5, clamp=True)[:, :, :eh, :ew]
+                                fb = _gpu_rgb_to_yuv_frames(rgb_v, color_meta, preview_pix_fmt) if preview_pix_fmt in {"nv12", "p010le"} else rgb_v.mul(255.0).round().clamp(0, 255).to(torch.uint8).permute(0, 2, 3, 1).contiguous().cpu().numpy().tobytes()
+                            preview_write_fn(fb) if b_sz == 1 else prev_bufs[bi].append(fb)
+                for bi in range(b_sz): per_gop_futs[bi].append(futs[bi])
                 total_chunks += b_sz
                 if report_progress:
                     _report_video_progress(4.0 + 90.0 * min(1.0, total_chunks / float(max(est_total_chunks, total_chunks))), f"Compressing motion chunks ({total_chunks}/{max(est_total_chunks, total_chunks)})…")
             for bi in range(b_sz):
+                for fb in prev_bufs[bi]:
+                    if preview_write_fn is not None: preview_write_fn(fb)
                 gops_out.append({"i_frame": kf_bytes_b[bi], "chunks": [f.result() for f in per_gop_futs[bi]], "valids": per_gop_valids[bi], "resets": per_gop_resets[bi]})
     finally:
         rans_pool.shutdown(wait=True)
@@ -800,13 +827,13 @@ def _build_ffmpeg_video_out_args(
         args += ["-bf", "0"] if eff_inject else ["-tag:v", "hvc1"]
     elif enc == "libx265":
         x265_p = "log-level=error:bframes=0" if eff_inject else "log-level=error"
-        args = [*vf_args, "-c:v", "libx265", "-preset", "veryfast", "-crf", "17", "-x265-params", x265_p, "-pix_fmt", out_pf]
+        args = [*vf_args, "-c:v", "libx265", "-preset", "ultrafast", "-crf", "17", "-x265-params", x265_p, "-pix_fmt", out_pf]
         if not eff_inject:
             args += ["-tag:v", "hvc1"]
     elif enc == "h264_nvenc":
         args = [*vf_args, "-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "18", "-b:v", "0", "-maxrate", "14M", "-bufsize", "28M", "-pix_fmt", direct_pix_fmt or out_pf]
     elif enc == "libx264":
-        args = [*vf_args, "-c:v", "libx264", "-preset", "veryfast", "-crf", "17", "-pix_fmt", out_pf]
+        args = [*vf_args, "-c:v", "libx264", "-preset", "ultrafast", "-crf", "17", "-pix_fmt", out_pf]
     else:
         args = [*vf_args, "-c:v", enc, "-pix_fmt", out_pf]
     if gop_len is not None:

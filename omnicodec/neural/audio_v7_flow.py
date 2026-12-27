@@ -150,12 +150,14 @@ class OmniStereoFlowV7(nn.Module):
         g_s = torch.sigmoid((10.0 * torch.log10(e_s + 1e-10) + 36.0) / 3.0)
         return torch.cat([g_m, g_m, g_s, g_s], dim=1)
 
-    def predict_velocity(self, x_t: torch.Tensor, y_dac: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+    def predict_velocity(self, x_t: torch.Tensor, y_dac: torch.Tensor, t: torch.Tensor, log_mags: torch.Tensor | None = None) -> torch.Tensor:
         """Predict rectified-flow velocity field v_theta(x_t, y_dac, t) in [B, 4, F, T]."""
         t_emb = self.t_mlp(_sinusoidal_t_emb(t, self.t_mlp[0].in_features))
-        mag_m = torch.sqrt(y_dac[:, 0] ** 2 + y_dac[:, 1] ** 2 + 1e-8)
-        mag_s = torch.sqrt(y_dac[:, 2] ** 2 + y_dac[:, 3] ** 2 + 1e-8)
-        inp = torch.cat([x_t, y_dac, torch.log1p(mag_m).unsqueeze(1), torch.log1p(mag_s).unsqueeze(1)], dim=1)
+        if log_mags is None:
+            mag_m = torch.sqrt(y_dac[:, 0] ** 2 + y_dac[:, 1] ** 2 + 1e-8)
+            mag_s = torch.sqrt(y_dac[:, 2] ** 2 + y_dac[:, 3] ** 2 + 1e-8)
+            log_mags = torch.stack([torch.log1p(mag_m), torch.log1p(mag_s)], dim=1)
+        inp = torch.cat([x_t, y_dac, log_mags], dim=1)
 
         # Pad F=1025 -> 1024 (keep top Nyquist bin cleanly via residual)
         inp_1024 = inp[:, :, :1024, :]
@@ -195,14 +197,13 @@ class OmniStereoFlowV7(nn.Module):
         else:
             x = y_spec + (self.sigma_max * gate) * torch.randn_like(y_spec)
 
-        # Smooth cosine frequency taper centered at max_hz (zero phase discontinuity at crossover)
         freqs = torch.linspace(0.0, SR_OUT * 0.5, N_BINS, device=x.device, dtype=x.dtype)
         taper = (0.5 * (1.0 + torch.cos(math.pi * ((freqs - (max_hz - 500.0)) / 1000.0).clamp(0.0, 1.0)))).view(1, 1, N_BINS, 1)
-
-        dt = (1.0 / max(int(n_steps), 1)) * float(alpha)
-        bsz = x.shape[0]
-        for s in range(int(n_steps)):
-            t_val = torch.full((bsz,), s / max(int(n_steps), 1), device=x.device)
-            v = self.predict_velocity(x, y_spec, t_val)
-            x = x + dt * v * gate * taper
+        log_mags = torch.stack([torch.log1p(torch.sqrt(y_spec[:, 0] ** 2 + y_spec[:, 1] ** 2 + 1e-8)), torch.log1p(torch.sqrt(y_spec[:, 2] ** 2 + y_spec[:, 3] ** 2 + 1e-8))], dim=1)
+        dt, bsz = (1.0 / max(int(n_steps), 1)) * float(alpha), x.shape[0]
+        use_bf16 = x.device.type == "cuda" and torch.cuda.is_bf16_supported()
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+            for s in range(int(n_steps)):
+                v = self.predict_velocity(x, y_spec, torch.full((bsz,), s / max(int(n_steps), 1), device=x.device), log_mags=log_mags)
+                x = x + dt * v.float() * gate * taper
         return self.ms_spec_to_wav(x, orig_len)

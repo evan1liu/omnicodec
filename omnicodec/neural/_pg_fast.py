@@ -2,9 +2,48 @@
 
 from __future__ import annotations
 
-import ctypes, hashlib, os, platform, shutil, subprocess, tempfile
+import contextlib, ctypes, hashlib, os, platform, shutil, subprocess, tempfile, threading
 from pathlib import Path
 from typing import Any
+
+_TF32_LOCK = threading.Lock()
+_TF32_DEPTH = 0
+_TF32_SAVED: tuple[bool, bool] | None = None
+
+
+def same_device(a: Any, b: Any) -> bool:
+    """Compare torch.device objects treating `cuda` and `cuda:0` as the same device when index is omitted."""
+    return a.type == b.type and (b.index is None or a.index is None or a.index == b.index)
+
+
+@contextlib.contextmanager
+def strict_fp32_cuda(enabled: bool = True, *, benchmark: bool = False):
+    """Thread-safe refcounted IEEE-754 FP32 guard (disables TF32 + CUDA autocast across concurrent threads)."""
+    import torch
+
+    global _TF32_DEPTH, _TF32_SAVED
+    if not (enabled and torch.cuda.is_available()):
+        yield; return
+    with _TF32_LOCK:
+        if _TF32_DEPTH == 0:
+            _TF32_SAVED = (bool(torch.backends.cuda.matmul.allow_tf32), bool(torch.backends.cudnn.allow_tf32))
+            torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = False
+        _TF32_DEPTH += 1
+    pb = pd = None
+    if benchmark:
+        pb, pd = torch.backends.cudnn.benchmark, torch.backends.cudnn.deterministic
+        torch.backends.cudnn.benchmark, torch.backends.cudnn.deterministic = True, False
+    try:
+        with torch.amp.autocast("cuda", enabled=False):
+            yield
+    finally:
+        if benchmark and pb is not None and pd is not None:
+            torch.backends.cudnn.benchmark, torch.backends.cudnn.deterministic = pb, pd
+        with _TF32_LOCK:
+            _TF32_DEPTH = max(0, _TF32_DEPTH - 1)
+            if _TF32_DEPTH == 0 and _TF32_SAVED is not None:
+                torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32 = _TF32_SAVED
+                _TF32_SAVED = None
 
 _CPP_SRC = r'''
 #include <algorithm>
@@ -109,7 +148,8 @@ int64_t pg01_encode_pmfs_f32(const float* lg, int64_t nr, int32_t V, int32_t sc,
             double mult = double(sc) / s;
             for (int32_t v = 0; v < V; ++v) {
                 double uv = ur[v] * mult; ur[v] = uv;
-                if (uv >= 0.49) { double m = std::max(abs_m, rel_m * uv); if (uv >= 0.5 - m) { au.push_back(uv); am.push_back(m); } }
+                double m = std::max(abs_m, rel_m * uv);
+                if (uv >= 0.5 - m) { au.push_back(uv); am.push_back(m); }
             }
         }
         uint8_t ck = 0; bool ok = au.empty();

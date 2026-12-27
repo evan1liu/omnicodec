@@ -166,68 +166,96 @@ def prepare_video_encode_staging(video_path: str | Path, staging_dir: str | Path
         hdr_p.write_bytes(hdr_blob)
     width, height, ew, eh, fps, est_frames = vid_mod._probe_video_encode_dims(src_p, max_dim=max_dim)
     gop_frames = 1 + (int(gop_chunks) if gop_chunks is not None else max(12, min(28, int(round((fps * 5.3 - 1.0) / float(HT_FRAME_DELAY)))))) * HT_FRAME_DELAY
-    aw, audio_dur_s = None, 0.0
-    if (aidx := vid_mod._first_decodable_audio_stream_index(src_p)) is not None:
+    in_pf, bpf = video_stage_pix_fmt(ew, eh, cm)
+    aidx = vid_mod._first_decodable_audio_stream_index(src_p)
+
+    def _extract_audio() -> tuple[Path | None, float]:
+        if aidx is None: return None, 0.0
         cand = st_dir / "audio_48k.wav"
         vid_mod._run_ffmpeg_checked(["ffmpeg", "-y", "-v", "error", "-i", str(src_p), "-map", f"0:{aidx}", "-vn", "-ac", "2", "-ar", "48000", str(cand)], desc="ffmpeg audio extraction failed")
         try:
             import soundfile as sf
             si = sf.info(str(cand))
-            if int(si.frames) >= 1000: aw, audio_dur_s = cand, round(float(si.duration), 3)
-            else: cand.unlink(missing_ok=True)
+            if int(si.frames) >= 1000: return cand, round(float(si.duration), 3)
         except Exception:
-            cand.unlink(missing_ok=True)
-    use_nv12 = bool(not cm.get("is_hdr") and ffmpeg_swscale_matrix(str(cm.get("color_space") or "bt709")) == "bt709" and ew % 2 == 0 and eh % 2 == 0)
-    in_pf, bpf = ("nv12", (ew * eh * 3) // 2) if use_nv12 else ("rgb24", ew * eh * 3)
+            pass
+        cand.unlink(missing_ok=True)
+        return None, 0.0
+
     raw_p, gop_lens, nf = None, [], est_frames
-    if int(est_frames) * bpf <= min(MAX_STAGE_ENCODE_BYTES, max(256 * 1024 * 1024, _free_bytes(st_dir, MAX_STAGE_ENCODE_BYTES * 4) // 4)):
-        raw_p, n_w = st_dir / "in_frames.raw", 0
-        with raw_p.open("wb", buffering=8 * 1024 * 1024) as f_raw:
-            for gf in vid_mod._iter_video_gops_stream(src_p, ew, eh, gop_frames, cm, pix_fmt=in_pf):
-                gop_lens.append(len(gf)); n_w += len(gf)
-                for fr in gf: f_raw.write(np.ascontiguousarray(fr).tobytes())
-        if n_w == 0: raise ValueError(f"Empty video file: {orig_p}")
-        nf = n_w
+    with ThreadPoolExecutor(max_workers=1) as apool:
+        afut = apool.submit(_extract_audio) if aidx is not None else None
+        if int(est_frames) * bpf <= min(MAX_STAGE_ENCODE_BYTES, max(256 * 1024 * 1024, _free_bytes(st_dir, MAX_STAGE_ENCODE_BYTES * 4) // 4)):
+            raw_p, n_w = st_dir / "in_frames.raw", 0
+            with raw_p.open("wb", buffering=8 * 1024 * 1024) as f_raw:
+                for gf in vid_mod._iter_video_gops_stream(src_p, ew, eh, gop_frames, cm, pix_fmt=in_pf):
+                    gop_lens.append(len(gf)); n_w += len(gf)
+                    for fr in gf: f_raw.write(np.ascontiguousarray(fr).tobytes())
+            if n_w == 0: raise ValueError(f"Empty video file: {orig_p}")
+            nf = n_w
+        aw, audio_dur_s = afut.result() if afut is not None else (None, 0.0)
     return {"orig_path": str(orig_p), "orig_bytes": int(orig_p.stat().st_size), "orig_format": orig_p.suffix.lstrip("."), "src_path": str(src_p), "width": width, "height": height, "ew": ew, "eh": eh, "pixels": ew * eh, "fps": fps, "num_frames": nf, "num_gops": len(gop_lens) if gop_lens else max(1, (nf + gop_frames - 1) // gop_frames), "gop_frames": gop_frames, "duration_s": round(nf / max(1.0, fps), 3), "color_meta": cm, "hdr_blob_path": str(hdr_p) if hdr_p else None, "audio_wav_path": str(aw) if aw else None, "has_audio": aw is not None, "audio_dur_s": audio_dur_s, "in_pix_fmt": in_pf, "predecoded": bool(raw_p and gop_lens), "raw_frames_path": str(raw_p) if raw_p else None, "gop_lengths": gop_lens, "pre_cpu_ms": round((time.perf_counter() - t0) * 1000.0, 1)}
 
 
-def encode_video_neural_from_staging(stage_meta: dict[str, Any], quality: int, staging_dir: str | Path) -> dict[str, Any]:
-    """Run ONLY neural video + audio encoding from CPU-staged inputs (ZERO ffmpeg when predecoded)."""
+def encode_video_neural_from_staging(stage_meta: dict[str, Any], quality: int, staging_dir: str | Path, preview_dir: str | Path | None = None) -> dict[str, Any]:
+    """Run ONLY neural video + audio encoding from CPU-staged inputs (optionally emitting zero-extra-pass preview frames)."""
     t0, st_dir = time.perf_counter(), Path(staging_dir); st_dir.mkdir(parents=True, exist_ok=True)
     model, model_sha8 = vid_mod._get_video_dcvc_uf_model()
     if model is None: raise RuntimeError("Missing models/omni_video_dcvc_uf.pt required for OmniVideo-V5.4 encoding (zero silent AV1 fallback).")
     dev, ew, eh, in_pf = next(model.parameters()).device, int(stage_meta["ew"]), int(stage_meta["eh"]), str(stage_meta.get("in_pix_fmt") or "rgb24")
-    use_nv12, aw = (in_pf == "nv12"), (Path(stage_meta["audio_wav_path"]) if stage_meta.get("audio_wav_path") else None)
+    cm = stage_meta.get("color_meta") or {}
+    aw = Path(stage_meta["audio_wav_path"]) if stage_meta.get("audio_wav_path") else None
+    pdir = Path(preview_dir) if preview_dir else None
+    if pdir is not None: pdir.mkdir(parents=True, exist_ok=True)
+    prev_pf, _ = video_stage_pix_fmt(ew, eh, cm) if pdir is not None else (None, 0)
+    prev_frames_p = (pdir / "frames.raw") if pdir is not None else None
+    prev_audio_p = (pdir / "audio.wav") if pdir is not None else None
     audio_pool = None if (dev.type == "mps" or aw is None or not aw.exists()) else ThreadPoolExecutor(max_workers=1)
     audio_fut, audio_omni_seq = None, None
     def _enc_a(wp: Path) -> bytes | None:
         wav, sr = load_audio_file(wp, target_sr=48000, preserve_stereo=True)
-        return None if len(wav) < 1000 else encode_audio_array(wav, sr, quality=int(quality), original_size_bytes=len(wav) * (4 if wav.ndim == 2 else 2), original_format="wav")[0].to_bytes()
+        if len(wav) < 1000: return None
+        ac, _ = encode_audio_array(wav, sr, quality=int(quality), original_size_bytes=len(wav) * (4 if wav.ndim == 2 else 2), original_format="wav")
+        if prev_audio_p is not None:
+            dw, dsr = vid_mod.decode_audio_container(ac)
+            save_audio_file(prev_audio_p, dw, dsr)
+        return ac.to_bytes()
     if aw is not None and aw.exists():
         audio_fut = audio_pool.submit(_enc_a, aw) if audio_pool is not None else None
         audio_omni_seq = None if audio_pool is not None else _enc_a(aw)
     def _iter_gops():
         if stage_meta.get("predecoded") and stage_meta.get("raw_frames_path"):
-            tail, bpf = ((eh * 3 // 2, ew), (ew * eh * 3) // 2) if use_nv12 else ((eh, ew, 3), ew * eh * 3)
+            if in_pf == "nv12": tail, bpf, dt = (eh * 3 // 2, ew), (ew * eh * 3) // 2, np.uint8
+            elif in_pf == "p010le": tail, bpf, dt = (eh * 3 // 2, ew), ew * eh * 3, np.uint16
+            else: tail, bpf, dt = (eh, ew, 3), ew * eh * 3, np.uint8
             with Path(stage_meta["raw_frames_path"]).open("rb") as f_raw:
                 for g_len in stage_meta["gop_lengths"]:
                     buf = f_raw.read(int(g_len) * bpf)
                     if len(buf) < int(g_len) * bpf: raise RuntimeError("Truncated staged video raw frame file")
-                    arr = np.frombuffer(buf, dtype=np.uint8).reshape(int(g_len), *tail).copy()
+                    arr = np.frombuffer(buf, dtype=dt).reshape(int(g_len), *tail).copy()
                     yield [arr[i] for i in range(int(g_len))]
         else:
-            yield from vid_mod._iter_video_gops_stream(Path(stage_meta["src_path"]), ew, eh, int(stage_meta["gop_frames"]), stage_meta.get("color_meta") or {}, pix_fmt=in_pf)
+            yield from vid_mod._iter_video_gops_stream(Path(stage_meta["src_path"]), ew, eh, int(stage_meta["gop_frames"]), cm, pix_fmt=in_pf)
+    prev_f = prev_frames_p.open("wb", buffering=8 * 1024 * 1024) if prev_frames_p is not None else None
     try:
-        gops_out, n_total, total_chunks, qp = vid_mod._encode_video_gops_core(model, _iter_gops(), ew, eh, int(quality), stage_meta.get("color_meta") or {}, use_nv12=use_nv12, est_frames=int(stage_meta.get("num_frames") or 1), report_progress=False)
+        gops_out, n_total, total_chunks, qp = vid_mod._encode_video_gops_core(model, _iter_gops(), ew, eh, int(quality), cm, use_nv12=(in_pf == "nv12"), est_frames=int(stage_meta.get("num_frames") or 1), report_progress=False, in_pix_fmt=in_pf, preview_write_fn=(prev_f.write if prev_f is not None else None), preview_pix_fmt=prev_pf)
         audio_omni = audio_fut.result() if audio_fut is not None else audio_omni_seq
     finally:
+        if prev_f is not None: prev_f.close()
         if audio_pool is not None: audio_pool.shutdown(wait=True)
         if dev.type == "cuda": torch.cuda.synchronize(); torch.cuda.empty_cache()
     if n_total == 0: raise ValueError("Empty video stream during neural encode")
     vb_p = st_dir / "video_base.msgpack"; vb_p.write_bytes(msgpack.packb({"gops": gops_out, "ew": ew, "eh": eh, "qp": qp, "num_frames": n_total}, use_bin_type=True))
     ao_p = (st_dir / "audio_stream.omni") if audio_omni is not None else None
     if ao_p is not None and audio_omni is not None: ao_p.write_bytes(audio_omni)
-    return {"num_frames": n_total, "num_gops": len(gops_out), "total_chunks": total_chunks, "qp": qp, "model_structure": str(getattr(model, "model_structure", "htl")).lower(), "model_sha8": model_sha8, "video_base_path": str(vb_p), "audio_omni_path": str(ao_p) if ao_p else None, "gpu_ms": round((time.perf_counter() - t0) * 1000.0, 1), "neural_device": str(dev)}
+    prev_stage = None
+    if pdir is not None and prev_frames_p is not None and prev_frames_p.exists() and prev_frames_p.stat().st_size > 0:
+        hdr_copy = None
+        if stage_meta.get("hdr_blob_path") and Path(stage_meta["hdr_blob_path"]).exists():
+            hdr_copy = pdir / "hdr_meta.bin"; shutil.copy2(stage_meta["hdr_blob_path"], hdr_copy)
+        hdr_raw = hdr_copy.read_bytes() if hdr_copy else None
+        prev_stage = {"frames_path": str(prev_frames_p), "pix_fmt": prev_pf, "ew": ew, "eh": eh, "fps": vid_mod._sanitize_fps(stage_meta.get("fps"), default=24.0), "num_frames": n_total, "audio_wav_path": str(prev_audio_p) if (prev_audio_p and prev_audio_p.exists() and prev_audio_p.stat().st_size > 44) else None, "color_meta": cm, "hdr_blob_path": str(hdr_copy) if hdr_copy else None, "use_mov": needs_qt_mov_container(unpack_video_hdr_payload(hdr_raw))}
+    return {"num_frames": n_total, "num_gops": len(gops_out), "total_chunks": total_chunks, "qp": qp, "model_structure": str(getattr(model, "model_structure", "htl")).lower(), "model_sha8": model_sha8, "video_base_path": str(vb_p), "audio_omni_path": str(ao_p) if ao_p else None, "preview_stage": prev_stage, "gpu_ms": round((time.perf_counter() - t0) * 1000.0, 1), "neural_device": str(dev)}
 
 
 def pack_video_omni_from_staging(stage_meta: dict[str, Any], enc_meta: dict[str, Any], output_path: str | Path, quality: int) -> tuple[OmniContainer, RouteDecision, int]:

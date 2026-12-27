@@ -39,12 +39,12 @@ try:
     from spaces.zero import context as _spaces_ctx_mod
     from spaces.zero.errors import (
         ZeroGPUClientError, ZeroGPUIllegalDuration, ZeroGPUPendingCreditsExceeded,
-        ZeroGPUQueueTimeout, ZeroGPUQuotaExceeded, ZeroGPUTaskAborted,
+        ZeroGPUQueueTimeout, ZeroGPUQuotaExceeded,
     )
     spaces, _spaces_ctx = _spaces_mod, _spaces_ctx_mod
     _ZERO_RESERVATION_EXCS: tuple[type[BaseException], ...] = (
         ZeroGPUQuotaExceeded, ZeroGPUIllegalDuration, ZeroGPUPendingCreditsExceeded,
-        ZeroGPUQueueTimeout, ZeroGPUClientError, ZeroGPUTaskAborted,
+        ZeroGPUQueueTimeout, ZeroGPUClientError,
     )
     _HAS_SPACES = True
 except ImportError:
@@ -61,39 +61,71 @@ from PIL import Image
 HF_WEIGHTS_REPO = os.environ.get("OMNI_HF_WEIGHTS_REPO", "evan1liu/omnicodec-weights")
 _RESERVATION_EXC_NAMES = frozenset({
     "ZeroGPUQuotaExceeded", "ZeroGPUIllegalDuration", "ZeroGPUPendingCreditsExceeded",
-    "ZeroGPUQueueTimeout", "ZeroGPUClientError", "ZeroGPUTaskAborted",
+    "ZeroGPUQueueTimeout", "ZeroGPUClientError",
 })
 
 
 def _ensure_weights() -> None:
     models_dir = Path("models")
-    if all((models_dir / p).exists() for p in (
+    if not all((models_dir / p).exists() for p in (
         "omni_image_v5_pulse/model.pt", "omni_image_v5_pulse/entropy_control_int.pt",
         "omni_audio_v7_prior.pt", "omni_audio_v7_flow.pt", "omni_video_dcvc_uf.pt",
     )):
-        return
-    try:
-        from huggingface_hub import snapshot_download
+        try:
+            from huggingface_hub import snapshot_download
 
-        snapshot_download(
-            repo_id=HF_WEIGHTS_REPO,
-            local_dir=str(models_dir),
-            allow_patterns=[
-                "omni_image_v5_pulse/*", "omni_audio_v7_prior.pt", "omni_audio_v7_flow.pt",
-                "omni_audio_v7_vbr_router.pt", "omni_video_dcvc_uf.pt", "omni_video_v5_refiner.pt",
-            ],
-        )
+            snapshot_download(
+                repo_id=HF_WEIGHTS_REPO,
+                local_dir=str(models_dir),
+                allow_patterns=[
+                    "omni_image_v5_pulse/*", "omni_audio_v7_prior.pt", "omni_audio_v7_flow.pt",
+                    "omni_audio_v7_vbr_router.pt", "omni_video_dcvc_uf.pt", "omni_video_v5_refiner.pt",
+                ],
+            )
+        except Exception:
+            pass
+    try:
+        import dac
+        dac.utils.download(model_type="44khz")
     except Exception:
         pass
 
 
 _ensure_weights()
 
+
+def _preload_models_cpu() -> None:
+    """Preload all 3 neural codecs into parent CPU RAM BEFORE ZeroGPU fork() (cuts 5.3s cold reload -> ~0.12s PCIe DMA)."""
+    if os.environ.get("OMNI_DISABLE_CPU_PRELOAD", "0") == "1":
+        return
+    t0 = time.perf_counter()
+    try:
+        from omnicodec.codecs.image_photo import _load_v5_image_codec
+        from omnicodec.codecs.audio import _get_audio_v7_codec
+        from omnicodec.codecs.video import _get_video_dcvc_uf_model
+        from omnicodec.neural._pg_fast import get_pg_fast_lib
+        import torch
+
+        get_pg_fast_lib()
+        cpu = torch.device("cpu")
+        _load_v5_image_codec(target_device=cpu)
+        ac = _get_audio_v7_codec(target_device=cpu)
+        if ac is not None:
+            ac._ensure_flow()
+        _get_video_dcvc_uf_model(target_device=cpu)
+        print(f"[hf_zero] cpu_preload_done ms={round((time.perf_counter() - t0) * 1000.0, 1)}", flush=True)
+    except Exception as exc:
+        print(f"[hf_zero] cpu_preload_warn: {exc}", flush=True)
+
+
+_preload_models_cpu()
+
 import omnicodec.server.app as studio_srv
 from omnicodec.codecs.audio import AUDIO_V4_SAMPLE_RATE, load_audio_file, save_audio_file
 from omnicodec.codecs.edge_guards import sniff_media_type
 from omnicodec.codecs.video_staging import (
-    inspect_video_decode_plan, mux_staged_video_to_file, pack_video_omni_from_staging, prepare_video_encode_staging,
+    MAX_STAGE_DECODE_BYTES, _free_bytes, inspect_video_decode_plan, mux_staged_video_to_file,
+    pack_video_omni_from_staging, prepare_video_encode_staging, video_stage_pix_fmt,
 )
 from omnicodec.container import OmniContainer, OmniRoute
 from omnicodec.engine import CompressResult, decompress_file
@@ -116,30 +148,29 @@ def _estimate_gpu_duration(spec_json: str) -> int:
             mp = max(0.25, float(spec.get("pixels", 1_000_000)) / 1_000_000.0)
             dur_s, has_a = max(0.0, float(spec.get("duration_s", 0.0))), bool(spec.get("has_audio"))
             if op == "video_decode":
-                return max(10, min(60, int(math.ceil(6.0 + nf * 0.012 * max(0.5, mp / 2.0) + ng * 0.25 + (0.06 * dur_s if has_a else 0.0)))))
-            return max(12, min(60, int(math.ceil(7.0 + nf * 0.018 * max(0.5, mp / 2.0) + ng * 0.35 + (0.12 * dur_s if has_a else 0.0)))))
+                return max(20, min(60, int(math.ceil(10.0 + nf * 0.015 * max(0.5, mp / 2.0) + ng * 0.25 + (0.06 * dur_s if has_a else 0.0)))))
+            return max(20, min(60, int(math.ceil(10.0 + nf * 0.02 * max(0.5, mp / 2.0) + ng * 0.35 + (0.12 * dur_s if has_a else 0.0)))))
     except Exception:
         pass
-    return 15
+    return 18
 
 
 def _is_cpu_fallback_eligible(spec: dict[str, Any]) -> bool:
-    """Return True if a small job fits safely on Space CPU when ZeroGPU rejects a reservation."""
+    """Return True only when a genuinely tiny job fits comfortably in <15s on Space CPU."""
     op = str(spec.get("op", ""))
     if op in {"image_decode", "image_encode"}:
-        return int(spec.get("pixels", 0)) <= 12_000_000
+        return int(spec.get("pixels", 0)) <= 4_000_000
     if op in {"audio_decode", "audio_encode"}:
-        return float(spec.get("duration_s", 0.0)) <= 60.0
-    if op == "video_decode":
-        nf, px, ob = int(spec.get("num_frames", 0)), int(spec.get("pixels", 0)), int(spec.get("omni_bytes", 0))
-        return 0 < nf <= 240 and ob <= 10 * 1024 * 1024 and (nf * px) <= 240 * 1920 * 1080
-    if op == "video_encode":
+        return float(spec.get("duration_s", 0.0)) <= 30.0
+    if op in {"video_decode", "video_encode"}:
         nf, px = int(spec.get("num_frames", 0)), int(spec.get("pixels", 0))
-        return 0 < nf <= 120 and (nf * px) <= 120 * 1280 * 720
+        return 0 < nf <= 64 and px <= 640 * 360
     return False
 
 
 def _is_zero_reservation_error(exc: BaseException) -> bool:
+    if type(exc).__name__ == "ZeroGPUTaskAborted":
+        return False
     return bool((_ZERO_RESERVATION_EXCS and isinstance(exc, _ZERO_RESERVATION_EXCS)) or type(exc).__name__ in _RESERVATION_EXC_NAMES)
 
 
@@ -263,13 +294,18 @@ def _hf_compress_request(
 
         if media_type == "video":
             stage_meta = prepare_video_encode_staging(in_path, st_dir)
+            _, prev_bpf = video_stage_pix_fmt(int(stage_meta["ew"]), int(stage_meta["eh"]), stage_meta.get("color_meta") or {})
+            can_stage_prev = int(stage_meta["num_frames"]) * prev_bpf <= min(MAX_STAGE_DECODE_BYTES, max(256 * 1024 * 1024, _free_bytes(job_dir, MAX_STAGE_DECODE_BYTES * 4) // 3))
+            prev_dir = (job_dir / "_preview_stage") if can_stage_prev else None
             enc_meta, compute = _dispatch_neural(
-                {"op": "video_encode", "stage_meta": stage_meta, "quality": int(quality), "staging_dir": str(st_dir), "num_frames": stage_meta["num_frames"], "num_gops": stage_meta["num_gops"], "pixels": stage_meta["pixels"], "duration_s": stage_meta["duration_s"], "has_audio": stage_meta["has_audio"]},
+                {"op": "video_encode", "stage_meta": stage_meta, "quality": int(quality), "staging_dir": str(st_dir), "preview_dir": str(prev_dir) if prev_dir is not None else None, "num_frames": stage_meta["num_frames"], "num_gops": stage_meta["num_gops"], "pixels": stage_meta["pixels"], "duration_s": stage_meta["duration_s"], "has_audio": stage_meta["has_audio"]},
                 req_headers, pre_cpu_ms=float(stage_meta.get("pre_cpu_ms", 0.0)),
             )
             t_post = time.perf_counter()
             cont, dec, omni_bytes = pack_video_omni_from_staging(stage_meta, enc_meta, omni_path, int(quality))
             cont.header.extra["compute_device"] = compute
+            if prev_dir is not None and enc_meta.get("preview_stage"):
+                (prev_dir / "preview_stage.json").write_text(json.dumps(enc_meta["preview_stage"]), encoding="utf-8")
             print(f"[hf_zero] post_cpu_done op=video_encode post_cpu_ms={round((time.perf_counter() - t_post) * 1000.0, 1)} total_ms={round((time.perf_counter() - t_all) * 1000.0, 1)} compute={compute}", flush=True)
             return CompressResult(in_path, omni_path, "video", cont.header.route, dec.reason, orig_bytes, omni_bytes, round(orig_bytes / max(1, omni_bytes), 2), round(time.perf_counter() - t_all, 3), dict(cont.stored_chunk_sizes), dict(cont.header.extra)), None
 

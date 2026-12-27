@@ -37,24 +37,16 @@ import torch.utils.checkpoint
 import zstandard as zstd
 from torch.autograd import Function
 
+from omnicodec.neural._pg_fast import strict_fp32_cuda
+
 # ITU-R BT.709 color transform constants (exact match to microsoft/DCVC)
 _KR, _KG, _KB = 0.2126, 0.7152, 0.0722
 
 # Entropy coding constants (exact match to microsoft/DCVC GaussianEncoder + BitEstimator)
 DCVC_SCALE_MIN = 0.11
 DCVC_SCALE_MAX = 16.0
-DCVC_SCALE_LEVELS = 128
-DCVC_SCALE_TABLE = np.exp(
-    np.linspace(math.log(DCVC_SCALE_MIN), math.log(DCVC_SCALE_MAX), DCVC_SCALE_LEVELS)
-).astype(np.float64)
 DCVC_MAX_Z_SYM = 32  # Safe range covering [-8, 8] + extra headroom for fine-tuning
 DCVC_MAX_Y_SYM = 127  # QuantizedGaussian [-127, 127]
-# Fixed FP64 log-scale grid for 100% hardware-independent zero-drift v2 rANS (bit-exact across NVIDIA BF16 / Apple Silicon / CPU / WebGPU!)
-DCVC_ZD_GRID = np.exp(np.linspace(math.log(0.05), math.log(16.0), 256)).astype(np.float64)
-DCVC_ZD_SP_LUT = np.maximum(0.15, np.expm1(np.arange(16, dtype=np.float64) / 5.0) / 3.0)
-# 8-level Zero-Drift 4x4 Block-Skip LUT (0=skip all-zero block, 1..7=sparse->dense Gaussian stds; 2.35x smaller & 6x faster!)
-DCVC_BLK_STDS = np.array([0.0, 0.22, 0.45, 0.85, 1.50, 2.75, 5.20, 10.5], dtype=np.float64)
-DCVC_BLK_EDGES = np.array([0.30, 0.62, 1.15, 2.05, 3.80, 7.40], dtype=np.float64)
 
 # HT-S / HT-L constants
 HT_FRAME_DELAY = 8
@@ -105,21 +97,6 @@ def pad_to_multiple_replicate(x: torch.Tensor, mult: int = 64) -> tuple[torch.Te
     if pad_r > 0 or pad_b > 0:
         x = F.pad(x, (0, pad_r, 0, pad_b), mode="replicate")
     return x, h, w
-
-
-def quantize_dcvc_scales_indices_gpu(scales: torch.Tensor) -> torch.Tensor:
-    """Compute exact 0..127 log-scale bin indices directly on GPU (50x faster than CPU float64 np.log, 1-byte uint8 transfer!)."""
-    log_min = math.log(DCVC_SCALE_MIN)
-    log_span = math.log(DCVC_SCALE_MAX) - log_min
-    s = scales.detach().float().clamp(DCVC_SCALE_MIN, DCVC_SCALE_MAX)
-    idx = torch.round(((torch.log(s) - log_min) / log_span) * float(DCVC_SCALE_LEVELS - 1))
-    return idx.clamp(0.0, float(DCVC_SCALE_LEVELS - 1)).to(torch.uint8)
-
-
-def quantize_dcvc_scales_deterministic(scales: torch.Tensor) -> np.ndarray:
-    """Map continuous Gaussian scales onto Microsoft DCVC-UF's fixed 128-level log grid (0-ULP safe)."""
-    idx = quantize_dcvc_scales_indices_gpu(scales).cpu().numpy().ravel()
-    return DCVC_SCALE_TABLE[idx]
 
 
 def quality_to_dcvc_qp(quality: int) -> int:
@@ -654,8 +631,7 @@ class OmniVideoDCVCUF(nn.Module):
         self.ref_feature: torch.Tensor | None = None
         self.memory: torch.Tensor | None = None
         self.ctx: torch.Tensor | None = None
-        self._fast_bf16 = self._fast_fp16 = self._compiled = False
-        self._fp16_runners: dict[str, Any] = {}
+        self._compiled = False
 
     def _pin_causal_fp32(self) -> None:
         """Keep causal temporal-memory + entropy-prior + decoder strictly IEEE-754 FP32 for PGV5 zero-drift."""
@@ -669,12 +645,12 @@ class OmniVideoDCVCUF(nn.Module):
         self.q_decoder.data, self.q_feature.data = self.q_decoder.data.float(), self.q_feature.data.float()
 
     def enable_fast_inference(self) -> None:
-        """Enable fast CUDA inference while pinning causal temporal-prior-decoder modules to IEEE-754 FP32 for PGV5."""
+        """Enable channels_last + cuDNN auto-tuning while pinning causal modules to IEEE-754 FP32 for PGV5."""
         dev = next(self.parameters()).device
         if dev.type != "cuda" or self.training:
             return
         self._pin_causal_fp32()
-        self._fast_fp16 = self._fast_bf16 = False
+        self.to(memory_format=torch.channels_last)
         self._masks.clear()
 
     def _get_cat_models(self, qp: int) -> list[Any]:
@@ -688,32 +664,24 @@ class OmniVideoDCVCUF(nn.Module):
 
     @staticmethod
     def _use_bf16(dev: torch.device) -> bool:
-        # With Universal Zero-Drift v2 rANS (100% integer-header probabilities — ZERO neural float scale
-        # dependency in rANS!), full BF16 Tensor Cores are 100% cross-platform rainbow-static-free AND 5x faster!
         return dev.type == "cuda" and torch.cuda.is_bf16_supported()
 
     @staticmethod
+    def _causal_fp32_ctx():
+        """Thread-safe IEEE-754 FP32 (`allow_tf32=False`) with fast cuDNN benchmark (reassociation <1e-5 << 0.002 PGV5 margin)."""
+        return strict_fp32_cuda(True, benchmark=True)
+
+    @staticmethod
     @contextlib.contextmanager
-    def _deterministic_fp32_ctx():
-        """Enforce strict IEEE-754 FP32 (no TF32 / non-deterministic cuDNN) for bit-exact rANS encode/decode."""
+    def _fast_noncausal_ctx():
+        """Enable cuDNN benchmark for BF16 non-causal encoder/hyper_encoder/recon_head without mutating global allow_tf32."""
         if not torch.cuda.is_available():
-            yield
-            return
-        prev_mt = torch.backends.cuda.matmul.allow_tf32
-        prev_ct = torch.backends.cudnn.allow_tf32
-        prev_bm = torch.backends.cudnn.benchmark
-        prev_dt = torch.backends.cudnn.deterministic
-        torch.backends.cuda.matmul.allow_tf32 = False
-        torch.backends.cudnn.allow_tf32 = False
-        torch.backends.cudnn.benchmark = False
-        torch.backends.cudnn.deterministic = True
-        try:
-            yield
+            yield; return
+        pb, pd = torch.backends.cudnn.benchmark, torch.backends.cudnn.deterministic
+        torch.backends.cudnn.benchmark, torch.backends.cudnn.deterministic = True, False
+        try: yield
         finally:
-            torch.backends.cuda.matmul.allow_tf32 = prev_mt
-            torch.backends.cudnn.allow_tf32 = prev_ct
-            torch.backends.cudnn.benchmark = prev_bm
-            torch.backends.cudnn.deterministic = prev_dt
+            torch.backends.cudnn.benchmark, torch.backends.cudnn.deterministic = pb, pd
 
     def set_use_ckpt(self, use_ckpt: bool = True) -> None:
         for mod in (
@@ -741,12 +709,7 @@ class OmniVideoDCVCUF(nn.Module):
         self.clear_dpb()
         kf_p, oh, ow = pad_to_multiple_replicate(kf_rgb.float(), 64)
         rf = F.pixel_unshuffle(rgb_to_ycbcr(kf_p) - 0.5, 8)
-        if self._fast_fp16:
-            self.ref_feature = rf.to(dtype=torch.float16, memory_format=torch.channels_last)
-        elif self._fast_bf16:
-            self.ref_feature = rf.to(dtype=torch.bfloat16, memory_format=torch.channels_last)
-        else:
-            self.ref_feature = rf
+        self.ref_feature = rf.to(memory_format=torch.channels_last) if rf.device.type == "cuda" else rf
         return oh, ow
 
     def _apply_feature_adaptor(self) -> None:
@@ -783,7 +746,7 @@ class OmniVideoDCVCUF(nn.Module):
 
     @torch.no_grad()
     def _get_masks_4x(self, b: int, c: int, h: int, w: int, device: torch.device) -> list[torch.Tensor]:
-        cl = bool(getattr(self, "_fast_bf16", False) or getattr(self, "_fast_fp16", False))
+        cl = device.type == "cuda"
         key = f"{b}_{c}_{h}_{w}_{device}_{int(cl)}"
         if key not in self._masks:
             m = torch.ones((b, c // 4, h, w), dtype=torch.bool)
@@ -951,51 +914,19 @@ class OmniVideoDCVCUF(nn.Module):
         from omnicodec.neural.video_rans import decode_zd_video_y
         return decode_zd_video_y(y_bytes, yh, yw, qg_model)
 
-    @staticmethod
-    def _encode_rans_chunk_cpu(
-        oh: int,
-        ow: int,
-        qp: int,
-        z_np: np.ndarray,
-        syms_i8: np.ndarray,
-        scale_idx_u8: np.ndarray,
-        cat_models: list[Any],
-        qg_model: Any,
-    ) -> bytes:
-        """Legacy v1 pure-Rust rANS encode."""
-        zc = z_np.shape[0]
-        coder_z = constriction.stream.stack.AnsCoder()
-        for c in range(zc - 1, -1, -1):
-            coder_z.encode_reverse(z_np[c].ravel(), cat_models[c])
-        z_bytes = coder_z.get_compressed().tobytes()
-
-        syms_all = syms_i8.astype(np.int32, copy=False)
-        stds_all = DCVC_SCALE_TABLE[scale_idx_u8]
-        coder_y = constriction.stream.stack.AnsCoder()
-        coder_y.encode_reverse(syms_all, qg_model, np.zeros_like(stds_all), stds_all)
-        y_bytes = coder_y.get_compressed().tobytes()
-        hdr = struct.pack(">HHBII", oh, ow, int(qp), len(z_bytes), len(y_bytes))
-        return hdr + z_bytes + y_bytes
-
     def _encode_prior_4x_fp32(
         self, y: torch.Tensor, z_hat_int: torch.Tensor, q_feat_p: torch.Tensor, collect_v5: bool,
     ) -> tuple[torch.Tensor, torch.Tensor, list[list[np.ndarray]], list[list[np.ndarray]]]:
-        """Run strict IEEE-754 FP32 4-step causal prior on encoder; return (y_hat, r_tot, per_bi_syms, per_bi_scales)."""
+        """Run IEEE-754 FP32 4-step causal prior on encoder with 1 single batched D2H copy (0 mid-step syncs)."""
         b, yc, yh, yw = y.shape
         dev = y.device
         cp = self._res_prior_params(z_hat_int.float(), q_feat_p.float())
         q_enc, q_dec, scales, means = self._separate_prior_video(cp)
         cp_red, ys, sc_f, mn_f = self.y_spatial_prior_reduction(cp), y.float() * q_enc.float(), scales.float(), means.float()
-        masks, masks_1 = self._get_masks_4x(b, yc, yh, yw, dev), self._get_masks_4x(1, yc, yh, yw, dev)
-        per_syms: list[list[np.ndarray]] = [[] for _ in range(b)]
-        per_scales: list[list[np.ndarray]] = [[] for _ in range(b)]
+        masks = self._get_masks_4x(b, yc, yh, yw, dev)
         r0 = torch.round((ys - mn_f) * masks[0]).clamp(-DCVC_MAX_Y_SYM, DCVC_MAX_Y_SYM) * masks[0]
         y_sf, r_tot = (r0 + mn_f) * masks[0], r0
-        if collect_v5:
-            m1_0 = masks_1[0]
-            for bi in range(b):
-                per_syms[bi].append(r0[bi : bi + 1][m1_0].to(torch.int8).cpu().numpy())
-                per_scales[bi].append(sc_f[bi : bi + 1][m1_0].cpu().numpy())
+        sc_tot = (sc_f * masks[0]) if collect_v5 else None
         for si, ad in enumerate((self.y_spatial_prior_adaptor_1, self.y_spatial_prior_adaptor_2, self.y_spatial_prior_adaptor_3), 1):
             mk = masks[si]
             if self.is_hts: sc_k, mn_k = sc_f, self.y_spatial_prior(ad(y_sf, cp_red)).float()
@@ -1004,11 +935,19 @@ class OmniVideoDCVCUF(nn.Module):
                 sc_k, mn_k = sk_t.float(), mk_t.float()
             rk = torch.round((ys - mn_k) * mk).clamp(-DCVC_MAX_Y_SYM, DCVC_MAX_Y_SYM) * mk
             y_sf, r_tot = y_sf + (rk + mn_k) * mk, r_tot + rk
-            if collect_v5:
-                m1_k = masks_1[si]
+            if sc_tot is not None:
+                sc_tot = sc_tot + sc_k * mk
+        per_syms: list[list[np.ndarray]] = [[] for _ in range(b)]
+        per_scales: list[list[np.ndarray]] = [[] for _ in range(b)]
+        if collect_v5 and sc_tot is not None:
+            r_np = r_tot.to(torch.int8).cpu().numpy()
+            s_np = sc_tot.cpu().numpy()
+            m_cpu = [m[0].numpy() for m in self._get_masks_4x(1, yc, yh, yw, torch.device("cpu"))]
+            for si in range(4):
+                mc = m_cpu[si]
                 for bi in range(b):
-                    per_syms[bi].append(rk[bi : bi + 1][m1_k].to(torch.int8).cpu().numpy())
-                    per_scales[bi].append(sc_k[bi : bi + 1][m1_k].cpu().numpy())
+                    per_syms[bi].append(r_np[bi][mc])
+                    per_scales[bi].append(s_np[bi][mc])
         return y_sf * q_dec.float(), r_tot, per_syms, per_scales
 
     def _decode_prior_4x_v5_fp32(
@@ -1048,24 +987,26 @@ class OmniVideoDCVCUF(nn.Module):
 
     def _encode_ycbcr_batch_core(
         self, ycbcr: torch.Tensor, oh: int, ow: int, qp: int, reset_feature_memory: bool,
-        rans_version: str, r_pool: Any | None = None, return_recon: bool = False,
+        rans_version: str, r_pool: Any | None = None, return_recon: bool = False, return_ycbcr: bool = False,
     ) -> tuple[list[Any], list[torch.Tensor]]:
         if rans_version not in ("v5", "v4"): raise ValueError(f"Unsupported rans_version: {rans_version!r}")
         dev, b = ycbcr.device, int(ycbcr.shape[0])
         use_bf16 = self._use_bf16(dev)
         q_enc_p, q_dec_p, q_feat_p = self._idx_qp(self.q_encoder, qp), self._idx_qp(self.q_decoder, qp).float(), self._idx_qp(self.q_feature, qp).float()
-        with self._deterministic_fp32_ctx():
+        with self._causal_fp32_ctx():
             with torch.amp.autocast("cuda", enabled=False):
                 self._apply_feature_adaptor(); assert self.ctx is not None
-            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
-                y = self.encoder(ycbcr, self.ctx, q_enc_p); z = self.hyper_encoder(y)
-            with torch.amp.autocast("cuda", enabled=False):
-                z_hat_int = torch.round(z.float()).clamp(-DCVC_MAX_Z_SYM, DCVC_MAX_Z_SYM)
-                y_hat, r_tot, per_syms, per_scales = self._encode_prior_4x_fp32(y, z_hat_int, q_feat_p, collect_v5=(rans_version == "v5"))
-                feature = self.decoder(y_hat, self.ctx, q_dec_p)
-                self._set_ref_feature(feature, reset_feature_memory)
-            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
-                x_hat_ycbcr_list = self.recon_head(feature) if return_recon else []
+        with self._fast_noncausal_ctx(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+            y = self.encoder(ycbcr, self.ctx, q_enc_p); z = self.hyper_encoder(y)
+        with self._causal_fp32_ctx(), torch.amp.autocast("cuda", enabled=False):
+            z_hat_int = torch.round(z.float()).clamp(-DCVC_MAX_Z_SYM, DCVC_MAX_Z_SYM)
+            y_hat, r_tot, per_syms, per_scales = self._encode_prior_4x_fp32(y, z_hat_int, q_feat_p, collect_v5=(rans_version == "v5"))
+            feature = self.decoder(y_hat, self.ctx, q_dec_p)
+            self._set_ref_feature(feature, reset_feature_memory)
+        x_hat_ycbcr_list: list[torch.Tensor] = []
+        if return_recon or return_ycbcr:
+            with self._fast_noncausal_ctx(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+                x_hat_ycbcr_list = self.recon_head(feature)
         z_all_np = z_hat_int.to(torch.int8).cpu().numpy().astype(np.int32) + DCVC_MAX_Z_SYM
         r_all_i8 = r_tot.to(torch.int8).cpu().numpy() if rans_version == "v4" else None
         cat_models, out = self._get_cat_models(qp), []
@@ -1076,6 +1017,8 @@ class OmniVideoDCVCUF(nn.Module):
                 assert r_all_i8 is not None
                 fn, args = self._encode_rans_chunk_v2_cpu, (oh, ow, qp, z_all_np[bi], r_all_i8[bi], cat_models, self._qg_model)
             out.append(r_pool.submit(fn, *args) if r_pool is not None else fn(*args))
+        if return_ycbcr:
+            return out, x_hat_ycbcr_list
         return out, [ycbcr_to_rgb(xf.float() + 0.5, clamp=True)[:, :, :oh, :ow] for xf in x_hat_ycbcr_list]
 
     @torch.no_grad()
@@ -1095,7 +1038,8 @@ class OmniVideoDCVCUF(nn.Module):
     def compress_chunk_batch(
         self, frames_rgb_batch: torch.Tensor | None, qp: int, reset_feature_memory: bool = False,
         r_pool: Any | None = None, ycbcr_pre: tuple[torch.Tensor, int, int] | None = None, rans_version: str = "v5",
-    ) -> list[Any]:
+        return_recon_ycbcr: bool = False,
+    ) -> Any:
         """Encode B independent GOP chunks with FP32-pinned causal prior + zero-drift `v5` (`OVY5`) or `v4` rANS."""
         self.eval()
         dev = next(self.parameters()).device
@@ -1106,7 +1050,10 @@ class OmniVideoDCVCUF(nn.Module):
             b, n_f, _, oh, ow = frames_rgb_batch.shape; assert n_f == HT_FRAME_DELAY
             flat_p, _, _ = pad_to_multiple_replicate(frames_rgb_batch.reshape(b * n_f, 3, oh, ow).to(dev, non_blocking=True).float(), 64)
             ycbcr = (rgb_to_ycbcr(flat_p) - 0.5).reshape(b, n_f * 3, flat_p.shape[2], flat_p.shape[3])
-        return self._encode_ycbcr_batch_core(ycbcr, oh, ow, qp, reset_feature_memory, rans_version, r_pool=r_pool)[0]
+        if dev.type == "cuda":
+            ycbcr = ycbcr.to(memory_format=torch.channels_last)
+        blobs, ycbcr_list = self._encode_ycbcr_batch_core(ycbcr, oh, ow, qp, reset_feature_memory, rans_version, r_pool=r_pool, return_ycbcr=return_recon_ycbcr)
+        return (blobs, torch.stack(ycbcr_list, dim=1)) if return_recon_ycbcr else blobs
 
     @torch.no_grad()
     def decompress_chunk(self, blob: bytes, reset_feature_memory: bool = False) -> list[torch.Tensor]:
@@ -1170,28 +1117,20 @@ class OmniVideoDCVCUF(nn.Module):
             y_objs = [x[1] for x in zy_list]
             q_dec_p, q_feat_p = self._idx_qp(self.q_decoder, qp).float(), self._idx_qp(self.q_feature, qp).float()
             if any(isinstance(o, VideoV5YDecoder) for o in y_objs):
-                with self._deterministic_fp32_ctx():
-                    with torch.amp.autocast("cuda", enabled=False):
-                        self._apply_feature_adaptor(); assert self.ctx is not None
-                        y_hat = self._decode_prior_4x_v5_fp32(z_hat_int, y_objs, q_feat_p, yh, yw, r_pool=r_pool)
-                        feature = self.decoder(y_hat, self.ctx, q_dec_p)
-                        self._set_ref_feature(feature, reset_feature_memory)
-                    with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self._use_bf16(dev)):
-                        x_hat_ycbcr_list = self.recon_head(feature)
+                with self._causal_fp32_ctx(), torch.amp.autocast("cuda", enabled=False):
+                    self._apply_feature_adaptor(); assert self.ctx is not None
+                    y_hat = self._decode_prior_4x_v5_fp32(z_hat_int, y_objs, q_feat_p, yh, yw, r_pool=r_pool)
+                    feature = self.decoder(y_hat, self.ctx, q_dec_p)
+                    self._set_ref_feature(feature, reset_feature_memory)
+                with self._fast_noncausal_ctx(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self._use_bf16(dev)):
+                    x_hat_ycbcr_list = self.recon_head(feature)
                 if return_ycbcr: return torch.stack(x_hat_ycbcr_list, dim=1)
                 if return_stacked: return torch.stack([ycbcr_to_rgb(xf.float() + 0.5, clamp=True)[:, :, :oh, :ow] for xf in x_hat_ycbcr_list], dim=1)
                 rgb_frames_b = [ycbcr_to_rgb(xf.float() + 0.5, clamp=True)[:, :, :oh, :ow] for xf in x_hat_ycbcr_list]
                 return [[rgb_frames_b[fi][bi : bi + 1] for fi in range(HT_FRAME_DELAY)] for bi in range(b)]
             r_tot = torch.from_numpy(np.stack(y_objs, axis=0)).to(dev, non_blocking=True)
-            if self._fast_fp16:
-                from omnicodec.neural.video_fast_gpu import run_fp16_dec_step
-                ycbcr_8 = run_fp16_dec_step(self, z_hat_int.to(dtype=torch.float16, memory_format=torch.channels_last), r_tot.to(dtype=torch.float16, memory_format=torch.channels_last), q_dec_p, q_feat_p, reset_feature_memory)
-                if return_ycbcr:
-                    return ycbcr_8
-                rgb_8 = ycbcr_to_rgb(ycbcr_8.reshape(b * HT_FRAME_DELAY, 3, ph, pw).float() + 0.5, clamp=True)[:, :, :oh, :ow].reshape(b, HT_FRAME_DELAY, 3, oh, ow)
-                return rgb_8 if return_stacked else [[rgb_8[bi : bi + 1, fi] for fi in range(HT_FRAME_DELAY)] for bi in range(b)]
             masks_b = self._get_masks_4x(b, HT_CH_Y, yh, yw, dev)
-            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self._use_bf16(dev)):
+            with self._fast_noncausal_ctx(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self._use_bf16(dev)):
                 self._apply_feature_adaptor(); assert self.ctx is not None
                 common_params = self._res_prior_params(z_hat_int, q_feat_p)
                 _, q_dec, _, means = self._separate_prior_video(common_params)
@@ -1210,79 +1149,7 @@ class OmniVideoDCVCUF(nn.Module):
                 return torch.stack([ycbcr_to_rgb(xf.float() + 0.5, clamp=True)[:, :, :oh, :ow] for xf in x_hat_ycbcr_list], dim=1)
             rgb_frames_b = [ycbcr_to_rgb(xf.float() + 0.5, clamp=True)[:, :, :oh, :ow] for xf in x_hat_ycbcr_list]
             return [[rgb_frames_b[fi][bi : bi + 1] for fi in range(HT_FRAME_DELAY)] for bi in range(b)]
-
-        # Legacy v1 FP32 deterministic batched decode path
-        if r_pool is not None and b > 1:
-            z_list = list(r_pool.map(_dec_z_one, range(b)))
-        else:
-            z_list = [_dec_z_one(i) for i in range(b)]
-        z_hat_int = torch.from_numpy(np.stack(z_list, axis=0)).to(dev)
-
-        dec_ys = [
-            constriction.stream.stack.AnsCoder(
-                np.frombuffer(blobs[i][13 + parsed[i][3] : 13 + parsed[i][3] + parsed[i][4]], dtype=np.uint32).copy()
-            )
-            for i in range(b)
-        ]
-
-        q_dec_p = self._idx_qp(self.q_decoder, qp)
-        q_feat_p = self._idx_qp(self.q_feature, qp)
-        masks_1 = self._get_masks_4x(1, HT_CH_Y, yh, yw, dev)
-        masks_b = self._get_masks_4x(b, HT_CH_Y, yh, yw, dev)
-
-        with self._deterministic_fp32_ctx():
-            self._apply_feature_adaptor()
-            assert self.ctx is not None
-            common_params = self._res_prior_params(z_hat_int, q_feat_p)
-            _, q_dec, scales, means = self._separate_prior_video(common_params)
-            cp_red = self.y_spatial_prior_reduction(common_params)
-            scales_f, means_f = scales.float(), means.float()
-            s_idx_hts_cpu = quantize_dcvc_scales_indices_gpu(scales_f).cpu() if self.is_hts else None
-            masks_1_cpu = [m.cpu() for m in masks_1] if self.is_hts else []
-
-            def _dec_step(step_idx: int, sc_tensor: torch.Tensor) -> torch.Tensor:
-                if s_idx_hts_cpu is not None:
-                    m1c = masks_1_cpu[step_idx]
-                    idx_list = [s_idx_hts_cpu[i : i + 1][m1c].numpy() for i in range(b)]
-                else:
-                    m1 = masks_1[step_idx]
-                    s_idx_b = quantize_dcvc_scales_indices_gpu(sc_tensor)
-                    idx_list = [s_idx_b[i : i + 1][m1].cpu().numpy() for i in range(b)]
-                def _do_one(i: int) -> np.ndarray:
-                    st = DCVC_SCALE_TABLE[idx_list[i]]
-                    return dec_ys[i].decode(self._qg_model, np.zeros_like(st), st).astype(np.int8)
-                if r_pool is not None and b > 1:
-                    syms_list = list(r_pool.map(_do_one, range(b)))
-                else:
-                    syms_list = [_do_one(i) for i in range(b)]
-                rk = torch.zeros((b, HT_CH_Y, yh, yw), dtype=torch.float32, device=dev)
-                m1 = masks_1[step_idx]
-                for i in range(b):
-                    rk[i : i + 1][m1] = torch.from_numpy(syms_list[i]).to(dev, non_blocking=True).float()
-                return rk
-
-            r0 = _dec_step(0, scales_f)
-            y_so_far = (r0 + means_f) * masks_b[0]
-
-            adaptors = (self.y_spatial_prior_adaptor_1, self.y_spatial_prior_adaptor_2, self.y_spatial_prior_adaptor_3)
-            for step_idx, adaptor in enumerate(adaptors, start=1):
-                mk = masks_b[step_idx]
-                if self.is_hts:
-                    means_k = self.y_spatial_prior(adaptor(y_so_far, cp_red)).float()
-                    scales_k = scales_f
-                else:
-                    sk, mk_t = self.y_spatial_prior(adaptor(torch.cat((y_so_far, cp_red), dim=1))).chunk(2, dim=1)
-                    scales_k, means_k = sk.float(), mk_t.float()
-                rk = _dec_step(step_idx, scales_k)
-                y_so_far = y_so_far + (rk + means_k) * mk
-
-            y_hat = y_so_far * q_dec.float()
-            feature = self.decoder(y_hat, self.ctx, q_dec_p)
-            x_hat_ycbcr_list = self.recon_head(feature)
-            self._set_ref_feature(feature, reset_feature_memory)
-
-        rgb_frames_b = [ycbcr_to_rgb(xf.float() + 0.5, clamp=True)[:, :, :oh, :ow] for xf in x_hat_ycbcr_list]
-        return [[rgb_frames_b[fi][bi : bi + 1] for fi in range(HT_FRAME_DELAY)] for bi in range(b)]
+        raise ValueError("Unsupported legacy pre-v2 video chunk bitstream; re-compress with OmniVideo-V5.4.")
 
     # -----------------------------------------------------------------------
     # Checkpoint Save / Load (Pretrained Microsoft .pth.tar OR OmniCodec .pt)

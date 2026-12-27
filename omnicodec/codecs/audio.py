@@ -21,6 +21,7 @@ import soundfile as sf
 
 from omnicodec.container import ChunkType, OmniContainer, OmniHeader, OmniRoute
 from omnicodec.metrics import get_device
+from omnicodec.neural._pg_fast import same_device
 from omnicodec.neural.audio_v7_codec import MAGIC_V7, OmniAudioV7Codec, find_audio_v7_checkpoints
 from omnicodec.router import RouteDecision, route_audio
 
@@ -28,6 +29,7 @@ AUDIO_V4_SAMPLE_RATE = 48_000
 _AUDIO_PROGRESS_TLS = threading.local()
 _AUDIO_V7_CODEC: OmniAudioV7Codec | None = None
 _AUDIO_V7_MTIME: tuple[float, float] = (0.0, 0.0)
+_AUDIO_V7_SHA8: str = "v7"
 
 
 def set_audio_progress_callback(cb: Callable[[float, str], None] | None) -> None:
@@ -44,20 +46,23 @@ def _emit_audio_progress(pct: float, msg: str) -> None:
 
 
 def clear_audio_codec_cache() -> None:
-    global _AUDIO_V7_CODEC, _AUDIO_V7_MTIME
-    _AUDIO_V7_CODEC = None
-    _AUDIO_V7_MTIME = (0.0, 0.0)
+    global _AUDIO_V7_CODEC, _AUDIO_V7_MTIME, _AUDIO_V7_SHA8
+    _AUDIO_V7_CODEC, _AUDIO_V7_MTIME, _AUDIO_V7_SHA8 = None, (0.0, 0.0), "v7"
 
 
-def _get_audio_v7_codec() -> OmniAudioV7Codec | None:
-    global _AUDIO_V7_CODEC, _AUDIO_V7_MTIME
+def _get_audio_v7_codec(target_device: Any | None = None) -> OmniAudioV7Codec | None:
+    global _AUDIO_V7_CODEC, _AUDIO_V7_MTIME, _AUDIO_V7_SHA8
     prior_p, flow_p = find_audio_v7_checkpoints()
     if prior_p is None:
         return None
     mt = (prior_p.stat().st_mtime, flow_p.stat().st_mtime if flow_p is not None else 0.0)
+    dev = target_device if target_device is not None else get_device()
     if _AUDIO_V7_CODEC is None or mt != _AUDIO_V7_MTIME:
-        _AUDIO_V7_CODEC = OmniAudioV7Codec(device=get_device(), prior_ckpt=prior_p, flow_ckpt=flow_p)
+        _AUDIO_V7_CODEC = OmniAudioV7Codec(device=dev, prior_ckpt=prior_p, flow_ckpt=flow_p)
         _AUDIO_V7_MTIME = mt
+        _AUDIO_V7_SHA8 = hashlib.sha256(prior_p.read_bytes()).hexdigest()[:8]
+    elif not same_device(_AUDIO_V7_CODEC.device, dev):
+        _AUDIO_V7_CODEC.to(dev)
     return _AUDIO_V7_CODEC
 
 
@@ -163,8 +168,7 @@ def encode_audio_array(
         raise RuntimeError("Missing models/omni_audio_v7_prior.pt required for OmniAudio-V7 encoding.")
     _emit_audio_progress(40.0, "Encoding 48 kHz stereo neural audio (OmniAudio-V7)…")
     blob, meta = v7.encode(stereo, sr=AUDIO_V4_SAMPLE_RATE, quality=quality)
-    prior_p, _ = find_audio_v7_checkpoints()
-    model_sha8 = hashlib.sha256(prior_p.read_bytes()).hexdigest()[:8] if prior_p else "v7"
+    model_sha8 = _AUDIO_V7_SHA8
     model_id, codec_name = "omni-audio-v7-bihier-flow-rans", "omni_audio_v7_flow"
     eng = "OmniAudio-V7 (Descript DAC-44k + 8-Pass BiHier Rust rANS + 48 kHz Stereo Rectified Flow)"
     _emit_audio_progress(95.0, "Finalizing .omni audio container…")

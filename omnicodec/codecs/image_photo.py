@@ -22,6 +22,7 @@ from PIL import Image
 
 from omnicodec.container import ChunkType, OmniContainer, OmniHeader, OmniRoute
 from omnicodec.metrics import get_device
+from omnicodec.neural._pg_fast import same_device
 from omnicodec.neural.image_v5_pulse_roi import MAGIC_IMG5, OmniImageV5PulseROI, ensure_pulse_importable
 
 _V5_IMG_CACHE: dict[str, Any] = {
@@ -58,17 +59,17 @@ def _file_sha8(path: Path) -> str:
     return h.hexdigest()[:8]
 
 
-def _load_v5_image_codec() -> tuple[OmniImageV5PulseROI | None, str]:
+def _load_v5_image_codec(target_device: Any | None = None) -> tuple[OmniImageV5PulseROI | None, str]:
     bdir = _find_image_v5_bundle()
     if bdir is None:
         return None, ""
     mt = (bdir / "model.pt").stat().st_mtime
+    dev = target_device if target_device is not None else get_device()
     if _V5_IMG_CACHE["path"] != str(bdir) or _V5_IMG_CACHE["mtime"] != mt:
         try:
             ensure_pulse_importable()
             from codec.checkpoint import load_model
 
-            dev = get_device()
             pulse = load_model(bdir, device=dev, entropy=True)
             is_e2e = (bdir / "e2e_human.flag").exists()
             e2e_tag = _detect_e2e_tag(bdir / "e2e_human.flag") if is_e2e else "v5.3"
@@ -78,6 +79,12 @@ def _load_v5_image_codec() -> tuple[OmniImageV5PulseROI | None, str]:
             )
         except FileNotFoundError:
             return None, ""
+    elif _V5_IMG_CACHE["model"] is not None:
+        m = _V5_IMG_CACHE["model"]
+        if not same_device(next(m.parameters()).device, dev):
+            m.to(dev)
+            if hasattr(m.pulse, "entropy_model") and hasattr(m.pulse.entropy_model, "masks"):
+                m.pulse.entropy_model.masks.clear()
     return _V5_IMG_CACHE["model"], str(_V5_IMG_CACHE["sha8"])
 
 
@@ -138,8 +145,13 @@ def encode_photo_image(
             "Missing models/omni_image_v5_pulse bundle required for OmniImage-V5.5 encoding (zero silent fallback)."
         )
     pqp = _quality_to_pulse_qp(q, orig_w, orig_h)
-    bitstream, v5_meta = v5.compress_rgb_u8(np.asarray(rgb, dtype=np.uint8), qp=pqp, use_roi=False)
-    rec = Image.fromarray(v5.decompress_rgb_u8(bitstream), mode="RGB") if return_recon else None
+    bitstream, v5_meta = v5.compress_rgb_u8(np.asarray(rgb, dtype=np.uint8), qp=pqp, use_roi=False, return_recon_f01=return_recon)
+    rec_f01 = v5_meta.pop("recon_f01", None)
+    if return_recon:
+        rec_u8 = (rec_f01.mul(255.0).round().clamp(0, 255).byte().permute(1, 2, 0).cpu().numpy() if rec_f01 is not None else v5.decompress_rgb_u8(bitstream))
+        rec = Image.fromarray(rec_u8, mode="RGB")
+    else:
+        rec = None
     is_e2e = bool(_V5_IMG_CACHE.get("is_e2e"))
     e2e_tag = str(_V5_IMG_CACHE.get("e2e_tag", "v5.5"))
     header = OmniHeader(
@@ -221,11 +233,14 @@ def encode_video_keyframes_batch(
     out_bytes, recs = [], []
     for fr in frames_rgb:
         eh, ew = int(fr.shape[0]), int(fr.shape[1])
-        bs, _ = v5.compress_rgb_u8(fr, qp=pqp, use_roi=False)
+        bs, v5m = v5.compress_rgb_u8(fr, qp=pqp, use_roi=False, return_recon_f01=True, exact_fp32=(not quantize_u8))
+        rec_f01 = v5m.pop("recon_f01", None)
+        if rec_f01 is None:
+            rec_f01 = v5.decompress_rgb_float01(bs, exact_fp32=(not quantize_u8))
         if quantize_u8:
-            recs.append(torch.from_numpy(v5.decompress_rgb_u8(bs).astype(np.float32) / 255.0).permute(2, 0, 1))
+            recs.append(rec_f01.mul(255.0).round().clamp(0, 255).div(255.0).cpu())
         else:
-            recs.append(v5.decompress_rgb_float01(bs).cpu())
+            recs.append(rec_f01.cpu())
         c = OmniContainer(header=OmniHeader(
             route=OmniRoute.IMAGE_PHOTO, quality=q, width=ew, height=eh, model_id=kf_model_id,
             extra={"engine": "omni-image-v5", "pure_neural_v5": True, "model_sha8": v5_sha8, "tiled": False, "v5_e2e": True},
@@ -249,7 +264,7 @@ def decode_video_keyframes_batch(
             bs = OmniContainer.from_bytes(b).get_chunk(ChunkType.BASE_SCAFFOLD)
             if bs is None or bs[:4] != MAGIC_IMG5:
                 raise ValueError("Unsupported legacy keyframe stream; expected OI5P.")
-            ts.append(v5_dec.decompress_rgb_float01(bs).cpu().unsqueeze(0))
+            ts.append(v5_dec.decompress_rgb_float01(bs, exact_fp32=True).cpu().unsqueeze(0))
         return torch.cat(ts, dim=0)
     for b in kf_omni_bytes:
         im, _ = decode_photo_image(OmniContainer.from_bytes(b))
