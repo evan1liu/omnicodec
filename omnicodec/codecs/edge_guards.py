@@ -39,7 +39,13 @@ except Exception:
 
 def sniff_media_type(path: Path) -> str:
     """Detect media modality (image / audio / video / omni) strictly from magic bytes & container headers."""
-    head = path.read_bytes()[:32] if path.exists() else b""
+    head = b""
+    if path.exists():
+        try:
+            with path.open("rb") as f:
+                head = f.read(32)
+        except OSError:
+            head = b""
     ext = path.suffix.lower()
 
     if head.startswith(b"OMNI"):

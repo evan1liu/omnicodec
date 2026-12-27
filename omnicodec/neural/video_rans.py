@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
-import math, struct
+import ctypes, math, struct
 from collections.abc import Sequence
 from functools import lru_cache
 from typing import Any
 
 import constriction, numpy as np, zstandard as zstd
+
+from omnicodec.neural._pg_fast import get_pg_fast_lib
 
 DCVC_MAX_Y_SYM, HT_CH_Y = 127, 256
 DCVC_ZD_GRID = np.exp(np.linspace(math.log(0.05), math.log(16.0), 256)).astype(np.float64)
@@ -66,9 +68,20 @@ def pgv5_scales_to_u(scales: np.ndarray, num_bins: int = PGV5_NUM_BINS) -> np.nd
 def pgv5_quantize_encode(
     scales: np.ndarray, *, num_bins: int = PGV5_NUM_BINS, group_size: int = PGV5_GROUP_SIZE, margin: float = PGV5_MARGIN,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    u = pgv5_scales_to_u(scales, num_bins).ravel(); n = int(u.size)
+    s_raw = np.asarray(scales).ravel(); n = int(s_raw.size)
     if n == 0: return np.empty(0, np.uint8), np.empty(0, np.uint8), np.empty(0, np.uint32), np.empty(0, np.uint8)
-    gs = max(1, int(group_size)); ng = (n + gs - 1) // gs; pad = ng * gs - n
+    gs, ng, lib = max(1, int(group_size)), (n + max(1, int(group_size)) - 1) // max(1, int(group_size)), get_pg_fast_lib()
+    if lib is not None and s_raw.dtype == np.float32:
+        sc_c, lut = np.ascontiguousarray(s_raw, dtype=np.float32), pgv5_phase_lut()
+        bins, ph, ov_cap = np.empty(n, np.uint8), np.empty(ng, np.uint8), max(1024, n // 32)
+        ov_idx, ov_bins = np.empty(ov_cap, np.uint32), np.empty(ov_cap, np.uint8)
+        ov_n = int(lib.pgv5_quantize_encode_f32(
+            sc_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), n, int(num_bins), gs, float(margin), PGV5_SCALE_MIN, PGV5_SCALE_MAX,
+            lut.ctypes.data_as(ctypes.POINTER(ctypes.c_double)), bins.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)), ph.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            ov_idx.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)), ov_bins.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)), ov_cap,
+        ))
+        if ov_n >= 0: return bins, ph, ov_idx[:ov_n].copy(), ov_bins[:ov_n].copy()
+    u = pgv5_scales_to_u(s_raw, num_bins); pad = ng * gs - n
     u2 = (np.pad(u, (0, pad)) if pad else u).reshape(ng, gs); valid2 = np.ones((ng, gs), dtype=bool)
     if pad: valid2[-1, gs - pad :] = False
     lut, ph = pgv5_phase_lut(), np.zeros(ng, dtype=np.uint8)
@@ -112,9 +125,11 @@ def encode_zd_video_y_v5(
     """Zero-Drift v5 (`OVY5`) PGV5 Per-Element Quantized-Gaussian Rust rANS encoder."""
     if isinstance(y_q, (list, tuple)):
         if not isinstance(scales_k, (list, tuple)) or len(y_q) != len(scales_k): raise ValueError("Mismatched v5 step lists")
-        y_steps, s_steps = [np.asarray(a, np.int32).ravel() for a in y_q], [np.asarray(a, np.float64).ravel() for a in scales_k]
+        y_steps = [np.asarray(a, np.int32).ravel() for a in y_q]
+        s_steps = [np.asarray(a, np.float32 if np.asarray(a).dtype == np.float32 else np.float64).ravel() for a in scales_k]
     else:
-        yf, sf = np.asarray(y_q, np.int32).ravel(), np.asarray(scales_k, np.float64).ravel()
+        yf = np.asarray(y_q, np.int32).ravel()
+        sf = np.asarray(scales_k, np.float32 if np.asarray(scales_k).dtype == np.float32 else np.float64).ravel()
         if yf.size != sf.size: raise ValueError(f"y_q size ({yf.size}) != scales_k size ({sf.size})")
         st = 1 if n_steps is None else int(n_steps)
         if st <= 1: y_steps, s_steps = [yf], [sf]
@@ -127,14 +142,22 @@ def encode_zd_video_y_v5(
     if n_elems == 0 or all(not np.any(a) for a in y_steps):
         return struct.pack(PGV5_HDR_FMT, MAGIC_OVY5, int(num_bins), int(steps) | PGV5_FLAG_ALL_ZERO, int(group_size), me6, n_elems, 0, 0, 0)
     bins_all, ph_u8, ov_idx, ov_bins = pgv5_quantize_encode(np.concatenate(s_steps) if steps > 1 else s_steps[0], num_bins=num_bins, group_size=group_size, margin=margin)
-    cats, coder, sl = pgv5_categorical_models(num_bins), constriction.stream.stack.AnsCoder(), slens[0]
+    cats, coder, sl, lib = pgv5_categorical_models(num_bins), constriction.stream.stack.AnsCoder(), slens[0], get_pg_fast_lib()
+    sorted_buf = np.empty(sl, np.int32) if lib is not None else None
+    cnts_buf = np.empty(num_bins, np.int64) if lib is not None else None
     for si in range(steps - 1, -1, -1):
-        bs, ss = bins_all[si * sl : (si + 1) * sl], np.clip(y_steps[si], -DCVC_MAX_Y_SYM, DCVC_MAX_Y_SYM) + DCVC_MAX_Y_SYM
-        sorted_s = np.ascontiguousarray(ss[np.argsort(bs, kind="stable")], dtype=np.int32)
-        cnts = np.bincount(bs, minlength=num_bins); ends = np.cumsum(cnts); starts = ends - cnts
+        bs = np.ascontiguousarray(bins_all[si * sl : (si + 1) * sl], dtype=np.uint8)
+        if lib is not None and sorted_buf is not None and cnts_buf is not None:
+            ys_c = np.ascontiguousarray(y_steps[si], dtype=np.int32)
+            lib.pgv5_bucket_syms_i32(bs.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)), ys_c.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)), sl, int(num_bins), DCVC_MAX_Y_SYM, sorted_buf.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)), cnts_buf.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)))
+            sorted_s, cnts = sorted_buf, cnts_buf
+        else:
+            ss = np.clip(y_steps[si], -DCVC_MAX_Y_SYM, DCVC_MAX_Y_SYM) + DCVC_MAX_Y_SYM
+            sorted_s, cnts = np.ascontiguousarray(ss[np.argsort(bs, kind="stable")], dtype=np.int32), np.bincount(bs, minlength=num_bins)
+        ends = np.cumsum(cnts); starts = ends - cnts
         for b in range(num_bins - 1, -1, -1):
             if cnts[b]: coder.encode_reverse(sorted_s[int(starts[b]) : int(ends[b])], cats[b])
-    zc = zstd.ZstdCompressor(level=6); ph_z = zc.compress(ph_u8.tobytes())
+    zc = zstd.ZstdCompressor(level=3); ph_z = zc.compress(ph_u8.tobytes())
     ov_z = zc.compress(np.concatenate([ov_idx[:1], ov_idx[1:] - ov_idx[:-1]]).astype("<u4").tobytes() + ov_bins.tobytes()) if ov_idx.size else b""
     return struct.pack(PGV5_HDR_FMT, MAGIC_OVY5, int(num_bins), int(steps), int(group_size), me6, n_elems, len(ph_z), int(ov_idx.size), len(ov_z)) + ph_z + ov_z + coder.get_compressed().tobytes()
 
@@ -167,8 +190,29 @@ class VideoV5YDecoder:
         s_arr = np.asarray(scales_step); shape, n = s_arr.shape, int(s_arr.size)
         if self.pos + n > self.n_elems: raise ValueError(f"OVY5 decode overflow: {self.pos}+{n} > {self.n_elems}")
         if self.all_zero or n == 0 or self.coder is None: self.pos += n; return np.zeros(shape, dtype=dtype)
-        bins = pgv5_quantize_decode(s_arr, self.phases, num_bins=self.num_bins, group_size=self.group_size, elem_offset=self.pos, ov_idx=self.ov_idx, ov_bins=self.ov_bins)
+        lib, off = get_pg_fast_lib(), self.pos
         self.pos += n
+        if lib is not None and s_arr.dtype == np.float32:
+            sc_c, lut = np.ascontiguousarray(s_arr.ravel(), dtype=np.float32), pgv5_phase_lut()
+            order, cnts, s_out = np.empty(n, np.int32), np.empty(self.num_bins, np.int64), np.empty(n, np.int32)
+            ov_p = self.ov_idx.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)) if self.ov_idx.size else ctypes.POINTER(ctypes.c_uint32)()
+            ovb_p = self.ov_bins.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)) if self.ov_bins.size else ctypes.POINTER(ctypes.c_uint8)()
+            lib.pgv5_decode_quantize_and_order_f32(
+                sc_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), n, self.phases.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                self.num_bins, self.group_size, off, PGV5_SCALE_MIN, PGV5_SCALE_MAX, lut.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                ov_p, ovb_p, int(self.ov_idx.size), order.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)), cnts.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+            )
+            cur = 0
+            for b in range(self.num_bins):
+                c = int(cnts[b])
+                if c: s_out[cur : cur + c] = self.coder.decode(self.cat_models[b], c); cur += c
+            if dtype == np.float32:
+                out_f = np.empty(n, np.float32)
+                lib.pgv5_scatter_decoded_f32(s_out.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)), order.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)), n, DCVC_MAX_Y_SYM, out_f.ctypes.data_as(ctypes.POINTER(ctypes.c_float)))
+                return out_f.reshape(shape)
+            out = np.empty(n, np.int32); out[order] = s_out - DCVC_MAX_Y_SYM
+            return out.reshape(shape).astype(dtype, copy=False)
+        bins = pgv5_quantize_decode(s_arr, self.phases, num_bins=self.num_bins, group_size=self.group_size, elem_offset=off, ov_idx=self.ov_idx, ov_bins=self.ov_bins)
         order, cnts, s_out, cur = np.argsort(bins, kind="stable"), np.bincount(bins, minlength=self.num_bins), np.empty(n, np.int32), 0
         for b in range(self.num_bins):
             c = int(cnts[b])
