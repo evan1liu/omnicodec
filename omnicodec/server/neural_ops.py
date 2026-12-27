@@ -80,16 +80,26 @@ def run_neural_op(spec: dict[str, Any]) -> dict[str, Any]:
         if op == "video_encode":
             from omnicodec.codecs.video_staging import encode_video_neural_from_staging
 
+            pr = tuple(spec.get("progress_range") or (4.0, 92.0))
             return encode_video_neural_from_staging(
                 spec["stage_meta"], int(spec.get("quality", 32)), Path(spec["staging_dir"]),
-                preview_dir=spec.get("preview_dir"),
+                preview_dir=spec.get("preview_dir"), progress_path=spec.get("progress_path"),
+                progress_range=(float(pr[0]), float(pr[1])), frame_offset=int(spec.get("frame_offset") or 0),
+                total_frames_all=spec.get("total_frames_all"), segment_label=str(spec.get("segment_label") or ""),
             )
 
         if op == "video_decode":
             if spec.get("staged", True):
                 from omnicodec.codecs.video_staging import decode_video_neural_to_staging
 
-                return decode_video_neural_to_staging(Path(spec["omni_path"]), Path(spec["staging_dir"]))
+                pr = tuple(spec.get("progress_range") or (5.0, 88.0))
+                return decode_video_neural_to_staging(
+                    Path(spec["omni_path"]), Path(spec["staging_dir"]),
+                    gop_start=int(spec.get("gop_start") or 0), gop_end=spec.get("gop_end"),
+                    decode_audio=bool(spec.get("decode_audio", True)), progress_path=spec.get("progress_path"),
+                    progress_range=(float(pr[0]), float(pr[1])), frame_offset=int(spec.get("frame_offset") or 0),
+                    total_frames_all=spec.get("total_frames_all"), segment_label=str(spec.get("segment_label") or ""),
+                )
             from omnicodec.codecs.video import decode_video_container
             from omnicodec.container import OmniContainer
 

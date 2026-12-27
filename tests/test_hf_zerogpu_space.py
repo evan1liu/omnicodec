@@ -73,13 +73,14 @@ def test_force_cpu_env_and_tight_gpu_duration_estimates(monkeypatch: pytest.Monk
     d_tiny = hf._estimate_gpu_duration(json.dumps({"op": "video_decode", "num_frames": 90, "num_gops": 1, "pixels": 1280 * 720, "duration_s": 3.0, "has_audio": True}))
     assert 10 <= d_tiny <= 14
 
-    # Medium 10s 1080p clip
+    # Medium 10s 1080p clip (calibrated to real Blackwell timing so it never aborts mid-decode!)
     d_med = hf._estimate_gpu_duration(json.dumps({"op": "video_decode", "num_frames": 300, "num_gops": 2, "pixels": 1920 * 1080, "duration_s": 10.0, "has_audio": True}))
-    assert 10 <= d_med <= 18
+    assert 18 <= d_med <= 28
 
-    # Huge 60s 4K clip caps cleanly at 60s
+    # Huge 60s 4K clip caps cleanly at 60s (and segmented dispatch splits it across bounded calls!)
     d_big = hf._estimate_gpu_duration(json.dumps({"op": "video_decode", "num_frames": 1800, "num_gops": 12, "pixels": 3840 * 2160, "duration_s": 60.0, "has_audio": True}))
     assert d_big == 60
+    assert hf._estimate_gpu_duration(json.dumps({"op": "video_encode", "num_frames": 420, "num_gops": 7, "pixels": 3840 * 2160, "duration_s": 14.0, "has_audio": True})) == 60
 
     # Images & short audio stay tight (8s–12s)
     assert hf._estimate_gpu_duration(json.dumps({"op": "image_decode", "pixels": 1024 * 1024})) == 8
@@ -243,4 +244,108 @@ def test_decoupled_video_encode_runs_zero_ffmpeg_in_neural_stage(tmp_path: Path,
     stg_mod.mux_staged_video_to_file(dec_stage, restored)
     v = next(s for s in _ffprobe_json(restored)["streams"] if s["codec_type"] == "video")
     assert v["codec_name"] == "h264" and (int(v["width"]), int(v["height"])) == (128, 192)
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None, reason="ffmpeg/ffprobe required")
+def test_segmented_encode_decode_roundtrip_and_progress(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify multi-segment encode & decode split cleanly across GOPs, unlink temp raw files, and emit live progress."""
+    from PIL import Image
+    from omnicodec.neural.video_dcvc_uf import OmniVideoDCVCUF
+
+    src_mp4 = tmp_path / "multi_gop.mp4"
+    subprocess.run([
+        "ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=128x192:rate=24:duration=1.1",
+        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "20", "-pix_fmt", "yuv420p",
+        "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", str(src_mp4),
+    ], check=True)
+    m = OmniVideoDCVCUF("htl").eval()
+    monkeypatch.setattr(vid_mod, "_get_video_dcvc_uf_model", lambda target_sha8=None: (m, "segsha"))
+    def _enc_kf(imgs: list[np.ndarray], quality: int = 50, r_pool: Any = None):
+        import io
+        bs, ts = [], []
+        for a in imgs:
+            b = io.BytesIO(); Image.fromarray(a).save(b, format="PNG"); bs.append(b.getvalue())
+            ts.append(torch.from_numpy(a).permute(2, 0, 1).float().div(255.0))
+        return bs, torch.stack(ts, dim=0)
+    def _dec_kf(blobs: list[bytes], r_pool: Any = None, quantize_u8: bool = True):
+        import io
+        return torch.stack([torch.from_numpy(np.asarray(Image.open(io.BytesIO(b)).convert("RGB")).copy()).permute(2, 0, 1).float().div(255.0) for b in blobs], dim=0)
+    monkeypatch.setattr(vid_mod, "encode_video_keyframes_batch", _enc_kf)
+    monkeypatch.setattr(vid_mod, "decode_video_keyframes_batch", _dec_kf)
+
+    st_dir, prog_p = tmp_path / "seg_enc", tmp_path / "progress.json"
+    plan = stg_mod.prepare_video_encode_staging(src_mp4, st_dir, gop_chunks=1, predecode=False)
+    assert plan["predecoded"] is False
+    enc_metas, raw_paths = [], []
+    for sm in stg_mod.iter_staged_encode_segments(plan, st_dir, max_seg_gpu_s=0.01, max_seg_bytes=1024 * 1024):
+        raw_paths.append(Path(sm["raw_frames_path"]))
+        assert raw_paths[-1].exists()
+        enc_metas.append(stg_mod.encode_video_neural_from_staging(sm, 40, st_dir, progress_path=prog_p, frame_offset=sm["frame_offset"], total_frames_all=plan["num_frames"], segment_label=f"segment {sm['seg_idx'] + 1}"))
+    assert len(enc_metas) >= 2 and all(not rp.exists() for rp in raw_paths)
+    pj = json.loads(prog_p.read_text(encoding="utf-8"))
+    assert pj["has_exact_pct"] is True and "frames" in pj["stage"].lower()
+
+    omni_out = tmp_path / "multi_seg.omni"
+    cont, _, nbytes = stg_mod.pack_video_omni_from_staging(plan, enc_metas, omni_out, 40)
+    assert nbytes > 500 and cont.header.extra["num_frames"] == sum(e["num_frames"] for e in enc_metas)
+
+    dec_plan = stg_mod.inspect_video_decode_plan(omni_out, staging_root=tmp_path)
+    assert dec_plan["num_gops"] >= 2
+    dec_raws = []
+    def _seg_dec():
+        for gi in range(dec_plan["num_gops"]):
+            sr = stg_mod.decode_video_neural_to_staging(omni_out, tmp_path / "seg_dec", gop_start=gi, gop_end=gi + 1, decode_audio=(gi == 0), progress_path=prog_p)
+            dec_raws.append(Path(sr["frames_path"]))
+            yield sr
+    out_mp4 = tmp_path / "multi_seg_out.mp4"
+    stg_mod.mux_staged_video_to_file(dec_plan, out_mp4, seg_results_iter=_seg_dec())
+    assert all(not rp.exists() for rp in dec_raws) and out_mp4.exists()
+    v = next(s for s in _ffprobe_json(out_mp4)["streams"] if s["codec_type"] == "video")
+    assert v["codec_name"] == "h264" and (int(v["width"]), int(v["height"])) == (128, 192)
+
+
+def test_zerogpu_async_job_progress_token_refresh_and_honest_ui(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify SPACE_ID enables supports_async, refreshes x-ip-token on poll without leaking it, reads progress.json, and index.html has zero fake 95% UI."""
+    import threading
+    from fastapi.testclient import TestClient
+    import omnicodec.server.app as srv
+    from omnicodec.container import OmniRoute
+    from omnicodec.engine import CompressResult
+
+    monkeypatch.setenv("SPACE_ID", "evan1liu/omnicodec-studio")
+    gate, seen_tokens = threading.Event(), []
+
+    def _fake_gpu_compress(req_headers, job_dir, in_path, omni_path, quality, target_kb, route_override, engine, prompt, *, headers_provider=None, progress_cb=None, progress_path=None):
+        stg_mod.write_stage_progress(progress_path, 42.0, "Encoding segment 2 · frames 128 / 300")
+        gate.wait(timeout=5.0)
+        seen_tokens.append((headers_provider() if headers_provider else req_headers).get("x-ip-token"))
+        omni_path.write_bytes(b"OMNI" + b"\x00" * 64)
+        return CompressResult(in_path, omni_path, "video", OmniRoute.VIDEO_GENERAL, "test", in_path.stat().st_size, 68, 10.0, 0.2, {}, {}), None
+
+    monkeypatch.setattr(srv, "_run_gpu_compress_request", _fake_gpu_compress)
+    client = TestClient(srv.app)
+    assert client.get("/api/health").json()["supports_async"] is True
+
+    r = client.post("/api/compress_async", files={"file": ("clip.mov", b"\x00" * 2048, "video/quicktime")}, headers={"x-ip-token": "tok_initial"})
+    assert r.status_code == 200
+    jid = r.json()["job_id"]
+    for _ in range(40):
+        st = client.get(f"/api/job/{jid}", headers={"x-ip-token": "tok_refreshed_secret"}).json()
+        assert "tok_refreshed_secret" not in json.dumps(st) and "_req_headers" not in st
+        if st.get("has_exact_pct") and st.get("pct", 0) >= 40:
+            assert "128 / 300" in st["stage"]
+            break
+        import time; time.sleep(0.05)
+    else:
+        raise AssertionError("Did not observe live progress.json stage update")
+    gate.set()
+    for _ in range(40):
+        st = client.get(f"/api/job/{jid}").json()
+        if st["status"] == "done": break
+        import time; time.sleep(0.05)
+    assert st["status"] == "done" and seen_tokens == ["tok_refreshed_secret"]
+
+    html = (REPO / "omnicodec/server/static/index.html").read_text(encoding="utf-8")
+    assert "Almost done" not in html and "Math.min(0.95," not in html
+    assert "Waiting for GPU" in html and "fr && fr.rgba" in html
 

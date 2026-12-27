@@ -510,11 +510,38 @@ def _iter_video_gops_stream(
             raise RuntimeError(f"ffmpeg video frame read failed (exit {rc}): {err_txt or 'no stderr'}")
 
 
+def compute_optimal_gop_chunks(fps: float, ew: int, eh: int) -> int:
+    """Choose resolution-aware GOP length (8-frame chunks): ~5s <=1080p, ~3s 1440p, ~2.2s 4K for bounded RAM/GPU."""
+    from omnicodec.neural.video_dcvc_uf import HT_FRAME_DELAY
+    mp = (int(ew) * int(eh)) / 1_000_000.0
+    if mp > 5.0: return max(6, min(10, int(round((float(fps) * 2.2 - 1.0) / float(HT_FRAME_DELAY)))))
+    if mp > 2.5: return max(8, min(14, int(round((float(fps) * 3.0 - 1.0) / float(HT_FRAME_DELAY)))))
+    return max(12, min(24, int(round((float(fps) * 5.0 - 1.0) / float(HT_FRAME_DELAY)))))
+
+
+def _rans_pool_workers() -> int:
+    return max(2, min(4, (os.cpu_count() or 4) // 2))
+
+
+def _make_progress_emitter(progress_cb: Callable[[float, str], None] | None, report_progress: bool, progress_range: tuple[float, float]):
+    p_lo, p_hi = float(progress_range[0]), float(progress_range[1])
+    if progress_cb is None and not report_progress:
+        return None
+    def _emit(frac: float, msg: str) -> None:
+        pct = p_lo + (p_hi - p_lo) * max(0.0, min(1.0, frac))
+        if progress_cb is not None:
+            try: progress_cb(pct, msg)
+            except Exception: pass
+        else: _report_video_progress(pct, msg)
+    return _emit
+
+
 def _encode_video_gops_core(
     model: Any, gop_iter: Any, ew: int, eh: int, quality: int, color_meta: dict[str, Any],
     use_nv12: bool, est_frames: int = 1, report_progress: bool = True, in_pix_fmt: str | None = None,
     preview_write_fn: Callable[[bytes], Any] | None = None, preview_pix_fmt: str | None = None,
-    timings: dict[str, float] | None = None,
+    timings: dict[str, float] | None = None, progress_cb: Callable[[float, str], None] | None = None,
+    progress_range: tuple[float, float] = (4.0, 94.0), frame_offset: int = 0, total_frames_all: int | None = None, segment_label: str = "",
 ) -> tuple[list[dict[str, Any]], int, int, int]:
     """Shared neural GOP encoder used by streaming `encode_video_dcvc_uf` and decoupled staging."""
     from omnicodec.neural.video_dcvc_uf import HT_FRAME_DELAY, quality_to_dcvc_qp, ycbcr_to_rgb
@@ -526,8 +553,10 @@ def _encode_video_gops_core(
     batch_gops = _optimal_gop_batch(dev, ew, eh, compiled=bool(getattr(model, "_compiled", False)))
     nv12_full = ffmpeg_swscale_range(str(color_meta.get("color_range") or "tv")) == "full"
     gops_out: list[dict[str, Any]] = []
-    n_total, total_chunks, est_total_chunks = 0, 0, max(1, (int(est_frames) + HT_FRAME_DELAY - 1) // HT_FRAME_DELAY)
-    rans_pool, pending_gop, eof, it = ThreadPoolExecutor(max_workers=12), None, False, iter(gop_iter)
+    n_total, frames_encoded, total_chunks, est_seg_frames = 0, 0, 0, max(1, int(est_frames))
+    tot_f_disp, prefix = max(est_seg_frames, int(total_frames_all or est_seg_frames)), (f"{segment_label} · " if segment_label else "")
+    _emit = _make_progress_emitter(progress_cb, report_progress, progress_range)
+    rans_pool, pending_gop, eof, it = ThreadPoolExecutor(max_workers=_rans_pool_workers()), None, False, iter(gop_iter)
     def _to_yc_batch(arr_np: np.ndarray) -> torch.Tensor:
         if pf == "nv12":
             return nv12_batch_to_dcvc_ycbcr(torch.from_numpy(arr_np).to(dev, non_blocking=True), eh, ew, full_range=nv12_full, dtype=torch.float32)
@@ -551,6 +580,8 @@ def _encode_video_gops_core(
             b_sz = len(cur_frames)
             n_total += sum(len(gf) for gf in cur_frames)
             g0_chunks = (max(0, len(cur_frames[0]) - 1) + HT_FRAME_DELAY - 1) // HT_FRAME_DELAY
+            if _emit is not None:
+                _emit(frames_encoded / float(max(est_seg_frames, frames_encoded + 1)), f"Encoding {prefix}keyframe {len(gops_out) + 1}…")
             t_kf0 = time.perf_counter()
             if pf in {"nv12", "p010le"}:
                 kf_yc = _to_yc_batch(np.stack([gf[0] for gf in cur_frames], axis=0))[:, :, :eh, :ew]
@@ -562,6 +593,7 @@ def _encode_video_gops_core(
             kf_rec_dev = kf_rec_t.to(dev, non_blocking=True)
             if g0_chunks > 0:
                 model.set_keyframe_rgb(kf_rec_dev)
+            frames_encoded += b_sz
             if timings is not None: timings["kf_ms"] = timings.get("kf_ms", 0.0) + (time.perf_counter() - t_kf0) * 1000.0
             prev_bufs: list[list[bytes]] = [[] for _ in range(b_sz)]
             if preview_write_fn is not None and preview_pix_fmt:
@@ -574,15 +606,19 @@ def _encode_video_gops_core(
                     preview_write_fn(fb0) if b_sz == 1 else prev_bufs[bi].append(fb0)
                 if timings is not None: timings["prev_ms"] = timings.get("prev_ms", 0.0) + (time.perf_counter() - t_p0) * 1000.0
             per_gop_futs: list[list[Any]] = [[] for _ in range(b_sz)]
+            per_gop_done: list[list[bytes]] = [[] for _ in range(b_sz)]
             per_gop_valids: list[list[int]] = [[] for _ in range(b_sz)]
             per_gop_resets: list[list[bool]] = [[] for _ in range(b_sz)]
             want_prev = preview_write_fn is not None and bool(preview_pix_fmt)
+            max_inflight = 2 if (ew * eh > 4_000_000) else 4
             for c_idx in range(g0_chunks):
                 dt_b = np.uint16 if pf == "p010le" else np.uint8
                 batch_np = np.empty((b_sz, HT_FRAME_DELAY, eh * 3 // 2, ew) if pf in {"nv12", "p010le"} else (b_sz, HT_FRAME_DELAY, eh, ew, 3), dtype=dt_b)
+                chunk_frames = 0
                 for bi, gf in enumerate(cur_frames):
                     f_start, f_end = 1 + c_idx * HT_FRAME_DELAY, min(len(gf), 1 + (c_idx + 1) * HT_FRAME_DELAY)
                     valid = f_end - f_start
+                    chunk_frames += valid
                     per_gop_valids[bi].append(valid)
                     for fi in range(valid): batch_np[bi, fi] = gf[f_start + fi]
                     for fi in range(valid, HT_FRAME_DELAY): batch_np[bi, fi] = gf[f_end - 1]
@@ -592,9 +628,12 @@ def _encode_video_gops_core(
                 if pf in {"nv12", "p010le"}:
                     yc_flat = _to_yc_batch(batch_np.reshape(b_sz * HT_FRAME_DELAY, eh * 3 // 2, ew))
                     out_c = model.compress_chunk_batch(None, qp=qp, reset_feature_memory=reset_mem, r_pool=rans_pool, ycbcr_pre=(yc_flat.reshape(b_sz, HT_FRAME_DELAY * 3, yc_flat.shape[2], yc_flat.shape[3]), eh, ew), return_recon_ycbcr=want_prev)
+                    del yc_flat
                 else:
                     batch_t = torch.from_numpy(batch_np).to(dev, non_blocking=True).permute(0, 1, 4, 2, 3).float().mul_(1.0 / 255.0)
                     out_c = model.compress_chunk_batch(batch_t, qp=qp, reset_feature_memory=reset_mem, r_pool=rans_pool, return_recon_ycbcr=want_prev)
+                    del batch_t
+                del batch_np
                 if timings is not None: timings["dcvc_ms"] = timings.get("dcvc_ms", 0.0) + (time.perf_counter() - t_dc0) * 1000.0
                 futs, rec_yc = out_c if want_prev else (out_c, None)
                 if want_prev and rec_yc is not None:
@@ -608,14 +647,21 @@ def _encode_video_gops_core(
                                 fb = _gpu_rgb_to_yuv_frames(rgb_v, color_meta, preview_pix_fmt) if preview_pix_fmt in {"nv12", "p010le"} else rgb_v.mul(255.0).round().clamp(0, 255).to(torch.uint8).permute(0, 2, 3, 1).contiguous().cpu().numpy().tobytes()
                             preview_write_fn(fb) if b_sz == 1 else prev_bufs[bi].append(fb)
                     if timings is not None: timings["prev_ms"] = timings.get("prev_ms", 0.0) + (time.perf_counter() - t_p0) * 1000.0
-                for bi in range(b_sz): per_gop_futs[bi].append(futs[bi])
+                for bi in range(b_sz):
+                    per_gop_futs[bi].append(futs[bi])
+                    if len(per_gop_futs[bi]) > max_inflight:
+                        per_gop_done[bi].append(per_gop_futs[bi].pop(0).result())
                 total_chunks += b_sz
-                if report_progress:
-                    _report_video_progress(4.0 + 90.0 * min(1.0, total_chunks / float(max(est_total_chunks, total_chunks))), f"Compressing motion chunks ({total_chunks}/{max(est_total_chunks, total_chunks)})…")
+                frames_encoded += chunk_frames
+                if _emit is not None:
+                    shown_f = min(tot_f_disp, frame_offset + frames_encoded)
+                    _emit(frames_encoded / float(max(est_seg_frames, frames_encoded)), f"Encoding {prefix}frames {shown_f} / {tot_f_disp}")
             for bi in range(b_sz):
                 for fb in prev_bufs[bi]:
                     if preview_write_fn is not None: preview_write_fn(fb)
-                gops_out.append({"i_frame": kf_bytes_b[bi], "chunks": [f.result() for f in per_gop_futs[bi]], "valids": per_gop_valids[bi], "resets": per_gop_resets[bi]})
+                per_gop_done[bi].extend(f.result() for f in per_gop_futs[bi])
+                gops_out.append({"i_frame": kf_bytes_b[bi], "chunks": per_gop_done[bi], "valids": per_gop_valids[bi], "resets": per_gop_resets[bi]})
+            if hasattr(model, "clear_dpb"): model.clear_dpb()
     finally:
         rans_pool.shutdown(wait=True)
     return gops_out, n_total, total_chunks, qp
@@ -649,12 +695,12 @@ def encode_video_dcvc_uf(
     color_meta = probe_video_color_info(orig_p)
     hdr_blob = extract_video_hdr_payload(orig_p, color_meta)
     width, height, ew, eh, fps, est_frames = _probe_video_encode_dims(orig_p, max_dim=max_dim)
-    eff_gop_chunks = int(gop_chunks) if gop_chunks is not None else max(12, min(28, int(round((fps * 5.3 - 1.0) / float(HT_FRAME_DELAY)))))
+    eff_gop_chunks = int(gop_chunks) if gop_chunks is not None else compute_optimal_gop_chunks(fps, ew, eh)
     gop_frames = 1 + eff_gop_chunks * HT_FRAME_DELAY
     batch_gops = _optimal_gop_batch(dev, ew, eh, compiled=bool(getattr(model, "_compiled", False)))
     fast_nv12 = bool(dev.type == "cuda" and not bool(color_meta.get("is_hdr")) and ffmpeg_swscale_matrix(str(color_meta.get("color_space") or "bt709")) == "bt709" and ew % 2 == 0 and eh % 2 == 0)
 
-    gop_q: _queue.Queue[list[np.ndarray] | None] = _queue.Queue(maxsize=max(4, batch_gops * 2))
+    gop_q: _queue.Queue[list[np.ndarray] | None] = _queue.Queue(maxsize=2 if (ew * eh > 4_000_000) else max(2, batch_gops * 2))
     read_err: list[BaseException] = []
 
     def _reader() -> None:
@@ -881,7 +927,8 @@ def encode_video_file(
 def _decode_video_gops_core(
     model: Any, gops_list: list[dict[str, Any]], ew: int, eh: int, cm: dict[str, Any], extra: dict[str, Any],
     pix_fmt: str | None, write_fn: Callable[[bytes], Any], use_refiner: bool | None = None, report_progress: bool = True,
-    timings: dict[str, float] | None = None,
+    timings: dict[str, float] | None = None, progress_cb: Callable[[float, str], None] | None = None,
+    progress_range: tuple[float, float] = (6.0, 94.0), frame_offset: int = 0, total_frames_all: int | None = None, segment_label: str = "",
 ) -> int:
     """Shared neural GOP decoder writing raw frame bytes (`nv12`/`p010le`/`rgb24`) to any sink."""
     import struct as _struct
@@ -890,12 +937,14 @@ def _decode_video_gops_core(
     dev, is_hdr = next(model.parameters()).device, bool(cm.get("is_hdr"))
     direct_pix = pix_fmt if pix_fmt in {"nv12", "p010le"} else None
     batch_gops = _optimal_gop_batch(dev, ew, eh, compiled=bool(getattr(model, "_compiled", False)))
-    rans_pool, frames_written = ThreadPoolExecutor(max_workers=12), 0
+    rans_pool, frames_written = ThreadPoolExecutor(max_workers=_rans_pool_workers()), 0
+    seg_frames = max(1, sum(1 + sum(int(v) for v in (g.get("valids") or [])) for g in gops_list))
+    tot_f_disp, prefix = max(seg_frames, int(total_frames_all or seg_frames)), (f"{segment_label} · " if segment_label else "")
+    _emit = _make_progress_emitter(progress_cb, report_progress, progress_range)
     try:
         g_idx, n_gops = 0, len(gops_list)
-        est_dec_chunks, dec_chunks_done = max(1, sum(len(g.get("chunks") or []) for g in gops_list)), 0
-        if report_progress:
-            _report_video_progress(4.0, "Decoding video…")
+        if _emit is not None:
+            _emit(0.0, f"Decoding {prefix}frames {frame_offset} / {tot_f_disp}…")
         while g_idx < n_gops:
             cur_gops, n_ch0 = [g_idx], len(gops_list[g_idx]["chunks"])
             while len(cur_gops) < batch_gops and (g_idx + len(cur_gops)) < n_gops and len(gops_list[g_idx + len(cur_gops)]["chunks"]) == n_ch0:
@@ -962,12 +1011,13 @@ def _decode_video_gops_core(
                         if (valid := int(gops_list[gi]["valids"][c_idx])) > 0:
                             fb = all_u8[bi, :valid].tobytes()
                             frames_written += valid; write_fn(fb) if b_sz == 1 else per_gop_frames[bi].append(fb)
-                dec_chunks_done += b_sz
-                if report_progress and ((c_idx + 1) % 2 == 0 or (c_idx + 1) == n_ch0):
-                    _report_video_progress(6.0 + 88.0 * min(1.0, dec_chunks_done / float(est_dec_chunks)), "Decoding video…")
+                if _emit is not None:
+                    shown_f = min(tot_f_disp, frame_offset + frames_written)
+                    _emit(frames_written / float(max(seg_frames, frames_written)), f"Decoding {prefix}frames {shown_f} / {tot_f_disp}")
             for bi in range(b_sz):
                 for fb in per_gop_frames[bi]:
                     write_fn(fb)
+            if hasattr(model, "clear_dpb"): model.clear_dpb()
             g_idx += b_sz
     finally:
         rans_pool.shutdown(wait=True)

@@ -398,7 +398,7 @@ def public_blind_eval_results() -> JSONResponse:
 @app.get("/api/health")
 async def health() -> dict[str, Any]:
     if os.environ.get("SPACE_ID"):
-        return {"status": "ok", "version": __version__, "device": "zerogpu", "gpu_name": "Hugging Face ZeroGPU", "gpu_state": "online", "gpu_control_available": False, "supports_async": False}
+        return {"status": "ok", "version": __version__, "device": "zerogpu", "gpu_name": "Hugging Face ZeroGPU", "gpu_state": "online", "gpu_control_available": False, "supports_async": True}
     dev = get_device()
     gpu_name = ""
     if str(dev).startswith("cuda"):
@@ -663,19 +663,31 @@ def _estimate_compress_seconds(in_path: Path, total_bytes: int, img_wh: tuple[in
     return round(max(2.0, 1.8 + (total_bytes / 600_000.0)), 1)
 
 
+def _call_gpu_hook(fn: Any, *args: Any, **opt_kwargs: Any) -> Any:
+    """Invoke ZeroGPU hooks cleanly while staying backwards-compatible with positional-only test stubs."""
+    import inspect as _insp
+    sig = _insp.signature(fn)
+    kw = opt_kwargs if any(p.kind == _insp.Parameter.VAR_KEYWORD for p in sig.parameters.values()) else {k: v for k, v in opt_kwargs.items() if k in sig.parameters}
+    return fn(*args, **kw)
+
+
+def _init_async_job(job_id: str, est_s: float, msg: str, req_headers: dict[str, str] | None, prog_path: Path):
+    init_h = dict(req_headers or {})
+    _ASYNC_JOBS[job_id] = {"status": "running", "pct": 0.0, "has_exact_pct": False, "estimated_seconds": est_s, "message": msg, "started_at": time.time(), "result": None, "error": None, "_req_headers": init_h, "_progress_path": str(prog_path), "_msg_ts": 0.0}
+    def _cb(pct: float | None, m: str) -> None:
+        j = _ASYNC_JOBS.get(job_id)
+        if j is not None:
+            if pct is not None: j["pct"], j["has_exact_pct"] = max(0.0, min(99.0, float(pct))), True
+            j["message"], j["_msg_ts"] = str(m), time.time()
+    def _hdrs() -> dict[str, str]:
+        return dict((_ASYNC_JOBS.get(job_id) or {}).get("_req_headers") or init_h)
+    return _cb, _hdrs
+
+
 def _launch_async_compress_job(
-    job_id: str,
-    job_dir: Path,
-    in_path: Path,
-    omni_path: Path,
-    filename_saved: str,
-    total_written: int,
-    quality: int,
-    target_kb: float | None,
-    route: str,
-    engine: str,
-    prompt: str,
-    preset_tier: str = "",
+    job_id: str, job_dir: Path, in_path: Path, omni_path: Path, filename_saved: str, total_written: int,
+    quality: int, target_kb: float | None, route: str, engine: str, prompt: str, preset_tier: str = "",
+    req_headers: dict[str, str] | None = None,
 ) -> JSONResponse:
     import threading
     from omnicodec.codecs.audio import set_audio_progress_callback
@@ -683,51 +695,32 @@ def _launch_async_compress_job(
 
     if total_written == 0:
         raise HTTPException(status_code=400, detail="File is empty (0 bytes).")
-
     img_wh: tuple[int, int] | None = None
     try:
         with Image.open(in_path) as _probe_im:
             if not getattr(_probe_im, "is_animated", False):
-                pw, ph = _probe_im.size
-                img_wh = (pw, ph)
+                pw, ph = _probe_im.size; img_wh = (pw, ph)
                 if min(pw, ph) < 64:
-                    raise HTTPException(
-                        status_code=400,
-                        detail=f"Image is too small ({pw}×{ph} pixels). Minimum size for .omni compression is 64×64 pixels.",
-                    )
-    except HTTPException:
-        raise
-    except Exception:
-        pass
+                    raise HTTPException(status_code=400, detail=f"Image is too small ({pw}×{ph} pixels). Minimum size for .omni compression is 64×64 pixels.")
+    except HTTPException: raise
+    except Exception: pass
 
     est_seconds = _estimate_compress_seconds(in_path, total_written, img_wh=img_wh)
     route_override = None if route.lower() in {"", "auto"} else route
     eff_quality = resolve_preset_quality(sniff_media_type(in_path), preset_tier, quality)
-    _ASYNC_JOBS[job_id] = {"status": "running", "pct": 0.0, "has_exact_pct": False, "estimated_seconds": est_seconds, "message": "Compressing on cloud GPU…", "started_at": time.time(), "result": None, "error": None}
+    prog_path = job_dir / "progress.json"
+    _cb, _hdrs = _init_async_job(job_id, est_seconds, "Preparing media…", req_headers, prog_path)
 
     def _worker() -> None:
-        def _cb(pct: float, msg: str) -> None:
-            j = _ASYNC_JOBS.get(job_id)
-            if j is not None:
-                j["pct"] = max(0.0, min(99.0, float(pct)))
-                j["has_exact_pct"] = True
-                j["message"] = msg
-
-        set_audio_progress_callback(_cb)
-        set_video_progress_callback(_cb)
+        set_audio_progress_callback(_cb); set_video_progress_callback(_cb)
         try:
-            if _GPU_INFER_LOCK.locked():
-                _ASYNC_JOBS[job_id]["message"] = "Waiting in GPU queue…"
-            with _GPU_INFER_LOCK, _pause_background_training():
-                comp = compress_file(
-                    input_path=in_path,
-                    output_path=omni_path,
-                    quality=eff_quality,
-                    target_kb=target_kb if (target_kb and target_kb > 0) else None,
-                    route_override=route_override,
-                    photo_engine=engine,
-                    prompt=prompt,
-                )
+            pre_dec_s = None
+            if _run_gpu_compress_request is not None:
+                comp, pre_dec_s = _call_gpu_hook(_run_gpu_compress_request, _hdrs(), job_dir, in_path, omni_path, eff_quality, target_kb if (target_kb and target_kb > 0) else None, route_override, engine, prompt, headers_provider=_hdrs, progress_cb=_cb, progress_path=prog_path)
+            else:
+                if _GPU_INFER_LOCK.locked(): _ASYNC_JOBS[job_id]["message"] = "Waiting in GPU queue…"
+                with _GPU_INFER_LOCK, _pause_background_training():
+                    comp = compress_file(input_path=in_path, output_path=omni_path, quality=eff_quality, target_kb=target_kb if (target_kb and target_kb > 0) else None, route_override=route_override, photo_engine=engine, prompt=prompt)
             payload: dict[str, Any] = {
                 "job_id": job_id, "filename": filename_saved, "omni_filename": omni_path.name,
                 "download_url": f"/api/files/{job_id}/{urllib.parse.quote(omni_path.name, safe='')}",
@@ -737,16 +730,13 @@ def _launch_async_compress_job(
                 "quality": int(eff_quality), "preset_tier": preset_tier or "",
                 "layer_breakdown": comp.layer_breakdown, "extra": comp.extra, "preview_ready": False,
             }
-            (job_dir / "meta.json").write_text(
-                json.dumps({"in_name": in_path.name, "omni_name": omni_path.name, "payload": payload}),
-                encoding="utf-8",
-            )
-            _ASYNC_JOBS[job_id].update({"status": "done", "pct": 100.0, "message": "Done", "result": payload})
+            if pre_dec_s is not None: payload["decode_seconds"] = pre_dec_s
+            (job_dir / "meta.json").write_text(json.dumps({"in_name": in_path.name, "omni_name": omni_path.name, "payload": payload}), encoding="utf-8")
+            _ASYNC_JOBS[job_id].update({"status": "done", "pct": 100.0, "has_exact_pct": True, "message": "Done", "result": payload})
         except Exception as exc:
             _ASYNC_JOBS[job_id].update({"status": "error", "error": str(exc)})
         finally:
-            set_audio_progress_callback(None)
-            set_video_progress_callback(None)
+            set_audio_progress_callback(None); set_video_progress_callback(None)
 
     threading.Thread(target=_worker, daemon=True).start()
     return JSONResponse({"job_id": job_id, "status": "running", "estimated_seconds": est_seconds})
@@ -806,36 +796,17 @@ async def api_internal_compress_uploaded(request: Request, payload: dict[str, An
 
 @app.post("/api/compress_async")
 async def api_compress_async(
-    file: UploadFile = File(...),
-    quality: int = Form(32),
-    preset_tier: str = Form(""),
-    target_kb: float | None = Form(None),
-    route: str = Form("auto"),
-    engine: str = Form("auto"),
-    prompt: str = Form(""),
+    request: Request, file: UploadFile = File(...), quality: int = Form(32), preset_tier: str = Form(""),
+    target_kb: float | None = Form(None), route: str = Form("auto"), engine: str = Form("auto"), prompt: str = Form(""),
 ) -> JSONResponse:
-    """Non-blocking Stage 1 compression: returns job_id immediately after upload so multi-hour files never hit HTTP timeouts!"""
-    if os.environ.get("SPACE_ID"):
-        raise HTTPException(status_code=404, detail="Use /api/compress on ZeroGPU")
-
-    if not file.filename:
-        raise HTTPException(status_code=400, detail="Missing filename")
-
-    job_id = uuid.uuid4().hex[:12]
-    job_dir = SESSION_DIR / job_id
-    job_dir.mkdir(parents=True, exist_ok=True)
-
+    """Non-blocking Stage 1 compression: returns job_id immediately after upload (local GPU & HF ZeroGPU)."""
+    if not file.filename: raise HTTPException(status_code=400, detail="Missing filename")
+    job_id = uuid.uuid4().hex[:12]; job_dir = SESSION_DIR / job_id; job_dir.mkdir(parents=True, exist_ok=True)
     ext = Path(file.filename).suffix.lower() or ".bin"
-    in_path = job_dir / f"input{ext}"
-    omni_path = job_dir / f"{Path(file.filename).stem}.omni"
-
-    total_written = 0
+    in_path, omni_path, total_written = job_dir / f"input{ext}", job_dir / f"{Path(file.filename).stem}.omni", 0
     with in_path.open("wb") as out_f:
-        while chunk := await file.read(1024 * 1024):
-            out_f.write(chunk)
-            total_written += len(chunk)
-
-    return _launch_async_compress_job(job_id=job_id, job_dir=job_dir, in_path=in_path, omni_path=omni_path, filename_saved=file.filename, total_written=total_written, quality=quality, target_kb=target_kb, route=route, engine=engine, prompt=prompt, preset_tier=preset_tier)
+        while chunk := await file.read(1024 * 1024): out_f.write(chunk); total_written += len(chunk)
+    return _launch_async_compress_job(job_id=job_id, job_dir=job_dir, in_path=in_path, omni_path=omni_path, filename_saved=file.filename, total_written=total_written, quality=quality, target_kb=target_kb, route=route, engine=engine, prompt=prompt, preset_tier=preset_tier, req_headers=dict(request.headers))
 
 
 @app.get("/api/active_jobs")
@@ -844,21 +815,28 @@ def api_active_jobs() -> JSONResponse:
 
 
 @app.get("/api/job/{job_id}")
-def api_job_status(job_id: str) -> JSONResponse:
+def api_job_status(job_id: str, request: Request) -> JSONResponse:
     safe_job = Path(job_id).name
     st = _ASYNC_JOBS.get(safe_job)
     if st is None:
-        # Recover transparently from disk if the server restarted after job completion!
         if safe_job.startswith("insp_") and len(safe_job.split("_")) >= 3:
             ir = SESSION_DIR / safe_job.split("_")[1] / "inspect_result.json"
-            if ir.exists():
-                return JSONResponse({"job_id": safe_job, "status": "done", "pct": 100.0, "has_exact_pct": True, "estimated_seconds": 1.0, "message": "Done", "elapsed_seconds": 0.0, "result": json.loads(ir.read_text(encoding="utf-8")), "error": None})
+            if ir.exists(): return JSONResponse({"job_id": safe_job, "status": "done", "pct": 100.0, "has_exact_pct": True, "estimated_seconds": 1.0, "stage": "Done", "message": "Done", "elapsed_seconds": 0.0, "result": json.loads(ir.read_text(encoding="utf-8")), "error": None})
         mp = SESSION_DIR / safe_job / "meta.json"
-        if mp.exists():
-            return JSONResponse({"job_id": safe_job, "status": "done", "pct": 100.0, "has_exact_pct": True, "estimated_seconds": 1.0, "message": "Done", "elapsed_seconds": 0.0, "result": json.loads(mp.read_text(encoding="utf-8")).get("payload"), "error": None})
+        if mp.exists(): return JSONResponse({"job_id": safe_job, "status": "done", "pct": 100.0, "has_exact_pct": True, "estimated_seconds": 1.0, "stage": "Done", "message": "Done", "elapsed_seconds": 0.0, "result": json.loads(mp.read_text(encoding="utf-8")).get("payload"), "error": None})
         raise HTTPException(status_code=404, detail="Compression job not found or server restarted")
+    if st.get("status") == "running" and request.headers.get("x-ip-token"):
+        st["_req_headers"] = dict(request.headers)
+    pct, has_exact, msg, pp = float(st.get("pct", 0.0)), bool(st.get("has_exact_pct", False)), str(st.get("message", "")), st.get("_progress_path")
+    if st.get("status") == "running" and pp and Path(pp).exists():
+        try:
+            fp = json.loads(Path(pp).read_text(encoding="utf-8"))
+            if float(fp.get("ts", 0.0)) >= float(st.get("_msg_ts", 0.0)) or float(fp.get("pct", 0.0)) > pct:
+                if fp.get("has_exact_pct"): pct, has_exact = max(pct, float(fp.get("pct", 0.0))), True
+                if fp.get("stage") or fp.get("message"): msg = str(fp.get("stage") or fp.get("message"))
+        except Exception: pass
     elapsed = round(max(0.0, time.time() - float(st.get("started_at", time.time()))), 1)
-    return JSONResponse({"job_id": safe_job, "status": st["status"], "pct": st["pct"], "has_exact_pct": bool(st.get("has_exact_pct", False)), "estimated_seconds": float(st.get("estimated_seconds", 4.0)), "message": st["message"], "elapsed_seconds": elapsed, "result": st["result"], "error": st["error"]})
+    return JSONResponse({"job_id": safe_job, "status": st["status"], "pct": pct, "has_exact_pct": has_exact, "estimated_seconds": float(st.get("estimated_seconds", 4.0)), "stage": msg, "message": msg, "elapsed_seconds": elapsed, "result": st["result"], "error": st["error"]})
 
 
 @app.post("/api/inspect/{job_id}")
@@ -884,51 +862,35 @@ async def api_inspect_job(job_id: str, request: Request) -> JSONResponse:
 
 @app.post("/api/inspect_async/{job_id}")
 async def api_inspect_async(job_id: str, request: Request) -> JSONResponse:
-    """Non-blocking Stage 2 preview/decode so long 4K videos never hit Cloudflare's 100s HTTP 524 timeout!"""
-    if os.environ.get("SPACE_ID"):
-        raise HTTPException(status_code=404, detail="Use /api/inspect on ZeroGPU")
-    safe_job = Path(job_id).name
-    job_dir = SESSION_DIR / safe_job
-    meta_path = job_dir / "meta.json"
-    if not meta_path.exists():
-        raise HTTPException(status_code=404, detail="Compression session not found or expired")
+    """Non-blocking Stage 2 preview/decode so long 4K videos never hit proxy HTTP timeouts!"""
+    safe_job = Path(job_id).name; job_dir = SESSION_DIR / safe_job; meta_path = job_dir / "meta.json"
+    if not meta_path.exists(): raise HTTPException(status_code=404, detail="Compression session not found or expired")
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
-    in_path = job_dir / meta["in_name"]
-    omni_path = job_dir / meta["omni_name"]
-    payload = dict(meta["payload"])
-    req_headers = dict(request.headers)
-
-    insp_id = f"insp_{safe_job}_{uuid.uuid4().hex[:6]}"
-    est_s = max(2.0, float(payload.get("encode_seconds", 4.0)) * 0.75)
-    cached_ir = job_dir / "inspect_result.json"
+    in_path, omni_path, payload, req_headers = job_dir / meta["in_name"], job_dir / meta["omni_name"], dict(meta["payload"]), dict(request.headers)
+    insp_id, est_s, cached_ir = f"insp_{safe_job}_{uuid.uuid4().hex[:6]}", max(2.0, float(payload.get("encode_seconds", 4.0)) * 0.75), job_dir / "inspect_result.json"
     if cached_ir.exists():
         _ASYNC_JOBS[insp_id] = {"status": "done", "pct": 100.0, "has_exact_pct": True, "estimated_seconds": 0.5, "message": "Done", "started_at": time.time(), "result": json.loads(cached_ir.read_text(encoding="utf-8")), "error": None}
         return JSONResponse({"job_id": insp_id, "status": "done", "estimated_seconds": 0.5})
-    _ASYNC_JOBS[insp_id] = {"status": "running", "pct": 0.0, "has_exact_pct": False, "estimated_seconds": est_s, "message": "Restoring preview…", "started_at": time.time(), "result": None, "error": None}
+    prog_path = job_dir / f"{insp_id}_progress.json"
+    _dec_cb, _hdrs = _init_async_job(insp_id, est_s, "Restoring preview…", req_headers, prog_path)
 
     async def _run() -> None:
-        def _dec_cb(pct: float, msg: str) -> None:
-            j = _ASYNC_JOBS.get(insp_id)
-            if j is not None:
-                j["pct"], j["has_exact_pct"], j["message"] = max(0.0, min(99.0, float(pct))), True, msg
-
         try:
             def _sync_wrapper() -> dict[str, Any]:
                 import asyncio as _a
-                if _GPU_INFER_LOCK.locked():
-                    _ASYNC_JOBS[insp_id]["message"] = "Waiting in GPU queue…"
+                if _run_gpu_decompress_request is not None:
+                    return _a.run(_build_inspection_payload(safe_job, job_dir, in_path, omni_path, payload, req_headers=_hdrs(), progress_cb=_dec_cb, headers_provider=_hdrs, progress_path=prog_path))
+                if _GPU_INFER_LOCK.locked(): _ASYNC_JOBS[insp_id]["message"] = "Waiting in GPU queue…"
                 with _GPU_INFER_LOCK, _pause_background_training():
                     return _a.run(_build_inspection_payload(safe_job, job_dir, in_path, omni_path, payload, req_headers=req_headers, progress_cb=_dec_cb))
-
             full_payload = await run_in_threadpool(_sync_wrapper)
             try: cached_ir.write_text(json.dumps(full_payload), encoding="utf-8")
             except Exception: pass
-            _ASYNC_JOBS[insp_id].update({"status": "done", "pct": 100.0, "message": "Done", "result": full_payload})
+            _ASYNC_JOBS[insp_id].update({"status": "done", "pct": 100.0, "has_exact_pct": True, "message": "Done", "result": full_payload})
         except Exception as exc:
             _ASYNC_JOBS[insp_id].update({"status": "error", "error": str(exc)})
 
-    import asyncio as _asyncio
-    _asyncio.create_task(_run())
+    import asyncio as _asyncio; _asyncio.create_task(_run())
     return JSONResponse({"job_id": insp_id, "status": "running", "estimated_seconds": est_s})
 
 
@@ -1125,6 +1087,7 @@ def _inspect_audio_sync(
 async def _build_inspection_payload(
     job_id: str, job_dir: Path, in_path: Path, omni_path: Path, payload: dict[str, Any],
     req_headers: dict[str, str] | None = None, progress_cb: Any | None = None,
+    headers_provider: Any | None = None, progress_path: Path | None = None,
 ) -> dict[str, Any]:
     media_type = payload["media_type"]
 
@@ -1144,19 +1107,14 @@ async def _build_inspection_payload(
         elif prev_stage_p.exists():
             import shutil as _shutil
             from omnicodec.codecs.video_staging import mux_staged_video_to_file
-
+            if progress_cb is not None: progress_cb(75.0, "Muxing playable preview…")
             t0 = time.perf_counter()
-            st_meta = json.loads(prev_stage_p.read_text(encoding="utf-8"))
-            await run_in_threadpool(mux_staged_video_to_file, st_meta, decoded_path)
-            vid_dec_s = round(time.perf_counter() - t0, 3)
-            _shutil.rmtree(prev_stage_p.parent, ignore_errors=True)
+            await run_in_threadpool(mux_staged_video_to_file, json.loads(prev_stage_p.read_text(encoding="utf-8")), decoded_path)
+            vid_dec_s = round(time.perf_counter() - t0, 3); _shutil.rmtree(prev_stage_p.parent, ignore_errors=True)
         elif _run_gpu_decompress_request is not None:
             t0 = time.perf_counter()
-            ret = await run_in_threadpool(_run_gpu_decompress_request, req_headers or {}, omni_path, decoded_path, 1.0)
-            if isinstance(ret, dict):
-                vid_dec_s = float(ret.get("decode_seconds", round(time.perf_counter() - t0, 3)))
-            else:
-                vid_dec_s = float(ret) if isinstance(ret, (int, float)) else round(time.perf_counter() - t0, 3)
+            ret = await run_in_threadpool(_call_gpu_hook, _run_gpu_decompress_request, req_headers or {}, omni_path, decoded_path, 1.0, headers_provider=headers_provider, progress_cb=progress_cb, progress_path=progress_path)
+            vid_dec_s = float(ret.get("decode_seconds", round(time.perf_counter() - t0, 3))) if isinstance(ret, dict) else (float(ret) if isinstance(ret, (int, float)) else round(time.perf_counter() - t0, 3))
         else:
             def _dec_with_cb():
                 from omnicodec.codecs.video import set_video_progress_callback
@@ -1200,79 +1158,36 @@ async def _build_inspection_payload(
 
 
 @app.post("/api/decompress_async")
-async def api_decompress_async(file: UploadFile = File(...), scale: float = Form(1.0)) -> JSONResponse:
-    """Non-blocking .omni restore so large 4K .omni videos never hit Cloudflare's 100s HTTP 524 timeout!"""
-    if os.environ.get("SPACE_ID"):
-        raise HTTPException(status_code=404, detail="Use /api/decompress on ZeroGPU")
+async def api_decompress_async(request: Request, file: UploadFile = File(...), scale: float = Form(1.0)) -> JSONResponse:
+    """Non-blocking .omni restore so large 4K .omni videos never hit proxy HTTP timeouts!"""
     import threading
     from omnicodec.codecs.video import set_video_progress_callback
 
-    job_id = f"dec_{uuid.uuid4().hex[:10]}"
-    job_dir = SESSION_DIR / job_id
-    job_dir.mkdir(parents=True, exist_ok=True)
+    job_id = f"dec_{uuid.uuid4().hex[:10]}"; job_dir = SESSION_DIR / job_id; job_dir.mkdir(parents=True, exist_ok=True)
     omni_path = job_dir / "upload.omni"
     with omni_path.open("wb") as out_f:
-        while chunk := await file.read(1024 * 1024):
-            out_f.write(chunk)
-    safe_scale = max(0.25, min(8.0, float(scale)))
-    stem = Path(file.filename or "decoded").stem or "decoded"
-    try:
-        info = await run_in_threadpool(inspect_file, omni_path)
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"Invalid .omni file: {exc}") from exc
+        while chunk := await file.read(1024 * 1024): out_f.write(chunk)
+    safe_scale, stem = max(0.25, min(8.0, float(scale))), Path(file.filename or "decoded").stem or "decoded"
+    try: info = await run_in_threadpool(inspect_file, omni_path)
+    except Exception as exc: raise HTTPException(status_code=400, detail=f"Invalid .omni file: {exc}") from exc
 
     media_type = str(info.get("media_type", "image"))
     ext = {"image": ".png", "audio": ".wav", "video": ".mp4"}.get(media_type, ".bin")
     dur_s = float(info.get("duration_ms", 0) or 0) / 1000.0
-    if media_type == "video":
-        est_s = round(max(3.5, 2.5 + (dur_s * 0.34 if dur_s > 0 else 20.0)), 1)
-    elif media_type == "audio":
-        est_s = round(max(2.0, 1.5 + (dur_s * 0.06 if dur_s > 0 else 2.5)), 1)
-    else:
-        est_s = 2.5
-    _ASYNC_JOBS[job_id] = {
-        "status": "running",
-        "pct": 2.0,
-        "has_exact_pct": False,
-        "estimated_seconds": est_s,
-        "message": "Restoring…",
-        "started_at": time.time(),
-        "result": None,
-        "error": None,
-    }
+    est_s = round(max(3.5, 2.5 + (dur_s * 0.34 if dur_s > 0 else 20.0)), 1) if media_type == "video" else (round(max(2.0, 1.5 + (dur_s * 0.06 if dur_s > 0 else 2.5)), 1) if media_type == "audio" else 2.5)
+    prog_path = job_dir / "progress.json"
+    _cb, _hdrs = _init_async_job(job_id, est_s, "Starting restore…", dict(request.headers), prog_path)
 
     def _worker() -> None:
-        def _cb(pct: float, msg: str) -> None:
-            j = _ASYNC_JOBS.get(job_id)
-            if j is not None:
-                j["pct"] = max(0.0, min(99.0, float(pct)))
-                j["has_exact_pct"] = True
-                j["message"] = msg
-
         set_video_progress_callback(_cb)
         try:
-            t0 = time.perf_counter()
-            out_name = f"decoded{ext}"
+            t0, out_name = time.perf_counter(), f"decoded{ext}"
             out_path = job_dir / out_name
-            with _GPU_INFER_LOCK, _pause_background_training():
-                _run_gpu_decompress(omni_path, out_path, scale=safe_scale)
-            dt = round(time.perf_counter() - t0, 3)
-            _ASYNC_JOBS[job_id].update({
-                "status": "done",
-                "pct": 100.0,
-                "message": "Done",
-                "result": {
-                    "job_id": job_id,
-                    "media_type": media_type,
-                    "route": str(info.get("route", "")),
-                    "ext": ext.lstrip("."),
-                    "filename": f"{stem}{ext}",
-                    "restored_bytes": out_path.stat().st_size,
-                    "restore_seconds": dt,
-                    "media_url": f"/api/files/{job_id}/{out_name}",
-                    "download_url": f"/api/files/{job_id}/{out_name}?download=true",
-                },
-            })
+            if _run_gpu_decompress_request is not None:
+                _call_gpu_hook(_run_gpu_decompress_request, _hdrs(), omni_path, out_path, safe_scale, headers_provider=_hdrs, progress_cb=_cb, progress_path=prog_path)
+            else:
+                with _GPU_INFER_LOCK, _pause_background_training(): _run_gpu_decompress(omni_path, out_path, scale=safe_scale)
+            _ASYNC_JOBS[job_id].update({"status": "done", "pct": 100.0, "has_exact_pct": True, "message": "Done", "result": {"job_id": job_id, "media_type": media_type, "route": str(info.get("route", "")), "ext": ext.lstrip("."), "filename": f"{stem}{ext}", "restored_bytes": out_path.stat().st_size, "restore_seconds": round(time.perf_counter() - t0, 3), "media_url": f"/api/files/{job_id}/{out_name}", "download_url": f"/api/files/{job_id}/{out_name}?download=true"}})
         except Exception as exc:
             _ASYNC_JOBS[job_id].update({"status": "error", "error": str(exc)})
         finally:

@@ -124,8 +124,10 @@ import omnicodec.server.app as studio_srv
 from omnicodec.codecs.audio import AUDIO_V4_SAMPLE_RATE, load_audio_file, save_audio_file
 from omnicodec.codecs.edge_guards import sniff_media_type
 from omnicodec.codecs.video_staging import (
-    MAX_STAGE_DECODE_BYTES, _free_bytes, inspect_video_decode_plan, mux_staged_video_to_file,
-    pack_video_omni_from_staging, prepare_video_encode_staging, video_stage_pix_fmt,
+    MAX_PREVIEW_PIGGYBACK_BYTES, MAX_PREVIEW_PIGGYBACK_FRAMES, MAX_SEG_STAGE_BYTES,
+    MAX_STAGE_DECODE_BYTES, MAX_STAGE_ENCODE_BYTES, _free_bytes, estimate_video_gpu_seconds,
+    inspect_video_decode_plan, iter_staged_encode_segments, mux_staged_video_to_file,
+    pack_video_omni_from_staging, prepare_video_encode_staging, write_stage_progress,
 )
 from omnicodec.container import OmniContainer, OmniRoute
 from omnicodec.engine import CompressResult, decompress_file
@@ -133,7 +135,7 @@ from omnicodec.server.neural_ops import run_neural_op
 
 
 def _estimate_gpu_duration(spec_json: str) -> int:
-    """Compute tight minimal GPU reservation seconds from pre-probed media metadata."""
+    """Compute calibrated minimal GPU reservation seconds from pre-probed media metadata."""
     try:
         spec = json.loads(spec_json)
         op = str(spec.get("op", ""))
@@ -144,12 +146,12 @@ def _estimate_gpu_duration(spec_json: str) -> int:
             dur_s = max(0.0, float(spec.get("duration_s", 10.0)))
             return max(8, min(45, int(math.ceil(6.0 + 0.08 * dur_s)))) if op == "audio_decode" else max(10, min(55, int(math.ceil(7.0 + 0.16 * dur_s))))
         if op in {"video_decode", "video_encode"}:
-            nf, ng = max(1, int(spec.get("num_frames", 60))), max(1, int(spec.get("num_gops", 1)))
-            mp = max(0.25, float(spec.get("pixels", 1_000_000)) / 1_000_000.0)
-            dur_s, has_a = max(0.0, float(spec.get("duration_s", 0.0))), bool(spec.get("has_audio"))
-            if op == "video_decode":
-                return max(20, min(60, int(math.ceil(10.0 + nf * 0.015 * max(0.5, mp / 2.0) + ng * 0.25 + (0.06 * dur_s if has_a else 0.0)))))
-            return max(20, min(60, int(math.ceil(10.0 + nf * 0.02 * max(0.5, mp / 2.0) + ng * 0.35 + (0.12 * dur_s if has_a else 0.0)))))
+            est = estimate_video_gpu_seconds(
+                op, int(spec.get("num_frames", 60)), int(spec.get("num_gops", 1)), int(spec.get("pixels", 1_000_000)),
+                duration_s=float(spec.get("duration_s", 0.0)), has_audio=bool(spec.get("has_audio")),
+                predecoded=bool(spec.get("predecoded", True)),
+            )
+            return max(10 if op == "video_decode" else 12, min(60, int(math.ceil(est))))
     except Exception:
         pass
     return 18
@@ -217,18 +219,23 @@ def _run_cpu_fallback_subprocess(spec: dict[str, Any]) -> dict[str, Any]:
         return json.loads(op.read_text(encoding="utf-8"))
 
 
-def _dispatch_neural(spec: dict[str, Any], req_headers: dict[str, str], *, pre_cpu_ms: float = 0.0) -> tuple[dict[str, Any], str]:
+def _dispatch_neural(
+    spec: dict[str, Any], req_headers: dict[str, str], *, pre_cpu_ms: float = 0.0, headers_provider: Any = None,
+) -> tuple[dict[str, Any], str]:
     """Run neural op via tight-duration ZeroGPU (direct context, instant release), with small-job CPU fallback."""
     spec_json, op = json.dumps(spec), str(spec["op"])
     req_dur = _estimate_gpu_duration(spec_json)
-    norm_hdrs = {k.lower(): v for k, v in (req_headers or {}).items() if v}
+    live_hdrs = headers_provider() if callable(headers_provider) else req_headers
+    norm_hdrs = {k.lower(): v for k, v in (live_hdrs or req_headers or {}).items() if v}
     ctx_cm: Any = contextlib.nullcontext()
     diag_hdrs = norm_hdrs
     if _HAS_SPACES and _spaces_ctx is not None:
         cur_ctx = _spaces_ctx.get()
-        if cur_ctx.headers: diag_hdrs = cur_ctx.headers
-        elif norm_hdrs: ctx_cm = _spaces_ctx.set_context_var(_spaces_ctx.ZeroGPUContext(headers=norm_hdrs, server_ports=cur_ctx.get_server_ports(), connection_state=cur_ctx.connection_state))
-    print(f"[hf_zero] request op={op} req_dur={req_dur}s pre_cpu_ms={pre_cpu_ms} {_safe_token_diag(diag_hdrs)}", flush=True)
+        if headers_provider is not None and norm_hdrs:
+            ctx_cm = _spaces_ctx.set_context_var(_spaces_ctx.ZeroGPUContext(headers=norm_hdrs, server_ports=cur_ctx.get_server_ports(), connection_state=_spaces_ctx.ConnectionState()))
+        elif cur_ctx.headers: diag_hdrs = cur_ctx.headers
+        elif norm_hdrs: ctx_cm = _spaces_ctx.set_context_var(_spaces_ctx.ZeroGPUContext(headers=norm_hdrs, server_ports=cur_ctx.get_server_ports(), connection_state=_spaces_ctx.ConnectionState()))
+    print(f"[hf_zero] request op={op} req_dur={req_dur}s frames={spec.get('num_frames', '-')} pre_cpu_ms={pre_cpu_ms} {_safe_token_diag(diag_hdrs)}", flush=True)
 
     t_gpu0 = time.perf_counter()
     try:
@@ -241,6 +248,8 @@ def _dispatch_neural(spec: dict[str, Any], req_headers: dict[str, str], *, pre_c
         return out, "zerogpu"
     except Exception as exc:
         if not _is_zero_reservation_error(exc):
+            if type(exc).__name__ == "ZeroGPUTaskAborted":
+                print(f"[hf_zero] gpu_aborted op={op} req_dur={req_dur}s wall_gpu_ms={round((time.perf_counter() - t_gpu0) * 1000.0, 1)} frames={spec.get('num_frames', '-')} pixels={spec.get('pixels', '-')}", flush=True)
             raise
         real_msg = str(exc).strip() or type(exc).__name__
         if _is_cpu_fallback_eligible(spec):
@@ -256,78 +265,121 @@ def _dispatch_neural(spec: dict[str, Any], req_headers: dict[str, str], *, pre_c
         ) from exc
 
 
+def _plan_decode_gop_slices(plan: dict[str, Any], max_seg_gpu_s: float = 34.0) -> list[tuple[int, int, int, int]]:
+    """Partition GOPs into bounded `(g0, g1, frame_off, seg_frames)` slices safe inside ZeroGPU duration & disk."""
+    fcounts = list(plan.get("gop_frame_counts") or [int(plan["num_frames"])])
+    bpf, px, fps = int(plan.get("bytes_per_frame") or 1), int(plan["pixels"]), max(1.0, float(plan.get("fps") or 24.0))
+    slices, g0, f_off = [], 0, 0
+    while g0 < len(fcounts):
+        g1, nf = g0, 0
+        while g1 < len(fcounts):
+            cand_f = nf + int(fcounts[g1])
+            cand_s = estimate_video_gpu_seconds("video_decode", cand_f, (g1 - g0) + 1, px, duration_s=(float(plan["duration_s"]) if g0 == 0 else 0.0), has_audio=bool(plan.get("has_audio") and g0 == 0))
+            if nf > 0 and (cand_f * bpf > MAX_SEG_STAGE_BYTES or cand_s > max_seg_gpu_s): break
+            nf = cand_f; g1 += 1
+        slices.append((g0, g1, f_off, nf)); f_off += nf; g0 = g1
+    return slices
+
+
 def _hf_compress_request(
     req_headers: dict[str, str], job_dir: Path, in_path: Path, omni_path: Path,
     quality: int, target_kb: float | None, route_override: str | None, engine: str, prompt: str,
+    *, headers_provider: Any = None, progress_cb: Any = None, progress_path: Path | None = None,
 ) -> tuple[CompressResult, float | None]:
     t_all, media_type = time.perf_counter(), sniff_media_type(in_path)
     if media_type == "omni":
         raise ValueError("Input file is already a .omni archive; use decompress instead.")
     orig_bytes, orig_fmt = int(in_path.stat().st_size), in_path.suffix.lstrip(".").lower()
 
+    def _prog(pct: float | None, msg: str) -> None:
+        write_stage_progress(progress_path, pct, msg, has_exact_pct=(pct is not None))
+        if progress_cb is not None:
+            try: progress_cb(pct, msg)
+            except Exception: pass
+
     with tempfile.TemporaryDirectory(prefix="omni_hf_enc_") as td:
         st_dir = Path(td)
         if media_type == "image":
+            _prog(None, "Encoding image on GPU…")
             t_pre, pixels = time.perf_counter(), 2_000_000
             try:
                 with Image.open(in_path) as im: pixels = max(1, im.width * im.height)
-            except Exception:
-                pass
-            res, compute = _dispatch_neural(
-                {"op": "image_encode", "in_path": str(in_path), "omni_path": str(omni_path), "decoded_path": str(job_dir / "decoded.png"), "quality": int(quality), "target_kb": target_kb, "route_override": route_override, "engine": engine, "prompt": prompt, "pixels": pixels, "original_bytes": orig_bytes},
-                req_headers, pre_cpu_ms=round((time.perf_counter() - t_pre) * 1000.0, 1),
-            )
+            except Exception: pass
+            res, compute = _dispatch_neural({"op": "image_encode", "in_path": str(in_path), "omni_path": str(omni_path), "decoded_path": str(job_dir / "decoded.png"), "quality": int(quality), "target_kb": target_kb, "route_override": route_override, "engine": engine, "prompt": prompt, "pixels": pixels, "original_bytes": orig_bytes}, req_headers, pre_cpu_ms=round((time.perf_counter() - t_pre) * 1000.0, 1), headers_provider=headers_provider)
             extra = dict(res.get("extra") or {}); extra["compute_device"] = compute
             return CompressResult(in_path, omni_path, "image", OmniRoute[res["route"]], res["router_reason"], orig_bytes, int(res["omni_bytes"]), round(orig_bytes / max(1, int(res["omni_bytes"])), 2), round(time.perf_counter() - t_all, 3), res.get("layer_breakdown") or {}, extra), (float(res["decode_seconds"]) if res.get("decode_seconds") is not None else None)
 
         if media_type == "audio":
+            _prog(None, "Preparing 48 kHz stereo audio…")
             t_pre = time.perf_counter()
             wav, sr = load_audio_file(in_path, target_sr=AUDIO_V4_SAMPLE_RATE, preserve_stereo=True)
             dur_s = round(len(wav) / float(sr or AUDIO_V4_SAMPLE_RATE), 3)
             wav_48k = st_dir / "in_48k.wav"; save_audio_file(wav_48k, wav, sr)
-            res, compute = _dispatch_neural(
-                {"op": "audio_encode", "wav_48k_path": str(wav_48k), "omni_path": str(omni_path), "decoded_path": str(job_dir / "decoded.wav"), "quality": int(quality), "route_override": route_override, "duration_s": dur_s, "original_bytes": orig_bytes, "original_format": orig_fmt},
-                req_headers, pre_cpu_ms=round((time.perf_counter() - t_pre) * 1000.0, 1),
-            )
+            _prog(None, "Encoding 48 kHz stereo audio on GPU…")
+            res, compute = _dispatch_neural({"op": "audio_encode", "wav_48k_path": str(wav_48k), "omni_path": str(omni_path), "decoded_path": str(job_dir / "decoded.wav"), "quality": int(quality), "route_override": route_override, "duration_s": dur_s, "original_bytes": orig_bytes, "original_format": orig_fmt}, req_headers, pre_cpu_ms=round((time.perf_counter() - t_pre) * 1000.0, 1), headers_provider=headers_provider)
             extra = dict(res.get("extra") or {}); extra["compute_device"] = compute
             return CompressResult(in_path, omni_path, "audio", OmniRoute[res["route"]], res["router_reason"], orig_bytes, int(res["omni_bytes"]), round(orig_bytes / max(1, int(res["omni_bytes"])), 2), round(time.perf_counter() - t_all, 3), res.get("layer_breakdown") or {}, extra), (float(res["decode_seconds"]) if res.get("decode_seconds") is not None else None)
 
         if media_type == "video":
-            stage_meta = prepare_video_encode_staging(in_path, st_dir)
-            _, prev_bpf = video_stage_pix_fmt(int(stage_meta["ew"]), int(stage_meta["eh"]), stage_meta.get("color_meta") or {})
-            can_stage_prev = int(stage_meta["num_frames"]) * prev_bpf <= min(MAX_STAGE_DECODE_BYTES, max(256 * 1024 * 1024, _free_bytes(job_dir, MAX_STAGE_DECODE_BYTES * 4) // 3))
-            prev_dir = (job_dir / "_preview_stage") if can_stage_prev else None
-            enc_meta, compute = _dispatch_neural(
-                {"op": "video_encode", "stage_meta": stage_meta, "quality": int(quality), "staging_dir": str(st_dir), "preview_dir": str(prev_dir) if prev_dir is not None else None, "num_frames": stage_meta["num_frames"], "num_gops": stage_meta["num_gops"], "pixels": stage_meta["pixels"], "duration_s": stage_meta["duration_s"], "has_audio": stage_meta["has_audio"]},
-                req_headers, pre_cpu_ms=float(stage_meta.get("pre_cpu_ms", 0.0)),
-            )
+            _prog(None, "Probing video & extracting soundtrack…")
+            plan = prepare_video_encode_staging(in_path, st_dir, predecode=False)
+            est_gpu_s = estimate_video_gpu_seconds("video_encode", plan["num_frames"], plan["num_gops"], plan["pixels"], duration_s=plan["duration_s"], has_audio=plan["has_audio"], predecoded=True)
+            free_cap = min(MAX_STAGE_ENCODE_BYTES, max(256 * 1024**2, _free_bytes(st_dir, MAX_STAGE_ENCODE_BYTES * 4) // 4))
+            need_seg = est_gpu_s > 42.0 or int(plan["est_raw_bytes"]) > free_cap
+            can_prev = (not need_seg) and int(plan["num_frames"]) <= MAX_PREVIEW_PIGGYBACK_FRAMES and int(plan["est_raw_bytes"]) <= MAX_PREVIEW_PIGGYBACK_BYTES
+            prev_dir = (job_dir / "_preview_stage") if can_prev else None
+            est_tot_f = max(1, int(plan["num_frames"]))
+            enc_metas, compute = [], "zerogpu"
+            max_s, max_b = (34.0, MAX_SEG_STAGE_BYTES) if need_seg else (999.0, free_cap)
+            for seg_meta in iter_staged_encode_segments(plan, st_dir, max_seg_gpu_s=max_s, max_seg_bytes=max_b):
+                s_idx, f_off, s_nf = int(seg_meta["seg_idx"]), int(seg_meta["frame_offset"]), int(seg_meta["num_frames"])
+                p_lo = 4.0 + 90.0 * min(0.98, f_off / float(max(est_tot_f, f_off + s_nf)))
+                p_hi = 4.0 + 90.0 * min(1.0, (f_off + s_nf) / float(max(est_tot_f, f_off + s_nf)))
+                s_lbl = f"segment {s_idx + 1}" if need_seg else ""
+                _prog(p_lo, f"Encoding {s_lbl + ' · ' if s_lbl else ''}frames {f_off + 1}–{f_off + s_nf} / {max(est_tot_f, f_off + s_nf)}…")
+                em, compute = _dispatch_neural(
+                    {"op": "video_encode", "stage_meta": seg_meta, "quality": int(quality), "staging_dir": str(st_dir), "preview_dir": str(prev_dir) if (prev_dir is not None and s_idx == 0) else None, "num_frames": s_nf, "num_gops": int(seg_meta["num_gops"]), "pixels": int(plan["pixels"]), "duration_s": float(plan["audio_dur_s"]) if seg_meta["has_audio"] else float(seg_meta["duration_s"]), "has_audio": bool(seg_meta["has_audio"]), "predecoded": True, "progress_path": str(progress_path) if progress_path else None, "progress_range": [p_lo, p_hi], "frame_offset": f_off, "total_frames_all": max(est_tot_f, f_off + s_nf), "segment_label": s_lbl},
+                    req_headers, pre_cpu_ms=float(plan.get("pre_cpu_ms", 0.0)) if s_idx == 0 else 0.0, headers_provider=headers_provider,
+                )
+                enc_metas.append(em)
+            _prog(96.0, "Packing .omni archive…")
             t_post = time.perf_counter()
-            cont, dec, omni_bytes = pack_video_omni_from_staging(stage_meta, enc_meta, omni_path, int(quality))
+            cont, dec, omni_bytes = pack_video_omni_from_staging(plan, enc_metas, omni_path, int(quality))
             cont.header.extra["compute_device"] = compute
-            if prev_dir is not None and enc_meta.get("preview_stage"):
-                (prev_dir / "preview_stage.json").write_text(json.dumps(enc_meta["preview_stage"]), encoding="utf-8")
-            print(f"[hf_zero] post_cpu_done op=video_encode post_cpu_ms={round((time.perf_counter() - t_post) * 1000.0, 1)} total_ms={round((time.perf_counter() - t_all) * 1000.0, 1)} compute={compute}", flush=True)
+            if prev_dir is not None and enc_metas and enc_metas[0].get("preview_stage"):
+                (prev_dir / "preview_stage.json").write_text(json.dumps(enc_metas[0]["preview_stage"]), encoding="utf-8")
+            print(f"[hf_zero] post_cpu_done op=video_encode segs={len(enc_metas)} post_cpu_ms={round((time.perf_counter() - t_post) * 1000.0, 1)} total_ms={round((time.perf_counter() - t_all) * 1000.0, 1)} compute={compute}", flush=True)
             return CompressResult(in_path, omni_path, "video", cont.header.route, dec.reason, orig_bytes, omni_bytes, round(orig_bytes / max(1, omni_bytes), 2), round(time.perf_counter() - t_all, 3), dict(cont.stored_chunk_sizes), dict(cont.header.extra)), None
 
     raise ValueError(f"Unsupported media type: {media_type}")
 
 
-def _hf_decompress_request(req_headers: dict[str, str], omni_path: Path, out_path: Path, scale: float) -> dict[str, Any]:
+def _hf_decompress_request(
+    req_headers: dict[str, str], omni_path: Path, out_path: Path, scale: float,
+    *, headers_provider: Any = None, progress_cb: Any = None, progress_path: Path | None = None,
+) -> dict[str, Any]:
     t_all = time.perf_counter()
     cont = OmniContainer.load(omni_path)
     route, media_type = cont.header.route, cont.header.route.media_type
+    def _prog(pct: float | None, msg: str) -> None:
+        write_stage_progress(progress_path, pct, msg, has_exact_pct=(pct is not None))
+        if progress_cb is not None:
+            try: progress_cb(pct, msg)
+            except Exception: pass
     if route == OmniRoute.IMAGE_DOCUMENT_UI and cont.header.extra.get("lossless_discrete"):
         dec = decompress_file(omni_path, out_path, scale=scale)
         return {"decode_seconds": float(dec.decode_seconds), "compute_device": "cpu"}
 
     if media_type == "image":
+        _prog(None, "Decoding image on GPU…")
         pixels = max(1, int(cont.header.width or 1024) * int(cont.header.height or 1024))
-        _, compute = _dispatch_neural({"op": "image_decode", "omni_path": str(omni_path), "out_path": str(out_path), "scale": float(scale), "pixels": pixels}, req_headers)
+        _, compute = _dispatch_neural({"op": "image_decode", "omni_path": str(omni_path), "out_path": str(out_path), "scale": float(scale), "pixels": pixels}, req_headers, headers_provider=headers_provider)
         return {"decode_seconds": round(time.perf_counter() - t_all, 3), "compute_device": compute}
 
     if media_type == "audio":
+        _prog(None, "Decoding 48 kHz stereo audio on GPU…")
         dur_s = round(float(cont.header.duration_ms or 0) / 1000.0, 3)
-        _, compute = _dispatch_neural({"op": "audio_decode", "omni_path": str(omni_path), "out_path": str(out_path), "scale": float(scale), "duration_s": dur_s}, req_headers)
+        _, compute = _dispatch_neural({"op": "audio_decode", "omni_path": str(omni_path), "out_path": str(out_path), "scale": float(scale), "duration_s": dur_s}, req_headers, headers_provider=headers_provider)
         return {"decode_seconds": round(time.perf_counter() - t_all, 3), "compute_device": compute}
 
     if media_type == "video":
@@ -335,12 +387,27 @@ def _hf_decompress_request(req_headers: dict[str, str], omni_path: Path, out_pat
             st_dir, t_pre = Path(td), time.perf_counter()
             plan = inspect_video_decode_plan(cont, staging_root=st_dir)
             plan["omni_bytes"] = int(omni_path.stat().st_size)
-            stage_res, compute = _dispatch_neural(
-                {"op": "video_decode", "omni_path": str(omni_path), "staging_dir": str(st_dir), "out_path": str(out_path), "staged": bool(plan["can_stage"]), "num_frames": plan["num_frames"], "num_gops": plan["num_gops"], "pixels": plan["pixels"], "duration_s": plan["duration_s"], "has_audio": plan["has_audio"], "omni_bytes": plan["omni_bytes"]},
-                req_headers, pre_cpu_ms=round((time.perf_counter() - t_pre) * 1000.0, 1),
-            )
-            ffmpeg_cpu_ms = 0.0 if stage_res.get("streamed_direct") else mux_staged_video_to_file(stage_res, out_path)
-            print(f"[hf_zero] post_cpu_done op=video_decode frames={plan['num_frames']} size={plan['ew']}x{plan['eh']} staged={plan['can_stage']} ffmpeg_cpu_ms={ffmpeg_cpu_ms} total_ms={round((time.perf_counter() - t_all) * 1000.0, 1)} compute={compute}", flush=True)
+            est_gpu_s = estimate_video_gpu_seconds("video_decode", plan["num_frames"], plan["num_gops"], plan["pixels"], duration_s=plan["duration_s"], has_audio=plan["has_audio"])
+            slices = _plan_decode_gop_slices(plan) if (est_gpu_s > 42.0 or not plan["can_stage"]) and int(plan["num_gops"]) > 1 else None
+            if slices is None or len(slices) <= 1:
+                _prog(4.0, f"Decoding video ({plan['num_frames']} frames)…")
+                stage_res, compute = _dispatch_neural({"op": "video_decode", "omni_path": str(omni_path), "staging_dir": str(st_dir), "out_path": str(out_path), "staged": bool(plan["can_stage"]), "num_frames": plan["num_frames"], "num_gops": plan["num_gops"], "pixels": plan["pixels"], "duration_s": plan["duration_s"], "has_audio": plan["has_audio"], "omni_bytes": plan["omni_bytes"], "progress_path": str(progress_path) if progress_path else None, "progress_range": [5.0, 88.0], "total_frames_all": plan["num_frames"]}, req_headers, pre_cpu_ms=round((time.perf_counter() - t_pre) * 1000.0, 1), headers_provider=headers_provider)
+                _prog(90.0, "Muxing playable video…")
+                ffmpeg_cpu_ms = 0.0 if stage_res.get("streamed_direct") else mux_staged_video_to_file(stage_res, out_path)
+            else:
+                compute = "zerogpu"
+                tot_f = max(1, int(plan["num_frames"]))
+                def _seg_iter():
+                    nonlocal compute
+                    for si, (g0, g1, f_off, s_nf) in enumerate(slices):
+                        p_lo, p_hi = 4.0 + 84.0 * (f_off / float(tot_f)), 4.0 + 84.0 * ((f_off + s_nf) / float(tot_f))
+                        s_lbl = f"segment {si + 1}/{len(slices)}"
+                        _prog(p_lo, f"Decoding {s_lbl} (frames {f_off + 1}–{f_off + s_nf} / {tot_f})…")
+                        sr, compute = _dispatch_neural({"op": "video_decode", "omni_path": str(omni_path), "staging_dir": str(st_dir), "out_path": str(out_path), "staged": True, "gop_start": g0, "gop_end": g1, "decode_audio": (si == 0), "num_frames": s_nf, "num_gops": (g1 - g0), "pixels": plan["pixels"], "duration_s": plan["duration_s"] if si == 0 else round(s_nf / max(1.0, float(plan["fps"])), 3), "has_audio": bool(plan["has_audio"] and si == 0), "omni_bytes": plan["omni_bytes"], "progress_path": str(progress_path) if progress_path else None, "progress_range": [p_lo, p_hi], "frame_offset": f_off, "total_frames_all": tot_f, "segment_label": s_lbl}, req_headers, pre_cpu_ms=round((time.perf_counter() - t_pre) * 1000.0, 1) if si == 0 else 0.0, headers_provider=headers_provider)
+                        yield sr
+                ffmpeg_cpu_ms = mux_staged_video_to_file(plan, out_path, seg_results_iter=_seg_iter())
+                _prog(96.0, "Finalizing video…")
+            print(f"[hf_zero] post_cpu_done op=video_decode frames={plan['num_frames']} size={plan['ew']}x{plan['eh']} segs={len(slices) if slices else 1} ffmpeg_cpu_ms={ffmpeg_cpu_ms} total_ms={round((time.perf_counter() - t_all) * 1000.0, 1)} compute={compute}", flush=True)
             return {"decode_seconds": round(time.perf_counter() - t_all, 3), "compute_device": compute}
 
     raise ValueError(f"Unsupported route in container: {route}")

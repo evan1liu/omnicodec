@@ -370,12 +370,12 @@ function makeUnifiedProgress(f, estCompSec, mode = 'compress') {
     t0: performance.now(), mode, phase: 'upload', phaseT0: performance.now(),
     upFrac: 0, upLoaded: 0, upTotal: fileBytes, upReal: false, upSpeedBps: 0, isLP: location.hostname === '127.0.0.1' || location.hostname === 'localhost',
     dlFrac: 0, dlLoaded: 0, dlTotal: 0, dlSpeedBps: 0, upEst, compEst, decEst, dlEst,
-    srvHasPct: false, srvPct: 0, srvAt: performance.now(),
+    srvHasPct: false, srvPct: 0, srvMsg: '', srvAt: performance.now(), srvFirstAt: 0, srvFirstPct: 0,
     maxPct: { upload: 0, compress: 0, decode: 0, download: 0 }, doneSec: {}, doneSub: {},
     lastRem: { upload: upEst, compress: compEst, decode: decEst, download: dlEst },
   };
   const host = $('progStages');
-  host.innerHTML = stages.map(([id, lbl]) => `<div class="pstage wait" data-st="${id}"><div class="prog-row"><span class="pdot wait" data-ic="${id}"></span><div class="prog-txt"><b>${lbl}</b><span data-sub="${id}">Waiting</span></div><span class="prog-pct num" data-pct="${id}">0%</span></div><div class="track"><div class="fill" data-fill="${id}" style="width:0%"></div></div></div>`).join('');
+  host.innerHTML = stages.map(([id, lbl]) => `<div class="pstage wait" data-st="${id}"><div class="prog-row"><span class="pdot wait" data-ic="${id}"></span><div class="prog-txt"><b>${lbl}</b><span data-sub="${id}">Waiting</span></div><span class="prog-pct num" data-pct="${id}"></span></div><div class="track"><div class="fill" data-fill="${id}" style="width:0%"></div></div></div>`).join('');
   const markDone = (id) => {
     if (st.doneSec[id] == null) st.doneSec[id] = Math.max(0.1, (performance.now() - st.phaseT0) / 1000);
     st.maxPct[id] = 100;
@@ -392,53 +392,82 @@ function makeUnifiedProgress(f, estCompSec, mode = 'compress') {
       if (!row) continue;
       if (i < curIdx || st.doneSec[id] != null) {
         row.className = 'pstage done'; ic.className = 'pdot done'; ic.textContent = '✓';
-        subEl.textContent = st.doneSub[id] || 'Done'; pctEl.textContent = '100%'; fillEl.style.width = '100%'; continue;
+        fillEl.classList.remove('indet'); subEl.textContent = st.doneSub[id] || 'Done'; pctEl.textContent = '100%'; fillEl.style.width = '100%'; continue;
       }
       if (i > curIdx) {
         row.className = 'pstage wait'; ic.className = 'pdot wait'; ic.textContent = '';
-        subEl.textContent = 'Waiting'; pctEl.textContent = '0%'; fillEl.style.width = '0%'; continue;
+        fillEl.classList.remove('indet'); subEl.textContent = 'Waiting'; pctEl.textContent = ''; fillEl.style.width = '0%'; continue;
       }
       row.className = 'pstage active'; ic.className = 'spin'; ic.textContent = '';
-      let frac = 0, rem = 1.0, xferTxt = '';
+      if (id === 'compress' || id === 'decode') {
+        if (st.srvHasPct && st.srvPct >= 1) {
+          fillEl.classList.remove('indet');
+          const pct = Math.max(st.maxPct[id], Math.min(99, st.srvPct));
+          st.maxPct[id] = pct;
+          let etaTxt = '';
+          if (pct >= 12 && pct < 98 && st.srvFirstAt > 0 && pct > st.srvFirstPct + 2) {
+            const rate = (pct - st.srvFirstPct) / Math.max(0.5, (now - st.srvFirstAt) / 1000);
+            if (rate > 0.05) etaTxt = ` · ${fmtEta((100 - pct) / rate)} left`;
+          }
+          subEl.textContent = `${st.srvMsg || (id === 'compress' ? 'Encoding…' : 'Decoding…')} · ${Math.floor(phSec)}s${etaTxt}`;
+          pctEl.textContent = `${Math.round(pct)}%`; fillEl.style.width = `${Math.max(2, pct)}%`;
+        } else {
+          fillEl.classList.add('indet'); fillEl.style.width = '';
+          pctEl.textContent = '';
+          subEl.textContent = `${st.srvMsg || (id === 'compress' ? 'Waiting for GPU…' : 'Starting decode…')} · ${Math.floor(phSec)}s`;
+        }
+        continue;
+      }
+      if (id === 'download' && st.dlFrac <= 0 && st.dlTotal <= 0) {
+        fillEl.classList.add('indet'); fillEl.style.width = ''; pctEl.textContent = '';
+        subEl.textContent = `${st.dlLoaded > 0 ? `${fmtB(st.dlLoaded)} downloaded` : 'Downloading…'} · ${Math.floor(phSec)}s`;
+        continue;
+      }
+      fillEl.classList.remove('indet');
+      let frac = 0, rem = 0, xferTxt = '';
       if (id === 'upload') {
         if (st.upReal && st.upTotal > 0) {
           frac = Math.min(0.99, st.upLoaded / st.upTotal);
-          rem = st.upSpeedBps > 1000 ? Math.max(0.2, (st.upTotal - st.upLoaded) / st.upSpeedBps) : Math.max(0.5, st.upEst * (1 - frac));
+          rem = st.upSpeedBps > 1000 ? Math.max(0.2, (st.upTotal - st.upLoaded) / st.upSpeedBps) : 0;
           xferTxt = `${fmtB(Math.min(st.upTotal, st.upLoaded))} / ${fmtB(st.upTotal)}${st.upSpeedBps > 50000 ? ` · ${fmtB(st.upSpeedBps)}/s` : ''}`;
-        } else {
-          frac = st.isLP ? Math.min(0.15, phSec / Math.max(1.5, st.upEst)) : Math.min(0.99, st.upFrac);
-          rem = Math.max(0.2, st.upEst * (1 - frac));
+        } else if (st.upFrac > 0) {
+          frac = Math.min(0.99, st.upFrac);
           if (st.upTotal > 0) xferTxt = `${fmtB(Math.round(frac * st.upTotal))} / ${fmtB(st.upTotal)}`;
+        } else {
+          fillEl.classList.add('indet'); fillEl.style.width = ''; pctEl.textContent = '';
+          subEl.textContent = `Uploading… · ${Math.floor(phSec)}s`; continue;
         }
-      } else if (id === 'compress' || id === 'decode') {
-        const est = id === 'compress' ? st.compEst : st.decEst;
-        if (st.srvHasPct && st.srvPct >= 1) {
-          const drift = Math.min(0.015, Math.max(0, (now - st.srvAt) / 1000) / Math.max(3.0, est));
-          frac = Math.max(0.01, Math.min(0.99, (st.srvPct / 100) + drift));
-          const blend = Math.max(0, Math.min(1, (st.srvPct - 12) / 25));
-          rem = blend * (((1 - frac) / frac) * phSec) + (1 - blend) * Math.max(0.5, est * (1 - frac));
-        } else { frac = Math.max(0.01, Math.min(0.95, phSec / Math.max(1.5, est))); rem = Math.max(0.5, est - phSec); }
       } else {
-        frac = st.dlFrac > 0 ? Math.min(1, st.dlFrac) : Math.min(0.95, phSec / Math.max(0.8, st.dlEst));
-        rem = st.dlSpeedBps > 1000 && st.dlTotal > st.dlLoaded ? Math.max(0.2, (st.dlTotal - st.dlLoaded) / st.dlSpeedBps) : Math.max(0.3, st.dlEst * (1 - frac));
+        frac = Math.min(1, st.dlFrac);
+        rem = st.dlSpeedBps > 1000 && st.dlTotal > st.dlLoaded ? Math.max(0.2, (st.dlTotal - st.dlLoaded) / st.dlSpeedBps) : 0;
         const spd = st.dlSpeedBps > 50000 ? ` · ${fmtB(st.dlSpeedBps)}/s` : '';
         xferTxt = st.dlTotal > 0 ? `${fmtB(Math.min(st.dlTotal, st.dlLoaded))} / ${fmtB(st.dlTotal)}${spd}` : (st.dlLoaded > 0 ? `${fmtB(st.dlLoaded)} downloaded${spd}` : '');
       }
       const pct = Math.max(st.maxPct[id], Math.max(1, Math.min(99, frac * 100)));
       st.maxPct[id] = pct;
-      st.lastRem[id] = Number.isFinite(st.lastRem[id]) ? (0.75 * st.lastRem[id] + 0.25 * Math.max(0.4, rem)) : Math.max(0.4, rem);
-      const etaTxt = st.lastRem[id] > 0.8 ? `${fmtEta(st.lastRem[id])} left` : `Almost done · ${phSec.toFixed(0)}s`;
-      subEl.textContent = xferTxt ? `${xferTxt} · ${etaTxt}` : etaTxt;
+      const tail = rem > 0.8 ? `${fmtEta(rem)} left` : `${Math.floor(phSec)}s`;
+      subEl.textContent = xferTxt ? `${xferTxt} · ${tail}` : tail;
       pctEl.textContent = `${Math.round(pct)}%`; fillEl.style.width = `${Math.max(2, pct)}%`;
     }
   };
   return {
-    st, start() { stopEstTimer(); render(); estTimer = setInterval(render, 200); },
+    st, start() { stopEstTimer(); render(); estTimer = setInterval(render, 250); },
     onUpload(loaded, total) { if (st.upReal || st.isLP) return; if (total > 0) st.upTotal = total; st.upLoaded = Math.max(st.upLoaded, Number(loaded || 0)); st.upFrac = st.upTotal > 0 ? Math.min(1, st.upLoaded / st.upTotal) : 0; render(); },
     onCloudUpload(sent, total, speedBps) { if (!st.upReal) { st.upLoaded = 0; st.maxPct.upload = 0; } st.upReal = true; if (total > 0) st.upTotal = total; st.upLoaded = Math.max(st.upLoaded, Number(sent || 0)); if (speedBps > 0) st.upSpeedBps = speedBps; st.upFrac = st.upTotal > 0 ? Math.min(1, st.upLoaded / st.upTotal) : 0; render(); },
-    enterCompress() { if (st.phase !== 'compress') { markDone('upload'); st.phase = 'compress'; st.phaseT0 = performance.now(); st.srvHasPct = false; st.srvPct = 0; } render(); },
-    updateServer(srv) { if (!srv) return; if (Number(srv.estimated_seconds) > 0) { if (st.phase === 'decode') st.decEst = Number(srv.estimated_seconds); else st.compEst = Number(srv.estimated_seconds); } if (srv.has_exact_pct) { st.srvHasPct = true; st.srvPct = Math.max(st.srvPct, Number(srv.pct || 0)); st.srvAt = performance.now(); } },
-    enterDecode(actualSec) { if (st.phase === 'upload') markDone('upload'); if (st.phase === 'compress') { if (actualSec > 0) st.doneSec.compress = Number(actualSec); markDone('compress'); } if (actualSec > 0) st.decEst = isRestore ? Number(actualSec) : (isVid ? Math.max(3.5, Math.min(120.0, actualSec * 0.85)) : Math.max(1.0, Math.min(12.0, actualSec * 0.55))); st.phase = 'decode'; st.phaseT0 = performance.now(); st.srvHasPct = false; st.srvPct = 0; st.srvAt = performance.now(); render(); },
+    enterCompress() { if (st.phase !== 'compress') { markDone('upload'); st.phase = 'compress'; st.phaseT0 = performance.now(); st.srvHasPct = false; st.srvPct = 0; st.srvMsg = ''; st.srvFirstAt = 0; st.srvFirstPct = 0; } render(); },
+    updateServer(srv) {
+      if (!srv) return;
+      if (Number(srv.estimated_seconds) > 0) { if (st.phase === 'decode') st.decEst = Number(srv.estimated_seconds); else st.compEst = Number(srv.estimated_seconds); }
+      const msg = String(srv.stage || srv.message || '').trim();
+      if (msg) st.srvMsg = msg;
+      if (srv.has_exact_pct && Number(srv.pct) >= 1) {
+        const p = Math.min(99, Number(srv.pct));
+        if (!st.srvHasPct) { st.srvFirstAt = performance.now(); st.srvFirstPct = p; }
+        st.srvHasPct = true; st.srvPct = Math.max(st.srvPct, p); st.srvAt = performance.now();
+      }
+      render();
+    },
+    enterDecode(actualSec) { if (st.phase === 'upload') markDone('upload'); if (st.phase === 'compress') { if (actualSec > 0) st.doneSec.compress = Number(actualSec); markDone('compress'); } if (actualSec > 0) st.decEst = isRestore ? Number(actualSec) : (isVid ? Math.max(3.5, Math.min(120.0, actualSec * 0.85)) : Math.max(1.0, Math.min(12.0, actualSec * 0.55))); st.phase = 'decode'; st.phaseT0 = performance.now(); st.srvHasPct = false; st.srvPct = 0; st.srvMsg = ''; st.srvFirstAt = 0; st.srvFirstPct = 0; st.srvAt = performance.now(); render(); },
     enterDownload(totalBytes = 0) { if (st.phase === 'decode') markDone('decode'); if (st.phase !== 'download') { st.phase = 'download'; st.phaseT0 = performance.now(); st.dlFrac = 0; st.dlLoaded = 0; st.dlSpeedBps = 0; } if (totalBytes > 0) st.dlTotal = Number(totalBytes); render(); },
     onDownload(frac, loaded = 0, total = 0) { if (total > 0) st.dlTotal = total; if (loaded > 0) { st.dlLoaded = Math.max(st.dlLoaded, loaded); st.dlSpeedBps = st.dlLoaded / Math.max(0.05, (performance.now() - st.phaseT0) / 1000); } st.dlFrac = Math.max(0, Math.min(1, total > 0 ? loaded / total : frac)); if (st.dlFrac >= 1) markDone('download'); render(); },
   };
@@ -864,7 +893,7 @@ async function runDecompress(f, scale = 1) {
       prog('Decoding locally (0 server calls)', 'Verifying CRC-32 & loading cached WebGPU runtime…', 4, true);
       const dec = await getOfflineDecoder(m => prog('Decoding locally (0 server calls)', m, null, true));
       if (run !== S.run) return;
-      const res = await dec.decodeOmniBuffer(new Uint8Array(await f.arrayBuffer()), (m, p) => prog('Decoding locally (0 server calls)', m, p, p == null), fr => { if (run === S.run) { $('vidView').classList.remove('hidden'); ovDraw(fr.rgba, fr.width, fr.height); } });
+      const res = await dec.decodeOmniBuffer(new Uint8Array(await f.arrayBuffer()), (m, p) => prog('Decoding locally (0 server calls)', m, p, p == null), fr => { if (run === S.run && fr && fr.rgba) { $('vidView').classList.remove('hidden'); ovDraw(fr.rgba, fr.width, fr.height); } });
       if (run !== S.run) return;
       if (res.kind !== 'unknown') {
         const { parsed } = res, prov = `0 Server Calls (${dec.provider === 'webgpu' ? 'Local WebGPU' : 'Local WASM'})`, origSz = Number(parsed.header.original_size_bytes || 0), base = f.name.replace(/\.omni$/i, '');

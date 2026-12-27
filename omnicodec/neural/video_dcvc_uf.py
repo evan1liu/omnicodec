@@ -212,6 +212,8 @@ class WSiLUChunkAdd(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x = self.wsilu(x)
         b, c, h, w = x.shape
+        if x.is_contiguous(memory_format=torch.channels_last):
+            return x.permute(0, 2, 3, 1).view(b, h, w, c // 4, 4).sum(dim=-1).permute(0, 3, 1, 2)
         return x.reshape(b, c // 4, 4, h, w).sum(dim=2)
 
 
@@ -879,13 +881,31 @@ class OmniVideoDCVCUF(nn.Module):
         from omnicodec.neural.video_rans import zd_build_video_stds
         return zd_build_video_stds(ch_idx, sp_q)
 
+    _MASK4_PAT = (
+        ((0, 0), (0, 1), (1, 0), (1, 1)),
+        ((1, 1), (1, 0), (0, 1), (0, 0)),
+        ((1, 0), (1, 1), (0, 0), (0, 1)),
+        ((0, 1), (0, 0), (1, 1), (1, 0)),
+    )
+
+    @classmethod
+    def _extract_4x_steps_np(cls, arr_chw: np.ndarray) -> list[np.ndarray]:
+        """Fast 2x2 strided step extraction bit-exact to `_get_masks_4x` (9x faster than boolean fancy indexing)."""
+        c4 = arr_chw.shape[0] // 4
+        return [
+            np.concatenate([arr_chw[q * c4 : (q + 1) * c4, dy::2, dx::2].ravel() for q, (dy, dx) in enumerate(pat)])
+            for pat in cls._MASK4_PAT
+        ]
+
     @staticmethod
     def _encode_rans_chunk_v5_cpu(
-        oh: int, ow: int, qp: int, z_np: np.ndarray, syms_steps: list[np.ndarray], scales_steps: list[np.ndarray], cat_models: list[Any],
+        oh: int, ow: int, qp: int, z_np: np.ndarray, syms_or_r: Any, scales_or_s: Any, cat_models: list[Any],
     ) -> bytes:
         """Production Zero-Drift v5 (`OVY5`) PGV5 quantized per-element Gaussian `scales_k` Rust rANS encode."""
         from omnicodec.neural.video_rans import encode_zd_video_y_v5
 
+        syms_steps = syms_or_r if isinstance(syms_or_r, list) else OmniVideoDCVCUF._extract_4x_steps_np(syms_or_r)
+        scales_steps = scales_or_s if isinstance(scales_or_s, list) else OmniVideoDCVCUF._extract_4x_steps_np(scales_or_s)
         coder_z = constriction.stream.stack.AnsCoder()
         for c in range(z_np.shape[0] - 1, -1, -1):
             coder_z.encode_reverse(z_np[c].ravel(), cat_models[c])
@@ -915,8 +935,8 @@ class OmniVideoDCVCUF(nn.Module):
 
     def _encode_prior_4x_fp32(
         self, y: torch.Tensor, z_hat_int: torch.Tensor, q_feat_p: torch.Tensor, collect_v5: bool,
-    ) -> tuple[torch.Tensor, torch.Tensor, list[list[np.ndarray]], list[list[np.ndarray]]]:
-        """Run IEEE-754 FP32 4-step causal prior on encoder with 1 single batched D2H copy (0 mid-step syncs)."""
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        """Run IEEE-754 FP32 4-step causal prior purely on GPU (zero mid-chunk CPU-GPU syncs)."""
         b, yc, yh, yw = y.shape
         dev = y.device
         cp = self._res_prior_params(z_hat_int.float(), q_feat_p.float())
@@ -936,42 +956,44 @@ class OmniVideoDCVCUF(nn.Module):
             y_sf, r_tot = y_sf + (rk + mn_k) * mk, r_tot + rk
             if sc_tot is not None:
                 sc_tot = sc_tot + sc_k * mk
-        per_syms: list[list[np.ndarray]] = [[] for _ in range(b)]
-        per_scales: list[list[np.ndarray]] = [[] for _ in range(b)]
-        if collect_v5 and sc_tot is not None:
-            r_np = r_tot.to(torch.int8).cpu().numpy()
-            s_np = sc_tot.cpu().numpy()
-            m_cpu = [m[0].numpy() for m in self._get_masks_4x(1, yc, yh, yw, torch.device("cpu"))]
-            for si in range(4):
-                mc = m_cpu[si]
-                for bi in range(b):
-                    per_syms[bi].append(r_np[bi][mc])
-                    per_scales[bi].append(s_np[bi][mc])
-        return y_sf * q_dec.float(), r_tot, per_syms, per_scales
+        return y_sf * q_dec.float(), r_tot, sc_tot
 
     def _decode_prior_4x_v5_fp32(
         self, z_hat_int: torch.Tensor, y_objs: list[Any], q_feat_p: torch.Tensor, yh: int, yw: int, r_pool: Any | None = None,
     ) -> torch.Tensor:
-        """Run strict IEEE-754 FP32 4-step causal prior + PGV5 `OVY5` rANS decode (supports mixed v5/v4 batches)."""
+        """Run strict IEEE-754 FP32 4-step causal prior + PGV5 `OVY5` rANS decode via strided 2x2 slicing (0 nonzero syncs)."""
         from omnicodec.neural.video_rans import VideoV5YDecoder
 
         b, dev = int(z_hat_int.shape[0]), z_hat_int.device
-        masks_1, masks_b = self._get_masks_4x(1, HT_CH_Y, yh, yw, dev), self._get_masks_4x(b, HT_CH_Y, yh, yw, dev)
+        c4, masks_b = HT_CH_Y // 4, self._get_masks_4x(b, HT_CH_Y, yh, yw, dev)
         cp = self._res_prior_params(z_hat_int.float(), q_feat_p.float())
         _, q_dec, scales, means = self._separate_prior_video(cp)
         cp_red, sc_f, mn_f = self.y_spatial_prior_reduction(cp), scales.float(), means.float()
-        has_v4 = any(not isinstance(o, VideoV5YDecoder) for o in y_objs)
+        is_v5 = [isinstance(o, VideoV5YDecoder) for o in y_objs]
+        any_v5 = any(is_v5)
+        rk_fmt = torch.channels_last if dev.type == "cuda" else torch.contiguous_format
 
         def _dec_step(si: int, sc_t: torch.Tensor) -> torch.Tensor:
-            m1 = masks_1[si]
-            sc_l = [sc_t[i : i + 1][m1].cpu().numpy() if isinstance(y_objs[i], VideoV5YDecoder) else None for i in range(b)]
-            m1_c = m1[0].cpu().numpy() if has_v4 else None
+            pat = self._MASK4_PAT[si]
+            sc_np = (
+                torch.cat([sc_t[:, q * c4 : (q + 1) * c4, dy::2, dx::2].reshape(b, -1) for q, (dy, dx) in enumerate(pat)], dim=1).cpu().numpy()
+                if any_v5 else None
+            )
             def _one(i: int) -> np.ndarray:
                 o = y_objs[i]
-                return o.decode_step(sc_l[i], dtype=np.float32) if isinstance(o, VideoV5YDecoder) else o[m1_c].astype(np.float32, copy=False)
+                if is_v5[i]:
+                    assert sc_np is not None
+                    return o.decode_step(sc_np[i], dtype=np.float32)
+                return np.concatenate([o[q * c4 : (q + 1) * c4, dy::2, dx::2].ravel() for q, (dy, dx) in enumerate(pat)]).astype(np.float32, copy=False)
             sb = list(r_pool.map(_one, range(b))) if (r_pool is not None and b > 1) else [_one(i) for i in range(b)]
-            rk = torch.zeros((b, HT_CH_Y, yh, yw), dtype=torch.float32, device=dev)
-            for i in range(b): rk[i : i + 1][m1] = torch.from_numpy(sb[i]).to(dev, non_blocking=True)
+            sb_t = torch.from_numpy(np.stack(sb, axis=0)).to(dev, non_blocking=True)
+            rk = torch.zeros((b, HT_CH_Y, yh, yw), dtype=torch.float32, device=dev).to(memory_format=rk_fmt)
+            off = 0
+            for q, (dy, dx) in enumerate(pat):
+                hq, wq = (yh - dy + 1) // 2, (yw - dx + 1) // 2
+                sz = c4 * hq * wq
+                rk[:, q * c4 : (q + 1) * c4, dy::2, dx::2] = sb_t[:, off : off + sz].view(b, c4, hq, wq)
+                off += sz
             return rk
 
         y_sf = (_dec_step(0, sc_f) + mn_f) * masks_b[0]
@@ -999,7 +1021,7 @@ class OmniVideoDCVCUF(nn.Module):
             y = self.encoder(ycbcr, self.ctx, q_enc_p); z = self.hyper_encoder(y)
         with self._causal_fp32_ctx(), torch.amp.autocast("cuda", enabled=False):
             z_hat_int = torch.round(z.float()).clamp(-DCVC_MAX_Z_SYM, DCVC_MAX_Z_SYM)
-            y_hat, r_tot, per_syms, per_scales = self._encode_prior_4x_fp32(y, z_hat_int, q_feat_p, collect_v5=(rans_version == "v5"))
+            y_hat, r_tot, sc_tot = self._encode_prior_4x_fp32(y, z_hat_int, q_feat_p, collect_v5=(rans_version == "v5"))
             feature = self.decoder(y_hat, self.ctx, q_dec_p)
             self._set_ref_feature(feature, reset_feature_memory)
         x_hat_ycbcr_list: list[torch.Tensor] = []
@@ -1007,13 +1029,14 @@ class OmniVideoDCVCUF(nn.Module):
             with self._fast_noncausal_ctx(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
                 x_hat_ycbcr_list = self.recon_head(feature)
         z_all_np = z_hat_int.to(torch.int8).cpu().numpy().astype(np.int32) + DCVC_MAX_Z_SYM
-        r_all_i8 = r_tot.to(torch.int8).cpu().numpy() if rans_version == "v4" else None
+        r_all_i8 = r_tot.to(torch.int8).cpu().numpy()
+        s_all_f32 = sc_tot.cpu().numpy() if (rans_version == "v5" and sc_tot is not None) else None
         cat_models, out = self._get_cat_models(qp), []
         for bi in range(b):
             if rans_version == "v5":
-                fn, args = self._encode_rans_chunk_v5_cpu, (oh, ow, qp, z_all_np[bi], per_syms[bi], per_scales[bi], cat_models)
+                assert s_all_f32 is not None
+                fn, args = self._encode_rans_chunk_v5_cpu, (oh, ow, qp, z_all_np[bi], r_all_i8[bi], s_all_f32[bi], cat_models)
             else:
-                assert r_all_i8 is not None
                 fn, args = self._encode_rans_chunk_v2_cpu, (oh, ow, qp, z_all_np[bi], r_all_i8[bi], cat_models, self._qg_model)
             out.append(r_pool.submit(fn, *args) if r_pool is not None else fn(*args))
         if return_ycbcr:
